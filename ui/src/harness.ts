@@ -125,6 +125,13 @@ export function harnessShown(run: HarnessRun, now: number): boolean {
   }
 }
 
+/** What the panel shows from the project's runs (newest first): the newest run still worth showing,
+ *  and older finished runs that still wait for a decision, so a newer run never hides them. */
+export function harnessPanelRuns(runs: HarnessRun[], now: number): { run: HarnessRun | null; waiting: HarnessRun[] } {
+  const shown = runs.filter(r => harnessShown(r, now));
+  return { run: shown[0] ?? null, waiting: shown.slice(1).filter(r => r.stage.kind === 'done') };
+}
+
 export const harnessEnded = (run: HarnessRun) => ['done', 'failed', 'stopped'].includes(run.stage.kind);
 
 /** How a run stands, in one sentence. `time` formats a moment for display. */
@@ -143,19 +150,34 @@ export function harnessStatus(run: HarnessRun, time: (ms: number) => string): st
 }
 
 /** Gemini chats the run has opened so far; each is one Neon High turn or a little more. */
-export const harnessTurns = (run: HarnessRun) => run.chats.length;
+/** The run's Gemini chats as the panel names them: every chat the run opened, and how many have
+ *  finished their job (a recorded attempt, edit or pick). The core opens a stage's chats before it
+ *  sends to them, so a run paused right after counts chats that never got a prompt (PR #11 finding 6). */
+export function harnessChats(run: HarnessRun): string {
+  const r = run.record;
+  const done = new Set<string>();
+  for (const a of Object.values(r?.attempts ?? {})) if (a?.chat && (a.delivered || a.error)) done.add(a.chat);
+  for (const e of Object.values(r?.edits ?? {})) if (e?.chat) done.add(e.chat);
+  if (r?.selection?.chat) done.add(r.selection.chat);
+  const opened = Math.max(run.chats.length, done.size);
+  if (!opened) return '';
+  const chats = (n: number) => `${n} Gemini ${n === 1 ? 'chat' : 'chats'}`;
+  // A finished run's lesson chat records no chat id, so a finished run counts every chat it opened.
+  return done.size === opened || run.stage.kind === 'done' ? chats(opened) : `${done.size} of ${chats(opened)} finished`;
+}
 
 /** The cost note on the start dialog, from Gemini's last usage reading and the run's pause limits. */
 export function harnessEstimate(usage: Usage | null, window = 90, weekly = 95): { text: string; waits: boolean } {
-  const cost = 'A run takes 4 to 9 Neon High turns, about a third of a 5-hour window. That is an estimate until a run measures it.';
+  // Measured 2026-12-12 on both accounts (status.md): about 0.9 point per small prompt, about 4 per coding task.
+  const cost = 'A full run sends 4 to 9 Neon High prompts. A coding prompt uses about 4% of the 5-hour window and a short one about 1%, so a full run can use up to about a third of the window; a run that stops early uses less.';
   const now = usage?.current?.used;
   const week = usage?.weekly?.used;
   if (now == null || now < 0) return { text: `${cost} Usage has not been read yet, so the run checks it before its first step.`, waits: false };
   const waits = now >= window || (week != null && week >= weekly);
-  const weekText = week != null && week >= 0 ? ` and this week at ${week} %` : '';
-  const limit = `Runs pause at ${window} % of the window or ${weekly} % of the week.`;
+  const weekText = week != null && week >= 0 ? ` and this week at ${week}%` : '';
+  const limit = `Runs pause at ${window}% of the window or ${weekly}% of the week.`;
   return {
-    text: `${cost} Your 5-hour window is at ${now} %${weekText}. ${limit}${waits ? ' The run will wait until usage resets before it starts.' : ''}`,
+    text: `${cost} Your 5-hour window is at ${now}%${weekText}. ${limit}${waits ? ' The run will wait until usage resets before it starts.' : ''}`,
     waits,
   };
 }
@@ -189,4 +211,21 @@ export function harnessFileDiff(path: string, before: string | null, after: stri
     }
   }
   return [head, ...out].join('\n');
+}
+
+export interface LibraryRun { day: string; lesson: string; meta: string }
+const PICKED: Record<HarnessLabel, string> = { base: 'your current harness', inv: 'the how-it-works edit', dom: 'the codebase-knowledge edit', final: 'the combined edit' };
+
+/** The library's INDEX.md in plain words, newest first. jobs.rs writes one line per run:
+ * "- 2026-12-11 run <id>: chose `final`; 2 harness file(s) offered; lesson: <cue>". A line in
+ * another shape is shown as it is. */
+export function libraryRuns(index: string, date: (day: string) => string): LibraryRun[] {
+  return index.split('\n').filter(l => l.startsWith('- ')).map(line => {
+    const m = /^- (\d{4}-\d{2}-\d{2}) run \S+: chose `(\w+)`; (\d+) harness file\(s\) offered; lesson: (.*)$/.exec(line.trim());
+    if (!m) return { day: '', lesson: line.slice(2).trim(), meta: '' };
+    const n = Number(m[3]);
+    const picked = PICKED[m[2] as HarnessLabel] ?? m[2];
+    const lesson = m[4] === 'none' ? 'This run wrote no lesson.' : m[4] === 'reflection failed' ? 'The lesson could not be written.' : m[4];
+    return { day: m[1], lesson, meta: `${date(m[1])}: picked ${picked}, ${n === 0 ? 'no' : n} harness ${n === 1 ? 'file' : 'files'} offered.` };
+  }).reverse();
 }

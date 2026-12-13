@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { harnessEstimate, harnessFileDiff, harnessOffered, harnessShown, harnessStatus, harnessSteps, harnessTask } from './harness';
+import { harnessEstimate, harnessChats, harnessFileDiff, harnessOffered, harnessPanelRuns, harnessShown, harnessStatus, harnessSteps, harnessTask, libraryRuns } from './harness';
 import { diffLines } from './logic';
 import type { HarnessRecord, HarnessRun, HarnessStage } from './tauri';
 
@@ -21,9 +21,9 @@ describe('harness run stages', () => {
   });
 
   it('shows a paused run at the stage it left, with when it resumes', () => {
-    const r = run({ kind: 'paused', reason: 'Your 5-hour window is at 72 %', resume_at: 5 }, { attempts: { base: ok } }, { resume: { kind: 'propose' } });
+    const r = run({ kind: 'paused', reason: 'Your 5-hour window is at 72%', resume_at: 5 }, { attempts: { base: ok } }, { resume: { kind: 'propose' } });
     expect(states(r).slice(0, 3)).toEqual(['done', 'current', 'todo']);
-    expect(harnessStatus(r, t => `T${t}`)).toBe('Your 5-hour window is at 72 %. Resumes at T5.');
+    expect(harnessStatus(r, t => `T${t}`)).toBe('Your 5-hour window is at 72%. Resumes at T5.');
     expect(harnessStatus(run({ kind: 'paused', reason: 'Paused by the owner.', resume_at: null }), String)).toBe('Paused by the owner.');
   });
 
@@ -50,16 +50,24 @@ describe('harness run stages', () => {
 
 describe('when the panel shows a run', () => {
   const day = 24 * 60 * 60 * 1000;
-  const finished = (record: Partial<HarnessRecord>) => run({ kind: 'done' }, {
+  const finished = (record: Partial<HarnessRecord>, more: Partial<HarnessRun> = {}) => run({ kind: 'done' }, {
     edits: { final: { chat: 'x', outcome: { kind: 'changed', changes: [{ path: 'AGENTS.md', status: 'changed' }, { path: '.agents/rules/a.md', status: 'added' }] }, notes: '' } },
     selection: { choice: 'final', why: '', harness: 'final', chat: 'y' }, ...record,
-  });
+  }, more);
   it('keeps a finished run until the attempt is decided and the offered files are adopted', () => {
     expect(harnessOffered(finished({}))).toEqual(['AGENTS.md', '.agents/rules/a.md']);
     expect(harnessShown(finished({}), 30 * day)).toBe(true);
     expect(harnessShown(finished({ attempt: 'applied', adopted: ['AGENTS.md'] }), day)).toBe(true);
     expect(harnessShown(finished({ attempt: 'applied', adopted: ['AGENTS.md', '.agents/rules/a.md'] }), day)).toBe(false);
     expect(harnessShown(finished({ attempt: 'discarded' }), 8 * day)).toBe(false);
+  });
+  it('never lets a newer run hide an older result that waits for a decision (PR #11 finding 3)', () => {
+    const older = finished({}, { id: 'old' });
+    const stopped = run({ kind: 'stopped' }, {}, { id: 'new' });
+    expect(harnessPanelRuns([stopped, older], day)).toEqual({ run: older, waiting: [] });
+    const running = run({ kind: 'probe' }, {}, { id: 'now' });
+    expect(harnessPanelRuns([running, stopped, older], day)).toEqual({ run: running, waiting: [older] });
+    expect(harnessPanelRuns([stopped], day)).toEqual({ run: null, waiting: [] });
   });
   it('drops a stopped run at once and a failed one after a day', () => {
     expect(harnessShown(run({ kind: 'stopped' }), 0)).toBe(false);
@@ -76,8 +84,9 @@ describe('starting a run', () => {
   it('states the cost and the current usage, and warns when the run will wait', () => {
     const calm = harnessEstimate({ current: { used: 22 }, weekly: { used: 40 } });
     expect(calm.waits).toBe(false);
-    expect(calm.text).toContain('4 to 9 Neon High turns');
-    expect(calm.text).toContain('Your 5-hour window is at 22 % and this week at 40 %.');
+    expect(calm.text).toContain('A full run sends 4 to 9 Neon High prompts.');
+    expect(calm.text).toContain('a run that stops early uses less');
+    expect(calm.text).toContain('Your 5-hour window is at 22% and this week at 40%.');
     // Defaults (owner, 2026-12-12): 90 % of the window, 95 % of the week.
     expect(harnessEstimate({ current: { used: 89 } }).waits).toBe(false);
     expect(harnessEstimate({ current: { used: 90 } }).waits).toBe(true);
@@ -108,5 +117,33 @@ describe('harness file diff', () => {
     const d = harnessFileDiff('big.md', big, `${big}\nmore`).split('\n');
     expect(d[3]).toBe('-l0');
     expect(d.at(-1)).toBe('+more');
+  });
+});
+
+describe('libraryRuns', () => {
+  const index = '- 2026-12-09 run 7f3a: chose `base`; 0 harness file(s) offered; lesson: none\n'
+    + '- 2026-12-10 run a1: chose `inv`; 1 harness file(s) offered; lesson: reflection failed\n'
+    + '- 2026-12-11 run run1: chose `final`; 2 harness file(s) offered; lesson: A task adds an output format\n'
+    + '- an older line in another shape\n';
+  const runs = libraryRuns(index, day => `on ${day}`);
+  it('reads each run in plain words, newest first', () => {
+    expect(runs).toEqual([
+      { day: '', lesson: 'an older line in another shape', meta: '' },
+      { day: '2026-12-11', lesson: 'A task adds an output format', meta: 'on 2026-12-11: picked the combined edit, 2 harness files offered.' },
+      { day: '2026-12-10', lesson: 'The lesson could not be written.', meta: 'on 2026-12-10: picked the how-it-works edit, 1 harness file offered.' },
+      { day: '2026-12-09', lesson: 'This run wrote no lesson.', meta: 'on 2026-12-09: picked your current harness, no harness files offered.' },
+    ]);
+  });
+  it('reads an empty library as no runs', () => expect(libraryRuns('', d => d)).toEqual([]));
+});
+
+describe('harnessChats', () => {
+  it('counts chats opened but not yet answered apart from finished ones (PR #11 finding 6)', () => {
+    const paused = run({ kind: 'paused', reason: 'x', resume_at: null }, { attempts: { base: ok } }, { chats: ['c', 'e1', 'e2'] });
+    expect(harnessChats(paused)).toBe('1 of 3 Gemini chats finished');
+    const both = run({ kind: 'probe' }, { attempts: { base: ok }, edits: { inv: { chat: 'e1', outcome: { kind: 'keep_base' }, notes: '' }, dom: { chat: 'e2', outcome: { kind: 'keep_base' }, notes: '' } } }, { chats: ['c', 'e1', 'e2'] });
+    expect(harnessChats(both)).toBe('3 Gemini chats');
+    expect(harnessChats(run({ kind: 'done' }, {}, { chats: ['a', 'b', 'c', 'd'] }))).toBe('4 Gemini chats');
+    expect(harnessChats(run({ kind: 'base' }))).toBe('');
   });
 });

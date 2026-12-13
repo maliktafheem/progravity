@@ -5,14 +5,15 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { create } from 'zustand';
 import { Dialog } from '@base-ui/react/dialog';
-import { ArrowUp, Download, File, FileImage, FileText, Folder, FolderGit2, HardDrive, House, Image, Monitor, X } from 'lucide-react';
+import { ArrowUp, Download, File, FileImage, FileText, Folder, FolderGit2, FolderPlus, HardDrive, House, Image, Monitor, X } from 'lucide-react';
 import { bridge, type BrowseEntry, type Listing, type Place } from './tauri';
 import { age, fileSize } from './logic';
 import { prefs } from './store';
 import { Button, cx } from './ui';
 
 type Mode = 'folder' | 'context' | 'files';
-const useBrowse = create<{ mode: Mode | null; done: ((paths: string[]) => void) | null }>(() => ({ mode: null, done: null }));
+// closeNaming: set while the New folder field is open, so Escape closes the field, not the picker.
+const useBrowse = create<{ mode: Mode | null; done: ((paths: string[]) => void) | null; closeNaming: (() => void) | null }>(() => ({ mode: null, done: null, closeNaming: null }));
 
 function open(mode: Mode): Promise<string[]> {
   useBrowse.getState().done?.([]);
@@ -38,7 +39,11 @@ export function BrowseDialog() {
   const { mode, done } = useBrowse();
   const finish = (paths: string[]) => { done?.(paths); useBrowse.setState({ mode: null, done: null }); };
   return (
-    <Dialog.Root open={mode !== null} onOpenChange={o => { if (!o) finish([]); }}>
+    <Dialog.Root open={mode !== null} onOpenChange={(o, details) => {
+      const closeNaming = useBrowse.getState().closeNaming;
+      if (!o && details.reason === 'escape-key' && closeNaming) { details.cancel(); closeNaming(); return; }
+      if (!o) finish([]);
+    }}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
         <Dialog.Popup initialFocus={() => document.querySelector<HTMLElement>('[data-browse-list]')} className="pop fixed top-1/2 left-1/2 z-50 flex h-[min(560px,calc(100vh-64px))] w-[min(780px,calc(100vw-48px))] max-[559px]:h-[calc(100vh-16px)] max-[559px]:w-[calc(100vw-16px)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
@@ -61,6 +66,11 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
   const anchor = useRef(0);
   const rows = useRef<HTMLDivElement>(null);
   const pathBox = useRef<HTMLInputElement>(null);
+  const nameBox = useRef<HTMLInputElement>(null);
+  // New folder (Add project only): the name being typed, or null when the field is closed.
+  const [naming, setNaming] = useState<string | null>(null);
+  const [nameError, setNameError] = useState('');
+  const [making, setMaking] = useState(false);
 
   useEffect(() => {
     bridge.invoke('browse_places').then(p => {
@@ -83,6 +93,33 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
     }).catch(e => { if (live) { setError(String(e instanceof Error ? e.message : e)); setTyped(path); } });
     return () => { live = false; };
   }, [path, mode, t.last]);
+  useEffect(() => { setNaming(null); setNameError(''); }, [path]);
+
+  // Makes the folder, lists the parent again and selects the new one, so Add project adds it.
+  const makeFolder = async () => {
+    if (!list || naming === null || making) return;
+    setMaking(true);
+    try {
+      const made = await bridge.invoke('browse_create_dir', { parent: list.path, name: naming });
+      const name = made.split('\\').filter(Boolean).pop() ?? naming.trim();
+      const fresh = await bridge.invoke('browse_list', { path: list.path, files: false });
+      setList(fresh); setNaming(null); setNameError('');
+      const i = fresh.entries.findIndex(e => e.name === name);
+      setChosen(new Set(i >= 0 ? [name] : [])); setCursor(Math.max(0, i));
+      requestAnimationFrame(() => rows.current?.focus());
+    } catch (e) {
+      setNameError(String(e instanceof Error ? e.message : e));
+      nameBox.current?.focus();
+    } finally {
+      setMaking(false);
+    }
+  };
+  const closeNaming = () => { setNaming(null); setNameError(''); requestAnimationFrame(() => rows.current?.focus()); };
+  const namingOpen = naming !== null;
+  useEffect(() => {
+    useBrowse.setState({ closeNaming: namingOpen ? closeNaming : null });
+    return () => useBrowse.setState({ closeNaming: null });
+  }, [namingOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const entries = list?.entries ?? [];
   const picked = useMemo(() => entries.filter(e => chosen.has(e.name)), [entries, chosen]);
@@ -145,6 +182,11 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
           <input ref={pathBox} value={typed} onChange={e => setTyped(e.target.value)} aria-label="Folder path" spellCheck={false}
             className="h-8 min-w-0 flex-1 rounded-lg border border-line-2 bg-panel px-2.5 font-mono text-[12.5px] outline-none focus:border-accent" />
         </form>
+        {mode === 'folder' && (
+          <Button onClick={() => { setNaming(''); setNameError(''); }} disabled={!list || !!error || naming !== null} className="shrink-0 px-2.5">
+            <FolderPlus size={15} />New folder
+          </Button>
+        )}
         <Dialog.Close aria-label="Close" className="ml-auto flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-fill hover:text-text"><X size={16} /></Dialog.Close>
       </div>
 
@@ -169,6 +211,20 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
           <div className="grid grid-cols-[1fr_88px_80px] gap-3 border-b border-line px-4 py-1.5 text-xs text-muted max-[559px]:grid-cols-[1fr_64px]" aria-hidden="true">
             <span>Name</span><span className="text-right max-[559px]:hidden">Changed</span><span className="text-right">Size</span>
           </div>
+          {naming !== null && (
+            <form className="border-b border-line px-3 py-2" onSubmit={e => { e.preventDefault(); void makeFolder(); }}>
+              <div className="flex items-center gap-2">
+                <FolderPlus size={15} className="ml-1 shrink-0 text-accent" aria-hidden="true" />
+                <input ref={nameBox} autoFocus value={naming} spellCheck={false} placeholder="Name of the new folder" aria-label="Name of the new folder"
+                  aria-invalid={!!nameError || undefined} aria-describedby={nameError ? 'browse-name-error' : undefined}
+                  onChange={e => { setNaming(e.target.value); setNameError(''); }}
+                  className={cx('h-8 min-w-0 flex-1 rounded-lg border bg-panel px-2.5 text-sm outline-none', nameError ? 'border-bad' : 'border-line-2 focus:border-accent')} />
+                <Button type="button" onClick={closeNaming}>Cancel</Button>
+                <Button type="submit" variant="primary" disabled={!naming.trim() || making}>Create</Button>
+              </div>
+              {nameError && <p id="browse-name-error" role="alert" className="mt-1.5 ml-7 text-xs text-bad">{nameError}</p>}
+            </form>
+          )}
           <div ref={rows} role="listbox" tabIndex={0} data-browse-list aria-label={list?.path ?? 'Folder'} aria-multiselectable={mode === 'files' || undefined}
             aria-activedescendant={entries.length ? `browse-${cursor}` : undefined} onKeyDown={onKey}
             className="group quiet-scroll min-h-0 flex-1 overflow-y-auto py-1 outline-none">

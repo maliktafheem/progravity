@@ -428,8 +428,8 @@ impl Downlink {
 pub(crate) fn app() -> AppHandle {
     static APP: OnceLock<AppHandle> = OnceLock::new();
     APP.get_or_init(|| {
-        // One fixed folder, emptied at each test run, so runs never leave folders behind.
-        let path = std::env::temp_dir().join("progravity-test-sim-app");
+        // One fixed folder, emptied at each test run, inside target/ (not TEMP) so it goes with the build.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-sim-app");
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         let conn = crate::server::load(path.join("connection.json")).expect("test connection.json");

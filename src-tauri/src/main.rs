@@ -133,7 +133,7 @@ fn main() {
         api::project_context_folder_add,
         api::project_context_folder_remove,
         api::project_context_folder_open,
-        browse::browse_places, browse::browse_list,
+        browse::browse_places, browse::browse_list, browse::browse_create_dir,
         api::project_remove,
         api::open_link,
         api::project_open,
@@ -178,6 +178,8 @@ fn main() {
         harness::harness_run_stop,
         #[cfg(windows)]
         harness::owner::harness_run_result,
+        #[cfg(windows)]
+        harness::owner::harness_attempt_part,
         #[cfg(windows)]
         harness::owner::harness_apply_attempt,
         #[cfg(windows)]
@@ -873,7 +875,7 @@ async fn run_tunnel(app: &AppHandle, conn: &server::Shared, port: u16) -> Result
                 if matches!(reason, Reason::EngineOpenFailed | Reason::EngineWakeFailed) {
                     recovered.changed().await.map_err(|_| Reason::ConnectionStopped)?;
                 } else if reason.retryable() {
-                    startup::pause(&mut retry, 15).await;
+                    startup::pause(&mut retry, tunnel::retry_pause(reason)).await;
                 } else {
                     return std::future::pending().await;
                 }

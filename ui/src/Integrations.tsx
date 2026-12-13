@@ -107,7 +107,7 @@ export function HooksSection({ project, enabled }: { project: string | null; ena
       <div className="flex items-center gap-3 px-4 py-3">
         <Webhook size={15} className="shrink-0 text-muted" aria-hidden="true" />
         <div className="min-w-0 flex-1 text-xs">
-          <p className="text-sm text-text">{total ? `${total} active ${total === 1 ? 'hook' : 'hooks'}` : 'No active hooks'}{waiting(status?.project_trust) ? ' · project file waiting for approval' : ''}</p>
+          <p className="text-sm text-text">{total ? `${total} active ${total === 1 ? 'hook' : 'hooks'}` : 'No active hooks'}{waiting(status?.project_trust) ? '; the project file waits for your approval' : ''}</p>
           {status && (
             <p className="mt-0.5 truncate font-mono text-muted">
               Global: {status.global_path}
@@ -167,7 +167,7 @@ export function McpServersSection({ project, enabled }: { project: string | null
       <div className="flex items-center gap-3 px-4 py-3">
         <Server size={15} className="shrink-0 text-muted" aria-hidden="true" />
         <div className="min-w-0 flex-1 text-xs">
-          <p className="text-sm text-text">{servers.length ? `${servers.length} configured ${servers.length === 1 ? 'server' : 'servers'}` : 'No external MCP servers configured'}{waiting(status?.project_trust) ? ' · project file waiting for approval' : ''}</p>
+          <p className="text-sm text-text">{servers.length ? `${servers.length} configured ${servers.length === 1 ? 'server' : 'servers'}` : 'No external MCP servers configured'}{waiting(status?.project_trust) ? '; the project file waits for your approval' : ''}</p>
           {status && (
             <p className="mt-0.5 truncate font-mono text-muted">
               Global: {status.global_path}

@@ -359,7 +359,7 @@ function HandoffDivider({ h }: { h: Handoff }) {
     <section data-handoff aria-label="New Gemini conversation" className="my-7">
       <div className="flex items-center gap-3 text-xs">
         <span className="h-px flex-1 bg-line" />
-        <span className="flex items-center gap-1.5 font-medium text-text-2"><Info size={12} className="text-muted" aria-hidden="true" />New Gemini conversation</span>
+        <span className="flex items-center gap-1.5 font-medium text-text-2"><Info size={13} className="text-muted" aria-hidden="true" />New Gemini conversation</span>
         <span className="h-px flex-1 bg-line" />
       </div>
       <details className="group mx-auto mt-1.5 w-fit max-w-full text-xs text-muted">
@@ -380,7 +380,7 @@ export function AppNote({ children, tone = 'muted', className, action }: { child
   return (
     <div data-app-note className={cx('flex flex-wrap items-center gap-x-3 gap-y-1 text-xs', tone === 'bad' ? 'text-bad' : 'text-muted', className)}>
       <p className="flex min-w-0 flex-1 items-start gap-1.5 leading-snug">
-        <Info size={12} className="mt-px shrink-0" aria-hidden="true" /><span className="sr-only">Progravity: </span>
+        <Info size={13} className="mt-[1.5px] shrink-0" aria-hidden="true" /><span className="sr-only">Progravity: </span>
         <span className="min-w-0">{children}</span>
       </p>
       {action}
@@ -421,10 +421,17 @@ function QuietLine({ started, heard, waits, onStop }: { started: number; heard: 
   const now = useNow(!waits && !commandRuns);
   const quiet = quietFor({ started, heard }, now, waits, commandRuns);
   if (quiet == null) return null;
+  return <Quiet quiet={quiet} onStop={onStop} />;
+}
+
+/** The count goes up every minute on screen; screen readers hear the line once, when it appears. */
+function Quiet({ quiet, onStop }: { quiet: number; onStop: () => void }) {
+  const [said] = useState(() => `${quietText(quiet)}. It may still answer, or you can stop and try again.`);
   return (
     <p data-quiet className="mt-1 mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 pl-[26px] text-[13px] text-auto">
-      <span role="status">{quietText(quiet)}.</span>
-      <span className="text-muted">It may still answer, or you can stop and try again.</span>
+      <span role="status" className="sr-only">{said}</span>
+      <span aria-hidden="true">{quietText(quiet)}.</span>
+      <span aria-hidden="true" className="text-muted">It may still answer, or you can stop and try again.</span>
       <Button variant="ghost" className="h-7 px-2 text-xs text-text" onClick={onStop}><Square size={11} aria-hidden="true" />Stop</Button>
     </p>
   );
@@ -761,7 +768,7 @@ function HookRunsStrip({ runs }: { runs: HookRunEvent[] }) {
           {recent.map((r, idx) => (
             <span key={idx} className={cx('rounded-full px-1.5 py-0.5 text-[11px] font-medium',
               r.status === 'ok' ? 'bg-ok/15 text-ok' : r.status === 'blocked' || r.status === 'timeout' ? 'bg-bad/15 text-bad' : 'bg-auto/15 text-auto')}>
-              {r.event}{r.tool ? ` · ${r.tool}` : ''}
+              {r.event}{r.tool ? ` (${r.tool})` : ''}
             </span>
           ))}
         </span>

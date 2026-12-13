@@ -121,7 +121,7 @@ export function Segmented<T extends string>({ value, onChange, items, label }: {
           key={it.value}
           value={it.value}
           data-segment
-          className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-[12.5px] font-medium text-text-2 transition-[background-color,color,box-shadow] duration-120 hover:text-text data-checked:bg-select data-checked:text-text data-checked:shadow-[var(--card-shadow)] data-checked:ring-1 data-checked:ring-line-2/80"
+          className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-[13px] font-medium text-text-2 transition-[background-color,color,box-shadow] duration-120 hover:text-text data-checked:bg-select data-checked:text-text data-checked:shadow-[var(--card-shadow)] data-checked:ring-1 data-checked:ring-line-2/80"
         >
           {it.icon}
           {it.label}

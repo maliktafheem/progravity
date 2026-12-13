@@ -88,7 +88,7 @@ export function HandoffDialog() {
               </Dialog.Title>
               {preview && (
                 <p className="mt-0.5 text-xs text-muted tabular-nums">
-                  From about {tokenCount(preview.tokens)} tokens · Summary ~{tokenCount(preview.preamble_tokens)} tokens{preview.has_snapshot ? ' · includes Gemini notes' : ''}
+                  From about {tokenCount(preview.tokens)} tokens to a summary of about {tokenCount(preview.preamble_tokens)}{preview.has_snapshot ? ', with Gemini notes' : ''}
                 </p>
               )}
             </div>

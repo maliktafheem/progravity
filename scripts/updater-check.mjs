@@ -6,16 +6,19 @@ import { createHash, createPublicKey, verify } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildManifest } from './release-manifest.mjs';
+import { bridgeRepository, bridgeVersion, buildManifest, downloadsOf, endpointOf, releases, repository } from './release-manifest.mjs';
 
-export const releases = 'https://github.com/maliktafheem/progravity-releases/releases/download';
-export const manifestEndpoint = 'https://github.com/maliktafheem/progravity-releases/releases/latest/download/latest.json';
-const usage = 'Usage: node scripts/updater-check.mjs [--remote [--expect <version>] | --dry-run]';
+export { releases };
+export const manifestEndpoint = endpointOf(repository);
+/** Where v1.0.0 looks for updates; see `bridgeRepository`. */
+export const bridgeEndpoint = endpointOf(bridgeRepository);
+export const bridgeReleases = downloadsOf(bridgeRepository);
+const usage = 'Usage: node scripts/updater-check.mjs [--remote [--expect <version>] | --bridge [--expect <version>] | --dry-run]';
 const platform = 'windows-x86_64';
 const versionPattern = /^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/;
 
 export const installerName = version => `Progravity_${version}_x64-setup.exe`;
-export const installerUrl = version => `${releases}/v${version}/${installerName(version)}`;
+export const installerUrl = (version, base = releases) => `${base}/v${version}/${installerName(version)}`;
 
 function decodeBox(base64, what) {
   const text = Buffer.from(base64.trim(), 'base64').toString('utf8');
@@ -74,8 +77,8 @@ export function verifySignature(data, signature, pubkey) {
   return { keyId, prehashed: algorithm === 'ED', trusted, fields };
 }
 
-/** Checks a parsed `latest.json` against what the app accepts; returns its platform entry. */
-export function checkManifest(manifest, version) {
+/** Checks a parsed `latest.json` against what the app accepts (downloads only from `base`); returns its platform entry. */
+export function checkManifest(manifest, version, base = releases) {
   if (!manifest || typeof manifest !== 'object') throw new Error('latest.json is not a JSON object.');
   if (typeof manifest.version !== 'string' || !versionPattern.test(manifest.version.replace(/^v/, ''))) {
     throw new Error('latest.json has no valid version.');
@@ -94,8 +97,8 @@ export function checkManifest(manifest, version) {
   }
   const entry = manifest.platforms[platform];
   if (typeof entry?.signature !== 'string' || !entry.signature.trim()) throw new Error('latest.json has no signature.');
-  if (entry.url !== installerUrl(announced)) {
-    throw new Error(`latest.json points to ${entry.url}; the app only downloads ${installerUrl(announced)}.`);
+  if (entry.url !== installerUrl(announced, base)) {
+    throw new Error(`latest.json points to ${entry.url}; the app only downloads ${installerUrl(announced, base)}.`);
   }
   return { version: announced, ...entry };
 }
@@ -141,9 +144,9 @@ async function download(url, fetchImpl, kind) {
 }
 
 /** Checks the published release exactly as an installed copy would see it. */
-export async function checkRemote(endpoint, pubkey, expect, fetchImpl = fetch) {
+export async function checkRemote(endpoint, pubkey, expect, fetchImpl = fetch, base = releases) {
   const manifest = JSON.parse((await download(endpoint, fetchImpl, 'manifest')).toString('utf8'));
-  const entry = checkManifest(manifest, expect);
+  const entry = checkManifest(manifest, expect, base);
   const data = await download(entry.url, fetchImpl, 'installer');
   return { version: entry.version, ...checkInstaller(data, entry, pubkey) };
 }
@@ -216,6 +219,12 @@ export function updaterChecks(config, version, notes, bundleDirectory) {
       const entry = checkManifest(buildManifest(version, notes, 'signature from the build'), version);
       return `latest.json for ${entry.version} points to ${entry.url}`;
     }],
+    ['bridge for v1.0.0', () => {
+      if (version !== bridgeVersion) return { skip: `only ${bridgeVersion} is also published to ${bridgeRepository}` };
+      if (notes === null) return { skip: 'no release notes to put in it' };
+      const entry = checkManifest(buildManifest(version, notes, 'signature from the build', new Date(), bridgeReleases), version, bridgeReleases);
+      return `also published to ${bridgeRepository}; its latest.json points to ${entry.url}`;
+    }],
     ['local bundle signature', async () => {
       const installer = join(bundleDirectory, installerName(version));
       if (await stat(installer).catch(missingAsNull) === null) {
@@ -254,12 +263,13 @@ async function main(args) {
     return;
   }
   const [flag, option, expect, ...extra] = args;
-  if (flag !== '--remote' || extra.length || (option !== undefined && (option !== '--expect' || !expect))) {
+  if (!['--remote', '--bridge'].includes(flag) || extra.length || (option !== undefined && (option !== '--expect' || !expect))) {
     throw new Error(usage);
   }
   if (!endpoint) throw new Error('tauri.conf.json has no updater endpoint.');
-  const result = await checkRemote(endpoint, pubkey, expect);
-  console.log(`Updater check passed for the published release ${result.version} at ${endpoint}.\n${describe(result)}`);
+  const [address, base] = flag === '--bridge' ? [bridgeEndpoint, bridgeReleases] : [endpoint, releases];
+  const result = await checkRemote(address, pubkey, expect, fetch, base);
+  console.log(`Updater check passed for the published release ${result.version} at ${address}.\n${describe(result)}`);
 }
 
 if (import.meta.main) {

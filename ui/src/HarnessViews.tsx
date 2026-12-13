@@ -1,13 +1,13 @@
 // Harness² in the app (H4): the start confirmation, the run's section in the right panel, the finished
 // run's result in the widened panel, and the project's experience library in Settings → Instructions.
 // Nothing here changes the project by itself: the owner applies the attempt and adopts each harness file.
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Dialog } from '@base-ui/react/dialog';
 import { ArrowLeft, Check, ChevronRight, CircleAlert, CircleSlash, FlaskConical, Lightbulb, Minus, Pause, Play, Square, X } from 'lucide-react';
 import { bridge, type HarnessFileView, type HarnessLibrary, type HarnessRun } from './tauri';
 import { diffLines } from './logic';
-import { harnessEnded, harnessEstimate, harnessShown, harnessFileDiff, harnessStatus, harnessSteps, harnessTurns, LABEL_NAME, type HarnessStep } from './harness';
+import { harnessEnded, harnessEstimate, harnessPanelRuns, harnessFileDiff, libraryRuns, harnessStatus, harnessSteps, harnessChats, LABEL_NAME, type HarnessStep } from './harness';
 import {
   adoptHarnessFile, closeHarnessStart, controlHarnessRun, decideHarnessAttempt, loadHarnessRuns, openHarnessResult, setHarnessLimits,
   showNotice, startHarnessRun, useApp,
@@ -34,7 +34,7 @@ function Steps({ run, details }: { run: HarnessRun; details: boolean }) {
   return (
     <ol className="flex flex-col gap-1">
       {steps.map(s => (
-        <li key={s.key} className="flex items-start gap-2.5 text-[12.5px]">
+        <li key={s.key} className="flex items-start gap-2.5 text-[13px]">
           <span className="flex h-[18px] w-4 shrink-0 items-center justify-center"><StepIcon s={s.state} /></span>
           <span className="min-w-0 flex-1">
             <span className={cx(s.state === 'todo' ? 'text-muted' : 'text-text')}>{s.title}</span>
@@ -74,18 +74,17 @@ export function IfDeveloper({ children }: { children: ReactNode }) {
 export function HarnessSection() {
   const { project, runs } = useApp(useShallow(s => ({ project: s.project, runs: s.harnessRuns })));
   useEffect(() => { void loadHarnessRuns(project); }, [project]);
-  const run = runs[0];
+  const { run, waiting } = harnessPanelRuns(runs, Date.now());
   if (!run) return null;
-  if (!harnessShown(run, Date.now())) return null;
-  const turns = harnessTurns(run);
+  const chats = harnessChats(run);
   return (
     <section className="border-t border-line px-4 pt-3 pb-3.5 first:border-t-0" aria-label="Harness run">
       <h2 className="mb-1.5 flex items-center gap-2 text-sm font-semibold">
         <FlaskConical size={14} className="text-muted" />Harness run
-        {turns > 0 && <span className="text-xs font-normal text-muted tabular-nums">{turns} {turns === 1 ? 'Gemini chat' : 'Gemini chats'}</span>}
+        {chats && <span className="text-xs font-normal text-muted tabular-nums">{chats}</span>}
         <span className="ml-auto"><Controls run={run} /></span>
       </h2>
-      <p className={cx('mb-2 text-[12.5px] [overflow-wrap:anywhere]', run.stage.kind === 'failed' ? 'text-bad' : run.stage.kind === 'paused' ? 'text-auto' : 'text-text-2')} role="status">
+      <p className={cx('mb-2 text-[13px] [overflow-wrap:anywhere]', run.stage.kind === 'failed' ? 'text-bad' : run.stage.kind === 'paused' ? 'text-auto' : 'text-text-2')} role="status">
         {harnessStatus(run, clock)}
       </p>
       <Tip label={run.task}><p className="mb-2 truncate text-xs text-muted">Task: {run.task}</p></Tip>
@@ -94,6 +93,25 @@ export function HarnessSection() {
         <Button variant="primary" className="mt-2.5 h-7 w-full justify-center" onClick={() => void openHarnessResult(run.id)}>
           Review the result<ChevronRight size={13} />
         </Button>
+      )}
+      {waiting.length > 0 && (
+        <div className="mt-3 border-t border-line pt-2.5">
+          <p id="harness-waiting" className="mb-1 text-xs text-muted">Earlier results still waiting for you</p>
+          <ul aria-labelledby="harness-waiting" className="flex flex-col gap-0.5">
+            {waiting.map(w => (
+              <li key={w.id}>
+                <Tip label={w.task}>
+                  <button type="button" onClick={() => void openHarnessResult(w.id)}
+                    className="flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-[13px] text-text-2 hover:bg-fill hover:text-text">
+                    <span className="min-w-0 flex-1 truncate">{w.task}</span>
+                    <span className="shrink-0 text-xs text-muted">{day(w.created_at)}</span>
+                    <ChevronRight size={13} className="shrink-0 text-muted" aria-hidden="true" />
+                  </button>
+                </Tip>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </section>
   );
@@ -154,6 +172,11 @@ export function HarnessView() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [showReply, setShowReply] = useState(false);
+  // A change over 512 KiB comes in parts; Apply waits until the owner has had every part shown.
+  const [more, setMore] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const runId = h?.run;
+  useEffect(() => { setMore([]); }, [runId]);
   if (!h) return null;
   const r = h.result;
   const run = r?.run;
@@ -165,6 +188,17 @@ export function HarnessView() {
     setBusy(false);
   };
   const decided = run?.record?.attempt;
+  const parts = r?.attempt_parts ?? 0;
+  const shown = Math.min(parts, 1 + more.length);
+  const allShown = shown >= parts;
+  const nextPart = async () => {
+    setLoading(true);
+    try {
+      const text = await bridge.invoke('harness_attempt_part', { run: h.run, part: shown });
+      if (useApp.getState().panelHarness?.run === h.run) setMore(m => m.length + 1 === shown ? [...m, text] : m);
+    } catch (e) { setError(String(e)); }
+    setLoading(false);
+  };
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
@@ -173,7 +207,7 @@ export function HarnessView() {
         {run && <span className="shrink-0 text-xs text-muted">{day(run.created_at)}</span>}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
-        {!r ? <p className="text-[12.5px] text-muted" role={h.error ? 'alert' : 'status'}>{h.error || 'Reading the result'}</p> : (
+        {!r ? <p className="text-[13px] text-muted" role={h.error ? 'alert' : 'status'}>{h.error || 'Reading the result'}</p> : (
           <div className="flex flex-col gap-5">
             <section aria-labelledby="hr-task">
               <h3 id="hr-task" className="mb-1 text-[13px] font-semibold text-text-2">Task</h3>
@@ -183,29 +217,34 @@ export function HarnessView() {
             <section aria-labelledby="hr-attempt">
               <h3 id="hr-attempt" className="mb-1 text-[13px] font-semibold text-text-2">The chosen attempt</h3>
               {sel && (
-                <p className="mb-2 text-[12.5px] text-text-2 [overflow-wrap:anywhere]">
+                <p className="mb-2 text-[13px] text-text-2 [overflow-wrap:anywhere]">
                   The pick, made without knowing which harness produced it: <span className="font-medium text-text">{LABEL_NAME[sel.choice].toLowerCase()}</span>.
                   {sel.why && <> {sel.why}</>}
                 </p>
               )}
-              {r.attempt_diff ? <PlainDiff text={r.attempt_diff} /> : <p className="text-[12.5px] text-muted">The attempt changed no files.</p>}
-              {r.attempt_truncated && <p className="mt-1.5 text-xs text-muted">Only the first 512 KB of this change is shown. Applying it applies all of it.</p>}
+              {r.attempt_diff ? <PlainDiff text={r.attempt_diff + more.join('')} /> : <p className="text-[13px] text-muted">The attempt changed no files.</p>}
+              {!allShown && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <p className="text-xs text-muted" role="status">Part {shown} of {parts} of this large change is shown. Apply is offered once you have seen every part.</p>
+                  <Button className="h-7" disabled={loading} onClick={() => void nextPart()}>{loading ? 'Reading the next part' : 'Show the next part'}</Button>
+                </div>
+              )}
               {r.reply && (
                 <div className="mt-2">
                   <button type="button" aria-expanded={showReply} onClick={() => setShowReply(v => !v)} className="inline-flex items-center gap-1 text-xs text-text-2 hover:text-text">
                     <ChevronRight size={12} className={cx('transition-transform', showReply && 'rotate-90')} />Gemini's final reply
                   </button>
-                  {showReply && <p className="mt-1.5 rounded-lg border border-line bg-fill px-3 py-2 text-[12.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.reply}</p>}
+                  {showReply && <p className="mt-1.5 rounded-lg border border-line bg-fill px-3 py-2 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.reply}</p>}
                 </div>
               )}
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 {decided ? (
-                  <span className={cx('inline-flex items-center gap-1 text-[12.5px]', decided === 'applied' ? 'text-ok' : 'text-muted')}>
+                  <span className={cx('inline-flex items-center gap-1 text-[13px]', decided === 'applied' ? 'text-ok' : 'text-muted')}>
                     {decided === 'applied' ? <><Check size={13} />Applied to your project</> : <><CircleSlash size={13} />Discarded</>}
                   </span>
                 ) : (
                   <>
-                    <Button variant="primary" className="h-7" disabled={busy || !r.attempt_diff} onClick={() => void decide(true)}>Apply to my project</Button>
+                    <Button variant="primary" className="h-7" disabled={busy || !r.attempt_diff || !allShown} onClick={() => void decide(true)}>Apply to my project</Button>
                     <Button className="h-7" disabled={busy} onClick={() => void decide(false)}><X size={12} />Discard</Button>
                     <span className="text-xs text-muted">It applies only if the same files have not changed since the run started.</span>
                   </>
@@ -218,25 +257,25 @@ export function HarnessView() {
               <h3 id="hr-harness" className="mb-1 text-[13px] font-semibold text-text-2">Harness change</h3>
               {r.files.length ? (
                 <>
-                  <p className="mb-2 text-[12.5px] text-text-2">
+                  <p className="mb-2 text-[13px] text-text-2">
                     From the {LABEL_NAME[sel?.harness ?? 'base'].toLowerCase()}. Each file reaches your project only when you adopt it, and only if your copy has not changed since the run started.
                   </p>
-                  {r.notes && <p className="mb-2 rounded-lg border border-line bg-fill px-3 py-2 text-[12.5px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.notes}</p>}
+                  {r.notes && <p className="mb-2 rounded-lg border border-line bg-fill px-3 py-2 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.notes}</p>}
                   <ul className="flex flex-col gap-1.5">{r.files.map(f => <HarnessFile key={f.path} run={h.run} f={f} />)}</ul>
                 </>
-              ) : <p className="text-[12.5px] text-muted">No harness change is offered: your current harness did as well as the edits.</p>}
+              ) : <p className="text-[13px] text-muted">No harness change is offered: your current harness did as well as the edits.</p>}
             </section>
 
             <section aria-labelledby="hr-lesson">
               <h3 id="hr-lesson" className="mb-1 flex items-center gap-1.5 text-[13px] font-semibold text-text-2"><Lightbulb size={13} />Lesson for the library</h3>
               {lesson ? (
-                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12.5px] [&_dd]:[overflow-wrap:anywhere]">
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[13px] [&_dd]:[overflow-wrap:anywhere]">
                   <dt className="text-muted">When</dt><dd>{lesson.cue}</dd>
                   <dt className="text-muted">Lesson</dt><dd>{lesson.lesson}</dd>
                   <dt className="text-muted">Evidence</dt><dd className="whitespace-pre-wrap">{lesson.evidence}</dd>
                   <dt className="text-muted">Confidence</dt><dd>{lesson.confidence}</dd>
                 </dl>
-              ) : <p className="text-[12.5px] text-muted">{r.run.record?.reflection?.error ?? 'This run wrote no lesson.'}</p>}
+              ) : <p className="text-[13px] text-muted">{r.run.record?.reflection?.error ?? 'This run wrote no lesson.'}</p>}
             </section>
 
             <section aria-labelledby="hr-steps">
@@ -260,6 +299,7 @@ export function HarnessStartDialog() {
     project: s.projects.find(p => p.id === s.harnessDialog?.project)?.name ?? '',
   })));
   const [task, setTask] = useState('');
+  const taskBox = useRef<HTMLTextAreaElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => { if (dialog) { setTask(dialog.task); setError(''); setBusy(false); } }, [dialog]);
@@ -276,7 +316,7 @@ export function HarnessStartDialog() {
     <Dialog.Root open={!!dialog} onOpenChange={open => { if (!open && !busy) closeHarnessStart(); }}>
       <Dialog.Portal>
         <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
-        <Dialog.Popup aria-label="Tune the harness with this task"
+        <Dialog.Popup initialFocus={taskBox} aria-label="Tune the harness with this task"
           className="pop fixed top-1/2 left-1/2 z-50 flex max-h-[min(640px,85vh)] w-[min(560px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
           <div className="flex items-center justify-between border-b border-line py-2.5 pr-2 pl-4">
             <div className="min-w-0">
@@ -293,7 +333,7 @@ export function HarnessStartDialog() {
             </p>
             <div className="flex flex-col gap-1">
               <label htmlFor="harness-task" className="text-xs font-medium text-text-2">Task</label>
-              <textarea id="harness-task" value={task} onChange={e => setTask(e.target.value)} rows={6}
+              <textarea ref={taskBox} id="harness-task" value={task} onChange={e => setTask(e.target.value)} rows={6}
                 placeholder="A real task from this project, as you would ask Gemini."
                 className="resize-y rounded-lg border border-line-2 bg-panel px-2.5 py-2 text-[13px] text-text outline-none focus:border-accent" />
               {tooLong && <p className="text-xs text-bad">The task can be up to 32 KB.</p>}
@@ -326,16 +366,24 @@ export function HarnessLibrarySection({ project }: { project: string | null }) {
   }, [project]);
   if (!project) return null;
   const empty = !lib?.experience.trim() && !lib?.index.trim();
+  const runs = lib ? libraryRuns(lib.index, day => new Date(`${day}T00:00:00Z`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })) : [];
   return (
     <Group title="Harness library" note="Each harness run adds its lesson and the harness it offered. Later runs read these lessons before they propose edits. Nothing here is sent in ordinary chats.">
       {!lib ? <Row label="Reading the library" /> : empty ? (
         <Row label="No runs yet" text="Start one from a chat's menu or the command palette: Tune the harness with this task." />
       ) : (
         <div className="flex flex-col gap-2.5 px-4 py-3.5">
-          {lib.index.trim() && (
+          {runs.length > 0 && (
             <>
-              <p className="text-sm">{runCount(lib.index)} {runCount(lib.index) === 1 ? 'run' : 'runs'} so far</p>
-              <pre className="max-h-48 overflow-auto rounded-lg border border-line bg-fill px-3 py-2 text-xs whitespace-pre-wrap">{lib.index.trim()}</pre>
+              <p id="hl-runs" className="text-sm">{runs.length} {runs.length === 1 ? 'run' : 'runs'} so far</p>
+              <ol aria-labelledby="hl-runs" tabIndex={0} className="flex max-h-56 flex-col divide-y divide-line overflow-auto rounded-lg border border-line bg-fill outline-none focus-visible:ring-2 focus-visible:ring-accent">
+                {runs.map((r, i) => (
+                  <li key={i} className="px-3 py-2">
+                    <p className="text-sm [overflow-wrap:anywhere]">{r.lesson}</p>
+                    {r.meta && <p className="mt-0.5 text-xs text-muted">{r.meta}</p>}
+                  </li>
+                ))}
+              </ol>
             </>
           )}
           {lib.experience.trim() && (
@@ -352,8 +400,6 @@ export function HarnessLibrarySection({ project }: { project: string | null }) {
   );
 }
 
-const runCount = (index: string) => index.split('\n').filter(l => l.startsWith('- ')).length;
-
 // Owner, 2026-12-12: 90 % of the window and 95 % of the week by default. The check runs before every
 // prompt and one Neon High turn uses a few percent, so a step that starts below 90 % ends before Gemini's own limit.
 const LIMITS = [50, 70, 80, 90, 95];
@@ -367,7 +413,7 @@ export function HarnessLimits() {
   // The app's own choice row, never a native select element (design.md, Rules); a value set outside the list stays shown.
   const choice = (label: string, value: number, change: (n: number) => void) => (
     <Segmented<string> label={label} value={String(value)} onChange={v => change(Number(v))}
-      items={[...new Set([...LIMITS, value])].sort((a, b) => a - b).map(n => ({ value: String(n), label: `${n} %` }))} />
+      items={[...new Set([...LIMITS, value])].sort((a, b) => a - b).map(n => ({ value: String(n), label: `${n}%` }))} />
   );
   return (
     <Group title="Harness runs" note="A run checks usage before every step and pauses above these limits. It resumes by itself when usage resets.">

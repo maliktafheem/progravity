@@ -42,10 +42,12 @@ const WRITES: &[&str] = &[
 ///   when the user ticks "Delete the application data".
 /// - project: inside a project folder the user chose (Gemini's edits, Undo, Git's exclude file).
 /// - HKCU: per-user registry keys the uninstaller hook removes.
+/// - user-chosen: a folder the user names in the picker, where the user picks (not app data).
 const SITES: &[(&str, usize, &str)] = &[
     ("agent_files.rs", 5, "data (global AGENTS.md, skills) or project (agent files, .git/info/exclude)"),
     ("api.rs", 1, "data: Settings › Open data folder creates it if missing"),
     ("attach.rs", 8, "data: attachments/ (root set from data_dir in main.rs)"),
+    ("browse.rs", 1, "user-chosen: the folder picker's New folder, a name the user typed in a folder the user picked"),
     ("bridge_windows.rs", 3, "data: bridge.token for progravity-cli (written by the app, read by the CLI)"),
     ("chat/recall.rs", 2, "data: recall/"),
     ("gemini.rs", 1, "data: the Gemini page's WebView2 profile"),
@@ -216,10 +218,19 @@ fn the_uninstaller_hooks_only_remove() {
         assert!(!hooks.lines().any(|l| l.trim_start().starts_with(write)), "installer-hooks.nsh adds something: {write}");
     }
     for removed in ["$PROFILE\\.progravity", "$APPDATA\\${BUNDLEID}", "$LOCALAPPDATA\\${BUNDLEID}",
-        "Software\\Classes\\progravity-chat", "Software\\Classes\\AppUserModelId\\${BUNDLEID}"]
+        "Software\\Classes\\progravity-chat", "Software\\Classes\\AppUserModelId\\${BUNDLEID}",
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\${BUNDLEID}"]
     {
         assert!(hooks.contains(removed), "the uninstaller no longer removes {removed}");
     }
+    // The notification identity also goes with the data when its icon is in the data folder, even
+    // if another copy owns the chat link (data-folder.md finding 2).
+    let data = hooks.split("${If} $DeleteProgravityData = 1").nth(1).expect("the data branch");
+    assert!(data.contains("\"IconUri\"") && data.contains("$PROFILE\\.progravity\\notification-icon.png"),
+        "the data branch checks the identity's icon");
+    assert!(data.contains("Notifications\\Settings\\${BUNDLEID}"), "toast settings go only with the data");
+    assert!(!data.contains("DeleteRegKey HKCU \"Software\\Classes\\progravity-chat\""),
+        "the chat link stays with the copy that owns it");
 }
 
 #[test]

@@ -1,11 +1,14 @@
 // A stand-in for the Rust core, used only by `npm run dev` outside the app (never in a build), to
 // render every state for design review: ?s=welcome|new|chat|live|ask|question|plan|queue|settings[&section=…]&theme=light|dark
 // ?harness=running|paused|failed|done|result|start: a Harness² run in the panel, its result, or the start dialog (&data=worst: long paths).
-import type { AppState, Bridge, Chat, ChatSummary, CheckResult, CoreSettings, HarnessRun, Input, Modes, ProjectAction, ToolEvent } from './tauri';
+import type { AppState, Bridge, Chat, ChatSummary, CheckResult, CoreSettings, HarnessRun, Input, Modes, ProjectAction, Queued, ToolEvent } from './tauri';
 
 const MIN = 60_000;
 const now = Date.now();
 const params = new URLSearchParams(location.search);
+// The picker's folders, plus any made with New folder in this session (by parent path).
+const MOCK_DIRS = ['code', 'Desktop', 'Documents', 'Downloads', 'invoice-cli', 'Pictures', 'Screenshots', 'old projects with a long name'];
+const madeDirs: Record<string, string[]> = {};
 const scene = params.get('s') ?? 'chat';
 // ?data=worst: realistic worst-case data for break-ui reviews (unbreakable names, CJK, emoji, a one-letter
 // project, an empty title, deep paths, a long branch and account, 30 more chats). ?data=demo shows the switch only; &bare hides it for screenshots.
@@ -244,7 +247,7 @@ const harnessRun = (): HarnessRun => {
     id: 'run1', project: 'p1', created_at: now - 95 * MIN, in_flight: false, excluded_paths: ['.env'],
     task: pick('Add a --json flag to the export command that prints the rows as JSON instead of CSV, and cover it with a test.', `Make ${longFile} pass on Windows again; it fails at C:\\Users\\aleksandra.wisniewska-kowalczyk\\code\\invoice-cli\\node_modules\\.vite\\deps_temp_9f3a1c2b\\chunk-ZK4QF7LM.js:1`),
     chats: done ? ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8'] : ['h1', 'h2', 'h3', 'h4'],
-    stage: harnessScene === 'paused' ? { kind: 'paused', reason: 'Your 5-hour window is at 72 %', resume_at: now + 48 * MIN }
+    stage: harnessScene === 'paused' ? { kind: 'paused', reason: 'Your 5-hour window is at 72%', resume_at: now + 48 * MIN }
       : harnessScene === 'failed' ? { kind: 'failed', error: pick('The sandbox could not start: CreateProcessSecurityEnvironment returned 0x80070005.', 'The sandbox could not start: C:\\Users\\aleksandra.wisniewska-kowalczyk\\.progravity\\harness\\run1\\workspace\\psec-launcher-stderr.log says CreateProcessSecurityEnvironment returned 0x80070005.') }
       : done ? { kind: 'done' } : { kind: 'probe' },
     resume: harnessScene === 'paused' ? { kind: 'probe' } : null,
@@ -390,6 +393,14 @@ const handlers: Record<string, (args: never) => unknown> = {
     chat_search: () => [...chats, ...(params.has('organize') ? [{ id: 'c9', project: 'p2', title: 'Old spike: canvas charts', updated: now - 60 * 24 * 60 * MIN, archived: true }] : [])],
     account_switch: ({ id }: { id: string }) => ({ ...accounts, activeId: (accounts.activeId = id) }),
     account_limit_reply: () => undefined, chat_compact: () => undefined,
+    // As the core does: Skip takes the request away, Remove and Steer now take the queued message away.
+    chat_request_dismiss: () => { const i = store.useApp.getState().input; if (i) store.useApp.setState({ input: { ...i, request: null } }); },
+    chat_queue_edit: ({ id, text }: { id: string; text: string | null }) => {
+      const i = store.useApp.getState().input; if (!i) return;
+      const edit = (qs: Queued[]) => text === null ? qs.filter(q => q.id !== id) : qs.map(q => (q.id === id ? { ...q, text } : q));
+      store.useApp.setState({ input: { ...i, queue: edit(i.queue), steering: edit(i.steering) } });
+    },
+    chat_steer: ({ queuedId }: { queuedId?: string }) => { const i = store.useApp.getState().input; if (i && queuedId) store.useApp.setState({ input: { ...i, queue: i.queue.filter(q => q.id !== queuedId) } }); },
     chat_handoff_preview: () => ({ tokens: 412_300, preamble: 'Context handoff from the previous Gemini conversation.\n\nOriginal goal:\nAdd a --json flag to the export command.', preamble_tokens: 48, has_snapshot: false }),
     chat_fork: ({ title }: { title?: string | null }) => ({ id: `fork-${Date.now()}`, project: 'p1', title: title || 'Forked chat', updated: Date.now() }),
     // ?upnext[=paused|held]: messages waiting across chats (Gemini works in c2), in the panel's Up next;
@@ -476,13 +487,17 @@ const handlers: Record<string, (args: never) => unknown> = {
     }),
     mcp_server_refresh: ({ name }: { name: string }) => ({ name, source: 'global', enabled: true, running: false, tools: [], error: null }),
     schedules_list: () => [],
-    harness_run_list: () => harnessScene && harnessScene !== 'start' ? [harnessRun()] : [],
+    // &older adds an earlier finished run still waiting for a decision (PR #11 finding 3).
+    harness_run_list: () => harnessScene && harnessScene !== 'start' ? [harnessRun(), ...(params.has('older') ? [{
+      ...harnessRun(), id: 'run0', task: 'Fix the date parser so ISO week numbers round-trip', created_at: now - 2 * 24 * 60 * MIN,
+      stage: { kind: 'done' as const }, record: { ...harnessRun().record!, attempt: null, adopted: [] },
+    }] : [])] : [],
     harness_run_start: ({ task }: { task: string }) => ({ ...harnessRun(), task, stage: { kind: 'base' }, chats: [], record: { attempts: {}, edits: {}, pool: [], selection: null, reflection: null, adopted: [], attempt: null } }),
     harness_run_pause: () => ({ ...harnessRun(), stage: { kind: 'paused', reason: 'Paused by the owner.', resume_at: null } }),
     harness_run_resume: () => harnessRun(),
     harness_run_stop: () => ({ ...harnessRun(), stage: { kind: 'stopped' } }),
     harness_run_result: () => ({
-      run: harnessRun(), attempt_diff: harnessDiff, attempt_truncated: false,
+      run: harnessRun(), attempt_diff: harnessDiff, attempt_parts: params.has('parts') ? 3 : 1,
       reply: 'Added `--json` to `export`. It prints the rows as pretty JSON and skips the CSV writer. `npm test` passes, including a new case for an empty export.',
       notes: harnessRun().record!.edits.final!.notes,
       files: [
@@ -490,6 +505,7 @@ const handlers: Record<string, (args: never) => unknown> = {
         { path: '.agents/skills/export-check/SKILL.md', status: 'added', adopted: false, before: null, after: '---\nname: export-check\ndescription: How the CSV and JSON writers are tested.\n---\n\nThe writers share fixtures in test/fixtures/rows.ts.\n' },
       ],
     }),
+    harness_attempt_part: ({ part }: { part: number }) => `diff --git a/src/rows-${part}.ts b/src/rows-${part}.ts\n--- a/src/rows-${part}.ts\n+++ b/src/rows-${part}.ts\n@@ -1,1 +1,2 @@\n export const rows = [];\n+export const part = ${part};\n`,
     harness_apply_attempt: () => ['src/commands/export.ts', 'test/export.test.ts'],
     harness_discard_attempt: () => harnessRun(),
     harness_adopt_file: ({ path }: { path: string }) => ({ ...harnessRun(), record: { ...harnessRun().record!, adopted: [path] } }),
@@ -526,13 +542,21 @@ const handlers: Record<string, (args: never) => unknown> = {
     browse_list: ({ path, files }: { path: string; files: boolean }) => {
       if (path.endsWith('nope')) throw new Error('This folder could not be opened.');
       const parts = path.replace(/\\$/, '').split('\\');
-      const dirs = ['code', 'Desktop', 'Documents', 'Downloads', 'invoice-cli', 'Pictures', 'Screenshots', 'old projects with a long name'];
+      const dirs = [...MOCK_DIRS, ...(madeDirs[path] ?? [])].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
       const docs = [['Quarterly report 2026.pdf', 1_248_000], ['Screenshot 2026-12-04 101422.png', 182_000], ['notes.txt', 2_100], ['budget.xlsx', 48_300]] as const;
       return {
         path, parent: parts.length > 1 ? (parts.length === 2 ? `${parts[0]}\\` : parts.slice(0, -1).join('\\')) : null,
         entries: [...dirs.map(name => ({ name, dir: true, size: null, modified: now - 86_400_000 * 3 })),
           ...(files ? docs.map(([name, size], i) => ({ name, dir: false, size, modified: now - 3_600_000 * (i + 1) * 7 })) : [])],
       };
+    },
+    browse_create_dir: ({ parent, name }: { parent: string; name: string }) => {
+      const n = name.trim();
+      if (!n) throw new Error('Type a name for the new folder.');
+      if (/[\\/:*?"<>|]/.test(n)) throw new Error('A folder name cannot contain \\ / : * ? " < > | or control characters.');
+      if ([...MOCK_DIRS, ...(madeDirs[parent] ?? [])].some(d => d.toLowerCase() === n.toLowerCase())) throw new Error('A folder with that name already exists.');
+      (madeDirs[parent] ??= []).push(n);
+      return `${parent.replace(/\\$/, '')}\\${n}`;
     },
     attach_add: ({ paths }: { paths: string[] }) => ({ files: paths.map((p, i) => ({ id: `d${Date.now()}${i}`, name: p.split(/[\\/]/).pop()!, size: 1000, image: false })), refused: [] }),
     attach_read: () => { throw new Error('no preview in the mock'); },
@@ -727,7 +751,7 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
     // The browser has no page zoom to set from script; CSS zoom stands in for the design mock.
     setZoom: scale => { document.documentElement.style.zoom = String(scale); },
     setTheme: () => {},
-    version: async () => '1.0.0',
+    version: async () => '1.0.1',
     paste: async (name: string, bytes: ArrayBuffer) => ({ id: `p${Date.now()}`, name, size: bytes.byteLength, image: /\.(png|jpe?g|gif|webp)$/i.test(name) }),
     onDragDrop: () => {},
   };

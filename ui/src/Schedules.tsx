@@ -91,7 +91,8 @@ export function SchedulesSettings() {
   const projectMap = new Map(projects.map(p => [p.id, p.name]));
 
   const [form, setForm] = useState<DraftForm | null>(null);
-  // The core counts bytes, not characters (4,096 at most).
+  // The core counts bytes, not characters (4,096 at most, schedules.rs). A harness task started by hand
+  // may be 32 KB, but every schedule prompt, harness ones included, keeps the 4,096 limit (2026-12-13 decision).
   const promptTooLong = !!form && new TextEncoder().encode(form.prompt).length > 4096;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');

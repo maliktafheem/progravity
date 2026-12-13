@@ -61,7 +61,8 @@ const FAILED: Record<string, string> = {
 const looks = (t: ToolEvent) => t.name === 'view_media' && t.args?.attach !== true
   // Before looks existed every call queued the file; those saved steps have no answer.
   && (!t.ok || t.summary === 'answered');
-export const stepVerb = (t: ToolEvent) => looks(t) ? (t.ok ? 'Looked at' : 'Look at') : (t.ok ? DONE : FAILED)[t.name] ?? t.name;
+export const stepVerb = (t: ToolEvent) => looks(t) ? (t.ok ? 'Looked at' : 'Look at')
+  : t.ok && t.created ? 'Created' : (t.ok ? DONE : FAILED)[t.name] ?? t.name;
 
 /** A URL as host and path, without the scheme ("example.com/docs/a"). */
 export const shortUrl = (u: string) => u.replace(/^https?:\/\//i, '').replace(/\/$/, '');
@@ -499,11 +500,16 @@ const middle = (s: string, max: number) => {
 export function workBrief(tools: ToolEvent[], timed: boolean): string {
   const ok = tools.filter(t => t.ok);
   const count = (name: string) => ok.filter(t => t.name === name).length;
-  const edited = [...new Set(ok.filter(t => t.name === 'edit_file' || t.name === 'write_file').map(t => fileName(t.args?.path)))];
+  const name = (t: ToolEvent) => fileName(t.args?.path);
+  // A file made in this turn counts as created, even if it was edited after.
+  const created = [...new Set(ok.filter(t => t.created).map(name))];
+  const edited = [...new Set(ok.filter(t => t.name === 'edit_file' || t.name === 'write_file').map(name))].filter(f => !created.includes(f));
   const failed = tools.length - ok.length;
+  // A long name is cut in the middle, so the line still reaches "1 failed" and keeps the extension.
+  const files = (verb: string, list: string[]) => list.length && (list.length === 1 ? `${verb} ${middle(list[0], 28)}` : `${verb} ${list.length} files`);
   const parts = [
-    // A long name is cut in the middle, so the line still reaches "1 failed" and keeps the extension.
-    edited.length && (edited.length === 1 ? `edited ${middle(edited[0], 28)}` : `edited ${edited.length} files`),
+    files('created', created),
+    files('edited', edited),
     count('exec_command') && `ran ${plural(count('exec_command'), 'command')}`,
     count('start_agent') && `started ${plural(count('start_agent'), 'subagent')}`,
     failed && `${failed} failed`,

@@ -319,7 +319,7 @@ function MediaGenConfirm() {
       <p className="line-clamp-3 rounded-lg bg-fill px-2.5 py-1.5 text-xs leading-relaxed text-text-2">{req.prompt}</p>
       <p className="text-xs text-muted tabular-nums">
         {hasUsage(usage)
-          ? `Current Gemini usage: ${usage.current.used}%${reset ? ` (${reset})` : ''}${week != null ? ` · This week ${week}%` : ''}. Media generation counts toward your Gemini quota.`
+          ? `Current Gemini usage: ${usage.current.used}%${reset ? ` (${reset})` : ''}${week != null ? `, this week ${week}%` : ''}. Media generation counts toward your Gemini quota.`
           : 'Usage not read yet. Media generation counts toward your Gemini quota.'}
       </p>
       <div className="flex items-center justify-end gap-2">
@@ -368,7 +368,7 @@ function ContextRing() {
           <Popover.Popup aria-label="Conversation context breakdown" className="pop w-[300px] p-3.5 text-xs">
             <div className="flex items-baseline justify-between">
               <Popover.Title className="text-sm font-semibold text-text">Conversation context</Popover.Title>
-              <span className={cx('font-medium tabular-nums', high ? 'text-auto' : 'text-text-2')}>{pct}%{full ? ' · Full' : ''}</span>
+              <span className={cx('font-medium tabular-nums', high ? 'text-auto' : 'text-text-2')}>{full ? 'Full' : `${pct}%`}</span>
             </div>
             <div role="progressbar" aria-label="Context used" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}
               className="mt-2 h-1.5 overflow-hidden rounded-full bg-line">
@@ -583,7 +583,7 @@ export function Composer() {
       <form
         data-perm={perm}
         onSubmit={e => { e.preventDefault(); void send(); }}
-        className={cx('composer-dock @container relative rounded-2xl border transition-[border-color,box-shadow] duration-150',
+        className={cx('composer-dock @container relative rounded-2xl border transition-[border-color,box-shadow] duration-120',
           dragging ? 'border-dashed border-accent ring-2 ring-accent/20' : bangMode ? 'border-accent/65 ring-2 ring-accent/15' : cx(
             perm === 'plan' ? 'border-plan/45 focus-within:border-plan/75 focus-within:ring-2 focus-within:ring-plan/15'
             : perm === 'auto' ? 'border-auto/45 focus-within:border-auto/75 focus-within:ring-2 focus-within:ring-auto/15'

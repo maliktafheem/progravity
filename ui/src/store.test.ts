@@ -12,6 +12,8 @@ let saved: object[] = [];
 let hold: Promise<void> | null = null;
 let holdChat: Promise<unknown> | null = null;
 let contextTokens = 15_000;
+// The relay notice the fake core reports (each state read keeps the value it was taken with).
+let relayNotice: 'update' | null = null;
 // Saved preferences, as the app's localStorage would keep them.
 const disk = new Map([
   ['gos.auto', 'true'], ['gos.theme', '"dark"'], ['progravity.theme', '"light"'],
@@ -33,7 +35,7 @@ function invoke(name: string): Promise<unknown> {
   calls.set(name, (calls.get(name) ?? 0) + 1);
   if (name === 'usage_get') return Promise.resolve(null);
   if (name === 'chat_search') return Promise.resolve(chats);
-  if (name === 'state_get') return (hold ?? Promise.resolve()).then(() => ({ projects: [{ id: 'p', name: 'p', path: 'C:\\p' }], chats, connection: 'idle', relay: null, relayNotice: null, tokenKept: false }));
+  if (name === 'state_get') { const notice = relayNotice; return (hold ?? Promise.resolve()).then(() => ({ projects: [{ id: 'p', name: 'p', path: 'C:\\p' }], chats, connection: 'idle', relay: null, relayNotice: notice, tokenKept: false })); }
   if (name === 'chat_get') return holdChat ?? Promise.resolve({ messages: saved });
   if (name === 'chat_context') return Promise.resolve({ tokens: contextTokens, window: 1_048_576, unseen: 10_000, estimated: false });
   return new Promise((resolve, reject) => { pending[name] = { resolve, reject }; });
@@ -57,6 +59,28 @@ beforeAll(async () => {
   await (await import('./tauri')).connect();
   store = await import('./store');
   await store.start();
+});
+
+it('a state read taken before a relay-info event never brings back its older notice', async () => {
+  const { useApp } = store;
+  // The core still reports an outdated relay when the read starts; the update finishes before it returns.
+  relayNotice = 'update';
+  let release!: () => void;
+  hold = new Promise(r => { release = r; });
+  const reading = store.refresh();
+  relayNotice = null;
+  listeners.get('relay-info')!({ payload: { relay: null, relayNotice: null, tokenKept: false } });
+  release();
+  await reading;
+  hold = null;
+  expect(useApp.getState().relayNotice).toBeNull();
+  // A read with no event since it started still applies.
+  relayNotice = 'update';
+  await store.refresh();
+  expect(useApp.getState().relayNotice).toBe('update');
+  relayNotice = null;
+  await store.refresh();
+  expect(useApp.getState().relayNotice).toBeNull();
 });
 
 it('migrates old preferences, keeps newer values, and leaves a failed copy to retry', async () => {

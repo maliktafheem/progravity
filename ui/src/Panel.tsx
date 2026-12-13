@@ -62,7 +62,7 @@ function Section({ icon: Icon, title, count, action, empty, children }: { icon: 
   );
 }
 
-const Quiet = ({ children }: { children: React.ReactNode }) => <p className="text-[12.5px] text-muted">{children}</p>;
+const Quiet = ({ children }: { children: React.ReactNode }) => <p className="text-[13px] text-muted">{children}</p>;
 
 function Agents() {
   const { agents, available } = useApp(useShallow(s => ({ agents: s.agents, available: !!s.core?.subagentsAvailable })));
@@ -103,13 +103,13 @@ function UpNext() {
   return (
     <Section icon={ListOrdered} title="Up next" count={`${n} ${n === 1 ? 'message' : 'messages'}`}>
       {queue.held_until && !queue.paused && (
-        <div data-held className="mb-1.5 flex items-start gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-2 text-[12.5px]">
+        <div data-held className="mb-1.5 flex items-start gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-2 text-[13px]">
           <Clock size={13} className="mt-0.5 shrink-0 text-auto" aria-hidden="true" />
           <span className="min-w-0 flex-1 text-text-2">{heldText(queue.held_until)}.</span>
         </div>
       )}
       {queue.paused && (
-        <div className="mb-1.5 flex items-start gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-2 text-[12.5px]">
+        <div className="mb-1.5 flex items-start gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-2 text-[13px]">
           <Pause size={13} className="mt-0.5 shrink-0 text-auto" />
           <span className="min-w-0 flex-1 text-text-2">Paused. {queue.paused}</span>
           <button type="button" onClick={() => void resumeQueue()} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-text hover:bg-fill">
@@ -369,7 +369,7 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
       </div>
       {scope === 'base' ? (
         files.length ? <GitFiles files={files} scope="base" />
-          : <p className="text-[12.5px] text-muted">Nothing differs from {git.base}.</p>
+          : <p className="text-[13px] text-muted">Nothing differs from {git.base}.</p>
       ) : (staged.length > 0 || unstaged.length > 0) ? (
         <div className="flex flex-col gap-2">
           {staged.length > 0 && (
@@ -392,7 +392,7 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
           )}
         </div>
       ) : (
-        <p className="text-[12.5px] text-muted">Nothing to commit.</p>
+        <p className="text-[13px] text-muted">Nothing to commit.</p>
       )}
       {files.length > 0 && (
         <div className="flex flex-col gap-1">
@@ -407,7 +407,7 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
         </div>
       )}
       {confirm ? (
-        <div className="flex flex-col gap-2 rounded-lg border border-auto/35 bg-auto/[0.06] px-3 py-2.5 text-[12.5px]">
+        <div className="flex flex-col gap-2 rounded-lg border border-auto/35 bg-auto/[0.06] px-3 py-2.5 text-[13px]">
           <p className="text-text-2">
             {confirm === 'commit-push'
               ? (stagedOnly
@@ -426,13 +426,13 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
           <label htmlFor="commit-message" className="sr-only">Commit message</label>
           <textarea id="commit-message" rows={2} value={message} onChange={e => setMessage(e.target.value)} maxLength={4000}
             placeholder={suggest || 'Commit message…'}
-            className="resize-none rounded-lg border border-line-2/80 bg-surface px-2.5 py-2 text-[12.5px] leading-snug outline-none transition-colors placeholder:text-muted focus:border-accent/55" />
+            className="resize-none rounded-lg border border-line-2/80 bg-surface px-2.5 py-2 text-[13px] leading-snug outline-none transition-colors placeholder:text-muted focus:border-accent/55" />
           <div className="flex gap-1.5">
             {/* Commit is the main action; pushing reaches other people, so it is the quieter button and asks first. */}
-            <Button variant="primary" className="h-8 min-w-0 flex-1 px-2 text-[12.5px]" disabled={!!busy || !(message.trim() || suggest)} onClick={() => void run(false)}>
+            <Button variant="primary" className="h-8 min-w-0 flex-1 px-2 text-[13px]" disabled={!!busy || !(message.trim() || suggest)} onClick={() => void run(false)}>
               <GitCommitHorizontal size={13} className="shrink-0" />{busy === 'commit' ? 'Committing…' : stagedOnly ? `Commit (${staged.length})` : 'Commit'}
             </Button>
-            <Button variant="ghost" className="h-8 shrink-0 px-2.5 text-[12.5px]" disabled={!!busy || !(message.trim() || suggest) || !git.branch} onClick={() => setConfirm('commit-push')}>
+            <Button variant="ghost" className="h-8 shrink-0 px-2.5 text-[13px]" disabled={!!busy || !(message.trim() || suggest) || !git.branch} onClick={() => setConfirm('commit-push')}>
               <Upload size={13} className="shrink-0" />Commit &amp; push
             </Button>
           </div>
@@ -598,7 +598,7 @@ function FileView({ f }: { f: NonNullable<ReturnType<typeof useApp.getState>['pa
         <Button className="h-7 shrink-0" onClick={() => mentionInDraft(f.path)}><AtSign size={12} />Mention</Button>
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
-        {f.loading ? <p className="px-4 py-3 text-[12.5px] text-muted">Reading</p> : (
+        {f.loading ? <p className="px-4 py-3 text-[13px] text-muted">Reading</p> : (
           <>
             {f.line && !at && <p className="px-4 pt-3 text-xs text-muted">{f.truncated ? `Line ${f.line} is past the part shown.` : `The file has no line ${f.line} now.`}</p>}
             <pre className={cx('px-4 py-3 font-mono text-[12.5px] leading-[1.55] text-text', wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'w-max min-w-full whitespace-pre')}>
@@ -795,7 +795,7 @@ function DiffView({ d }: { d: NonNullable<ReturnType<typeof useApp.getState>['pa
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-3 py-3">
         {d.text ? <CommentableDiff path={d.path} text={d.text} hunkAction={hunkAction} />
-          : <p className="px-1 text-[12.5px] text-muted">{d.truncated ? 'This diff is too large to show.' : d.scope === 'reply' ? 'This reply saved no diff for this file.' : 'Reading the diff'}</p>}
+          : <p className="px-1 text-[13px] text-muted">{d.truncated ? 'This diff is too large to show.' : d.scope === 'reply' ? 'This reply saved no diff for this file.' : 'Reading the diff'}</p>}
         {d.truncated && d.text && <p className="mt-2 px-1 text-xs text-muted">Only the first 512 KB of this diff is shown.</p>}
       </div>
     </div>
@@ -829,11 +829,11 @@ function CommandView({ c }: { c: CommandSummary }) {
       </div>
       <div ref={box} onScroll={e => { const el = e.currentTarget; atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24; }}
         className="min-h-0 flex-1 overflow-auto">
-        {!output ? <p className="px-4 py-3 text-[12.5px] text-muted">Reading the output</p> : (
+        {!output ? <p className="px-4 py-3 text-[13px] text-muted">Reading the output</p> : (
           <>
             {output.dropped_bytes > 0 && <p className="px-4 pt-3 text-xs text-muted">The first {fileSize(output.dropped_bytes)} of output are not kept.</p>}
             {text.trim() ? <pre className="px-4 py-3 font-mono text-[12.5px] leading-[1.55] whitespace-pre-wrap break-words text-text">{text}</pre>
-              : <p className="px-4 py-3 text-[12.5px] text-muted">{c.ended_at == null ? 'No output yet.' : 'This command printed nothing.'}</p>}
+              : <p className="px-4 py-3 text-[13px] text-muted">{c.ended_at == null ? 'No output yet.' : 'This command printed nothing.'}</p>}
           </>
         )}
       </div>
@@ -882,7 +882,7 @@ function CheckView({ c, result }: { c: CheckSummary; result: CheckResult | null 
         {result?.error && <p className="text-xs text-bad">{result.error}</p>}
       </div>
       <div className="min-h-0 flex-1 overflow-auto">
-        {!result ? <p className="px-4 py-3 text-[12.5px] text-muted">Reading the result</p> : (
+        {!result ? <p className="px-4 py-3 text-[13px] text-muted">Reading the result</p> : (
           <>
             {c.output_bytes > tailBytes && <p className="px-4 pt-3 text-xs text-muted">Only the last {fileSize(tailBytes)} of {fileSize(c.output_bytes)} of output are kept.</p>}
             {text.trim() ? (
@@ -896,7 +896,7 @@ function CheckView({ c, result }: { c: CheckSummary; result: CheckResult | null 
                   </span>
                 ))}
               </pre>
-            ) : <p className="px-4 py-3 text-[12.5px] text-muted">It printed nothing.</p>}
+            ) : <p className="px-4 py-3 text-[13px] text-muted">It printed nothing.</p>}
           </>
         )}
       </div>

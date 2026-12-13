@@ -1781,16 +1781,20 @@ pub fn clear_account_cache(app: &AppHandle) {
     let _ = app.emit_to("main", "usage", Value::Null);
 }
 
+/// The startup reason for a failed first read of the model list.
+fn models_failure(error: &str) -> startup::Reason {
+    if crate::gemini::hollow::is_setup_needed(error) { startup::Reason::GeminiSetupNeeded }
+    else { startup::Reason::ModelsUnavailable }
+}
+
 async fn read_models_hollow(app: &AppHandle, prefetched: bool) -> Result<Value, String> {
     use startup::{Progress, Step};
     let first_read = MODELS.lock().unwrap().value.is_null();
     if first_read { startup::work(app, Step::Models, "Reading Gemini’s models", 15); }
     let menu = crate::gemini::hollow::models_menu(app, None)
         .await
-        .inspect_err(|_| {
-            if first_read {
-                startup::fail(app, Step::Models, startup::Reason::ModelsUnavailable);
-            }
+        .inspect_err(|e| {
+            if first_read { startup::fail(app, Step::Models, models_failure(e)); }
         })?;
     *MODELS.lock().unwrap() = ModelMenu { value: menu.clone(), prefetched };
     startup::set(app, Step::Models, Progress::Done);
@@ -4070,6 +4074,13 @@ fn mime_for_attachment(name: &str, image: bool) -> &'static str {
 #[cfg(test)]
 pub mod tests {
 
+
+    #[test]
+    fn a_model_list_blocked_by_gemini_first_use_steps_names_them_at_startup() {
+        use crate::startup::Reason;
+        assert_eq!(super::models_failure(crate::gemini::hollow::SETUP_NEEDED), Reason::GeminiSetupNeeded);
+        assert_eq!(super::models_failure("otAQ7b failed: {}"), Reason::ModelsUnavailable);
+    }
 
     #[test]
     fn retry_limit_and_backoff_pace_immediate_gemini_errors() {

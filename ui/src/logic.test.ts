@@ -102,6 +102,8 @@ describe('steps', () => {
   it('names a failed call with the plain verb', () => {
     expect(stepVerb({ name: 'write_file', ok: true })).toBe('Wrote');
     expect(stepVerb({ name: 'write_file', ok: false })).toBe('Write');
+    expect(stepVerb({ name: 'write_file', ok: true, created: true })).toBe('Created');
+    expect(stepVerb({ name: 'write_file', ok: false, created: true })).toBe('Write');
     expect(stepArg({ name: 'list_files', ok: true })).toBe('project root');
     expect(stepArg({ name: 'write_stdin', ok: true, args: { kill: true, session_id: 3 } })).toBe('stop 3');
   });
@@ -207,6 +209,11 @@ describe('work fold and panel', () => {
     expect(workBrief([t('write_file', { path: 'a' }), t('edit_file', { path: 'b' }), t('edit_file', { path: 'b' })], true)).toBe('Edited 2 files');
     expect(workBrief([t('edit_file', { path: 'src/Benachrichtigungseinstellungen.migration.test.tsx' })], true)).toBe('Edited Benachrichtigun…ion.test.tsx');
     expect(workBrief([t('exec_command', {}, false), t('start_agent')], false)).toBe('Started 1 subagent, 1 failed');
+    // A new file reads as created, also when the turn edited it afterwards.
+    const made = (path: string) => ({ ...t('write_file', { path }), created: true });
+    expect(workBrief([made('notes.md')], true)).toBe('Created notes.md');
+    expect(workBrief([made('a.ts'), t('edit_file', { path: 'a.ts' }), t('edit_file', { path: 'b.ts' })], true)).toBe('Created a.ts, edited b.ts');
+    expect(workBrief([made('a.ts'), made('b.ts')], true)).toBe('Created 2 files');
     // Reads only: the count when the title gives the time, nothing when the title is the count.
     expect(workBrief(reads, true)).toBe('2 steps');
     expect(workBrief(reads, false)).toBe('');

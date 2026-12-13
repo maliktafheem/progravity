@@ -2,6 +2,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
+import { Toolbar } from '@base-ui/react/toolbar';
 import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FlaskConical, Folder, FolderInput, FolderPlus, GitBranch, GitFork, History, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react';
 import type { ChatSummary, Project } from './tauri';
 import { age, bulkPlan, connView, hasUsage, matchesSearch, pickRange, resetText, togglePick, waitingChats } from './logic';
@@ -126,7 +127,10 @@ function pick(id: string, range: boolean) {
   else useApp.setState(s => ({ picked: togglePick(s.picked, id, s.chat, shownChats()), pickFrom: id }));
 }
 
-/** Shown while chats are picked: Move to project, Archive (or Unarchive when all are archived) and Clear. */
+const BAR_BUTTON = 'inline-flex size-7 shrink-0 items-center justify-center rounded-md text-text-2 transition-colors hover:bg-raised hover:text-text data-disabled:opacity-50 data-popup-open:bg-raised';
+
+/** Shown while chats are picked: Move to project, Archive (or Unarchive when all are archived) and Clear.
+ *  One Tab stop; Left and Right move between its buttons and wrap around (Base UI Toolbar). */
 function PickedBar() {
   const { picked, projects, chats, archived, running } = useApp(useShallow(s => ({ picked: s.picked, projects: s.projects, chats: s.chats, archived: s.archived, running: s.running })));
   if (!picked.length) return null;
@@ -134,11 +138,10 @@ function PickedBar() {
   const restore = bulkPlan(all, picked, running, 'archive').restore;
   const n = picked.length === 1 ? '1 chat selected' : `${picked.length} chats selected`;
   return (
-    <div role="toolbar" aria-label="Selected chats" className="mt-2 flex h-8 items-center gap-0.5 rounded-lg border border-line bg-surface pr-0.5 pl-2.5 text-xs">
+    <Toolbar.Root aria-label="Selected chats" className="mt-2 flex h-8 items-center gap-0.5 rounded-lg border border-line bg-surface pr-0.5 pl-2.5 text-xs">
       <span role="status" className="min-w-0 flex-1 truncate text-text-2">{n}</span>
       <Menu.Root>
-        <Tip label="Move to project"><Menu.Trigger aria-label="Move to project" disabled={projects.length < 2}
-          className="inline-flex size-7 items-center justify-center rounded-md text-text-2 hover:bg-raised hover:text-text disabled:opacity-50 data-popup-open:bg-raised">
+        <Tip label="Move to project"><Menu.Trigger render={<Toolbar.Button />} aria-label="Move to project" disabled={projects.length < 2} className={BAR_BUTTON}>
           <FolderInput size={14} />
         </Menu.Trigger></Tip>
         <Menu.Portal>
@@ -153,11 +156,15 @@ function PickedBar() {
           </Menu.Positioner>
         </Menu.Portal>
       </Menu.Root>
-      <IconButton label={restore ? 'Unarchive' : 'Archive'} className="size-7" onClick={() => void organizePicked('archive')}>
-        {restore ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-      </IconButton>
-      <IconButton label="Clear selection (Esc)" className="size-7" onClick={clearPicked}><X size={14} /></IconButton>
-    </div>
+      <Tip label={restore ? 'Unarchive' : 'Archive'}>
+        <Toolbar.Button aria-label={restore ? 'Unarchive' : 'Archive'} className={BAR_BUTTON} onClick={() => void organizePicked('archive')}>
+          {restore ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+        </Toolbar.Button>
+      </Tip>
+      <Tip label="Clear selection (Esc)">
+        <Toolbar.Button aria-label="Clear selection (Esc)" className={BAR_BUTTON} onClick={clearPicked}><X size={14} /></Toolbar.Button>
+      </Tip>
+    </Toolbar.Root>
   );
 }
 
@@ -206,8 +213,8 @@ function ChatRow({ c, now, withProject }: { c: ChatSummary; now: number; withPro
           picked ? 'bg-accent/12 text-text shadow-[inset_0_0_0_1px_var(--accent)]' : active ? 'bg-nav font-medium text-text' : 'text-text-2 hover:bg-fill hover:text-text')}
       >
         {picked && <span className="sr-only">Selected: </span>}
-        {(isRunning || waiting) && <span role="img" data-dot={waiting ? '' : undefined} className={cx('absolute left-3', waiting ? 'size-[7px] rounded-full bg-auto' : 'gem-dot')} aria-label={waiting ? 'Waiting for you' : 'Working'} />}
-        {unread && <span role="img" data-dot className="absolute left-3 size-[7px] rounded-full bg-text-2" aria-label="New reply" />}
+        {(isRunning || waiting) && <span role="img" data-dot={waiting ? 'waiting' : undefined} className={cx('absolute left-3', waiting ? 'size-[7px] rounded-full bg-auto' : 'gem-dot')} aria-label={waiting ? 'Waiting for you' : 'Working'} />}
+        {unread && <span role="img" data-dot="unread" className="absolute left-3 size-[7px] rounded-full bg-text-2" aria-label="New reply" />}
         <span data-title className={cx('min-w-0 flex-1 truncate', unread && 'font-medium text-text')}>{c.title || 'Untitled chat'}</span>
         {c.worktree && (
           <Tip label={`Worktree: ${c.worktree.branch}`}>
@@ -333,7 +340,7 @@ function UsageBlock() {
       <span className="flex items-baseline justify-between">
         <span className="text-text-2">Gemini usage</span>
         <span className={cx('tabular-nums', high ? 'font-medium text-auto' : 'text-text-2')}>
-          {usage.current.used}%{usage.stale && <span className="ml-1 font-normal text-muted">· not updated</span>}
+          {usage.current.used}%{usage.stale && <span className="ml-1 font-normal text-muted">(not updated)</span>}
         </span>
       </span>
       <span data-meter className="h-1.5 overflow-hidden rounded-full bg-line" aria-hidden="true">

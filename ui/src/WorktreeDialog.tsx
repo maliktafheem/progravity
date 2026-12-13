@@ -92,7 +92,7 @@ export function WorktreeDialog() {
               )}
               {target?.mode === 'handoff' && wt && (
                 <p className="mt-0.5 truncate font-mono text-xs text-muted">
-                  {wt.branch} · base {wt.base.slice(0, 7)}
+                  {wt.branch}, based on {wt.base.slice(0, 7)}
                 </p>
               )}
             </div>

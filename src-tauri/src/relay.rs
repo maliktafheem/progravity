@@ -17,7 +17,7 @@ static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const WORKER: &str = include_str!("../relay/worker.js");
 const SCRIPT: &str = "progravity";
 const LEGACY_SCRIPT: &str = "gemini-on-steroids";
-pub(crate) const VERSION: u32 = 3;
+pub(crate) const VERSION: u32 = 4;
 const API: &str = "api.cloudflare.com";
 
 #[derive(Clone, Serialize, Deserialize)]

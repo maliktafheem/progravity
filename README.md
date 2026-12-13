@@ -9,9 +9,9 @@
 Tell Gemini what you want in plain words. It reads your project, edits files and runs commands,<br>
 and you see each step in the app. You need your Google account, nothing else: no API key and no extra cost.
 
-[![Download for Windows](https://img.shields.io/badge/Download_for_Windows-ff8a3d?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/maliktafheem/progravity-releases/releases/latest)
+[![Download for Windows](https://img.shields.io/badge/Download_for_Windows-ff8a3d?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/maliktafheem/progravity/releases/latest)
 
-[![Version](https://img.shields.io/github/v/release/maliktafheem/progravity-releases?label=version&color=ff8a3d)](https://github.com/maliktafheem/progravity-releases/releases/latest)
+[![Version](https://img.shields.io/github/v/release/maliktafheem/progravity?label=version&color=ff8a3d)](https://github.com/maliktafheem/progravity/releases/latest)
 [![Licence: MIT](https://img.shields.io/badge/licence-MIT-ff8a3d)](LICENSE)
 [![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-ff8a3d)](#what-you-need)
 
@@ -48,18 +48,20 @@ Gemini decides what to do. Progravity does it on your computer, and only in the 
 
 ```mermaid
 flowchart LR
-    A["1 · Install"] --> B["2 · Sign in<br/>to Google"] --> C["3 · Turn on<br/>instant connect"] --> D["4 · Add a<br/>project folder"] --> E["5 · Ask"]
+    A["Install"] --> B["Sign in<br/>to Google"] --> C["Turn on<br/>instant connect"] --> D["Add a<br/>project folder"] --> E["Ask"]
 ```
 
 ### 1. Install
 
-Download `Progravity_<version>_x64-setup.exe` from the [releases page](https://github.com/maliktafheem/progravity-releases/releases/latest) and run it. You don't need administrator rights.
+Download `Progravity_<version>_x64-setup.exe` from the [releases page](https://github.com/maliktafheem/progravity/releases/latest) and run it. You don't need administrator rights.
 
 Windows may show **"Windows protected your PC"**. This happens because the app is new and does not have a paid code signing certificate yet. Click **More info**, then **Run anyway**.
 
 ### 2. Sign in to Google
 
 Open Progravity and sign in to your Google account in the window that opens. Progravity then connects Gemini by itself. This takes a minute or two.
+
+If the account has never used Gemini, Gemini's welcome steps appear in the same window. Finish them, and Progravity continues by itself.
 
 ### 3. Turn on instant connect
 
@@ -75,7 +77,7 @@ Progravity keeps the token encrypted on your PC. It uses the token only to updat
 
 ### 4. Add a project folder
 
-Choose a folder with your code, or an empty folder for a new project.
+Choose a folder with your code. For a new project, click **New folder** in the folder picker.
 
 ### 5. Ask
 
@@ -98,7 +100,10 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - Split a big task: Gemini can start up to three helpers that work at the same time
 - **Goal mode:** set a goal, and Gemini keeps working until it is met
 
-<img src=".github/assets/working.png" width="900" alt="Gemini working: the files it read and changed appear one by one, and the plan updates on the right.">
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/working-light.png">
+  <img src=".github/assets/working-dark.png" width="900" alt="Gemini working: the files it read and changed appear one by one, and the plan updates on the right.">
+</picture>
 
 ### Stay in control
 
@@ -114,8 +119,8 @@ Choose a mode in the message box:
 
 <table>
 <tr>
-<td width="50%"><img src=".github/assets/approval.png" alt="Progravity asks: Allow Gemini to run a command? The command is npm run build and npm test."></td>
-<td width="50%"><img src=".github/assets/modes.png" alt="The mode menu: Plan, Ask first, Accept edits, Auto and Full access."></td>
+<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/approval-light.png"><img src=".github/assets/approval-dark.png" alt="Progravity asks: Allow Gemini to run a command? The command is npm run build and npm test."></picture></td>
+<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/modes-light.png"><img src=".github/assets/modes-dark.png" alt="The mode menu: Plan, Ask first, Accept edits, Auto and Full access. Ask first is selected."></picture></td>
 </tr>
 <tr>
 <td align="center"><sub>Gemini asks before it runs a command</sub></td>
@@ -146,9 +151,13 @@ Choose a mode in the message box:
 - **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
 - Light and dark themes that follow Windows, text size, find in chat (Ctrl+F), and a list of keyboard shortcuts (Ctrl+/).
+- Every part of the app works from the keyboard, and it follows Windows contrast themes.
 - **Updates:** Progravity updates itself and checks each update's signature before it installs it.
 
-<img src=".github/assets/new-chat.png" width="900" alt="The new chat screen in the light theme, with suggestions and keyboard hints.">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/new-chat-dark.png">
+  <img src=".github/assets/new-chat-light.png" width="900" alt="The new chat screen, with suggestions and keyboard hints.">
+</picture>
 
 ## Privacy
 
@@ -190,6 +199,12 @@ In <i>Ask first</i> mode it cannot change anything until you allow it. You can u
 <summary><b>Do I need to keep a browser open?</b></summary>
 <br>
 No. Gemini runs in a hidden window inside Progravity.
+</details>
+
+<details>
+<summary><b>What happens when Google changes the Gemini website?</b></summary>
+<br>
+Parts of Progravity may stop working until an update fixes them. Progravity checks for updates once a day, so a fix reaches you soon after it is released.
 </details>
 
 <details>

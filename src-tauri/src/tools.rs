@@ -627,6 +627,38 @@ fn list_tree(root: &Path, dir: &str, depth: usize, ignores: &crate::agent_files:
 
 struct Tree { entries: Vec<String>, truncated: bool, unreadable: usize }
 
+/// The heading of the project tree in a chat's first message.
+pub(crate) const FIRST_TREE_HEADING: &str = "Project files, two levels deep (list_files shows more):";
+
+/// A compact project tree for a chat's first message (usage experiment, developer switch
+/// `PROGRAVITY_FIRST_TREE=1`): two levels, at most 200 entries and under 8 KiB. It hides what the
+/// file tools hide, and also `.gitignore`d paths and `node_modules`, using the rules a context
+/// folder's listing uses. None when the project cannot be listed.
+pub(crate) fn first_tree(root: &Path) -> Option<String> {
+    let ignores = crate::agent_files::ProjectIgnores::for_context(root).ok()?;
+    let tree = list_tree(root, "", 2, &ignores).ok()?;
+    Some(first_tree_text(tree))
+}
+
+fn first_tree_text(tree: Tree) -> String {
+    const ENTRIES: usize = 200;
+    const BYTES: usize = 8 * 1024 - 64; // room for the last line
+    let mut text = format!("\n{FIRST_TREE_HEADING}\n");
+    let mut shown = 0;
+    for entry in &tree.entries {
+        if shown == ENTRIES || text.len() + entry.len() + 1 > BYTES { break; }
+        text.push_str(entry);
+        text.push('\n');
+        shown += 1;
+    }
+    let more = tree.entries.len() - shown;
+    if more > 0 || tree.truncated {
+        let plus = if tree.truncated { "+" } else { "" };
+        text.push_str(&format!("… {more}{plus} more\n"));
+    }
+    text
+}
+
 /// The `list_files` result. A partial listing says so and how to narrow it, so Gemini does not
 /// take a cut list for the whole folder (repo review 2026-12-12).
 fn tree_result(rel: String, tree: Tree) -> Value {
@@ -1315,6 +1347,44 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_first_message_tree_hides_what_the_file_tools_hide() {
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path().canonicalize().unwrap();
+        for (path, text) in [
+            ("src/main.rs", ""), ("src/deep/x/three.rs", ""), ("README.md", ""),
+            (".env", "SECRET=1"), ("secret.pem", "key"), (".git/config", ""), ("node_modules/a/index.js", ""),
+            ("dist/out.js", ""), (".gitignore", "dist/\n"), ("private/p.txt", ""), (".agents/ignore", "private/\n"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let tree = first_tree(&root).unwrap();
+        assert!(tree.starts_with(&format!("\n{FIRST_TREE_HEADING}\n")), "{tree}");
+        for shown in ["\nsrc/\n", "\nsrc/main.rs\n", "\nsrc/deep/\n", "\nREADME.md\n"] {
+            assert!(tree.contains(shown), "{shown} missing: {tree}");
+        }
+        for hidden in [".env", "secret.pem", ".git/", "node_modules", "dist", "private", "three.rs", "src/deep/x/"] {
+            assert!(!tree.contains(hidden), "{hidden} shown: {tree}");
+        }
+        assert!(!tree.contains("… "), "a small project is listed whole: {tree}");
+    }
+
+    #[test]
+    fn the_first_message_tree_stops_at_200_entries_and_8_kib() {
+        let many = Tree { entries: (0..1005).map(|i| format!("f{i:04}.txt")).collect(), truncated: false, unreadable: 0 };
+        let text = first_tree_text(many);
+        assert_eq!(text.lines().filter(|l| l.starts_with('f')).count(), 200);
+        assert!(text.ends_with("… 805 more\n"), "{text}");
+        let long = Tree { entries: (0..150).map(|i| format!("{}{i:03}.txt", "n".repeat(120))).collect(), truncated: true, unreadable: 0 };
+        let text = first_tree_text(long);
+        assert!(text.len() < 8 * 1024, "{} bytes", text.len());
+        let shown = text.lines().filter(|l| l.starts_with('n')).count();
+        assert!(shown < 150);
+        assert!(text.ends_with(&format!("… {}+ more\n", 150 - shown)), "a cut listing says so");
+    }
 
     #[test]
     fn a_cut_folder_listing_says_it_is_partial_and_how_to_narrow_it() {

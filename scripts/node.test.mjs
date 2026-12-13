@@ -7,11 +7,11 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from 'node:crypto';
-import { buildManifest, writeManifest } from './release-manifest.mjs';
-import { checkAuthenticode, checkChangelog, dryRun, parseArgs, preflight, releaseVersion, signingConfig } from './release.mjs';
+import { bridgeVersion, buildManifest, writeManifest } from './release-manifest.mjs';
+import { checkAuthenticode, checkChangelog, dryRun, parseArgs, preflight, releaseVersion, signingConfig, snapshotCommit } from './release.mjs';
 import {
-  checkBundle, checkInstaller, checkManifest, checkRemote, installerName, manifestEndpoint, parsePublicKey, readConfig, report, runChecks,
-  updaterChecks, verifySignature,
+  bridgeEndpoint, bridgeReleases, checkBundle, checkInstaller, checkManifest, checkRemote, installerName, manifestEndpoint, parsePublicKey,
+  readConfig, releases, report, runChecks, updaterChecks, verifySignature,
 } from './updater-check.mjs';
 import { backupKey, checkKey } from './updater-key.mjs';
 
@@ -82,6 +82,11 @@ test('release manifest requires the installer signature and describes the versio
   await assert.rejects(writeManifest(directory, version, notesFile), { code: 'ENOENT' });
   await assert.rejects(readFile(output), { code: 'ENOENT' });
   await writeFile(`${installer}.sig`, 'fake signature\n');
+  // The notes are published, so the updater key is refused as notes here too (not only in release.mjs).
+  const keyFile = join(directory, 'progravity-updater.key');
+  await writeFile(keyFile, 'stand-in key\n');
+  await assert.rejects(writeManifest(directory, version, keyFile, undefined, undefined, keyFile), /cannot be the updater key/);
+  await assert.rejects(readFile(output), { code: 'ENOENT' });
   assert.equal(await writeManifest(directory, version, notesFile), output);
   const { pub_date, ...manifest } = JSON.parse(await readFile(output, 'utf8'));
   assert.equal(new Date(pub_date).toISOString(), pub_date);
@@ -91,7 +96,7 @@ test('release manifest requires the installer signature and describes the versio
     platforms: {
       'windows-x86_64': {
         signature: 'fake signature',
-        url: 'https://github.com/maliktafheem/progravity-releases/releases/download/v1.2.3/Progravity_1.2.3_x64-setup.exe',
+        url: 'https://github.com/maliktafheem/progravity/releases/download/v1.2.3/Progravity_1.2.3_x64-setup.exe',
       },
     },
   });
@@ -170,7 +175,13 @@ test('updater check accepts only the manifest and installer the app would instal
   assert.throws(() => checkManifest(variant(m => { m.pub_date = 'soon'; }), version), /pub_date/);
   assert.throws(() => checkManifest(variant(m => { m.platforms['darwin-aarch64'] = entry; }), version), /exactly one platform/);
   assert.throws(() => checkManifest(variant((m, e) => { e.url = e.url.replace('https', 'http'); }), version), /only downloads/);
-  assert.throws(() => checkManifest(variant((m, e) => { e.url = e.url.replace('progravity-releases', 'other'); }), version), /only downloads/);
+  assert.throws(() => checkManifest(variant((m, e) => { e.url = e.url.replace('/progravity/', '/other/'); }), version), /only downloads/);
+  // v1.0.0 downloads only from the old releases repository: the bridge copy must point there, and only there.
+  const bridged = buildManifest(version, 'Notes.', entry.signature, new Date(), bridgeReleases);
+  assert.throws(() => checkManifest(bridged, version), /only downloads/);
+  assert.equal(checkManifest(bridged, version, bridgeReleases).url,
+    `https://github.com/maliktafheem/progravity-releases/releases/download/v${version}/${installerName(version)}`);
+  assert.throws(() => checkManifest(manifest, version, bridgeReleases), /only downloads/);
 
   await writeFile(`${installer}.sig`, sign(data, trustedFor(version).replace('1796980740', '1796980741')));
   await assert.rejects(checkBundle(directory, version, pubkey), /differs from the installer's .sig/);
@@ -186,7 +197,7 @@ test('updater check accepts only the manifest and installer the app would instal
     requests.push(url);
     return { ok: status === 200, status, url, arrayBuffer: async () => bodies[url] };
   };
-  const endpoint = 'https://github.com/maliktafheem/progravity-releases/releases/latest/download/latest.json';
+  const endpoint = manifestEndpoint;
   const bodies = { [endpoint]: Buffer.from(JSON.stringify(published)), [entry.url]: data };
   assert.equal((await checkRemote(endpoint, pubkey, version, fetchFake(bodies))).version, version);
   assert.deepEqual(requests, [endpoint, entry.url]);
@@ -268,7 +279,8 @@ test('release dry run makes every check, stops at none, and writes, builds or pu
   const passed = await run();
   assert.deepEqual(Object.keys(passed), ['worktree is clean', 'HEAD is on an origin branch', 'versions agree',
     'changelog has the version', 'release notes file', 'Windows code signing', 'updater public key', 'updater address',
-    'updater manifest shape', 'local bundle signature', 'updater key matches the app']);
+    'updater manifest shape', 'bridge for v1.0.0', 'local bundle signature', 'updater key matches the app']);
+  assert.match(passed['bridge for v1.0.0'], /^skip: only 1\.0\.1 is also published to maliktafheem\/progravity-releases$/);
   assert.match(passed['versions agree'], /^ok: 1\.2\.3 .*ui\/package\.json has no version/);
   assert.equal(passed['changelog has the version'], 'ok: 2 entries under 1.2.3');
   assert.match(passed['Windows code signing'], /^ok: off/);
@@ -278,7 +290,7 @@ test('release dry run makes every check, stops at none, and writes, builds or pu
   assert.equal(passed['updater key matches the app'], `ok: signed a throwaway file with key ${signer.keyId}`);
   assert.deepEqual(signed, ['0.0.0']);
   assert.deepEqual(await files(), before);
-  assert.match(report(await dryRun(root, options)), /\nAll 10 checks passed, 1 skipped\.$/);
+  assert.match(report(await dryRun(root, options)), /\nAll 10 checks passed, 2 skipped\.$/);
 
   // Every failure is reported in the same run, and the other checks still run.
   status = ' M src-tauri/src/main.rs\n';
@@ -300,7 +312,7 @@ test('release dry run makes every check, stops at none, and writes, builds or pu
   assert.match(failed['updater address'], /^fail: .*exactly one updater endpoint/);
   assert.match(failed['updater manifest shape'], /^skip: no release notes/);
   assert.match(failed['updater key matches the app'], /^fail: .*key file is missing/);
-  assert.match(report(await dryRun(root, { ...options, env })), /\n7 of 11 checks failed\.$/);
+  assert.match(report(await dryRun(root, { ...options, env })), /\n7 of 12 checks failed\.$/);
   assert.match((await run({ requireSigning: true }))['Windows code signing'], /^fail: --require-signing/);
   assert.match((await run({ env, platform: 'win32' }))['Windows code signing'], /^ok: on, certificate A{40}$/);
 
@@ -330,8 +342,13 @@ test('the updater dry run passes on the app\'s own config, and the checks report
   t.after(() => rm(empty, { recursive: true, force: true }));
   const config = await readConfig(fileURLToPath(new URL('../', import.meta.url)));
   const results = await runChecks(updaterChecks(config, config.version, 'Notes.', empty));
-  assert.deepEqual(results.map(result => result.status), ['ok', 'ok', 'ok', 'skip']);
+  assert.deepEqual(results.map(result => result.status), ['ok', 'ok', 'ok', config.version === bridgeVersion ? 'ok' : 'skip', 'skip']);
   assert.match(results[0].detail, /^minisign key [0-9A-F]{16}$/);
+  assert.equal(results[1].detail, 'https://github.com/maliktafheem/progravity/releases/latest/download/latest.json, signed version required');
+  const bridge = await runChecks(updaterChecks(config, bridgeVersion, 'Notes.', empty));
+  assert.equal(bridge[3].detail, 'also published to maliktafheem/progravity-releases; its latest.json points to ' +
+    `https://github.com/maliktafheem/progravity-releases/releases/download/v${bridgeVersion}/${installerName(bridgeVersion)}`);
+  assert.equal(bridgeEndpoint, 'https://github.com/maliktafheem/progravity-releases/releases/latest/download/latest.json');
 
   const mixed = await runChecks([['a', () => 'fine'], ['b', () => { throw new Error('broken'); }], ['c', async () => ({ skip: 'later' })],
     ['d', () => undefined]]);
@@ -340,9 +357,20 @@ test('the updater dry run passes on the app\'s own config, and the checks report
   assert.equal(report(mixed), 'ok    a: fine\nFAIL  b: broken\nskip  c: later\nok    d\n1 of 4 checks failed.');
   assert.deepEqual(buildManifest('1.2.3', ' Notes.\n', 'sig', new Date(0)), {
     version: '1.2.3', notes: 'Notes.', pub_date: '1970-01-01T00:00:00.000Z',
-    platforms: { 'windows-x86_64': { signature: 'sig', url: `https://github.com/maliktafheem/progravity-releases/releases/download/v1.2.3/${installerName('1.2.3')}` } },
+    platforms: { 'windows-x86_64': { signature: 'sig', url: `https://github.com/maliktafheem/progravity/releases/download/v1.2.3/${installerName('1.2.3')}` } },
   });
+  assert.equal(releases, 'https://github.com/maliktafheem/progravity/releases/download');
   await assert.rejects(checkChangelog(empty, '1.2.3'), /no CHANGELOG.md/);
+});
+
+test('a release is tagged only on the public repository\'s snapshot of that version', () => {
+  const repo = { full_name: 'maliktafheem/progravity', visibility: 'public' };
+  const main = { sha: 'abc123', commit: { message: 'Progravity 1.0.1' } };
+  assert.equal(snapshotCommit(repo, main, '1.0.1'), 'abc123');
+  assert.throws(() => snapshotCommit(repo, main, '1.0.2'), /not the snapshot "Progravity 1\.0\.2".*publish-public/);
+  assert.throws(() => snapshotCommit({ ...repo, visibility: 'private' }, main, '1.0.1'), /public repository/);
+  assert.throws(() => snapshotCommit({ ...repo, full_name: 'maliktafheem/progravity-releases' }, main, '1.0.1'), /public repository/);
+  assert.throws(() => snapshotCommit(repo, { sha: 'abc123', commit: { message: 'Progravity 1.0.1\n\nextra' } }, '1.0.1'), /not the snapshot/);
 });
 
 test('release signing settings are opt-in, validated, and never carry secrets', () => {
@@ -457,6 +485,7 @@ test('hollow.js bootstrap decodes escaped WIZ tokens >1024 chars and keeps all s
   assert.equal(boot.hasApiKey, true);
   assert.equal(boot.hasServerToken, true);
   assert.equal(boot.hasSapisid, true);
+  assert.equal(boot.setupNeeded, false);
   assert.equal(win.__pgHollow.tokens.PI9WOb, longToken);
   const serialized = JSON.stringify(boot);
   for (const secret of ['AIzaSyTestKey', 'xsrf:123', 'secret_sapisid', 'AAAAAA']) {
@@ -486,6 +515,56 @@ test('hollow.js bootstraps again from a fresh /app when its page loaded signed o
   assert.equal(fetched, 1, 'the stale signed-out page data is not reused');
   assert.equal(boot.hasSnlm0e, true);
   assert.equal((await step('ping', {})).bootstrapped, true);
+});
+
+test('hollow.js bootstrap reports setupNeeded, as a boolean only, for an account that never opened Gemini', async () => {
+  // Signed in (SAPISID) and not sent to sign-in, but /app has no SNlM0e: Gemini's welcome,
+  // terms or age page is in the way. The result carries no page text, URL or token.
+  const welcome = '<html><title>Welcome to Gemini</title>{"d2zJAe":"AIzaSyTestKey1234567890123456789012345","cfb2h":"boq_test"} I agree</html>';
+  const fetched = [];
+  const context = (cookie, url, html, status = 200) => ({
+    window: {},
+    location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    document: { cookie },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    setTimeout, clearTimeout,
+    fetch: async u => {
+      fetched.push(u);
+      if (u !== '/app') throw new Error('unexpected fetch: ' + u);
+      return { ok: status === 200, status, url, text: async () => html };
+    },
+  });
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'),
+    context('SAPISID=secret_sapisid', 'https://gemini.google.com/app?welcome=secret_path', welcome));
+  const boot = await step('bootstrap', {});
+  assert.equal(boot.setupNeeded, true);
+  assert.equal(boot.hasSnlm0e, false);
+  assert.equal(boot.redirectedToSignIn, false);
+  for (const [key, value] of Object.entries(boot)) {
+    if (key === 'buildLabel' || key === 'bgStage') continue;
+    assert.ok(typeof value === 'boolean' || typeof value === 'number', `${key} is not a plain flag or count`);
+  }
+  const serialized = JSON.stringify(boot);
+  for (const secret of ['AIzaSyTestKey', 'secret_sapisid', 'secret_path', 'Welcome', 'I agree']) {
+    assert.equal(serialized.includes(secret), false, `leaked ${secret}`);
+  }
+  // The first-use wait bootstraps every few seconds: no robot check (Waa/Create) without SNlM0e.
+  assert.deepEqual(fetched, ['/app']);
+  assert.equal(boot.bgStage, 'skipped');
+  // A server error page lacks SNlM0e too, but it is not Gemini's welcome page.
+  const failing = vm.runInNewContext(source('../src-tauri/src/hollow.js'),
+    context('SAPISID=secret_sapisid', 'https://gemini.google.com/app', '<html>Server Error</html>', 500));
+  assert.equal((await failing('bootstrap', {})).setupNeeded, false);
+
+  // Failure cases: signed out, or sent to sign-in, is a sign-in problem, not a setup one.
+  const signedOut = vm.runInNewContext(source('../src-tauri/src/hollow.js'),
+    context('', 'https://gemini.google.com/app', welcome));
+  assert.equal((await signedOut('bootstrap', {})).setupNeeded, false);
+  const redirected = vm.runInNewContext(source('../src-tauri/src/hollow.js'),
+    context('SAPISID=secret_sapisid', 'https://accounts.google.com/ServiceLogin', '<html></html>'));
+  const sent = await redirected('bootstrap', {});
+  assert.equal(sent.redirectedToSignIn, true);
+  assert.equal(sent.setupNeeded, false);
 });
 
 test('hollow.js enforces narrow allowlists for batchexecute, delete_failed_chat, and fetch_media', async () => {

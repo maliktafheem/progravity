@@ -21,7 +21,7 @@ pub(crate) const SURFACE: [&str; 4] = [
     ".agents/agents",
     ".agents/rules",
 ];
-const FILE_LIMIT: usize = 256 * 1024;
+pub(super) const FILE_LIMIT: usize = 256 * 1024;
 const TOTAL_LIMIT: usize = 2 * 1024 * 1024;
 const COUNT_LIMIT: usize = 512;
 /// The first-message cap (agent_files.rs `LIMIT`).

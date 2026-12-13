@@ -95,6 +95,8 @@
   --text-md: 15px;
   --text-lg: 22px;
   --text-xl: 28px;
+  /* Hover colour fades stay short (design.md, Rules): Tailwind's own default is 150 ms. */
+  --default-transition-duration: 110ms;
 }
 
 /* The one place Gemini's colours appear: where Gemini is working, and the brand mark. Text in the
@@ -263,6 +265,11 @@ math { font-family: "Cambria Math", math; font-size: 1.07em; }
   ::highlight(find) { background-color: Mark !important; color: MarkText !important; }
   ::highlight(find-now) { background-color: Highlight !important; color: HighlightText !important; }
   :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  /* The fold row draws one ring round the button and its model; the conversation's ring sits inside its
+     box, where the rounded chat card does not clip it (accessibility checklist, 2026-12-14). */
+  [data-fold]:focus-visible { outline: none; }
+  :has(> [data-fold]:focus-visible) { outline-color: Highlight; }
+  [data-region="conversation"]:focus-visible { outline-offset: -2px; }
   /* Gradients and clip-path backgrounds vanish in Windows contrast themes: switch to system colours. */
   .gem-text { background: none; -webkit-background-clip: border-box; background-clip: border-box; color: Highlight; animation: none; }
   .gem-dot { forced-color-adjust: none; background: Highlight; border: 1px solid Highlight; animation: none; }
@@ -289,8 +296,10 @@ math { font-family: "Cambria Math", math; font-size: 1.07em; }
   [data-meter-fill], [role="progressbar"] > div { forced-color-adjust: none; background-color: Highlight; }
   /* Chats picked for a group move or archive keep their tint as an outline; the open chat keeps its fill. */
   [data-picked] { outline: 2px solid Highlight; outline-offset: -2px; }
-  /* Small status dots (waiting, a new reply) are fills, which contrast themes drop. */
+  /* Small status dots are fills, which contrast themes drop. Shape tells them apart, not colour alone:
+     working is a Highlight dot (.gem-dot), waiting a solid CanvasText dot, a new reply a ring. */
   [data-dot] { forced-color-adjust: none; background-color: CanvasText; }
+  [data-dot="unread"] { background-color: Canvas; border: 1.5px solid CanvasText; }
   /* Composer mode cue: distinguish active non-default modes with a 2 px Highlight border. */
   form[data-perm="plan"], form[data-perm="auto"], form[data-perm="full_access"] { border-width: 2px; border-color: Highlight; }
   /* Diffs: tinted backgrounds are stripped in forced colors, so add crisp edge markers. */

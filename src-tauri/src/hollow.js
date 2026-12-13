@@ -731,7 +731,10 @@ async (step, a) => {
       }
       const hasSapisid = !!(getCookie('SAPISID') || getCookie('__Secure-3PAPISID'));
       let bgInit = { ok: false, stage: 'skipped' };
-      if (!redirectedToSignIn && hasSapisid && tokens.d2zJAe) {
+      // Without SNlM0e no signed-in request can go out, so the robot check would be wasted: the
+      // first-use wait bootstraps every few seconds, and repeated failed Waa/Create calls are
+      // the kind of pattern Google flags (PR #13 review).
+      if (!redirectedToSignIn && hasSapisid && tokens.d2zJAe && tokens.SNlM0e) {
         bgInit = await ensureBotguard();
       }
       return {
@@ -741,6 +744,10 @@ async (step, a) => {
         hasSapisid,
         hasApiKey: !!(tokens.d2zJAe && tokens.d2zJAe.startsWith('AIza')),
         hasSnlm0e: !!tokens.SNlM0e,
+        // Signed in, not sent to sign-in, and still no SNlM0e: Gemini's one-time welcome, terms
+        // or age page stands in front of the app for an account that never used Gemini.
+        // An error page (5xx) also lacks SNlM0e but is not a welcome page.
+        setupNeeded: hasSapisid && !redirectedToSignIn && status === 200 && !tokens.SNlM0e,
         hasPushId: !!tokens.qKIAYe,
         hasPctx: !!tokens.Ylro7b,
         hasServerToken: !!tokens.PI9WOb,

@@ -513,6 +513,61 @@ pub async fn close(app: &AppHandle) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The error for an account that never opened Gemini: its one-time welcome, terms or age page
+/// stands in front of every signed-in request (bootstrap's `setupNeeded`).
+pub const SETUP_NEEDED: &str = "This Google account has not used Gemini yet.";
+
+/// True when a bootstrap result says Gemini's first-use steps are still pending.
+fn setup_needed(boot: &Value) -> bool {
+    boot.get("setupNeeded").and_then(Value::as_bool) == Some(true)
+}
+
+/// True for the error that [`SETUP_NEEDED`] stands for.
+pub fn is_setup_needed(error: &str) -> bool {
+    error == SETUP_NEEDED
+}
+
+/// The first problem a fresh bootstrap shows for signed-in work (`what` names that work).
+fn bootstrap_problem(boot: &Value, what: &str) -> Option<String> {
+    if boot.get("redirectedToSignIn").and_then(Value::as_bool) == Some(true) {
+        return Some(format!("Google sign-in is required before {what}."));
+    }
+    if setup_needed(boot) {
+        return Some(SETUP_NEEDED.into());
+    }
+    if boot.get("hasApiKey").and_then(Value::as_bool) != Some(true) {
+        return Some(format!("hollow bootstrap missing API key: {boot}"));
+    }
+    if boot.get("hasServerToken").and_then(Value::as_bool) != Some(true) {
+        return Some(format!("hollow bootstrap missing X-Server-Token (PI9WOb): {boot}"));
+    }
+    None
+}
+
+/// Whether Gemini can serve this signed-in account now: `Ok(false)` while its first-use steps
+/// are pending. Used to keep the sign-in window open until those steps are done.
+pub async fn gemini_ready(app: &AppHandle) -> Result<bool, String> {
+    Ok(!setup_needed(&bootstrap(app).await?))
+}
+
+#[cfg(test)]
+#[test]
+fn a_bootstrap_with_gemini_setup_pending_maps_to_the_setup_error() {
+    let ready = json!({ "hasApiKey": true, "hasServerToken": true, "setupNeeded": false });
+    assert_eq!(bootstrap_problem(&ready, "x"), None);
+    let pending = json!({ "hasSapisid": true, "hasApiKey": true, "hasServerToken": false, "setupNeeded": true });
+    let problem = bootstrap_problem(&pending, "x").unwrap();
+    assert!(is_setup_needed(&problem), "{problem}");
+    // Older host scripts send no flag: not a setup problem.
+    assert!(!setup_needed(&json!({ "hasApiKey": true, "hasServerToken": true })));
+    // Sent to sign-in wins: that is a sign-in problem, whatever the other flags say.
+    let signed_out = json!({ "redirectedToSignIn": true, "setupNeeded": true });
+    let problem = bootstrap_problem(&signed_out, "starting a hollow turn").unwrap();
+    assert!(!is_setup_needed(&problem));
+    assert!(problem.contains("sign-in"), "{problem}");
+    assert!(!is_setup_needed("hollow bootstrap missing API key: {}"));
+}
+
 /// Check whether the active Google account is signed in via the hollow host without opening
 /// Gemini's full Angular page. Returns `Ok(false)` if redirected to sign-in or missing `SAPISID`.
 pub async fn check_signed_in(app: &AppHandle) -> Result<bool, String> {
@@ -759,7 +814,8 @@ pub async fn batchexecute(
     open(app).await?;
     let ping = run_step(app, "ping", json!({})).await?;
     if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
-        bootstrap(app).await?;
+        let boot = bootstrap(app).await?;
+        if setup_needed(&boot) { return Err(SETUP_NEEDED.into()); }
     }
     run_step(
         app,
@@ -893,15 +949,7 @@ async fn ensure_bootstrapped(app: &AppHandle) -> Result<(), String> {
     let ping = run_step(app, "ping", json!({})).await?;
     if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
         let boot = bootstrap(app).await?;
-        if boot.get("redirectedToSignIn").and_then(Value::as_bool) == Some(true) {
-            return Err("Google sign-in is required before using the hollow host.".into());
-        }
-        if boot.get("hasApiKey").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("hollow bootstrap missing API key: {boot}"));
-        }
-        if boot.get("hasServerToken").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("hollow bootstrap missing X-Server-Token (PI9WOb): {boot}"));
-        }
+        if let Some(problem) = bootstrap_problem(&boot, "using the hollow host") { return Err(problem); }
     }
     Ok(())
 }
@@ -1049,15 +1097,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     let ping = run_step(app, "ping", json!({})).await?;
     if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
         let boot = bootstrap(app).await?;
-        if boot.get("redirectedToSignIn").and_then(Value::as_bool) == Some(true) {
-            return Err("Google sign-in is required before starting a hollow turn.".into());
-        }
-        if boot.get("hasApiKey").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("hollow bootstrap missing API key: {boot}"));
-        }
-        if boot.get("hasServerToken").and_then(Value::as_bool) != Some(true) {
-            return Err(format!("hollow bootstrap missing X-Server-Token (PI9WOb): {boot}"));
-        }
+        if let Some(problem) = bootstrap_problem(&boot, "starting a hollow turn") { return Err(problem); }
     }
     let titles: [String; crate::server::ENTRIES] = {
         let state = app.state::<crate::server::Shared>();

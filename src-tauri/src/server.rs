@@ -1133,6 +1133,8 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 event["recall_output"] = id;
             }
             if let Some(reason) = denial_reason { event["denialReason"] = json!(reason); }
+            // A write that made a new file reads "Created" in the trace (fresh-user test 2026-12-13).
+            if tool == "write_file" && !is_error && result["created"] == json!(true) { event["created"] = json!(true); }
             crate::chat::tool_event_caller(caller, page, dest, event, &mut result, can_steer.then_some(&id), tokens).await;
             if let Some(batch) = &mut completions { batch.delivered(); }
             if let Some(item) = media {

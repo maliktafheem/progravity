@@ -197,6 +197,8 @@ export interface ToolEvent {
   images?: string[] | null;
   /** Messages the user typed while Gemini worked, delivered with this step's result (chat/interaction.rs). */
   steered?: { id?: string; text: string }[] | null;
+  /** A write_file that made a new file (server.rs), so the trace says "Created". */
+  created?: boolean;
 }
 /** A file the user attached: picked, dropped or pasted. The core keeps its path. */
 export interface Attachment { id: string; name: string; size: number; image: boolean }
@@ -344,7 +346,8 @@ export interface HarnessRun {
   record?: HarnessRecord;
 }
 export interface HarnessFileView { path: string; status: 'added' | 'changed' | 'removed'; before: string | null; after: string | null; adopted: boolean }
-export interface HarnessResult { run: HarnessRun; attempt_diff: string; attempt_truncated: boolean; reply: string; files: HarnessFileView[]; notes: string }
+/** `attempt_diff` is part 1 of `attempt_parts` (512 KiB each, cut at line ends); `harness_attempt_part` reads the rest. */
+export interface HarnessResult { run: HarnessRun; attempt_diff: string; attempt_parts: number; reply: string; files: HarnessFileView[]; notes: string }
 export interface HarnessLibrary { experience: string; index: string }
 export type CheckState = 'passed' | 'failed' | 'stopped' | 'stale';
 export type CheckStopReason = 'exited' | 'timeout' | 'stopped' | 'failed_to_start';
@@ -454,6 +457,8 @@ export type StartupReason =
   | 'cloudflared_start_failed'
   | 'tunnel_unavailable'
   | 'tunnel_closed'
+  | 'tunnel_rate_limited'
+  | 'tunnel_no_network'
   | 'relay_unavailable'
   | 'relay_refused'
   | 'relay_outdated'
@@ -462,6 +467,7 @@ export type StartupReason =
   | 'local_server_failed'
   | 'connection_stopped'
   | 'models_unavailable'
+  | 'gemini_setup_needed'
   | 'saved_state_locked'
   | 'saved_state_corrupt'
   | 'saved_state_restore_failed'
@@ -620,6 +626,8 @@ export interface Commands {
   spell_add: [{ word: string }, void];
   browse_places: [{}, Place[]];
   browse_list: [{ path: string; files: boolean }, Listing];
+  /** Makes folder `name` inside `parent` (the picker's New folder) and returns its path. */
+  browse_create_dir: [{ parent: string; name: string }, string];
   tray_action: [{ action: 'open' | 'quit' | 'close' } | { action: 'open-chat'; chat: string }, void];
   tray_waiting: [undefined, WaitingChat[]];
   tray_resize: [{ height: number }, void];
@@ -659,6 +667,7 @@ export interface Commands {
   harness_run_resume: [{ run: string }, HarnessRun];
   harness_run_stop: [{ run: string }, HarnessRun];
   harness_run_result: [{ run: string }, HarnessResult];
+  harness_attempt_part: [{ run: string; part: number }, string];
   harness_apply_attempt: [{ run: string }, string[]];
   harness_discard_attempt: [{ run: string }, HarnessRun];
   harness_adopt_file: [{ run: string; path: string }, HarnessRun];

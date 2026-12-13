@@ -95,9 +95,9 @@ function General() {
             { value: 'dark', label: 'Dark', icon: <Moon size={13} /> },
           ]} />
         </Row>
-        <Row label="Text size" text="Ctrl+= makes everything larger, Ctrl+− smaller, and Ctrl+0 sets it back to 100 %.">
+        <Row label="Text size" text="Ctrl+= makes everything larger, Ctrl+− smaller, and Ctrl+0 sets it back to 100%.">
           <Segmented<string> label="Text size" value={String(zoom)} onChange={v => setZoom(Number(v))}
-            items={ZOOMS.map(z => ({ value: String(z), label: `${Math.round(z * 100)} %` }))} />
+            items={ZOOMS.map(z => ({ value: String(z), label: `${Math.round(z * 100)}%` }))} />
         </Row>
       </Group>
       <Group title="Window">
@@ -180,7 +180,7 @@ function Subagents() {
   const items = (['1', '2', '3'] as const).map(v => ({ value: v, label: v }));
   return (
     <Group title="Subagents">
-      <Row label="Subagents at once" text="Subagents share the single hollow Gemini session with minimal extra memory. More wait in a queue. Each one sends its own Gemini prompts, so more at once use your Gemini limit faster. Each slot links its entry the first time it is needed.">
+      <Row label="Subagents at once" text="How many subagents work at the same time; more wait their turn. Each sends its own prompts to Gemini, so more at once use your Gemini limit faster. They share Progravity's one hidden Gemini page and add little memory. Each gets its own connection to Progravity the first time it is needed.">
         <Segmented label="Subagents at once" value={n} onChange={v => void setSubagents(Number(v))} items={items} />
       </Row>
       {note && <p role="status" className="px-4 py-3 text-xs leading-relaxed text-text-2">{note}</p>}
@@ -452,7 +452,7 @@ const KEYS: [string, string][] = [
   ['Esc Esc', 'Rewind chat and checkpoints (/rewind)'], ['Ctrl Z', 'Undo the last archive or queue removal, outside a text field'], ['↑', 'Recall your last message, in an empty message box'], ['!', 'Run a local shell command in the composer'],
   ['Ctrl Shift M', 'Mode menu (what Gemini may do)'], ['Ctrl Shift I', 'Model and thinking menu'], ['1–9', 'Pick a row, in an open mode or model menu'], ['Ctrl Click', 'Select several chats in the sidebar (Shift Click for a run)'], ['Ctrl F', 'Find in this chat'], ['Ctrl `', 'Show or hide project terminal'], ['Ctrl B', 'Show or hide the sidebar'],
   ['F6', 'Move between sidebar, chat, message box and panel (Shift for back)'],
-  ['Ctrl =', 'Larger text'], ['Ctrl −', 'Smaller text'], ['Ctrl 0', 'Text at 100 %'], ['Ctrl ,', 'Settings'], ['Esc', 'Close Settings'],
+  ['Ctrl =', 'Larger text'], ['Ctrl −', 'Smaller text'], ['Ctrl 0', 'Text at 100%'], ['Ctrl ,', 'Settings'], ['Esc', 'Close Settings'],
   ['Ctrl Enter', 'Send (Enter too, unless turned off in General)'], ['Shift Enter', 'New line'],
   ['Enter', 'Allow, on a focused approval card'], ['Esc', 'Deny, on a focused approval card'], ['Ctrl /', 'This list of shortcuts'],
 ];

@@ -4,7 +4,9 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_updater::{Error, Update, UpdaterBuilder, UpdaterExt};
 
-const RELEASES: &str = "https://github.com/maliktafheem/progravity-releases/releases/download";
+// Releases moved to the public code repository in v1.0.1 (owner 2026-12-13); v1.0.0 reads the
+// old `progravity-releases`, which carries v1.0.1 as a bridge (scripts/release-manifest.mjs).
+const RELEASES: &str = "https://github.com/maliktafheem/progravity/releases/download";
 const BUSY: &str = "busy";
 pub const BROWSER_ARG: &str = "--wait-for-browser=";
 static INSTALLER_CACHE: Mutex<()> = Mutex::new(());

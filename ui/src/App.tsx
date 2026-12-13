@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { type RefObject, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Tooltip } from '@base-ui/react/tooltip';
@@ -54,7 +54,9 @@ function Announcer() {
  *  once, in the reply's own line, not here as well. */
 function Waiting() {
   const waits = useApp(s => inputWaits(s.input) || (!!s.chat && waitingChats(s.chats, s.running, s.live).includes(s.chat)));
-  return waits ? <span className="flex items-center gap-1.5 text-xs font-medium whitespace-nowrap text-auto"><Hand size={13} />Waiting for you</span> : null;
+  // Below 560 px (400 % zoom) the words give way to the hand, as the app's name does, so the window
+  // buttons stay on screen; screen readers still hear them.
+  return waits ? <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium whitespace-nowrap text-auto"><Hand size={13} aria-hidden="true" /><span className="max-[559px]:sr-only">Waiting for you</span></span> : null;
 }
 
 /** Other chats that wait for the user's decision; a click opens the first of them. */
@@ -82,12 +84,23 @@ const subscribeNarrow = (on: () => void) => { NARROW.addEventListener('change', 
 function useNarrow() { return useSyncExternalStore(subscribeNarrow, () => NARROW.matches); }
 
 /** An overlay closes when focus moves on to the rest of the window (Tab past its end, F6, a click on
- *  the chat): it must not stay open over the control that now has focus. Popups (menus, tooltips) live
- *  outside #root, and the title bar's toggle closes it by itself. */
-function focusLeaves(box: HTMLElement | null, to: EventTarget | null): boolean {
-  if (!(to instanceof Element) || !box || box.contains(to)) return false;
-  return !!to.closest('#root') && !to.closest('[data-sidebar-toggle], [data-panel-toggle]');
+ *  the chat): it must not stay open over the control that now has focus. It watches where focus lands,
+ *  not its own blur: the overlays come last in the page, so Tab past their end leaves the page first and
+ *  comes back at the title bar, and that blur names no target. Popups (menus, tooltips) live outside
+ *  #root, and the title bar's toggle closes it by itself. */
+function useCloseWhenFocusLeaves(box: RefObject<HTMLElement | null>, close: () => void) {
+  useEffect(() => {
+    const landed = (e: FocusEvent) => {
+      const to = e.target;
+      if (to instanceof Element && box.current && !box.current.contains(to) && to.closest('#root') && !to.closest('[data-sidebar-toggle], [data-panel-toggle]')) close();
+    };
+    document.addEventListener('focusin', landed);
+    return () => document.removeEventListener('focusin', landed);
+  }, [box, close]);
 }
+
+const closePanel = () => setPanelOpen(false);
+const closeNav = () => setNavOpen(false);
 
 /** In a narrow window: opens and closes the folded panel. */
 function PanelToggle() {
@@ -105,6 +118,7 @@ function PanelToggle() {
  *  back to the title bar's toggle. */
 function PanelOverlay() {
   const box = useRef<HTMLDivElement>(null);
+  useCloseWhenFocusLeaves(box, closePanel);
   useEffect(() => {
     const el = box.current;
     // A wide view opened from the thread lands on its Back button, as in a wide window.
@@ -113,7 +127,6 @@ function PanelOverlay() {
   }, []);
   return (
     <div ref={box} className="absolute inset-y-0 right-0 z-30 flex max-w-full pl-6"
-      onBlur={e => { if (focusLeaves(box.current, e.relatedTarget)) setPanelOpen(false); }}
       onKeyDown={e => {
         if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('[data-popup-open]')) return;
         setPanelOpen(false);
@@ -128,6 +141,7 @@ function PanelOverlay() {
  *  Esc closes it and gives focus back to the title bar's toggle. */
 function NavOverlay() {
   const box = useRef<HTMLDivElement>(null);
+  useCloseWhenFocusLeaves(box, closeNav);
   const where = useApp(s => `${s.project}/${s.chat}`);
   const first = useRef(where);
   useEffect(() => { if (where !== first.current) setNavOpen(false); }, [where]);
@@ -137,7 +151,6 @@ function NavOverlay() {
   }, []);
   return (
     <div ref={box} className="absolute inset-y-0 left-0 z-30 flex rounded-r-[14px] bg-frame shadow-[var(--pop-shadow)]"
-      onBlur={e => { if (focusLeaves(box.current, e.relatedTarget)) setNavOpen(false); }}
       onKeyDown={e => {
         if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('[data-popup-open]')) return;
         setNavOpen(false);

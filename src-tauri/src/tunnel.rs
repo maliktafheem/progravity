@@ -43,8 +43,12 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     }
     let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
     *CHILD.lock().unwrap() = Some(child);
+    // cloudflared's last lines before the address, in memory only, so a tunnel that closes or
+    // never answers can say why. They are classified and dropped here, never logged or shown.
+    let mut tail = Tail::default();
     let find = async {
         while let Ok(Some(line)) = lines.next_line().await {
+            tail.push(&line);
             if let Some(i) = line.find("https://") {
                 let url: String = line[i..].chars().take_while(|c| !c.is_whitespace() && *c != '|').collect();
                 if url.ends_with(".trycloudflare.com") {
@@ -54,9 +58,13 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
         }
         None
     };
-    let (origin, mut rest) = tokio::time::timeout(Duration::from_secs(40), find).await
-        .map_err(|_| Reason::TunnelUnavailable)?
-        .ok_or(Reason::TunnelClosed)?;
+    let found = tokio::time::timeout(Duration::from_secs(40), find).await;
+    let (origin, mut rest) = match found {
+        Ok(Some(found)) => found,
+        Ok(None) => return Err(tail.classify().unwrap_or(Reason::TunnelClosed)),
+        Err(_) => return Err(tail.classify().unwrap_or(Reason::TunnelUnavailable)),
+    };
+    drop(tail);
     // The URL is printed before the tunnel is registered, and a new address can take a few more
     // seconds to answer. Google refuses an address it cannot reach ("The MCP server could not be
     // reached"), so wait for the registration and then for our own server to answer from outside.
@@ -93,6 +101,49 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     Ok((origin, exited))
 }
 
+/// The last few stderr lines of a cloudflared that has not printed its address yet. Memory only.
+#[derive(Default)]
+struct Tail(std::collections::VecDeque<String>);
+
+impl Tail {
+    const LINES: usize = 8;
+    const LINE_BYTES: usize = 512;
+
+    fn push(&mut self, line: &str) {
+        if self.0.len() == Self::LINES { self.0.pop_front(); }
+        let mut end = line.len().min(Self::LINE_BYTES);
+        while !line.is_char_boundary(end) { end -= 1; }
+        self.0.push_back(line[..end].to_owned());
+    }
+
+    fn classify(&self) -> Option<Reason> {
+        classify(self.0.iter().map(String::as_str))
+    }
+}
+
+/// Why cloudflared gave up before printing its address, from its last stderr lines, or None when
+/// they do not say. Wording from cloudflared 2026.12.0 (the pinned version),
+/// `cmd/cloudflared/tunnel/quick_tunnel.go`: a refused request prints "quick tunnel provisioning
+/// failed with status 429" (`decodeQuickTunnelProvisioningResponse`); older versions failed to
+/// parse Cloudflare's "error code: 1015" page; a request that never got an answer prints "failed
+/// to request quick Tunnel: " and Go's network error (`RunQuickTunnel`), for example "dial tcp:
+/// lookup api.trycloudflare.com: no such host" or, on Windows, "connectex: …".
+fn classify<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<Reason> {
+    let lower = |l: &str| l.to_ascii_lowercase();
+    let limited = lines.clone().map(lower).any(|l| {
+        l.contains("status 429") || l.contains("too many requests") || l.contains("error code: 1015")
+            || (l.contains("429") && (l.contains("quick tunnel") || l.contains("trycloudflare")))
+    });
+    if limited { return Some(Reason::TunnelRateLimited); }
+    const OFFLINE: [&str; 9] = [
+        "no such host", "network is unreachable", "i/o timeout", "connection refused",
+        "server misbehaving", "temporary failure in name resolution", "actively refused it",
+        "unreachable network", "unreachable host",
+    ];
+    let offline = lines.map(lower).any(|l| OFFLINE.iter().any(|needle| l.contains(needle)));
+    offline.then_some(Reason::TunnelNoNetwork)
+}
+
 /// True once `POST {origin}/mcp` gets our server's 401 through Cloudflare (not an edge error).
 /// Uses the curl.exe that ships with Windows, so no HTTP client library is needed. DNS goes over
 /// HTTPS to 1.1.1.1: Windows caches a "no such name" answer for minutes, so a lookup made a moment
@@ -113,6 +164,12 @@ async fn reachable(origin: &str) -> bool {
     false
 }
 
+/// Seconds before the automatic retry after `reason`: a rate limit gets a minute, so retries do
+/// not keep Cloudflare's limit going.
+pub fn retry_pause(reason: Reason) -> u64 {
+    if reason == Reason::TunnelRateLimited { 60 } else { 15 }
+}
+
 pub fn stop() {
     if let Some(mut c) = CHILD.lock().unwrap().take() {
         let _ = c.start_kill();
@@ -122,6 +179,62 @@ pub fn stop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tunnel_that_closed_early_says_why_from_cloudflareds_last_lines() {
+        let says = |lines: &[&str]| classify(lines.iter().copied());
+        let ts = "2026-12-13T09:14:29Z";
+        assert_eq!(says(&[
+            &format!("{ts} INF Requesting new quick Tunnel on trycloudflare.com..."),
+            &format!("{ts} ERR Error unmarshaling QuickTunnel response: error=\"quick tunnel provisioning failed with status 429\""),
+        ]), Some(Reason::TunnelRateLimited));
+        assert_eq!(says(&[&format!(r#"{ts} ERR failed to request quick Tunnel: 429 Too Many Requests"#)]), Some(Reason::TunnelRateLimited));
+        assert_eq!(says(&[&format!(r#"{ts} ERR failed to unmarshal quick Tunnel: invalid character 'e' looking for beginning of value (error code: 1015)"#)]), Some(Reason::TunnelRateLimited));
+        for offline in [
+            r#"failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp: lookup api.trycloudflare.com: no such host"#,
+            r#"failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp 104.16.230.132:443: i/o timeout"#,
+            r#"failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp 104.16.230.132:443: connectex: No connection could be made because the target machine actively refused it."#,
+            r#"failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp 104.16.230.132:443: connectex: A socket operation was attempted to an unreachable network."#,
+            r#"failed to request quick Tunnel: Post "https://api.trycloudflare.com/tunnel": dial tcp: connect: network is unreachable"#,
+            r#"dial tcp: lookup api.trycloudflare.com on 127.0.0.53:53: server misbehaving"#,
+        ] {
+            assert_eq!(says(&[&format!("{ts} ERR {offline}")]), Some(Reason::TunnelNoNetwork), "{offline}");
+        }
+        // A rate limit wins over a network word on an earlier line.
+        assert_eq!(says(&["dial tcp: i/o timeout", "quick tunnel provisioning failed with status 429"]), Some(Reason::TunnelRateLimited));
+        // Anything else keeps the caller's reason; a 429 in a timestamp or port alone is not a limit.
+        assert_eq!(says(&[&format!("{ts} INF Thank you for trying Cloudflare Tunnel."), "quick tunnel provisioning failed with status 500"]), None);
+        assert_eq!(says(&["2026-12-13T14:29:00Z INF Version 2026.12.0", "listening on 127.0.0.1:4290"]), None);
+        assert_eq!(says(&[]), None);
+    }
+
+    #[test]
+    fn the_tail_keeps_only_the_last_short_lines() {
+        let mut tail = Tail::default();
+        tail.push("failed to request quick Tunnel: dial tcp: lookup api.trycloudflare.com: no such host");
+        for n in 0..Tail::LINES { tail.push(&format!("line {n}")); }
+        assert_eq!(tail.0.len(), Tail::LINES);
+        assert_eq!(tail.classify(), None, "the oldest line was dropped");
+        tail.push(&"é".repeat(Tail::LINE_BYTES));
+        assert!(tail.0.back().unwrap().len() <= Tail::LINE_BYTES, "cut on a character boundary");
+    }
+
+    #[test]
+    fn the_new_tunnel_reasons_retry_with_plain_text_and_stable_codes() {
+        for (reason, code, says) in [
+            (Reason::TunnelRateLimited, "tunnel_rate_limited", "limiting new quick tunnels"),
+            (Reason::TunnelNoNetwork, "tunnel_no_network", "could not reach Cloudflare"),
+        ] {
+            assert!(reason.retryable());
+            assert!(reason.detail().contains(says));
+            assert_eq!(serde_json::to_value(reason).unwrap(), code);
+            let state = format!("{:?}", startup::DiagnosticState::Failed(reason));
+            assert!(!state.contains(' ') && state.starts_with("Failed(Tunnel"), "diagnostics carry the code only: {state}");
+        }
+        assert_eq!(retry_pause(Reason::TunnelRateLimited), 60);
+        assert_eq!(retry_pause(Reason::TunnelNoNetwork), 15);
+        assert_eq!(retry_pause(Reason::TunnelClosed), 15);
+    }
 
     #[cfg(windows)]
     #[test]

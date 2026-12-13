@@ -4,6 +4,8 @@ use super::*;
 use validate::Files;
 
 const TEXT_LIMIT: usize = 64 * 1024;
+/// The size of one part of the chosen attempt's diff in the review (PR #11 review finding 1: the
+/// owner reads every part before Apply is offered, instead of a cut preview of a larger change).
 const DIFF_LIMIT: usize = 512 * 1024;
 
 #[derive(Serialize)]
@@ -18,8 +20,9 @@ pub(crate) struct FileView {
 #[derive(Serialize)]
 pub(crate) struct ResultView {
     run: Run,
+    /// The first part of the diff; `harness_attempt_part` reads the others.
     attempt_diff: String,
-    attempt_truncated: bool,
+    attempt_parts: usize,
     reply: String,
     files: Vec<FileView>,
     /// The editor's notes for the offered harness.
@@ -102,9 +105,11 @@ pub(super) fn review(run: &str) -> Result<ResultView, String> {
     let (base, chosen, changes) = offered(&result, &run.record)?;
     let files = changes
         .into_iter()
+        // Shown whole: `validate::collect` refuses a harness file over FILE_LIMIT, so what the
+        // owner adopts is exactly what the review showed.
         .map(|change| FileView {
-            before: text(base.get(&change.path), TEXT_LIMIT),
-            after: text(chosen.get(&change.path), TEXT_LIMIT),
+            before: text(base.get(&change.path), validate::FILE_LIMIT),
+            after: text(chosen.get(&change.path), validate::FILE_LIMIT),
             adopted: run.record.adopted.contains(&change.path),
             path: change.path,
             status: change.status,
@@ -118,14 +123,74 @@ pub(super) fn review(run: &str) -> Result<ResultView, String> {
         .and_then(|s| run.record.edits.get(&s.harness))
         .map(|e| e.notes.clone())
         .unwrap_or_default();
+    let ends = part_ends(&diff);
     Ok(ResultView {
-        attempt_truncated: diff.len() > DIFF_LIMIT,
-        attempt_diff: text(Some(&diff), DIFF_LIMIT).unwrap_or_default(),
+        attempt_parts: ends.len(),
+        attempt_diff: String::from_utf8_lossy(&diff[..ends.first().copied().unwrap_or(0)]).into_owned(),
         reply: text(Some(&reply), TEXT_LIMIT).unwrap_or_default(),
         files,
         notes,
         run,
     })
+}
+
+/// Where each part of the attempt's diff ends: at the last line end within DIFF_LIMIT bytes, so the
+/// parts joined are the exact diff and none starts mid-line (only a line longer than the limit is cut).
+fn part_ends(diff: &[u8]) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut start = 0;
+    while start < diff.len() {
+        let hard = (start + DIFF_LIMIT).min(diff.len());
+        let end = if hard == diff.len() {
+            hard
+        } else {
+            diff[start..hard].iter().rposition(|&b| b == b'\n').map_or(hard, |i| start + i + 1)
+        };
+        ends.push(end);
+        start = end;
+    }
+    ends
+}
+
+#[test]
+fn a_large_attempt_diff_is_read_in_parts_that_join_to_the_exact_diff() {
+    assert!(part_ends(b"").is_empty());
+    assert_eq!(part_ends(b"+one\n"), vec![5]);
+    let mut diff = Vec::new();
+    for i in 0..60_000 {
+        diff.extend_from_slice(format!("+line {i} of a long generated file\n").as_bytes());
+    }
+    diff.extend(std::iter::repeat_n(b'x', DIFF_LIMIT + 10));
+    let ends = part_ends(&diff);
+    assert!(ends.len() >= 4);
+    assert_eq!(*ends.last().unwrap(), diff.len());
+    let mut start = 0;
+    for (i, &end) in ends.iter().enumerate() {
+        assert!(end > start && end - start <= DIFF_LIMIT);
+        // Every part but the over-long last line ends at a line end.
+        if i + 2 < ends.len() {
+            assert_eq!(diff[end - 1], b'\n');
+        }
+        start = end;
+    }
+}
+
+/// One part of the chosen attempt's diff, counted from 0 (the review already holds part 0).
+#[tauri::command]
+pub(crate) async fn harness_attempt_part(
+    webview: Webview,
+    run: String,
+    part: usize,
+) -> Result<String, String> {
+    crate::attach::main_only(&webview)?;
+    crate::api::developer_only()?;
+    let (_, result) = finished(&run)?;
+    let diff = fs::read(result.join("attempt.diff"))
+        .map_err(|e| format!("Could not read the chosen attempt's changes: {e}"))?;
+    let ends = part_ends(&diff);
+    let end = *ends.get(part).ok_or("That part of the change does not exist.")?;
+    let start = if part == 0 { 0 } else { ends[part - 1] };
+    Ok(String::from_utf8_lossy(&diff[start..end]).into_owned())
 }
 
 /// Apply the chosen attempt to the project. It must apply cleanly to the files as they are now.

@@ -13,6 +13,19 @@ const maxTarget = 8 * 1024;
 const slots = 8;
 const uploadDeadline = 15000; // matches the app's BODY_TIMEOUT
 const TOO_SLOW = Symbol('too slow');
+// Failed sign-ins per client address (CF-Connecting-IP): more than `failLimit` in a minute gets 429
+// until the minute ends. Kept in this Durable Object's memory: every request reaches the one
+// "app" object, and a Durable Object has one active instance, so the count is exact while it is in
+// memory; it starts again after the object is evicted, which only happens when it is idle
+// (https://developers.cloudflare.com/durable-objects/reference/in-memory-state/). Cloudflare's
+// rate-limiting binding is approximate per location and counts every call, not only failures
+// (https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/).
+const failLimit = 20;
+const failWindow = 60000;
+const maxClients = 4096;
+// Credentials the app accepted recently (SHA-256 of the Authorization header, never the value):
+// a request carrying one is never limited, so a Gemini turn from a busy address keeps working.
+const maxAccepted = 64;
 
 export default {
   fetch(req, env) {
@@ -27,6 +40,15 @@ const HOP = new Set(['host', 'connection', 'upgrade', 'keep-alive', 'content-len
 const forwarded = headers => {
   const connection = new Set((headers.get('connection') || '').toLowerCase().split(',').map(k => k.trim()));
   return [...headers].filter(([k]) => !HOP.has(k) && !connection.has(k) && !k.startsWith('cf-') && !k.startsWith('x-forwarded'));
+};
+
+// A failed sign-in: the app refused the credential (401, 403), or a token request was refused
+// (400 is OAuth's invalid_grant).
+const failedAuth = (path, status) => status === 401 || status === 403 || (path === '/token' && status === 400);
+
+const digest = async value => {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+  return Array.from(hash, b => b.toString(16).padStart(2, '0')).join('');
 };
 
 const equal = (a, b) => {
@@ -53,6 +75,9 @@ export class Relay extends DurableObject {
     super(ctx, env);
     this.waiting = new Map(); // request id -> { conn, done, uploading }
     this.uploadDeadline = uploadDeadline;
+    this.failures = new Map(); // client address -> { start, count }, oldest first
+    this.accepted = new Set(); // hashes of accepted Authorization headers, oldest first
+    this.now = () => Date.now();
     // The app's heartbeat, answered without waking this object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
@@ -63,9 +88,13 @@ export class Relay extends DurableObject {
     if (req.headers.has('origin')) return new Response(null, { status: 403 });
     const target = url.pathname + url.search;
     if (target.length > maxTarget) return new Response(null, { status: 414 });
+    const address = req.headers.get('cf-connecting-ip') || '';
+    const authorization = req.headers.get('authorization');
     if (url.pathname === '/connect') {
       if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('Expected a WebSocket.', { status: 426 });
-      if (!this.env.SECRET || !equal(req.headers.get('authorization') || '', `Bearer ${this.env.SECRET}`)) return new Response('Forbidden.', { status: 403 });
+      if (!this.env.SECRET || !equal(authorization || '', `Bearer ${this.env.SECRET}`)) {
+        return this.limited(address) || this.failed(address, new Response('Forbidden.', { status: 403 }));
+      }
       // One app at a time: a new connection replaces the old one.
       for (const old of this.ctx.getWebSockets()) old.close(1000, 'replaced');
       const { 0: client, 1: server } = new WebSocketPair();
@@ -74,6 +103,11 @@ export class Relay extends DurableObject {
       return new Response(null, {
         status: 101, webSocket: client, headers: { 'X-Progravity-Relay-Version': this.env.RELAY_VERSION },
       });
+    }
+    const credential = authorization ? await digest(authorization) : null;
+    if (!(credential && this.accepted.has(credential))) {
+      const limited = this.limited(address);
+      if (limited) return limited;
     }
     const ws = this.ctx.getWebSockets().find(w => w.readyState === WebSocket.OPEN);
     if (!ws) return new Response('Progravity is not running.', { status: 503 });
@@ -104,7 +138,10 @@ export class Relay extends DurableObject {
       try {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ id, method: req.method, path: target, headers: forwarded(req.headers), body }));
-          return this.response(await answer);
+          const res = this.response(await answer);
+          if (failedAuth(url.pathname, res.status)) return this.failed(address, res);
+          if (credential && res.status < 400) this.accept(credential);
+          return res;
         }
       } catch {}
       return new Response('The app disconnected.', { status: 502 });
@@ -117,6 +154,41 @@ export class Relay extends DurableObject {
       // Only the request's own handler can cancel its stream.
       try { reader?.cancel()?.catch(() => {}); } catch {}
     }
+  }
+
+  // 429 while `address` has used up its failed sign-ins for this minute.
+  limited(address) {
+    const entry = this.failures.get(address);
+    if (!entry) return null;
+    const left = entry.start + failWindow - this.now();
+    if (left <= 0) { this.failures.delete(address); return null; }
+    if (entry.count < failLimit) return null;
+    return new Response('Too many failed sign-ins. Try again later.', {
+      status: 429, headers: { 'Retry-After': String(Math.ceil(left / 1000)) },
+    });
+  }
+
+  failed(address, res) {
+    const now = this.now();
+    let entry = this.failures.get(address);
+    if (!entry || now - entry.start >= failWindow) {
+      this.failures.delete(address);
+      if (this.failures.size >= maxClients) {
+        for (const [key, old] of this.failures) if (now - old.start >= failWindow) this.failures.delete(key);
+        // Still full: the oldest window goes first.
+        if (this.failures.size >= maxClients) this.failures.delete(this.failures.keys().next().value);
+      }
+      entry = { start: now, count: 0 };
+      this.failures.set(address, entry);
+    }
+    entry.count++;
+    return res;
+  }
+
+  accept(credential) {
+    this.accepted.delete(credential);
+    this.accepted.add(credential);
+    if (this.accepted.size > maxAccepted) this.accepted.delete(this.accepted.values().next().value);
   }
 
   count(uploading) {

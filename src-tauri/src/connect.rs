@@ -124,10 +124,14 @@ async fn signed_in_inner(engine: &Arc<Engine>, app: &AppHandle, keep_open_for_se
         startup::work(app, Step::Engine, "Opening Gemini’s hollow host", 5);
         startup::begin_signin(app);
         match gemini::hollow::check_signed_in(app).await {
-            Ok(true) => {
+            // Signed in, but Gemini's first-use steps may still be pending: they need its window.
+            Ok(true) if !matches!(gemini::hollow::gemini_ready(app).await, Ok(false)) => {
                 startup::set(app, Step::Engine, Progress::Done);
                 startup::set(app, Step::Signin, Progress::Done);
                 return Ok(());
+            }
+            Ok(true) => {
+                log::add("connect: signed in, but Gemini’s first-use steps are pending; opening its window".into());
             }
             Ok(false) => {
                 log::add("connect: hollow sign-in check indicates sign-in is required; opening sign-in page".into());
@@ -148,13 +152,121 @@ async fn signed_in_inner(engine: &Arc<Engine>, app: &AppHandle, keep_open_for_se
     let res = wait_for_page(app, engine.page(), None, true).await.inspect_err(|reason| {
         startup::fail(app, Step::Signin, *reason);
     });
-    if res.is_ok() {
-        gemini::hollow::clear_caches();
-        if !keep_open_for_setup {
-            let _ = gemini::close_real_pages(app).await;
+    res?;
+    gemini::hollow::clear_caches();
+    // Gemini may show a one-time welcome, terms or age page that only this window can show.
+    let mut window = SignInWindow { app, page: engine.page(), shown_by_us: false };
+    wait_for_gemini_setup(&mut window, SETUP_WAIT).await;
+    if !keep_open_for_setup {
+        let _ = gemini::close_real_pages(app).await;
+    } else if window.shown_by_us {
+        // Connected Apps setup goes on in the hidden page.
+        let _ = gemini::open_on(app, engine.page(), false, false).await;
+    }
+    Ok(())
+}
+
+const SETUP_LINE: &str = "Finish Gemini’s welcome screen in its window; Progravity continues by itself";
+
+/// How often, and how long with its window open, the setup wait checks Gemini.
+#[derive(Clone, Copy)]
+struct SetupWait {
+    /// Between checks while the window shows.
+    every: Duration,
+    /// With the window open; after it the window hides and the issue shows.
+    limit: Duration,
+    /// Between checks once the window is closed (the user can reopen it with Show Gemini).
+    closed_every: Duration,
+}
+
+/// The sign-in wait has no time limit while its window is open; this one gives the user
+/// ten minutes in the window, then waits behind the Show Gemini issue at a slower pace.
+const SETUP_WAIT: SetupWait = SetupWait {
+    // Each check fetches Gemini's /app page; 5 s is quick enough for a person clicking through.
+    every: Duration::from_secs(5),
+    limit: Duration::from_secs(600),
+    closed_every: Duration::from_secs(30),
+};
+
+/// What the setup wait needs from Gemini's sign-in window (a seam for offline tests).
+trait SetupWindow {
+    /// Ready (`Ok(true)`), first-use steps pending (`Ok(false)`), or the check failed.
+    fn ready(&mut self) -> impl Future<Output = Result<bool, String>> + Send;
+    /// The window is on screen (the user can close it at any time).
+    fn shown(&self) -> bool;
+    fn show(&mut self) -> impl Future<Output = ()> + Send;
+    fn hide(&mut self) -> impl Future<Output = ()> + Send;
+    /// The startup line while the user works in the window.
+    fn waiting(&mut self);
+    /// The user closed the window, or the time ran out: the `GeminiSetupNeeded` issue.
+    fn failed(&mut self);
+    fn done(&mut self);
+}
+
+/// Wait, with Gemini's window shown, until the signed-in account can use Gemini.
+/// A check that fails behaves as before this wait: on, with a log line.
+async fn wait_for_gemini_setup(window: &mut impl SetupWindow, wait: SetupWait) {
+    async fn ready(window: &mut impl SetupWindow) -> bool {
+        window.ready().await.unwrap_or_else(|e| {
+            log::add(format!("connect: could not check Gemini’s first-use steps ({e}); continuing"));
+            true
+        })
+    }
+    if ready(&mut *window).await { return; }
+    log::add("connect: Gemini’s first-use steps are pending; keeping its window open".into());
+    loop {
+        window.show().await;
+        window.waiting();
+        let started = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep(wait.every).await;
+            if ready(&mut *window).await { window.done(); return; }
+            if !window.shown() { break; }
+            if started.elapsed() >= wait.limit { window.hide().await; break; }
+        }
+        window.failed();
+        // Behind the issue: Show Gemini opens the window again, and finishing there still counts.
+        loop {
+            tokio::time::sleep(wait.closed_every).await;
+            if ready(&mut *window).await { window.done(); return; }
+            if window.shown() { break; }
         }
     }
-    res
+}
+
+struct SignInWindow<'a> {
+    app: &'a AppHandle,
+    page: Page,
+    /// The wait showed the window, so a kept page is hidden again afterwards.
+    shown_by_us: bool,
+}
+
+impl SetupWindow for SignInWindow<'_> {
+    async fn ready(&mut self) -> Result<bool, String> { gemini::hollow::gemini_ready(self.app).await }
+    fn shown(&self) -> bool { gemini::shown_on(self.page) }
+    async fn show(&mut self) {
+        if gemini::shown_on(self.page) { return; }
+        if gemini::open_on(self.app, self.page, true, false).await.is_ok() {
+            self.shown_by_us = true;
+            // The welcome page needs the images that were dropped while the window was hidden.
+            if gemini::restore_images(self.app).await.is_err() {
+                log::add("connect: could not restore Gemini’s images".into());
+            }
+        }
+    }
+    async fn hide(&mut self) { let _ = gemini::open_on(self.app, self.page, false, false).await; }
+    fn waiting(&mut self) {
+        status(self.app, "finish Gemini’s welcome screen in the window that opened");
+        startup::work(self.app, Step::Signin, SETUP_LINE, 600);
+    }
+    fn failed(&mut self) {
+        startup::fail(self.app, Step::Signin, Reason::GeminiSetupNeeded);
+        status(self.app, &format!("failed: {}", Reason::GeminiSetupNeeded.detail()));
+    }
+    fn done(&mut self) {
+        log::add("connect: Gemini’s first-use steps are done".into());
+        startup::set(self.app, Step::Signin, Progress::Done);
+    }
 }
 
 /// Wait for sign-in, open Connected Apps and remove this entry's exact title.
@@ -598,4 +710,97 @@ fn connector_problem_only_accepts_explicit_page_evidence() {
     assert_eq!(connector_problem(&json!({"problem": "custom_app_refused"})), Some(Reason::CustomAppRefused));
     assert_eq!(connector_problem(&json!({"error": "custom_apps_unavailable"})), None);
     assert_eq!(connector_problem(&json!({"problem": "timed out"})), None);
+}
+
+#[cfg(test)]
+mod setup_wait_tests {
+    use super::*;
+
+    /// A sign-in window driven by a script of check answers; the user closes or reopens it
+    /// after a given number of checks.
+    struct Fake {
+        answers: std::collections::VecDeque<Result<bool, String>>,
+        checks: usize,
+        shown: bool,
+        close_after: Option<usize>,
+        reopen_after: Option<usize>,
+        events: Vec<&'static str>,
+    }
+
+    impl Fake {
+        fn new(answers: Vec<Result<bool, String>>) -> Self {
+            Self { answers: answers.into(), checks: 0, shown: false, close_after: None, reopen_after: None, events: vec![] }
+        }
+    }
+
+    impl SetupWindow for Fake {
+        async fn ready(&mut self) -> Result<bool, String> {
+            self.checks += 1;
+            if self.close_after == Some(self.checks) { self.shown = false; }
+            if self.reopen_after == Some(self.checks) { self.shown = true; }
+            self.answers.pop_front().unwrap_or(Ok(false))
+        }
+        fn shown(&self) -> bool { self.shown }
+        async fn show(&mut self) { self.shown = true; self.events.push("show"); }
+        async fn hide(&mut self) { self.shown = false; self.events.push("hide"); }
+        fn waiting(&mut self) { self.events.push("waiting"); }
+        fn failed(&mut self) { self.events.push("failed"); }
+        fn done(&mut self) { self.events.push("done"); }
+    }
+
+    const FAST: SetupWait = SetupWait {
+        every: Duration::from_millis(1),
+        limit: Duration::from_millis(40),
+        closed_every: Duration::from_millis(1),
+    };
+
+    #[tokio::test]
+    async fn a_ready_account_never_sees_the_window() {
+        let mut w = Fake::new(vec![Ok(true)]);
+        wait_for_gemini_setup(&mut w, FAST).await;
+        assert!(w.events.is_empty());
+        assert_eq!(w.checks, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_continues_as_before() {
+        let mut w = Fake::new(vec![Err("hollow host closed".into())]);
+        wait_for_gemini_setup(&mut w, FAST).await;
+        assert!(w.events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_window_stays_open_until_the_welcome_steps_are_done() {
+        let mut w = Fake::new(vec![Ok(false), Ok(false), Ok(false), Ok(true)]);
+        wait_for_gemini_setup(&mut w, FAST).await;
+        assert_eq!(w.events, ["show", "waiting", "done"]);
+        assert!(w.shown, "the caller closes or hides the window, not the wait");
+        assert_eq!(w.checks, 4);
+    }
+
+    #[tokio::test]
+    async fn closing_the_window_shows_the_setup_issue_and_finishing_later_still_continues() {
+        let mut w = Fake::new(vec![Ok(false), Ok(false), Ok(false), Ok(false), Ok(true)]);
+        w.close_after = Some(2);
+        wait_for_gemini_setup(&mut w, FAST).await;
+        assert_eq!(w.events, ["show", "waiting", "failed", "done"]);
+    }
+
+    #[tokio::test]
+    async fn show_gemini_after_the_issue_brings_back_the_waiting_line() {
+        let mut w = Fake::new(vec![Ok(false); 4].into_iter().chain([Ok(true)]).collect());
+        w.close_after = Some(2);
+        w.reopen_after = Some(3);
+        wait_for_gemini_setup(&mut w, FAST).await;
+        assert_eq!(w.events, ["show", "waiting", "failed", "show", "waiting", "done"]);
+    }
+
+    #[tokio::test]
+    async fn the_time_limit_hides_the_window_and_shows_the_setup_issue() {
+        let mut w = Fake::new(vec![]);
+        // Never ready: the wait goes on behind the issue, so stop the test after the time limit.
+        let _ = tokio::time::timeout(Duration::from_millis(200), wait_for_gemini_setup(&mut w, FAST)).await;
+        assert_eq!(&w.events[..4], ["show", "waiting", "hide", "failed"]);
+        assert!(!w.shown);
+    }
 }

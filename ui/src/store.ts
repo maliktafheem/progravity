@@ -330,7 +330,15 @@ function clearDraftOf(chat: string | null, project: string | null, sent: (draft:
 export const showNotice = (text: string) => set({ notice: text });
 
 // ---------- projects and chats ----------
+// relay-info events seen so far. A state read started before one is older than it: the relay
+// notice it holds must not overwrite the event's (seen live 2026-12-14: after an automatic relay
+// update on a slow first start, "Relay update available" stayed until a restart).
+let relayEvents = 0;
+const relayFrom = (st: { relay: string | null; relayNotice: RelayInfo['relayNotice']; tokenKept: boolean }, seen: number) =>
+  relayEvents === seen ? { relay: st.relay, relayNotice: st.relayNotice, tokenKept: st.tokenKept } : {};
+
 export async function refresh() {
+  const relaySeen = relayEvents;
   const st = await bridge.invoke('state_get');
   let { project, chat } = get();
   if (project && !st.projects.some(p => p.id === project)) project = null;
@@ -340,7 +348,7 @@ export async function refresh() {
   const archived = get().archived;
   const gone = chat != null && !st.chats.some(c => c.id === chat) && archived != null && !archived.some(c => c.id === chat);
   if (gone) chat = null;
-  set({ projects: st.projects, chats: st.chats, conn: st.connection, relay: st.relay, relayNotice: st.relayNotice, tokenKept: st.tokenKept, developer: st.developer === true, project, chat, ...(gone ? { messages: [], context: null } : {}) });
+  set({ projects: st.projects, chats: st.chats, conn: st.connection, ...relayFrom(st, relaySeen), developer: st.developer === true, project, chat, ...(gone ? { messages: [], context: null } : {}) });
 }
 
 export function selectProject(id: string | null) {
@@ -2430,7 +2438,12 @@ export function listenToCore() {
   // Subscribe first, then collect a chat a notification asked for while the UI was loading.
   void Promise.resolve(bridge.listen('open-chat', ({ chat }) => void openChatFromNotice(chat)))
     .then(() => bridge.invoke('take_open_chat')).then(c => { if (c) void openChatFromNotice(c); }, () => {});
-  bridge.listen('relay-info', info => set(info));
+  // Subscribe first, then read: an update finished between an earlier read and the subscription
+  // would otherwise never reach the UI.
+  void Promise.resolve(bridge.listen('relay-info', info => { relayEvents++; set(info); })).then(() => {
+    const seen = relayEvents;
+    return bridge.invoke('state_get').then(st => set(relayFrom(st, seen)));
+  }).catch(() => {});
   bridge.listen('update-status', applyUpdate);
   // An event that came first is newer than this read.
   bridge.invoke('update_status').then(u => { if (!get().update) applyUpdate(u); }, () => {});

@@ -28,6 +28,31 @@ describe('design rules in the source', () => {
     expect(offenders(src => [...tailwind(src), ...declared(src)])).toEqual([]);
   });
 
+  it('tells status dots apart by shape in contrast themes: a new reply is a ring', () => {
+    expect(css).toMatch(/\[data-dot="unread"\] \{[^}]*border: 1\.5px solid CanvasText/);
+  });
+
+  it('keeps one unclipped focus ring in contrast themes for the conversation and the fold row', () => {
+    // An outline outside the conversation's box is clipped by the rounded chat card; the fold row draws
+    // its ring on the row, so the button's own would be a second one (accessibility checklist, §4).
+    expect(css).toMatch(/\[data-region="conversation"\]:focus-visible \{ outline-offset: -2px; \}/);
+    expect(css).toMatch(/\[data-fold\]:focus-visible \{ outline: none; \}/);
+    expect(css).toMatch(/:has\(> \[data-fold\]:focus-visible\) \{ outline-color: Highlight; \}/);
+  });
+
+  it('puts no middle dots between facts: words and commas join them (design.md, Rules)', () => {
+    expect(offenders(matches(/.{0,40}·.{0,40}/g))).toEqual([]);
+  });
+
+  it('lets a wrapping group shrink: shrink-0 with flex-wrap overflows narrow windows (accessibility checklist, reflow)', () => {
+    expect(offenders(matches(/["'`][^"'`]*(?:\bshrink-0\b[^"'`]*\bflex-wrap\b|\bflex-wrap\b[^"'`]*\bshrink-0\b)[^"'`]*["'`]/g))).toEqual([]);
+  });
+
+  it('keeps 12.5 px for monospace: sans text is 12 (meta) or 13 (UI)', () => {
+    const lines = (src: string) => src.split('\n').filter(l => l.includes('text-[12.5px]') && !l.includes('font-mono')).map(l => l.trim().slice(0, 120));
+    expect(offenders(lines)).toEqual([]);
+  });
+
   it('shows no native <select>: menus and choices are the app\'s own', () => {
     expect(offenders(matches(/<select\b/g))).toEqual([]);
   });

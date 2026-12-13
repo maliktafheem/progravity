@@ -3,11 +3,10 @@ import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { writeManifest } from './release-manifest.mjs';
-import { checkBundle, checkRemote, describe, readConfig, report, runChecks, updaterChecks } from './updater-check.mjs';
+import { bridgeRepository, bridgeVersion, repository, writeManifest } from './release-manifest.mjs';
+import { bridgeEndpoint, bridgeReleases, checkBundle, checkManifest, checkRemote, describe, readConfig, report, runChecks, updaterChecks } from './updater-check.mjs';
 import { checkKey, tauriSign } from './updater-key.mjs';
 
-const repository = 'maliktafheem/progravity-releases';
 const usage = 'Usage: node scripts/release.mjs <release-notes-file> [--publish | --dry-run] [--require-signing]';
 
 const statOrNull = path => stat(path, { bigint: true }).catch(error => {
@@ -201,22 +200,33 @@ function displayGh(args) {
   console.log('gh ' + args.map(arg => /^[\w./@=:-]+$/.test(arg) ? arg : `'${arg.replaceAll(/['‘’]/g, '$&$&')}'`).join(' '));
 }
 
-function publishRelease(root, createRepo, createRelease) {
-  const env = { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' };
-  const result = spawnSync('gh', ['api', '--hostname', 'github.com', '--include', `repos/${repository}`],
-    { cwd: root, env, encoding: 'utf8' });
+const ghEnv = () => ({ ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' });
+
+function ghJson(root, path) {
+  const result = spawnSync('gh', ['api', '--hostname', 'github.com', path], { cwd: root, env: ghEnv(), encoding: 'utf8' });
   if (result.error) throw result.error;
-  if (result.status === 0) {
-    const { full_name, visibility } = JSON.parse(result.stdout.replace(/^[\s\S]*?\r?\n\r?\n/, ''));
-    if (full_name?.toLowerCase() !== repository || visibility !== 'public') {
-      throw new Error(`Publishing requires the public repository ${repository}.`);
-    }
-  } else if (/^HTTP\/[\d.]+ 404\b/.test(result.stdout)) {
-    execFileSync('gh', createRepo, { cwd: root, env, stdio: 'inherit' });
-  } else {
-    throw new Error(`Could not check the releases repository. ${result.stderr.trim()}`);
+  if (result.status !== 0) throw new Error(`Could not read ${path} on GitHub. ${result.stderr.trim()}`);
+  return JSON.parse(result.stdout);
+}
+
+/**
+ * The public repository's `main` must be this version's code snapshot (`publish-public.mjs --push`),
+ * so the release tag points at exactly the code that was built. Returns that commit.
+ */
+export function snapshotCommit(repo, main, version) {
+  if (repo.full_name?.toLowerCase() !== repository || repo.visibility !== 'public') {
+    throw new Error(`Publishing requires the public repository ${repository}.`);
   }
-  execFileSync('gh', createRelease, { cwd: root, env, stdio: 'inherit' });
+  if (main.commit?.message !== `Progravity ${version}`) {
+    throw new Error(`${repository} main is "${main.commit?.message}", not the snapshot "Progravity ${version}". ` +
+      'Run node scripts/publish-public.mjs <checkout> --push first.');
+  }
+  return main.sha;
+}
+
+function publishRelease(root, version, createRelease) {
+  const sha = snapshotCommit(ghJson(root, `repos/${repository}`), ghJson(root, `repos/${repository}/commits/main`), version);
+  execFileSync('gh', [...createRelease, '--target', sha], { cwd: root, env: ghEnv(), stdio: 'inherit' });
 }
 
 export function parseArgs([notes, ...flags]) {
@@ -276,29 +286,48 @@ async function release(args) {
 
   const installer = `${directory}/Progravity_${version}_x64-setup.exe`;
   await writeManifest(join(root, directory), version, notesFile);
+  const bridge = version === bridgeVersion;
+  if (bridge) await writeManifest(join(root, directory), version, notesFile, bridgeReleases, join(root, directory, 'bridge', 'latest.json'));
   const local = await checkBundle(join(root, directory), version, pubkey);
   console.log(`${installer} passed the updater check.\n${describe(local)}`);
+  if (bridge) {
+    const written = JSON.parse(await readFile(join(root, directory, 'bridge', 'latest.json'), 'utf8'));
+    const entry = checkManifest(written, version, bridgeReleases);
+    if (entry.signature !== (await readFile(join(root, `${installer}.sig`), 'utf8')).trim()) {
+      throw new Error('bridge/latest.json\'s signature differs from the installer\'s .sig file.');
+    }
+    console.log(`The bridge latest.json for v1.0.0 points to ${entry.url}.`);
+  }
   if (signing) {
     const files = [join(root, installer), join(tauriDir, 'target', 'release', 'progravity.exe')];
     console.log(`Authenticode: ${checkAuthenticode(authenticode(root, files), signing.thumbprint)} files validly signed and timestamped.`);
   }
 
-  const createRepo = ['repo', 'create', repository, '--public', '--add-readme'];
   const createRelease = ['release', 'create', `v${version}`, installer, `${installer}.sig`, `${directory}/latest.json`,
     '--repo', `github.com/${repository}`, '--latest', '--notes-file', notesFile];
-  console.log('Run from the repository root. Create the public releases repository if it is missing.');
-  displayGh(createRepo);
-  console.log('Publish the installer and updater files.');
-  displayGh(createRelease);
+  const createBridge = ['release', 'create', `v${version}`, installer, `${installer}.sig`, `${directory}/bridge/latest.json`,
+    '--repo', `github.com/${bridgeRepository}`, '--latest', '--notes-file', notesFile];
+  console.log(`Run from the repository root, after node scripts/publish-public.mjs <checkout> --push made the "Progravity ${version}" snapshot.`);
+  console.log('Publish the installer and updater files on the snapshot commit.');
+  displayGh([...createRelease, '--target', 'main']);
+  if (bridge) {
+    console.log(`Then the bridge, so v1.0.0 (which reads ${bridgeRepository}) finds this update.`);
+    displayGh(createBridge);
+  }
   if (!publish) return;
-  publishRelease(root, createRepo, createRelease);
-  try {
-    const remote = await checkRemote(endpoint, pubkey, version);
-    if (remote.sha256 !== local.sha256) throw new Error('The published installer differs from the local build.');
-    console.log(`The published release passed the updater check at ${endpoint}.`);
-  } catch (error) {
-    throw new Error(`Published, but the updater check of the release failed: ${error.message}\n` +
-      `Retry in a few minutes with: node scripts/updater-check.mjs --remote --expect ${version}`);
+  publishRelease(root, version, createRelease);
+  if (bridge) execFileSync('gh', createBridge, { cwd: root, env: ghEnv(), stdio: 'inherit' });
+  const checks = [[endpoint, undefined, '--remote']];
+  if (bridge) checks.push([bridgeEndpoint, bridgeReleases, '--bridge']);
+  for (const [address, base, flag] of checks) {
+    try {
+      const remote = await checkRemote(address, pubkey, version, fetch, base);
+      if (remote.sha256 !== local.sha256) throw new Error('The published installer differs from the local build.');
+      console.log(`The published release passed the updater check at ${address}.`);
+    } catch (error) {
+      throw new Error(`Published, but the updater check at ${address} failed: ${error.message}\n` +
+        `Retry in a few minutes with: node scripts/updater-check.mjs ${flag} --expect ${version}`);
+    }
   }
 }
 

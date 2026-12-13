@@ -48,6 +48,8 @@ pub enum Reason {
     CloudflaredStartFailed,
     TunnelUnavailable,
     TunnelClosed,
+    TunnelRateLimited,
+    TunnelNoNetwork,
     RelayUnavailable,
     RelayRefused,
     RelayOutdated,
@@ -56,6 +58,7 @@ pub enum Reason {
     LocalServerFailed,
     ConnectionStopped,
     ModelsUnavailable,
+    GeminiSetupNeeded,
     SavedStateLocked,
     SavedStateCorrupt,
     SavedStateRestoreFailed,
@@ -94,6 +97,8 @@ impl Reason {
             Self::CloudflaredStartFailed => (Setup, "The quick tunnel program could not start, so open Connection settings to set up a stable address."),
             Self::TunnelUnavailable => (Retry, "The quick tunnel did not become reachable, so check your internet connection and retry."),
             Self::TunnelClosed => (Retry, "The quick tunnel closed, so retry now."),
+            Self::TunnelRateLimited => (Retry, "Cloudflare is limiting new quick tunnels from this network for now. Progravity tries again by itself; instant connect avoids this."),
+            Self::TunnelNoNetwork => (Retry, "The quick tunnel could not reach Cloudflare. Check your internet connection; Progravity tries again by itself."),
             Self::RelayUnavailable => (Retry, "The stable address is unreachable, so check your internet connection and retry."),
             Self::RelayRefused => (Setup, "The stable address refused this installation, so open Connection settings and set it up again."),
             Self::RelayOutdated => (Setup, "The stable address needs an update, so open Connection settings to update it."),
@@ -102,6 +107,7 @@ impl Reason {
             Self::LocalServerFailed => (Restart, "Progravity could not start its local tool server, so restart Progravity."),
             Self::ConnectionStopped => (Restart, "Progravity’s connection stopped, so restart Progravity."),
             Self::ModelsUnavailable => (Retry, "Progravity could not read Gemini’s model list, so retry now."),
+            Self::GeminiSetupNeeded => (ShowGemini, "This Google account has not used Gemini yet. Open Gemini, finish its welcome steps, then retry."),
             Self::SavedStateLocked => (Restart, "Another program is using a Progravity data file, so close that program and restart Progravity."),
             Self::SavedStateCorrupt => (Restart, "A Progravity data file is damaged, so preserve it and restore a valid copy before restarting Progravity."),
             Self::SavedStateRestoreFailed => (Restart, "Progravity could not restore a damaged data file, so check free space and file permissions before restarting Progravity."),
@@ -428,6 +434,25 @@ mod tests {
     use super::*;
     use serde_json::{json, to_value};
 
+    /// Every reason the core can send is in the UI's `StartupReason` type (three were missing
+    /// after PR #13 added them here only).
+    #[test]
+    fn the_ui_knows_every_startup_reason() {
+        let source = include_str!("startup.rs");
+        let variants = source.split("pub enum Reason {").nth(1).unwrap().split('}').next().unwrap();
+        let ui = include_str!("../../ui/src/tauri.ts");
+        let names: Vec<&str> = variants.lines().map(|l| l.trim().trim_end_matches(',')).filter(|l| !l.is_empty()).collect();
+        assert!(names.len() > 30, "{names:?}");
+        for name in names {
+            let mut code = String::new();
+            for (i, c) in name.chars().enumerate() {
+                if c.is_ascii_uppercase() && i > 0 { code.push('_'); }
+                code.push(c.to_ascii_lowercase());
+            }
+            assert!(ui.contains(&format!("| '{code}'")), "ui/src/tauri.ts StartupReason lacks '{code}'");
+        }
+    }
+
     #[test]
     fn failure_has_one_action_and_keeps_the_existing_snapshot_shape() {
         let mut snapshot = Snapshot::new(123);
@@ -458,6 +483,9 @@ mod tests {
         assert_eq!(SignInRequired.issue().action, Action::SignIn);
         assert_eq!(RobotCheck.issue().action, Action::RobotCheck);
         assert_eq!(CustomAppsUnavailable.issue().action, Action::ShowGemini);
+        assert_eq!(GeminiSetupNeeded.issue().action, Action::ShowGemini);
+        assert!(!GeminiSetupNeeded.retryable());
+        assert_eq!(to_value(GeminiSetupNeeded).unwrap(), "gemini_setup_needed");
         assert_eq!(CustomAppRefused.issue().action, Action::Retry);
     }
 

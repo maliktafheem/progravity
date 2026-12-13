@@ -53,13 +53,53 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     const store = await open('?s=settings&section=usage');
     expect(document.querySelector('select')).toBeNull();
     const win = radios('Pause at this share of the 5-hour window');
-    expect(win.map(r => r.textContent)).toEqual(['50 %', '70 %', '80 %', '90 %', '95 %']);
-    expect(win.find(r => r.getAttribute('aria-checked') === 'true')?.textContent).toBe('90 %');
-    await click(win.find(r => r.textContent === '80 %')!);
+    expect(win.map(r => r.textContent)).toEqual(['50%', '70%', '80%', '90%', '95%']);
+    expect(win.find(r => r.getAttribute('aria-checked') === 'true')?.textContent).toBe('90%');
+    await click(win.find(r => r.textContent === '80%')!);
     await settle();
     expect(store.useApp.getState().core?.settings.harnessWindow).toBe(80);
     expect(store.useApp.getState().core?.settings.harnessWeekly ?? 95).toBe(95);
-    expect(radios('Pause at this share of the weekly limit').find(r => r.getAttribute('aria-checked') === 'true')?.textContent).toBe('95 %');
+    expect(radios('Pause at this share of the weekly limit').find(r => r.getAttribute('aria-checked') === 'true')?.textContent).toBe('95%');
+  });
+
+  it('"Nothing new from Gemini" is read out once, not again as its minutes count up', async () => {
+    await open('?s=live&quiet');
+    const line = document.querySelector('[data-quiet]')!;
+    const said = () => line.querySelector('[role="status"]')!.textContent;
+    const first = said();
+    expect(first).toMatch(/^Nothing new from Gemini for \d+ minutes?\. It may still answer/);
+    const shown = line.querySelector('[aria-hidden="true"]')!.textContent;
+    const real = Date.now;
+    const later = real() + 3 * 60_000;
+    Date.now = () => later;
+    try { await new Promise(r => setTimeout(r, 1100)); await settle(); } finally { Date.now = real; }
+    expect(line.querySelector('[aria-hidden="true"]')!.textContent).not.toBe(shown);
+    expect(said()).toBe(first);
+  });
+
+  it('a large harness change offers Apply only after every part has been shown (PR #11 finding 1)', async () => {
+    await open('?s=chat&harness=result&parts');
+    await settle(300);
+    const apply = () => button('Apply to my project')!;
+    expect(apply().disabled).toBe(true);
+    expect(document.body.textContent).toContain('Part 1 of 3 of this large change is shown.');
+    await click(button('Show the next part'));
+    await settle();
+    expect(document.body.textContent).toContain('Part 2 of 3');
+    expect(document.body.textContent).toContain('export const part = 1;');
+    expect(apply().disabled).toBe(true);
+    await click(button('Show the next part'));
+    await settle();
+    expect(document.body.textContent).toContain('export const part = 2;');
+    expect(button('Show the next part')).toBeNull();
+    expect(apply().disabled).toBe(false);
+  });
+
+  it('the harness start dialog opens with focus in its Task field', async () => {
+    const store = await open('?s=chat');
+    await store.openHarnessStart('c1');
+    await settle();
+    expect(active()?.id).toBe('harness-task');
   });
 
   it('a schedule that starts a harness run passes axe', async () => {
@@ -78,15 +118,46 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     for (const b of rows) expect(b.getAttribute('aria-label')!.startsWith(b.textContent!.trim())).toBe(true);
   });
 
+  it('the picked-chats toolbar is one Tab stop that the arrow keys move through', async () => {
+    await open('?s=chat&organize&picked');
+    const bar = document.querySelector<HTMLElement>('[role="toolbar"][aria-label="Selected chats"]')!;
+    const items = [...bar.querySelectorAll<HTMLButtonElement>('button')];
+    expect(items.map(b => b.getAttribute('aria-label'))).toEqual(['Move to project', 'Archive', 'Clear selection (Esc)']);
+    expect(items.filter(b => b.tabIndex === 0).length).toBe(1);
+    items[0].focus();
+    await press('ArrowRight', {}, items[0]);
+    expect(active()).toBe(items[1]);
+    await press('ArrowRight', {}, items[1]);
+    expect(active()).toBe(items[2]);
+    await press('ArrowRight', {}, items[2]);
+    expect(active()).toBe(items[0]);
+    await press('ArrowLeft', {}, items[0]);
+    expect(active()).toBe(items[2]);
+    expect(items.filter(b => b.tabIndex === 0)).toEqual([items[2]]);
+  });
+
+  it('the title bar\'s "Waiting for you" gives way to its hand below 560 px, and is still heard', async () => {
+    // At 400 % zoom (320 px) the words pushed the window buttons off screen (accessibility checklist, §3).
+    await open('?s=ask');
+    await settle(400);
+    const words = [...document.querySelectorAll('span')].find(s => s.textContent === 'Waiting for you' && s.previousElementSibling?.tagName === 'svg');
+    expect(words).toBeDefined();
+    expect(words!.className.split(' ')).toContain('max-[559px]:sr-only');
+    expect(words!.previousElementSibling!.getAttribute('aria-hidden')).toBe('true');
+  });
+
   it('marks that contrast themes would drop carry the attributes their forced-colours rules use', async () => {
     await open('?s=chat&organize&picked&waiting&unread');
     const picked = document.querySelectorAll('[data-chat-row][data-picked]');
     expect(picked.length).toBe(3);
     expect(document.querySelectorAll('[data-chat-row]:not([data-picked])').length).toBeGreaterThan(0);
     expect([...document.querySelectorAll('[data-dot]')].map(d => d.getAttribute('aria-label'))).toEqual(['Waiting for you']);
+    expect(document.querySelector('[data-dot]')!.getAttribute('data-dot')).toBe('waiting');
     close();
     await open('?s=chat&unread');
     expect([...document.querySelectorAll('[data-dot]')].map(d => d.getAttribute('aria-label'))).toEqual(['New reply']);
+    // A ring, not a dot, in contrast themes (styles.css), so it differs from waiting by shape.
+    expect(document.querySelector('[data-dot]')!.getAttribute('data-dot')).toBe('unread');
     close();
     await open('?s=settings&section=storage');
     const parts = [...document.querySelectorAll('[data-storage-part]')];
@@ -223,7 +294,12 @@ describe('focus is never dropped', () => {
     await press('Escape');
     expect(active()).toBe(edit());
     await click(edit());
-    await press('Enter');
+    // Enter saves and cancels its default: in a browser the same key would press the Edit button that
+    // now has focus, and the edit would reopen (accessibility checklist, 2026-12-14).
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    active()!.dispatchEvent(enter);
+    await settle();
+    expect(enter.defaultPrevented).toBe(true);
     expect(active()).toBe(edit());
   });
 
@@ -264,6 +340,19 @@ describe('focus is never dropped', () => {
     expect(store.useApp.getState().navOpen).toBe(true);
     const overlayButton = document.querySelector<HTMLElement>('[aria-label="Projects and chats"] button')!;
     overlayButton.focus();
+    document.getElementById('prompt')!.focus();
+    await settle();
+    expect(store.useApp.getState().navOpen).toBe(false);
+  });
+
+  it('the folded sidebar closes when Tab past its end leaves the page and comes back elsewhere', async () => {
+    // The overlay comes last in the page: its blur names no target, and focus returns at the title bar.
+    const store = await open('?s=chat&nav', 600);
+    const inside = document.querySelector<HTMLElement>('[aria-label="Projects and chats"] button')!;
+    inside.focus();
+    inside.blur();
+    await settle();
+    expect(store.useApp.getState().navOpen).toBe(true);
     document.getElementById('prompt')!.focus();
     await settle();
     expect(store.useApp.getState().navOpen).toBe(false);

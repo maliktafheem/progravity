@@ -14,6 +14,14 @@ Var DeleteProgravityData
       DeleteRegKey HKCU "Software\Classes\AppUserModelId\${BUNDLEID}"
     ${EndIf}
     ${If} $DeleteProgravityData = 1
+      ; Windows' own toast settings for this app (on or off, banner, sound).
+      DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\${BUNDLEID}"
+      ; Another copy (a dev build or a second install) may own progravity-chat, but an identity
+      ; whose icon is in the data folder deleted below is this data's. The chat link stays.
+      ReadRegStr $0 HKCU "Software\Classes\AppUserModelId\${BUNDLEID}" "IconUri"
+      ${If} $0 == "$PROFILE\.progravity\notification-icon.png"
+        DeleteRegKey HKCU "Software\Classes\AppUserModelId\${BUNDLEID}"
+      ${EndIf}
       DeleteRegKey HKCU "${MANUPRODUCTKEY}"
       DeleteRegKey /ifempty HKCU "${MANUKEY}"
       SetShellVarContext current

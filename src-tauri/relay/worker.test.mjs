@@ -94,3 +94,64 @@ test('relay ends stalled uploads at the deadline and keeps upload and app-call s
   for (const res of await Promise.all(calls)) assert.equal(res.status, 200);
   assert.equal(relay.waiting.size, 0);
 });
+
+test('relay limits failed sign-ins per address, never accepted credentials, and resets each minute', async () => {
+  let time = 1_000_000;
+  const { relay, ws } = fixture(msg => {
+    const { id, headers } = JSON.parse(msg);
+    const auth = headers.find(([k]) => k === 'authorization')?.[1];
+    relay.webSocketMessage(ws, JSON.stringify({ id, status: auth === 'Bearer good' ? 200 : 401, body: '' }));
+  });
+  relay.now = () => time;
+  const call = (ip, auth) => relay.fetch(new Request('https://relay.test/mcp', {
+    method: 'POST', body: '{}', headers: { 'cf-connecting-ip': ip, ...(auth ? { authorization: auth } : {}) },
+  }));
+  // The app accepts this credential once, from a busy address.
+  assert.equal((await call('203.0.113.7', 'Bearer good')).status, 200);
+  // Under the limit: twenty failures reach the app and get its own answer.
+  for (let i = 0; i < 20; i++) assert.equal((await call('203.0.113.7', `Bearer guess${i}`)).status, 401);
+  // Over the limit: refused before the app, with how long to wait.
+  const limited = await call('203.0.113.7', 'Bearer guess');
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get('retry-after'), '60');
+  assert.equal((await call('203.0.113.7')).status, 429, 'no credential is limited too');
+  // An accepted credential from the same address is never limited.
+  assert.equal((await call('203.0.113.7', 'Bearer good')).status, 200);
+  // Another address is not affected.
+  assert.equal((await call('198.51.100.2', 'Bearer guess')).status, 401);
+  // Wrong /connect secrets count as failed sign-ins; the right one is never limited.
+  relay.env.SECRET = 'app-secret';
+  const connect = (ip, secret) => relay.fetch(new Request('https://relay.test/connect', {
+    headers: { upgrade: 'websocket', 'cf-connecting-ip': ip, authorization: `Bearer ${secret}` },
+  }));
+  assert.equal((await connect('203.0.113.7', 'wrong')).status, 429);
+  time += 30_000;
+  assert.equal((await call('203.0.113.7', 'Bearer guess')).headers.get('retry-after'), '30');
+  // The window resets: the address gets its twenty tries again.
+  time += 30_000;
+  assert.equal((await call('203.0.113.7', 'Bearer guess')).status, 401);
+  assert.equal(relay.failures.get('203.0.113.7').count, 1);
+  assert.equal(relay.waiting.size, 0);
+  // Only a hash of an accepted credential is kept, never the value.
+  assert.equal(JSON.stringify([...relay.accepted]).includes('good'), false);
+});
+
+test('relay counts refused token requests as failed sign-ins, but not other errors', async () => {
+  const statuses = [];
+  const { relay, ws } = fixture(msg => {
+    const { id, path } = JSON.parse(msg);
+    const status = statuses.shift();
+    relay.webSocketMessage(ws, JSON.stringify({ id, status, body: path }));
+  });
+  const send = (path, status) => {
+    statuses.push(status);
+    return relay.fetch(new Request(`https://relay.test${path}`, {
+      method: 'POST', body: 'grant_type=refresh_token', headers: { 'cf-connecting-ip': '192.0.2.9' },
+    }));
+  };
+  for (let i = 0; i < 25; i++) assert.equal((await send('/mcp', 500)).status, 500, 'an app error is not a failed sign-in');
+  for (let i = 0; i < 25; i++) assert.equal((await send('/authorize', 400)).status, 400, 'a malformed authorize is not');
+  assert.equal(relay.failures.size, 0);
+  for (let i = 0; i < 20; i++) assert.equal((await send('/token', 400)).status, 400);
+  assert.equal((await send('/token', 200)).status, 429);
+});

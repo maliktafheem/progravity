@@ -1227,7 +1227,8 @@ async fn a_review_turn_reads_but_cannot_edit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_image_attachment_is_uploaded_and_sent_with_the_message() {
     let scene = Scene::new().await;
-    attach::init(std::env::temp_dir().join("progravity-sim-attachments"));
+    // Inside target/ (not TEMP), so it goes with the build.
+    attach::init(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-sim-attachments"));
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\rIDATx\x9cc\xf8\x0f\0\0\x01\x01\0\x05\x18\xd8N\0\0\0\0IEND\xaeB`\x82";
     std::fs::write(scene.root.join("shot.png"), PNG).unwrap();
     let root = scene.root.canonicalize().unwrap();
@@ -1469,4 +1470,105 @@ async fn stop_with_a_command_running_ends_its_process_tree_and_reports_once() {
     assert_eq!(sends[1].prompt.matches("ended [command-").count(), 1, "reported once: {}", sends[1].prompt);
     assert!(!sends[2].prompt.contains("ended [command-"), "and never again: {}", sends[2].prompt);
     assert_eq!(store::chat(&id).unwrap().messages[1].error.as_deref(), Some(STOPPED));
+}
+
+// Usage study #9 (plan v1.0.1 task 23): what repeated reads and successive edits cost in whole
+// Gemini requests. Tool calls inside one reply are not requests; only a card hop is.
+
+/// One reply that makes `calls` (each a tool call frame pair), then says `done`.
+fn calls_then(title: &str, calls: &[(&str, Value)], done: &str) -> Reply {
+    let mut d = Downlink::new();
+    let f = || Frame::of(CONV, REPLY2);
+    let mut events = Vec::new();
+    for (tool, args) in calls {
+        events.push(d.chunk(&[f().model(sim::MODEL).tool(0, title, 1)]));
+        events.push(Ev::Call { entry: 0, tool: (*tool).into(), args: args.clone() });
+        events.push(d.chunk(&[f().tool(0, title, 4)]));
+    }
+    events.push(d.chunk(&[f().text(done).token("t2").done()]));
+    Reply::Stream(events)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_9_three_ranged_reads_of_one_file_are_one_request_like_one_read() {
+    for ranged in [true, false] {
+        let scene = Scene::new().await;
+        std::fs::write(scene.root.join("notes.txt"), "one\ntwo\nthree\n").unwrap();
+        let title = entry_title(&scene, 0);
+        let reads: Vec<(&str, Value)> = if ranged {
+            (1..=3).map(|n| ("read_file", json!({ "path": "notes.txt", "start_line": n, "end_line": n }))).collect()
+        } else {
+            vec![("read_file", json!({ "path": "notes.txt" }))]
+        };
+        // Reads come without a card, so the reply streams straight from the prompt.
+        let mut reply = calls_then(&title, &reads, "It lists three numbers.");
+        if let Reply::Stream(events) = &mut reply {
+            events.insert(0, Downlink::new().chunk(&[frame().model(sim::MODEL).text("Reading.")]));
+        }
+        let sim = Sim::install(vec![reply]);
+        let chat = scene.send(None, "What is in notes.txt?", Permission::Auto).await;
+
+        assert_eq!(sim.sends().len(), 1, "ranged: {ranged}: reads never add a request");
+        assert_eq!(sim.calls().len(), reads.len(), "ranged: {ranged}");
+        assert_eq!(chat.messages.last().unwrap().error, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_9_successive_edits_cost_the_same_requests_as_one_ordered_edit() {
+    let edits = [("first", "1st"), ("line", "row"), ("row", "line two")];
+    for ordered in [false, true] {
+        let scene = Scene::new().await;
+        let title = entry_title(&scene, 0);
+        let calls: Vec<(&str, Value)> = if ordered {
+            let batch: Vec<_> = edits.iter().map(|(old, new)| json!({ "old_string": old, "new_string": new })).collect();
+            vec![("edit_file", json!({ "path": "notes.txt", "edits": batch }))]
+        } else {
+            edits.iter().map(|(old, new)| ("edit_file", json!({ "path": "notes.txt", "old_string": old, "new_string": new }))).collect()
+        };
+        // A fresh link: the first write tool shows one card, answered Always allow.
+        let sim = Sim::install(vec![
+            Reply::Stream(vec![Downlink::new().chunk(&[frame()
+                .model(sim::MODEL)
+                .card(card(&title, "edit file", "* path: notes.txt\n* old_string: first\n* new_string: 1st"))
+                .token("t1")
+                .done()])]),
+            calls_then(&title, &calls, "I edited notes.txt."),
+        ]);
+        let chat = scene.send(None, "Edit notes.txt", Permission::Auto).await;
+
+        let sends = sim.sends();
+        assert_eq!(sends.len(), 2, "ordered: {ordered}: the prompt and one card answer, however many edits");
+        assert_eq!(sends[1].prompt, "Always allow");
+        assert_eq!(sim.calls().len(), calls.len(), "ordered: {ordered}");
+        assert_eq!(std::fs::read_to_string(scene.root.join("notes.txt")).unwrap(), "1st line two\n", "ordered: {ordered}");
+        assert_eq!(chat.messages.last().unwrap().error, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_9_each_distinct_write_tool_on_a_fresh_link_costs_one_card_request() {
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let card_reply = |tool: &str, details: &str, reply: &str| {
+        Reply::Stream(vec![Downlink::new().chunk(&[Frame::of(CONV, reply)
+            .model(sim::MODEL)
+            .card(card(&title, tool, details))
+            .token("t1")
+            .done()])])
+    };
+    let sim = Sim::install(vec![
+        card_reply("write file", "* path: new.txt\n* content: hello", REPLY),
+        card_reply("edit file", "* path: notes.txt\n* old_string: first\n* new_string: 1st", REPLY2),
+        calls_then(&title, &[
+            ("write_file", json!({ "path": "new.txt", "content": "hello" })),
+            ("edit_file", json!({ "path": "notes.txt", "old_string": "first", "new_string": "1st" })),
+        ], "Done."),
+    ]);
+    let chat = scene.send(None, "Write new.txt and edit notes.txt", Permission::Auto).await;
+
+    let sends = sim.sends();
+    assert_eq!(sends.len(), 3, "the prompt and one card answer per distinct write tool");
+    assert!(sends[1..].iter().all(|s| s.prompt == "Always allow"));
+    assert_eq!(chat.messages.last().unwrap().error, None);
 }

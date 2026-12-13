@@ -202,7 +202,7 @@ export function CommandPalette() {
       ...orderedChats(chats).map(c => ({
         id: `chat-${c.id}`, group: 'Chats' as const, icon: c.worktree ? GitBranch : MessageSquare,
         title: c.title || 'Untitled chat',
-        subtitle: c.worktree ? `${projectName.get(c.project) ?? 'Project'} · ${c.worktree.branch}` : projectName.get(c.project),
+        subtitle: c.worktree ? `${projectName.get(c.project) ?? 'Project'}, worktree ${c.worktree.branch}` : projectName.get(c.project),
         keywords: `${projectName.get(c.project) ?? ''} ${c.pinned ? 'pinned' : ''} ${c.worktree ? `worktree ${c.worktree.branch}` : ''}`,
         badge: waiting.has(c.id) ? 'Waiting' : running === c.id ? 'Working' : age(c.updated, now),
         tone: waiting.has(c.id) ? 'text-auto' : running === c.id ? 'text-run' : undefined,
@@ -211,7 +211,7 @@ export function CommandPalette() {
       ...archived.map(c => ({
         id: `arch-${c.id}`, group: 'Chats' as const, icon: Archive,
         title: c.title || 'Untitled chat',
-        subtitle: `${projectName.get(c.project) ?? 'Project'} · Archived`,
+        subtitle: `${projectName.get(c.project) ?? 'Project'}, archived`,
         keywords: `${projectName.get(c.project) ?? ''} archived`,
         badge: age(c.updated, now),
         run: () => { close(); void jumpToChat(c); },

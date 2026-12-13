@@ -676,7 +676,15 @@ pub fn first_message(
         ));
     }
     message.push_str(&ctx.text);
+    if first_tree_enabled() {
+        if let Some(tree) = crate::tools::first_tree(root) { message.push_str(&tree); }
+    }
     (message, ctx.included)
+}
+
+/// Usage experiment (plan v1.0.1 task 22): off unless `PROGRAVITY_FIRST_TREE=1`.
+fn first_tree_enabled() -> bool {
+    std::env::var("PROGRAVITY_FIRST_TREE").as_deref() == Ok("1")
 }
 
 pub(crate) fn harness_message(root: &Path, project: &store::Project) -> (String, Vec<Included>) {
@@ -871,6 +879,23 @@ fn path_context(
 #[cfg(test)]
 mod tests {
     use super::{super::tests::Fixture, *};
+
+    #[test]
+    fn the_first_message_has_no_project_tree_unless_the_developer_switch_is_on() {
+        if first_tree_enabled() { return; } // a developer running the tests with the switch on
+        let fixture = Fixture::new();
+        fixture.write("project/src/main.rs", "");
+        let root = fixture.0.join("project");
+        let project = store::Project {
+            id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
+            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(),
+        };
+        let (message, _) = first_message(&root, &project, false);
+        assert!(!message.contains(crate::tools::FIRST_TREE_HEADING));
+        assert!(!message.contains("src/main.rs"));
+        // With the switch on, the same project gets its tree.
+        assert!(crate::tools::first_tree(&root).unwrap().contains("src/main.rs"));
+    }
     use serde_json::json;
 
     #[test]

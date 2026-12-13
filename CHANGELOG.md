@@ -2,6 +2,19 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.1
+
+- Shorter, clearer replies: Gemini starts with the result, says plainly what failed or what it did not check, and points to code by file and line instead of pasting it.
+- The folder picker has a New folder button, so you can make a project folder without leaving the app.
+- A reply that made a new file now says Created instead of Edited.
+- When the quick tunnel closes, the message says why: Cloudflare is limiting new quick tunnels from your network for now, or the tunnel could not reach Cloudflare. Progravity still tries again by itself.
+- A Google account that has never used Gemini gets a clear message instead of a vague error. Gemini's window stays open after sign-in until you finish its welcome steps, then Progravity continues by itself.
+- Uninstalling with Delete the application data ticked now also removes Windows' notification settings for Progravity and its notification entry.
+- The stable address refuses an address that keeps failing to sign in, for a minute at a time. Gemini's own calls are never limited. Progravity updates your relay by itself, and Settings no longer keeps saying an update is available after it has finished.
+- Releases are now listed on Progravity's own GitHub page, and the app checks there for updates.
+- Small interface fixes: steadier text sizes, quicker hover colours, percentages written the same way everywhere, arrow keys in the selected-chats bar, a screen reader hears "Nothing new from Gemini" once instead of every minute, and in Windows contrast themes a new reply's dot is a ring, so it no longer looks like a chat that waits for you.
+- Keyboard and accessibility fixes: pressing Enter to save an edited queued message no longer opens the edit again; the folded sidebar and panel close when Tab moves past their end; at very large text sizes the title bar keeps its window buttons on screen and a queued file's buttons wrap instead of running off the edge; in Windows contrast themes the conversation's focus ring is no longer cut off and a finished reply's row shows one ring instead of two.
+
 ## 1.0.0
 
 The first public release of Progravity, a Windows app that turns the Gemini website into a coding agent for your projects, using the Google AI Pro plan you already have. Progravity is free and open source under the MIT licence.

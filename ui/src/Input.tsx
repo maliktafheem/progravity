@@ -295,11 +295,11 @@ function MediaRow({ q, running, paused }: { q: Queued; running: boolean; paused:
   // The row goes once its files are taken or dropped: focus goes to the message box.
   const take = async () => { keepFocus(row.current); setTaking(true); try { await takeMedia(q.id); } finally { setTaking(false); } };
   return (
-    <li ref={row} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[12.5px] text-text-2">
+    <li ref={row} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[13px] text-text-2">
       <ImageIcon size={13} className="shrink-0 text-muted" />
       <span className="shrink-0 font-medium text-text">{KIND_LABEL.media}</span>
       <Tip label={files.join('\n')}><span className="min-w-0 truncate">{files.join(', ')}</span></Tip>
-      <span className="ml-auto flex shrink-0 flex-wrap items-center gap-1.5 pl-2">
+      <span className="ml-auto flex flex-wrap items-center gap-1.5 pl-2">
         {running && <span className="text-xs text-muted">Sends when this reply ends</span>}
         {paused && <button type="button" className={act} onClick={() => void resumeQueue()}>Send now</button>}
         <Tip label={running ? 'Keep them for a message you write; send it when Gemini has finished' : 'Keep them for a message you write'}>
@@ -328,7 +328,8 @@ function QueuedRow({ q, canEdit, running }: { q: Queued; canEdit: boolean; runni
       <li ref={row} className="flex items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5">
         <input autoFocus value={text} onChange={e => setText(e.target.value)} aria-label="Queued message"
           onKeyDown={e => {
-            if (e.key === 'Enter' && text.trim()) done(true);
+            // preventDefault: otherwise the same Enter presses the Edit button that now has focus, and the edit reopens.
+            if (e.key === 'Enter' && text.trim()) { e.preventDefault(); done(true); }
             // Esc here cancels the edit only, not a dialog or a rewind behind it.
             if (e.key === 'Escape') { e.preventDefault(); done(false); }
           }}
@@ -341,7 +342,7 @@ function QueuedRow({ q, canEdit, running }: { q: Queued; canEdit: boolean; runni
   // Steering now or removing it takes the row away: focus goes to the message box.
   const away = (go: () => unknown) => { keepFocus(row.current); void go(); };
   return (
-    <li ref={row} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[12.5px] text-text-2">
+    <li ref={row} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[13px] text-text-2">
       <CornerDownRight size={13} className="shrink-0 text-muted" />
       <span className="shrink-0 font-medium text-text">{KIND_LABEL[q.kind]}</span>
       <Tip label={q.text}><span className="min-w-0 truncate">{q.text}</span></Tip>
@@ -365,13 +366,13 @@ export function QueueList() {
   return (
     <div className="flex flex-col gap-1.5 px-3 pt-3">
       {held && !paused && input.queue.length > 0 && (
-        <div data-held className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[12.5px]">
+        <div data-held className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[13px]">
           <Clock size={13} className="shrink-0 text-auto" aria-hidden="true" />
           <span className="min-w-0 flex-1 text-text-2">{heldText(held)}.</span>
         </div>
       )}
       {paused && (
-        <div className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[12.5px]">
+        <div className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[13px]">
           <Pause size={13} className="shrink-0 text-auto" />
           <span className="min-w-0 flex-1 text-text-2">Queue paused. {paused}</span>
           <button type="button" onClick={() => void resumeQueue()} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 text-xs font-medium text-text hover:bg-fill">
