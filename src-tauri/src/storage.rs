@@ -1,0 +1,213 @@
+//! Settings → Storage (flow feature 15): how much of the data folder each part uses, and a clean-up
+//! that only removes what nothing can use any more. It never touches chats, the Google sign-in
+//! profile, worktrees (they may hold uncommitted work) or undo copies that can still be restored.
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{fs, path::{Path, PathBuf}};
+
+/// The parts the page lists, in this order. `other` holds settings, the connection and anything new.
+pub const PARTS: [&str; 9] = ["chats", "browser", "undo", "checks", "looks", "attachments", "worktrees", "harness", "other"];
+
+/// A walk stops after this many entries, so a huge folder cannot hold the page up; the size is then a floor.
+const MAX_ENTRIES: u64 = 400_000;
+
+#[derive(Serialize, Debug, Default, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub id: &'static str,
+    pub bytes: u64,
+    pub files: u64,
+}
+
+#[derive(Serialize, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub total: u64,
+    pub parts: Vec<Part>,
+    /// What "Remove leftovers" would free now (saved check results of removed projects).
+    pub leftovers: u64,
+    /// A walk stopped early: the sizes are at least this much.
+    pub partial: bool,
+}
+
+/// Which part a top-level entry of the data folder belongs to.
+fn part_of(name: &str) -> &'static str {
+    let name = name.to_ascii_lowercase();
+    let stem = name.split('.').next().unwrap_or("");
+    match name.as_str() {
+        "ebwebview" => "browser",
+        "recall" => "chats",
+        "checkpoints" | "removed" => "undo",
+        "check-results" => "checks",
+        "looks" => "looks",
+        "attachments" => "attachments",
+        "worktrees" => "worktrees",
+        "harness" => "harness",
+        _ if stem == "chats" => "chats",
+        _ => "other",
+    }
+}
+
+/// A link or junction is never followed: it may point outside the data folder.
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return true; }
+    }
+    meta.file_type().is_symlink()
+}
+
+/// Bytes and files under `path`, without following links; `budget` counts entries left to look at.
+fn measure(path: &Path, budget: &mut u64) -> (u64, u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return (0, 0) };
+    if is_link(&meta) { return (0, 0); }
+    if meta.is_file() { return (meta.len(), 1); }
+    let (mut bytes, mut files) = (0, 0);
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if *budget == 0 { return (bytes, files); }
+            *budget -= 1;
+            let Ok(meta) = entry.metadata() else { continue };
+            if is_link(&meta) { continue; }
+            if meta.is_dir() { stack.push(entry.path()); } else { bytes += meta.len(); files += 1; }
+        }
+    }
+    (bytes, files)
+}
+
+/// The size of each part of the data folder at `root`.
+pub fn report(root: &Path, projects: &[String]) -> Report {
+    let mut parts: Vec<Part> = PARTS.iter().map(|id| Part { id, ..Default::default() }).collect();
+    let mut budget = MAX_ENTRIES;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let id = part_of(&entry.file_name().to_string_lossy());
+            let (bytes, files) = measure(&entry.path(), &mut budget);
+            let part = parts.iter_mut().find(|p| p.id == id).expect("every part is listed");
+            part.bytes += bytes;
+            part.files += files;
+        }
+    }
+    let leftovers = stale_check_results(root, projects).iter()
+        .filter_map(|p| fs::symlink_metadata(p).ok()).map(|m| m.len()).sum();
+    Report { total: parts.iter().map(|p| p.bytes).sum(), parts, leftovers, partial: budget == 0 }
+}
+
+/// The file name of a project's saved check results (checks.rs `path`).
+fn check_file(project: &str) -> String {
+    format!("{}.json", URL_SAFE_NO_PAD.encode(Sha256::digest(project.as_bytes())))
+}
+
+/// Saved check results (and their backups) whose project is no longer in the app.
+pub fn stale_check_results(root: &Path, projects: &[String]) -> Vec<PathBuf> {
+    let live: Vec<String> = projects.iter().map(|p| check_file(p)).collect();
+    let Ok(entries) = fs::read_dir(root.join("check-results")) else { return vec![] };
+    entries.flatten().filter_map(|entry| {
+        entry.metadata().ok().filter(|m| m.is_file() && !is_link(m))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // "<key>.json", its backup "<key>.json.last-good", a set-aside "<key>.json.bad-…" and a half write "<key>.tmp".
+        let key = name.split('.').next()?;
+        if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { return None; }
+        (!live.iter().any(|l| l.split('.').next() == Some(key))).then(|| entry.path())
+    }).collect()
+}
+
+/// Removes what nothing can use: previews, checkpoints and recall notes of chats that are gone,
+/// undo copies past their 30 days (the same sweeps as at start), and check results of removed projects.
+fn clean(root: &Path, projects: &[String]) -> u64 {
+    let before = report(root, projects).total;
+    crate::vision::preview::sweep();
+    crate::tools::checkpoints::sweep();
+    crate::tools::checkpoints::removed::startup_sweep();
+    crate::chat::recall::sweep();
+    for path in stale_check_results(root, projects) {
+        if let Err(e) = fs::remove_file(&path) { crate::log::add(format!("storage: could not remove old check results ({e})")); }
+    }
+    before.saturating_sub(report(root, projects).total)
+}
+
+fn project_ids() -> Vec<String> {
+    crate::store::projects().into_iter().map(|p| p.id).collect()
+}
+
+#[tauri::command]
+pub async fn storage_report(webview: tauri::Webview) -> Result<Report, String> {
+    crate::attach::main_only(&webview)?;
+    let root = crate::store::data_dir()?;
+    tauri::async_runtime::spawn_blocking(move || report(&root, &project_ids())).await.map_err(|e| e.to_string())
+}
+
+/// "Remove leftovers": bytes freed.
+#[tauri::command]
+pub async fn storage_clean(webview: tauri::Webview) -> Result<u64, String> {
+    crate::attach::main_only(&webview)?;
+    let root = crate::store::data_dir()?;
+    tauri::async_runtime::spawn_blocking(move || clean(&root, &project_ids())).await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, bytes: usize) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![b'x'; bytes]).unwrap();
+    }
+
+    #[test]
+    fn each_part_is_measured_and_links_are_not_followed() {
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path();
+        write(&root.join("chats.json"), 100);
+        write(&root.join("chats.json.bak"), 90);
+        write(&root.join("recall/c1/notes.json"), 10);
+        write(&root.join("EBWebView/Default/Cache/a"), 1000);
+        write(&root.join("checkpoints/c1-r1.json"), 7);
+        write(&root.join("removed/c1/x/data"), 3);
+        write(&root.join("looks/c1/p.jpg"), 50);
+        write(&root.join("settings.json"), 5);
+        write(&root.join("worktrees/p/c/file.rs"), 20);
+        let outside = crate::test_dir::test_dir();
+        write(&outside.path().join("big"), 10_000);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.path(), root.join("harness")).unwrap();
+        let r = report(root, &[]);
+        let size = |id| r.parts.iter().find(|p| p.id == id).unwrap().bytes;
+        assert_eq!(r.parts.iter().map(|p| p.id).collect::<Vec<_>>(), PARTS);
+        assert_eq!(size("chats"), 200);
+        assert_eq!(size("browser"), 1000);
+        assert_eq!(size("undo"), 10);
+        assert_eq!(size("looks"), 50);
+        assert_eq!(size("worktrees"), 20);
+        assert_eq!(size("other"), 5);
+        assert_eq!(size("harness"), 0);
+        assert_eq!(r.total, 1285);
+        assert_eq!(r.parts.iter().find(|p| p.id == "chats").unwrap().files, 3);
+        assert!(!r.partial);
+        assert_eq!(report(&root.join("missing"), &[]).total, 0);
+    }
+
+    #[test]
+    fn only_check_results_of_removed_projects_are_leftovers() {
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path();
+        let live = check_file("p1");
+        let gone = check_file("p2");
+        write(&root.join("check-results").join(&live), 40);
+        write(&root.join("check-results").join(format!("{live}.last-good")), 40);
+        write(&root.join("check-results").join(&gone), 30);
+        write(&root.join("check-results").join(format!("{gone}.last-good")), 30);
+        write(&root.join("check-results/not a key!.json"), 9);
+        write(&root.join("chats.json"), 1);
+        let mut stale = stale_check_results(root, &["p1".into()]);
+        stale.sort();
+        assert_eq!(stale, vec![root.join("check-results").join(&gone), root.join("check-results").join(format!("{gone}.last-good"))]);
+        assert_eq!(report(root, &["p1".into()]).leftovers, 60);
+        // With no projects left, every saved result is a leftover; nothing else ever is.
+        assert_eq!(stale_check_results(root, &[]).len(), 4);
+        assert!(stale_check_results(&root.join("missing"), &[]).is_empty());
+    }
+}

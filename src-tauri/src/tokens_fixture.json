@@ -1,0 +1,282 @@
+[
+{
+"kind": "probe",
+"text": "Thanks!! 🙏🙏 that fixed it 🎉🎉🎉",
+"gemma": 10
+},
+{
+"kind": "probe",
+"text": "😀😃😄😁😆😅🤣😂🙂🙃😉😊😇🥰😍🤩😘😗☺😚😙🥲😋😛😜🤪😝🤑🤗🤭🫢🫣🤫🤔🫡",
+"gemma": 35
+},
+{
+"kind": "probe",
+"text": "👨‍👩‍👧‍👦 👩🏽‍💻 🏳️‍🌈 🇵🇰 🇺🇸 🇯🇵 ✅ ❌ ⚠️ 🔥 💯",
+"gemma": 34
+},
+{
+"kind": "probe",
+"text": "∀x∈ℝ: x² ≥ 0 ⇒ √(x²) = |x|; ∑_{i=1}^{n} i = n(n+1)/2; α β γ δ ε ζ η θ",
+"gemma": 45
+},
+{
+"kind": "probe",
+"text": "मुझे यह bug समझ नहीं आ रहा, कृपया `npm test` चलाकर बताओ कि क्या fail हो रहा है",
+"gemma": 22
+},
+{
+"kind": "probe",
+"text": "┌──────┬──────┐\n│ name │ size │\n├──────┼──────┤\n│ a.rs │ 12 K │\n└──────┴──────┘",
+"gemma": 34
+},
+{
+"kind": "probe",
+"text": "یار یہ function کام نہیں کر رہا، error آ رہا ہے: TypeError: cannot read properties of undefined",
+"gemma": 21
+},
+{
+"kind": "probe",
+"text": "Please refactor `src/main.rs` – keep the API the same; also update docs/README.md (section “Install”).",
+"gemma": 29
+},
+{
+"kind": "lang-am",
+"text": "አቡነ እስትንፋስ ክርስቶስ የስማቸው ትርጓሜ የክርስቶስ፣ የአብ ፣ የወልድ የመንፈስ ቅዱስ እስትንፋስ ማለት ነው ፡፡ ጌታችን መድኀኒታችን ኢየሱስ ክርስቶስ በፊታቸው ላይ እፍ ብሎ ጸጋውን፣ በረከቱን ስላሳደረባቸው በዚህ ስም ይጠራሉ ፡፡ የጻድቁ፣ የአባታቸው ስም መልአከ ምክሩ ሲሆን ፤ የእናታቸው ወለተ ማርያም ይባላሉ ፡፡ \nየትውልድ ቦታቸው በሰሜን ወሎ ሀገረ ስብከት ዳውንት ዐወን ዓባይ የተባለ አካባቢ ነው ፡፡ የተፀነሱት ሚያዝያ ፰፤ የተወለዱት ደግሞ ታኅሣሥ ፰ ቀን ነው ፡፡",
+"gemma": 194
+},
+{
+"kind": "file.json",
+"text": "[\n  \"sorry, something went wrong. please try your request again.\",\n  \"i encountered an error doing what you asked. could you try again?\",\n  \"i seem to be encountering an error. can i try something else for you?\",\n  \"i'm having a hard time fulfilling your request. can i help you with something else instead?\"\n]\n",
+"gemma": 78
+},
+{
+"kind": "lang-ne",
+"text": "फक्ताङलुङ गाउँपालिका ताप्लेजुङ जिल्लाका ८ गाउँपालिकाहरू मध्ये एक हो। २७ फागुन २०७३ मा, गाउँपालिका घोषणा गर्दा साविकका सावादिन, खेजेनिम, एखाबु, लेलेप, ओलाङ्चुङगोला, तापेथोक र लिङखिम गाविसहरू यसमा गाभिएका थिए। यो क्षेत्रफलको हिसाबले नेपालको तेस्रो ठुलो गाउँपालिका हो भने कोशी प्रदेशको सबैभन्दा ठुलो गाउँपालिका हो।",
+"gemma": 122
+},
+{
+"kind": "lang-hy",
+"text": "Անվան այլ կիրառումների համար տե՛ս՝ Ժովտնևոե\n\nԺովտնևոե (ուկրաիներեն՝ Жовтневе), ավան Ուկրաինայի Խարկովի մարզի Զոլոչևի շրջանում։ Հիմնադրվել է 1929 թվականին։\n2001 թվականի տվյալներով Ժովտնևոե ավանում բնակվում էր 649 մարդ։ Բնակավայրը զբաղեցնում է 0,505 կմ² տարածք։ Բնակչության խտությունը կազմում էր 1285,15 մարդ/կմ²։",
+"gemma": 180
+},
+{
+"kind": "lang-si",
+"text": "ක්‍රිස්තු වර්ෂ  671 (DCLXXI) යනු ජූලියානු දින දසුන ප්‍රකාර,   බදාදා දිනයකින් ඇරඹෙන සාමාන්‍ය අවුරුද්දක් (බැඳිය විසින් මුළු දින දසුන දක්වනු ඇත) විය. මෙම වසර සඳහා 671 යන නාමය භාවිත වීම ඇරඹුනේ මුල් මධ්‍යතන යුගයේදී, වසර නම් කිරීම සඳහා යුරෝපයේ ප්‍රචලිත භාවයට පත් ක්‍රමය ලෙසින් ක්‍රිස්තු වර්ෂ දින දසුන් යුගය ඇරඹීම හා සමගය.",
+"gemma": 149
+},
+{
+"kind": "lang-pa",
+"text": "ਹੇਠਾਂ ਭਾਰਤ ਦੇ ਉਹਨਾਂ ਬਾਲ ਅਦਾਕਾਰਾਂ ਦੀ ਸੂਚੀ ਦਿੱਤੀ ਗਈ ਹੈ ਜਿਹੜੇ ਫਿਲਮਾਂ ਜਾਂ ਟੈਲੀਵਿਜ਼ਨ ਸੀਰੀਜ਼ ਵਿੱਚ ਦਿਖਾਈ ਦਿੱਤੇ ਸਨ। ਇਥੇ ਉਹਨਾਂ ਫਿਲਮਾਂ ਜਾਂ ਟੈਲੀਵਿਜ਼ਨ ਸੀਰੀਜ਼ ਦਾ ਜ਼ਿਕਰ ਕੀਤਾ ਗਿਆ ਹੈ ਜਿਨ੍ਹਾਂ ਵਿੱਚ ਉਹਨਾਂ ਨੇ ਬਾਲ ਕਲਾਕਾਰ ਦੇ ਰੂਪ ਵਿੱਚ ਕੰਮ ਕੀਤਾ ਜਦੋਂ ਉਹ ਬੱਚੇ ਸਨ।\nਮੌਜੂਦਾ ਬਾਲ ਅਦਾਕਾਰਾਂ (ਅਠਾਰਾਂ ਸਾਲ ਤੋਂ ਘੱਟ ਉਮਰ ਦੇ) ਨੂੰ ਬੋਲਡਫੇਸ ਦੁਆਰਾ ਦਰਸਾਇਆ ਗਿਆ ਹੈ।",
+"gemma": 162
+},
+{
+"kind": "lang-ml",
+"text": "ഖത്തറിൽ സ്ഥിതി ചെയ്യുന്ന ഒരു അന്താരാഷ്ട്ര വിമാനത്താവളമാണ് ദോഹ അന്താരാഷ്ട്ര വിമാനത്താവളം. 2014-ൽ ഹമദ് അന്താരാഷ്ട്ര വിമാനത്താവളം പ്രവർത്തനസജ്‌ജമാകുന്നത് വരെ ഖത്തറിൽ ഉപയോഗത്തിൽ ഇരുന്ന വിമാനത്താവളമാണിത്. ഇപ്പോൾ ഇത് ഉപയോഗിക്കുന്നത് ഖത്തർ അമിരി വ്യോമസേന, റൈസോൺ ജെറ്റ്, ഗൾഫ് ഹെലികോപ്റ്റേഴ്സ്, ചാർട്ടർ ചെയ്ത വിമാനങ്ങൾ എന്നിവയാണ്.",
+"gemma": 116
+},
+{
+"kind": "lang-ka",
+"text": "ჰანან აშრაუი, სრულად - ჰანან დაოუდ მიხაილ აშრაუი, არაბ.حنان داوود مخايل عشراوي‎ ქალიშვილობისას ჰანან მიხაილი (დ.1946 წ.) - გამოჩენილი პალესტინელი პოლიტიკური და საზოგადო მოღვაწე, ყოფილი განათლების მინისტრი, პარლამენტის წევრი, ახლო აღმოსავლეთის სამშვიდობო მოლაპარაკებებზე პალესტინური დელეგაციის მრჩეველი, ფილოსოფიის დოქტორი.",
+"gemma": 156
+},
+{
+"kind": "lang-te",
+"text": "భీష్మ సహానీ (8 ఆగష్టు 1915 - 11 జూలై 2003) ఒక హిందీ రచయిత, నాటకకర్త, నటుడు. ఇతడు దేశవిభజన అంశంపై వ్రాసిన తమస్ అనే నవల (టెలీ ఫిలిమ్‌గా రూపొందించబడింది.) ఇతనికి పేరుతెచ్చింది. 199లో భారతప్రభుత్వం ఇతడికి పద్మభూషణ్ పురస్కారం ప్రదానం చేసింది.  2002లో కేంద్ర సాహిత్య అకాడమీ అవార్డు లభించింది. హిందీ సినిమా నటుడు బలరాజ్ సహానీ ఇతని తమ్ముడు.",
+"gemma": 155
+},
+{
+"kind": "lang-lo",
+"text": "ນາງເງືອກນ້ອຍ (ອັງກິດ: The Little Mermaid) ເປັນຮູບເງົາແອນິເມຊັນທີ່ສາຍໃນປີ 1989 ໄດ້ຮັບລາງວັນອອສກາ 2 ສາຂາ ໄດ້ແກ່ສາຂາເພງປະກອບຮູບເງົາດີເດັ່ນ ແລະ ສາຂາດົນຕີປະກອບຮູບເງົາດີເດັ່ນໃນງານປະການຜົນລາງວັນອອສກາ ຄັ້ງທີ 62 ຮູບເງົາເລື່ອງນີ້ເປັນຮູບເງົາພາກທຳອິດໃນຮູບເງົາຊຸດ ນາງເງືອກນ້ອຍ ຮູບເງົາເລື່ອງນີ້ມີພາກຕໍ່ແມ່ນ ນາງເງືອກນ້ອຍ ພາກ 2 ຕອນ ວິມານຮັກໃຕ້ມະຫາສະໝຸດ",
+"gemma": 201
+},
+{
+"kind": "lang-mr",
+"text": "राजयोगी भगवानबाबा हा संत भगवानबाबा यांच्या जीवनचरित्रावर आधारीत असलेला एक मराठी चित्रपट आहे. हा चित्रपट १३ जून, इ.स. २०१० या दिवशी प्रथम प्रदर्शित करण्यात आला होता. याचे दिग्दर्शन मफिज इनामदार यांनी केलेले असून चित्रपटाचे संपूर्ण चित्रीकरण, संवाद लेखन, संकलन, डबिंग ही सर्व कामे महाराष्ट्राच्या अहमदनगर जिल्ह्यातील शेवगाव येथेच करण्यात आली होती.",
+"gemma": 89
+},
+{
+"kind": "lang-gu",
+"text": "લિમલા ભારત દેશના પશ્ચિમ ભાગમાં આવેલા ગુજરાત રાજ્યના સુરત જિલ્લાના ચોર્યાસી તાલુકામાં આવેલું ગામ છે. લિમલા ગામમાં મુખ્યત્વે કોળી પટેલો ઉપરાંત અન્ય લોકોની વસ્તી રહે છે. આ ગામના વ્યવસાયમાં મુખ્યત્વે ખેતી, ખેતમજૂરી અને પશુપાલન છે. આ ગામમાં ડાંગર, તેમ જ શાકભાજી જેવાં ખેત-ઉત્પાદનોના પાક લેવામાં આવે છે. ગામમાં પ્રાથમિક શાળા, પંચાયતઘર, આંગણવાડી તેમ જ દૂધની ડેરીની સવલતો પ્રાપ્ય છે.",
+"gemma": 146
+},
+{
+"kind": "lang-my",
+"text": "ဝက်အူချောင်းသည် ဝက်သား အဆီနှင့်အသားကို နုတ်နုတ်စင်း၍ ယမ်းစိမ်းထည့်ကာ ဆိတ်အူအရေပါးထဲသို့ ကတော့နှင့် သွတ်သွင်းပြီး လိုသလို ချည်နှောင်ထားသော အသားချောင်းကို ခေါ်သည်။\nယမ်းစိမ်း ထည့်ရခြင်းမှာ ဝက်သား ပိုမိုအထားခံရန် ဖြစ်သည်။ လုပ်ပြီးသား ဝက်အူချောင်းကို ကြိုးတန်းပေါ်တင်၍ နေလှန်းရသည်။ သို့မှသာ ဝက်သားမှ ပါသောအဆီများ ထွက်လာပေမည်။ ဝက်သားတင်သာမက ကြက်သားကို ပြုလုပ်လျှင်လည်း ကြက်အူချောင်းရသည်။",
+"gemma": 159
+},
+{
+"kind": "lang-bn",
+"text": "হুয়ান ইগনাসিও বারিনাগা (স্পেনীয়: Juan Barinaga, স্পেনীয় উচ্চারণ: [ˈxwan βa.ɾiˈna.ɣa]; জন্ম: ১০ অক্টোবর ২০০০; হুয়ান বারিনাগা নামে সুপরিচিত) হলেন একজন আর্জেন্টিনীয় পেশাদার ফুটবল খেলোয়াড়। তিনি বর্তমানে আর্জেন্টিনার পেশাদার ফুটবল লিগের শীর্ষ স্তর আর্জেন্টিনীয় প্রথম বিভাগের ক্লাব বোকা জুনিয়র্সের হয়ে রক্ষণভাগের খেলোয়াড় হিসেবে খেলেন। তিনি মূলত ডান পার্শ্বীয় রক্ষণভাগের খেলোয়াড় হিসেবে খেলেন।",
+"gemma": 114
+},
+{
+"kind": "lang-uk",
+"text": "«Мережа» (англ. The Net) — американський бойовик 1995 року режисера Ірвіна Вінклера. Головні ролі зіграли Сандра Буллок, Джеремі Нортем, Денніс Міллер, Діана Бейкер, Венді Газель і Кен Говард.\nУ фільмі системний аналітик з невеликою кількістю особистих контактів дізнається, що всі записи про її життя були видалені, а її будинок — спорожнілий. Вона повинна знайти спосіб відновити свою ідентичність.",
+"gemma": 138
+},
+{
+"kind": "lang-ru",
+"text": "«Моя семья» (англ. My Family) — американский фильм 1995 года.\nВ фильме снялись Джимми Смитс, Эдвард Джеймс Олмос, Эсай Моралес и другие. Участие в этом фильме стало первой актерской работой Дженнифер Лопес.\nСюжет фильма поставлен на истории Мексикано-Американской семьи, которая иммигрировала из Мексики в Штаты, и осела в East Los Angeles (один из районов Лос-Анджелеса).\nTagline: Три поколения мечты.",
+"gemma": 127
+},
+{
+"kind": "lang-sw",
+"text": "Miguel Pardeza Pichardo (amezaliwa 8 Februari, 1965) ni mchezaji wa zamani wa mpira wa miguu kutoka Hispania ambaye alicheza kama mshambuliaji.\nAlikuwa sehemu ya kizazi cha wanasoka wa Real Madrid CF kinachojulikana kama La Quinta del Buitre, lakini alitumia sehemu kubwa ya kariya yake akiwa na Real Zaragoza. Baada ya kustaafu kucheza, alirejea katika klabu yake ya kwanza akishika nafasi za uongozi.",
+"gemma": 128
+},
+{
+"kind": "lang-he",
+"text": "חוקת הרפובליקה העיראקית (בערבית: دستور العراق, בכורדית: دەستووری عێراق) היא החוקה העיראקית. החוקה הנוכחית אומצה במשאל עם ב-15 באוקטובר 2005 ומשמשת כחוק העליון במערכת החוקים העיראקית מאז 2006. ב-2005 החל תהליך חקיקת החוקה כחלק מהחזרת הריבונות לאזרחי עיראק לאחר הפלישה ב-2003. טיוטת החוקה נתקל בקשיים רבים בעקבות מתחים פנימיים ודוחק הזמנים לפי חוק הניהול לתקופת המעבר שחוקקה הרשות הזמנית של קואליציית המערב.",
+"gemma": 205
+},
+{
+"kind": "lang-ur",
+"text": "سنکیانگ رقبے کے لحاظ سے سب سے بڑا صوبہ ہے جہاں اوغر مسلمانوں کی اکثریت ہے جو ناراض ہیں اورمشرقی ترکستان مومنٹ ان کی نمائندگی کا دعوی کرتی ہے۔ افغان جہاد کے دوران یہ لوگ افغانستان آ گئے تھے اور طالبان نے بھی انھیں پناہ دی۔ طالبان حکومت کے خاتمے کے بعد یہ لوگ پاکستان کے قبائلی علاقوں میں منتقل ہوئے جہاں ان کا الحاق القاعدہ اور اسلامک مومنٹ آف ازبکستان سے ہوا۔ ان کے کچھ لوگ بھی فوجی کارروائیوں میں مارے گئے۔",
+"gemma": 117
+},
+{
+"kind": "lang-kn",
+"text": "ಅಘಾಸುರ (ಸಂಸ್ಕೃತ: अघासुर) ಎಂಬು ಅವನು ಹಿಂದೂ ಸಾಹಿತ್ಯದಲ್ಲಿ, ವಿಶೇಷವಾಗಿ ಭಾಗವತ ಪುರಾಣದಲ್ಲಿ ಕಾಣಿಸಿಕೊಂಡಿರುವ ಅಸುರ. ಕಂಸನು ತನ್ನ ಶತ್ರುವಾದ ಶ್ರೀಕೃಷ್ಣನನ್ನು ಕೊಲ್ಲಲು  ಕಳುಹಿಸಿದ ಅನೇಕ ರಾಕ್ಷಸರಲ್ಲಿ ಅಘಾಸುರನೂ ಒಬ್ಬನು. ಈ ರಾಕ್ಷಸನ ಹಿರಿಯ ಸಹೋದರಿ ಪೂತನಿ ಮತ್ತು ಸಹೋದರ  ಬಕಾಸುರ.\nಅಘಾಸುರನು ಕಂಸನೊಂದಿಗೆ ಮೈತ್ರಿ ಮಾಡಿಕೊಂಡ ಬುಡಕಟ್ಟು ಜನಾಂಗಗಳಲ್ಲಿ ಒಬ್ಬನೆಂದು ಹೇಳಲಾಗಿದೆ. ಕೃಷ್ಣನು ಅಘಾಸುರನನ್ನು ಕೊಂದ ವಿಷಯವನ್ನು ಪರೀಕ್ಷಿತ ರಾಜನಿಗೆ ಋಷಿ ಶುಕನು  ಭಾಗವತ ಪುರಾಣದಲ್ಲಿ ವಿವರಿಸಿದ್ದಾನೆ.",
+"gemma": 173
+},
+{
+"kind": "lang-fr",
+"text": "Gradius 2, nommé Nemesis 2 en Europe, est un jeu vidéo de type shoot them up développé et édité par la société japonaise, Konami en 1987 sur MSX. Il s'agit de la suite de Gradius (ou Nemesis en Europe).\nLa cartouche de jeu pour MSX à la particularité d'intégrer un processeur sonore amélioré appelé Konami SCC (pour Stream Sound Custom Chip) réalisé par Yamaha, que l'on retrouve dans différentes cartouches de Konami.",
+"gemma": 114
+},
+{
+"kind": "lang-ko",
+"text": "김윤덕(金允德, 1918년 12월 21일 ~ 1978년 3월 27일)은 가야금 산조와 거문고 산조의 명인이다. 전라북도 정읍에서 출생하였고, 호는 녹야(鹿野), 본관은 광산이다. 김윤덕류 가야금 산조와 거문고 산조를 만들었다. 1931년 정자선(鄭慈善)에게 양금을, 1932년 김광석(金光錫)에게 풍류가야금을, 김용근(金容根)에게 풍류거문고를 배워 지방 풍류를 두루 익혔다. 1947년 정남희에게 가야금 산조를 배웠고, 1948년 한갑득에게 거문고 산조를 배웠다. 또한 대한국악원국극사 단원으로 활동하면서 가야금과 거문고를 가르치기도 했다. 1953년부터는 국립국악원 국악사로, 1960년부터는 서울대학교와 국악예술학교 강사로 재직하면서 후진 양성과 연주 활동에 전념했다. 1968년에 국가무형문화재 제23호 가야금 산조와 병창의 예능보유자로 인정받았다.",
+"gemma": 310
+},
+{
+"kind": "lang-id",
+"text": "Göndra adalah alat musik tradisional yang berasal Pulau Nias, Sumatera Utara. Alat musik ini termasuk dalam klasifikasi membranofon dua sisi yang berbentuk seperti barel. Di daerah lain, alat musik ini dinamakan sebagai bedug di masjid, hanya terdapat perbedaan pada pemukul dan ukuran. Göndra memiliki 2 sisi dengan diameter yang sama, dilapisi membran terbuat dari kulit kambing atau kulit lembu yang telah diolah dan dikeringkan.",
+"gemma": 92
+},
+{
+"kind": "lang-ja",
+"text": "世界一醜い犬コンテスト（せかいいちみにくい いぬ コンテスト、英語: World's Ugliest Dog Contest）は、アメリカ合衆国カリフォルニア州で毎年開催される犬のコンテストである。外見の「醜さ」を競う形式をとるが、主催者は「すべての犬を特別でユニークにする不完全さを称える」行事と位置づけており、出場犬の多くは保護施設から引き取られた保護犬である。\n長年、カリフォルニア州ペタルーマのソノマ・マリン・フェア（Sonoma-Marin Fair）の一行事として6月に開かれてきたが、2025年に同州サンタローザのソノマ・カウンティ・フェア（Sonoma County Fair）へ移り、8月開催となった。主催はソノマ・マリン農業協会（Sonoma-Marin Agricultural Association）である。優勝犬の飼い主には賞金とトロフィーが贈られ、優勝犬はニューヨークでNBCの朝の情報番組『Today』に出演するのが通例となっている。",
+"gemma": 232
+},
+{
+"kind": "lang-ta",
+"text": "ரகுபதி ராகவ ராஜாராம் (Raghupati Raghav Raja Ram, தேவநாகிரி: रघुपति राघव राजाराम) புகழ்பெற்ற இந்து பக்தி பாடல் ஆகும். இப்பாடல் சில நேரங்களில் 'ராம் துன்' என்று அழைக்கப்படுகிறது) மகாத்மா காந்தி இந்த பாடலை அதிகம் பயன்படுத்தியதால் புகழடைந்தது.\nபொதுவாக அனைவரும் பாடும் இந்த பாடலின் பதிப்புக்கு, விஷ்ணு திகம்பர் பாலசுக்கர் இசையமைத்தார். காந்தியோடு அவருடைய ஆதரவாளர்கள் 241 மைல் தண்டி யாத்திரைக்குச் சென்றபோது இந்த பாடலைப் பாடியவாறு சென்றனர்.",
+"gemma": 130
+},
+{
+"kind": "lang-de",
+"text": "Der Haley-Gletscher ist ein Gletscher an der Black-Küste des Palmerlands auf der Antarktischen Halbinsel. Er fließt in südöstlicher Richtung entlang der Nordseite des Rowley-Massivs zum Odom Inlet.\nDer United States Geological Survey kartierte ihn im Jahr 1974. Das Advisory Committee on Antarctic Names benannte den Gletscher 1976 nach Philip H. Haley (* 1952), Biologe des United States Antarctic Research Program auf der Palmer-Station im Jahr 1973.",
+"gemma": 115
+},
+{
+"kind": "lang-en",
+"text": "Probation Officer was a British TV series that ran from 1959–1962 about probation officers. It was made by Associated Television and starred John Paul, Jessica Spencer, David Davies and John Scott. Other actors who appeared in the series include Henry Oscar, Honor Blackman, Windsor Davies and Billy Milton.\nIt was created by Julian Bond and was the first ever one-hour TV drama to screen on ITV. Bond spent months researching the show from real life cases.",
+"gemma": 99
+},
+{
+"kind": "lang-ar",
+"text": "ملعب شيزوكا \"إكوبا\" (اليابانية: 静岡スタジアム・エコパ) هو ملعب رياضي يستخدم أساساً لكرة القدم. يقع الملعب في فوكوروي، محافظة شيزوكا، اليابان. يسع الملعب لجلوس 50,889 شخص. أفتتح ملعب شيزوكا عام 2001 وقد لعبت عليه بعض مباريات من كأس العالم لكرة القدم في السنة التالية، بما في ذلك بلجيكا ضد روسيا في دور المجموعات (التي فازت بها بلجيكا 3−2) ومباراة ربع النهائي بين البرازيل وإنجلترا (والتي فازت بها البرازيل 2−1).\nيعتبر الملعب الرئيسي بناديي جوبيلو إيواتا وشيميزو إس بولس.",
+"gemma": 179
+},
+{
+"kind": "lang-tr",
+"text": "Toroslar Bocce Tesisi, Mersin ilinin Toroslar ilçesinde bulunan, bocce etkinlikleri için yapılan 16 kortlu bir kapalı spor salonudur. 2013 Akdeniz Oyunları için inşa edilen ve 2013 yılında açılan salon 1.000 kişilik oturma kapasitesine sahiptir. Mersin Gençlik ve Spor İl Müdürlüğü'ne aittir.\nTesis Toroslar Belediyespor bocce takımına ev sahipliği yapmaktadır. 2013 Akdeniz Oyunları'nın Bocce müsabakaları 25-29 Haziran tarihlerinde salonda gerçekleştirildi.",
+"gemma": 144
+},
+{
+"kind": "lang-zh",
+"text": "新知客是一本面向大众的科学生活期刊。其前身是1980年创办于天津的科普期刊《科学与生活》，在20世纪80年代的中国大陆地区影响极大，发行量一度接近200万份。进入21世纪后，其影响力一度衰减，发行量萎缩。\n2006年，欧洲最大的专业期刊出版集团古纳雅尔公司（G+J）(link （页面存档备份，存于互联网档案馆）)注资《科学与生活》，引入其在欧洲的多本科普期刊《Focus》 (link （页面存档备份，存于互联网档案馆）)，《P.M.》 (link)，《muy》 (link （页面存档备份，存于互联网档案馆）)，《Ca》 (link （页面存档备份，存于互联网档案馆）)等的版权内容，同时将其更名为《新知客》，于2006年3月推出创刊号，并并投入大量资金在中国大陆各大城市进行市场推广，使得《新知客》迅速重新成为科普期刊的领军者。\n2007年之后，《新知客》逐渐从购买外刊版权转向自主原创，从时尚科普转向“科学新闻”，并于2009年8月改版，完全从科普期刊转型成为一本科学生活类期刊。\n于2010年12月刊开始休刊，至今。",
+"gemma": 288
+},
+{
+"kind": "lang-el",
+"text": "Ο Αθλητικός Όμιλος Αίολος Αγυιάς Πατρών είναι ελληνικό αθλητικό σωματείο που δραστηριοποιείται στην περιοχή της Αγυιάς, στην Πάτρα, στο νομό Αχαΐας όπου και βρίσκεται η έδρα των τμημάτων του. Επίσημο έτος ίδρυσής του είναι το 2012 και οι αθλητές του αγωνίζονται με χρώματα το μπλε και το άσπρο. Στο έμβλημά του απεικονίζεται ο μυθολογικός θεός του ανέμου, ο Αίολος. Διατηρεί ενεργά τμήματα καλαθοσφαίρισης, ποδοσφαίρου, πετοσφαίρισης, κολύμβησης και τοιχοσφαίρησης.",
+"gemma": 183
+},
+{
+"kind": "lang-es",
+"text": "Ennis (del gaélico: Inis, «isla») es la capital y la mayor ciudad del Condado de Clare en la costa oeste de Irlanda, a las orillas del río Fergus y a 241 km de Dublín y 67 km de Galway. Su nombre es una abreviación del original Inis Cluain Ramh Fhada. La población de Ennis está situada a apenas 19 km al norte del Aeropuerto de Shannon, y a relativa poca distancia de atracciones turísticas como los Acantilados de Moher, el Castillo de Bunratty o el de Dromoreland.",
+"gemma": 131
+},
+{
+"kind": "lang-pt",
+"text": "Anundo Jacó (c. 25 de julho de 1008 – c. 1050) – conhecido na Suécia como Anund Jakob ou Anund Kolbränna – foi rei da Suécia de aproximadamente 1021-1022 até à sua morte em 1050. Era o filho mais velho do rei Olavo, o Tesoureiro e de sua esposa Astride dos Obotritas. Promoveu a cristianização do país, numa época em que o templo de Uppsala ainda era um foco de poder do paganismo traditional nórdico. Tal como o seu pai, mandou cunhar moeda com o seu nome, em Sigtuna.",
+"gemma": 151
+},
+{
+"kind": "lang-vi",
+"text": "Đặc công quái vật (tên tiếng Anh: Creature Commandos) là bộ phim truyền hình hoạt hình người lớn dựa trên một nhóm nhân vật cùng tên của DC Comics. Phim được sản xuất bởi DC Studios và Warner Bros. Animation, và là phần phim truyền hình đầu tiên của Vũ trụ DC (DCU) đồng thời cũng là bộ phim đầu tiên của loạt phim. Bộ phim sẽ tập trung vào một nhóm quái vật tập hợp cùng nhau để hoạt động ngầm và được lãnh đạo bởi Amanda Waller. Bảy tập phim sẽ được chấp bút bởi James Gunn.",
+"gemma": 119
+},
+{
+"kind": "file.json",
+"text": "{\n  \"compilerOptions\": {\n    \"target\": \"ES2022\",\n    \"lib\": [\"ES2023\", \"DOM\", \"DOM.Iterable\"],\n    \"module\": \"ESNext\",\n    \"moduleResolution\": \"bundler\",\n    \"jsx\": \"react-jsx\",\n    \"strict\": true,\n    \"noUnusedLocals\": true,\n    \"noUnusedParameters\": true,\n    \"noFallthroughCasesInSwitch\": true,\n    \"skipLibCheck\": true,\n    \"isolatedModules\": true,\n    \"verbatimModuleSyntax\": true,\n    \"noEmit\": true,\n    \"types\": [\"vite/client\"]\n  },\n  \"include\": [\"src\", \"vite.config.ts\"]\n}\n",
+"gemma": 175
+},
+{
+"kind": "lang-km",
+"text": "ថងសិង្ហធម្មាវង្ស ( ឡាវ : ທອງສິງ ທຳມະວົງ កើតថ្ងៃទី ១២ មេសា ១៩៤៤) ជា អ្នកនយោបាយ ឡាវ ដែលធ្លាប់ធ្វើជា នាយករដ្ឋមន្ត្រីឡាវ ពីឆ្នាំ ២០១០ ដល់ឆ្នាំ ២០១៦។ គាត់គឺជាសមាជិកនៃ គណបក្សបដិវត្តន៍ប្រជាជនឡាវ (LPRP) និងជាសមាជិកនៃ ការិយាល័យនយោបាយ LPRP តាំងពីឆ្នាំ 1991 ។ បច្ចុប្បន្នគាត់បម្រើការក្នុង រដ្ឋសភាឡាវ តំណាងឱ្យ ខេត្តហ្លួងប្រាបាង (មណ្ឌលទី៦)  និង ជាប្រធានរដ្ឋសភា ពីឆ្នាំ ២០០៦ ដល់ឆ្នាំ ២០១០។  លោកបានក្លាយជានាយករដ្ឋមន្ត្រីនៅថ្ងៃទី 23 ខែធ្នូឆ្នាំ 2010 ហើយបានចាកចេញពីតំណែងនៅថ្ងៃទី 20 ខែមេសាឆ្នាំ 2016 ។",
+"gemma": 258
+},
+{
+"kind": "lang-th",
+"text": "ทอมัส โวลซีย์ (อังกฤษ: Thomas Wolsey) (มีนาคม ค.ศ. 1473 - 29 พฤศจิกายน ค.ศ. 1530) เป็นนักการเมืองชาวอังกฤษและพระคาร์ดินัลแห่งคริสตจักรโรมันคาทอลิก เมื่อเจ้าชายเฮนรีขึ้นครองราชย์เป็นพระมหากษัตริย์อังกฤษในปี ค.ศ. 1509 วอลเซย์ก็ได้เป็นอนุศาสนาจารย์ส่วนพระองค์\nในคริสตจักรแห่งอังกฤษ เขาได้ดำรงตำแหน่งอาร์ชบิชอปแห่งยอร์ก ซึ่งเป็นตำแหน่งสำคัญที่สุดเป็นอันดับสองในคริสตจักรแห่งอังกฤษ และจากนั้นได้สมณศักดิ์เป็นพระคาร์ดินัลในปี ค.ศ. 1515 ทำให้เขามีบทบาทสำคัญมากขึ้น สูงกว่าแม้แต่อาร์ชบิชอปแห่งแคนเทอร์เบอรี",
+"gemma": 207
+},
+{
+"kind": "lang-fa",
+"text": "مارگارت انطاکیه-لوزینیان (فرانسوی: Marguerite‎; ح. ۱۲۴۴ – ۳۰ ژانویهٔ ۱۳۰۸) که با نام مارگارت طرابلس نیز شناخته می‌شود، دختر هنری انطاکیه و ایزابلا قبرسی و یکی از اشراف اوترمر که در ارباب‌نشین صور حکم می‌راند. وی یکی از اعضای خاندان انطاکیه-لوزینیان، با ژان مونتفورت، ارباب صور ازدواج کرد و پس از مرگ وی در سال ۱۲۸۴ کنترل این ارباب‌نشین در دست گرفت. وی با منصور قلاوون معاهده صلحی امضا کرد و تا سال ۱۲۹۱ به حکومت هود در صور ادامه داد. پس از سقوط صور به دست ممالیک، وی به قبرس، کانون خاندان لوزینیان رفت.",
+"gemma": 185
+},
+{
+"kind": "file.ts",
+"text": "/// <reference types=\"vitest/config\" />\nimport { defineConfig } from 'vite';\nimport react from '@vitejs/plugin-react';\nimport tailwindcss from '@tailwindcss/vite';\n\n// The exe embeds ui/dist (no devUrl: see docs/development.md). `npm run dev` serves the UI with a mock core.\nexport default defineConfig({\n  plugins: [react(), tailwindcss()],\n  clearScreen: false,\n  server: { port: 5173, strictPort: true },\n  build: { outDir: 'dist', emptyOutDir: true, target: 'es2022' },\n  test: { include: ['src/**/*.test.ts'] },\n});\n",
+"gemma": 162
+},
+{
+"kind": "lang-hi",
+"text": "दानिश तैमूर (उर्दू: دانش تیمور; जन्म 16 फ़रवरी 1983) एक पाकिस्तानी अभिनेता, निर्माता, होस्ट और पूर्व फैशन मॉडल हैं। 2005 में अपने अभिनय करियर की शुरुआत करने वाले तैमूर को उर्दू टेलीविजन श्रृंखला 2018-2019 के नाटक अब देख खुदा क्या करता है में उनके एंटीहीरो अवतार के बाद से विषाक्त मर्दानगी के एक रूप को चित्रित करने वाली भूमिकाओं के लिए जाना जाता हैं। उन्होंने सिनेमा में भी काम किया है।\nउनके उल्लेखनीय नाटकों में रिहाई (2013), अब देख खुदा क्या करता है (2018-2019), दीवानगी (2019-2020), इश्क है (2021) और कैसी तेरी खुदगर्ज़ी (2022) शामिल हैं।",
+"gemma": 181
+},
+{
+"kind": "toolresult",
+"text": "{\"path\":\"ui/vite.config.ts\",\"content\":\"/// <reference types=\\\"vitest/config\\\" />\\nimport { defineConfig } from 'vite';\\nimport react from '@vitejs/plugin-react';\\nimport tailwindcss from '@tailwindcss/vite';\\n\\n// The exe embeds ui/dist (no devUrl: see docs/development.md). `npm run dev` serves the UI with a mock core.\\nexport default defineConfig({\\n  plugins: [react(), tailwindcss()],\\n  clearScreen: false,\\n  server: { port: 5173, strictPort: true },\\n  build: { outDir: 'dist', emptyOutDir: true, target: 'es2022' },\\n  test: { include: ['src/**/*.test.ts'] },\\n});\\n\",\"lines\":14}",
+"gemma": 192
+},
+{
+"kind": "file.json",
+"text": "{\n  \"name\": \"progravity-ui\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {\n    \"dev\": \"vite\",\n    \"build\": \"tsc --noEmit && vite build\",\n    \"test\": \"vitest run\"\n  },\n  \"dependencies\": {\n    \"@base-ui/react\": \"1.9.0\",\n    \"lucide-react\": \"1.85.0\",\n    \"react\": \"19.3.1\",\n    \"react-dom\": \"19.3.1\",\n    \"zustand\": \"5.1.0\"\n  },\n  \"devDependencies\": {\n    \"@tailwindcss/vite\": \"4.3.5\",\n    \"@types/react\": \"19.3.3\",\n    \"@types/react-dom\": \"19.3.0\",\n    \"@vitejs/plugin-react\": \"6.3.0\",\n    \"tailwindcss\": \"4.3.5\",\n    \"typescript\": \"7.0.2\",\n    \"vite\": \"8.4.0\",\n    \"vitest\": \"5.1.2\"\n  }\n}\n",
+"gemma": 274
+},
+{
+"kind": "toolresult",
+"text": "{\"path\":\"ui/tsconfig.json\",\"content\":\"{\\n  \\\"compilerOptions\\\": {\\n    \\\"target\\\": \\\"ES2022\\\",\\n    \\\"lib\\\": [\\\"ES2023\\\", \\\"DOM\\\", \\\"DOM.Iterable\\\"],\\n    \\\"module\\\": \\\"ESNext\\\",\\n    \\\"moduleResolution\\\": \\\"bundler\\\",\\n    \\\"jsx\\\": \\\"react-jsx\\\",\\n    \\\"strict\\\": true,\\n    \\\"noUnusedLocals\\\": true,\\n    \\\"noUnusedParameters\\\": true,\\n    \\\"noFallthroughCasesInSwitch\\\": true,\\n    \\\"skipLibCheck\\\": true,\\n    \\\"isolatedModules\\\": true,\\n    \\\"verbatimModuleSyntax\\\": true,\\n    \\\"noEmit\\\": true,\\n    \\\"types\\\": [\\\"vite/client\\\"]\\n  },\\n  \\\"include\\\": [\\\"src\\\", \\\"vite.config.ts\\\"]\\n}\\n\",\"lines\":20}",
+"gemma": 200
+},
+{
+"kind": "file.rs",
+"text": "//! Bounded in-memory activity log (no files, so nothing accumulates on disk).\nuse std::{collections::VecDeque, sync::Mutex};\n\nstatic LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());\nconst MAX: usize = 400;\n\npub fn add(line: String) {\n    let mut l = LOG.lock().unwrap();\n    if l.len() >= MAX {\n        l.pop_front();\n    }\n    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() % 86_400_000).unwrap_or(0);\n    let t = ms / 1000;\n    l.push_back(format!(\"{:02}:{:02}:{:02}.{:03} {line}\", t / 3600, t / 60 % 60, t % 60, ms % 1000)); // UTC\n}\n\npub fn snapshot() -> Vec<String> {\n    LOG.lock().unwrap().iter().cloned().collect()\n}\n",
+"gemma": 271
+},
+{
+"kind": "toolresult",
+"text": "{\"path\":\"ui/package.json\",\"content\":\"{\\n  \\\"name\\\": \\\"progravity-ui\\\",\\n  \\\"private\\\": true,\\n  \\\"type\\\": \\\"module\\\",\\n  \\\"scripts\\\": {\\n    \\\"dev\\\": \\\"vite\\\",\\n    \\\"build\\\": \\\"tsc --noEmit && vite build\\\",\\n    \\\"test\\\": \\\"vitest run\\\"\\n  },\\n  \\\"dependencies\\\": {\\n    \\\"@base-ui/react\\\": \\\"1.9.0\\\",\\n    \\\"lucide-react\\\": \\\"1.85.0\\\",\\n    \\\"react\\\": \\\"19.3.1\\\",\\n    \\\"react-dom\\\": \\\"19.3.1\\\",\\n    \\\"zustand\\\": \\\"5.1.0\\\"\\n  },\\n  \\\"devDependencies\\\": {\\n    \\\"@tailwindcss/vite\\\": \\\"4.3.5\\\",\\n    \\\"@types/react\\\": \\\"19.3.3\\\",\\n    \\\"@types/react-dom\\\": \\\"19.3.0\\\",\\n    \\\"@vitejs/plugin-react\\\": \\\"6.3.0\\\",\\n    \\\"tailwindcss\\\": \\\"4.3.5\\\",\\n    \\\"typescript\\\": \\\"7.0.2\\\",\\n    \\\"vite\\\": \\\"8.4.0\\\",\\n    \\\"vitest\\\": \\\"5.1.2\\\"\\n  }\\n}\\n\",\"lines\":28}",
+"gemma": 311
+},
+{
+"kind": "file.tsx",
+"text": "import { StrictMode } from 'react';\nimport { createRoot } from 'react-dom/client';\nimport './styles.css';\nimport { connect } from './tauri';\nimport { App, applyTheme } from './App';\nimport { newChat, pick, pickFiles, setDraft, setPerm, start, useApp } from './store';\n\n// For scripts/smoke.mjs, which drives this window over a test-only DevTools port: the same\n// actions the menus call. Scripts here could already reach the core's IPC, so this adds no reach.\nObject.assign(window, { progravity: { state: useApp.getState, setPerm, setDraft, newChat, pick, pickFiles } });\n\n// `bridge` is a live binding: nothing calls the core before connect() has set it.\nawait connect();\napplyTheme(useApp.getState().theme);\ncreateRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);\nvoid start();\n",
+"gemma": 221
+},
+{
+"kind": "file.rs",
+"text": "//! Live checks of ADR 0006 with the second page, in debug builds with PROGRAVITY_EXPERIMENT set only,\n//! driven through the dev bridge (`/experiment`, scripts/experiment.mjs). The page is the app's\n//! own extra page (gemini.rs `Page::EXTRA`); entry 2 is the app's own (server.rs, relay.rs).\nuse crate::gemini::Page;\nuse serde_json::{json, Value};\nuse tauri::{AppHandle, Manager};\n\npub(crate) mod media;\n\npub fn enabled() -> bool {\n    std::env::var_os(\"PROGRAVITY_EXPERIMENT\").is_some()\n}\n\n/// Dev bridge actions: page2 | close2 | status | codes.\npub async fn act(app: &AppHandle, action: &str) -> Result<Value, String> {\n    if !enabled() { return Err(\"PROGRAVITY_EXPERIMENT is not set\".into()); }\n    match action {\n        \"page2\" | \"close2\" => {\n            let open = action == \"page2\";\n            crate::gemini::experiment_page(app, open).await?;\n            Ok(json!({ \"open\": open }))\n        }\n        \"status\" => Ok(json!({ \"page2\": app.get_webview_window(Page::EXTRA.label()).is_some() })),\n        \"codes\" => Ok(media::codes()),\n        _ => Err(\"unknown action\".into()),\n    }\n}\n",
+"gemma": 342
+},
+{
+"kind": "file.toml",
+"text": "[package]\nname = \"progravity\"\nversion = \"0.8.0\"\nedition = \"2021\"\n\n[build-dependencies]\ntauri-build = { version = \"2\", features = [] }\n\n[dependencies]\ntauri = { version = \"2\", features = [\"tray-icon\"] }\nserde = { version = \"1\", features = [\"derive\"] }\nserde_json = \"1\"\naxum = \"0.8\"\ntokio = { version = \"1\", features = [\"net\", \"rt-multi-thread\", \"macros\", \"process\", \"io-util\", \"sync\", \"time\"] }\nsha2 = \"0.11\"\nbase64 = \"0.23\"\ngetrandom = \"0.4\"\ntauri-plugin-single-instance = \"2\"\ntauri-plugin-dialog = \"2\"\ntauri-plugin-opener = \"2\"\nsimilar = \"3\"\nglobset = \"0.4.22\"\nignore = \"0.4.35\"\nregex = \"1.13.2\"\nurl = \"2\"\nhtml5ever = \"0.40\"\n# Already part of axum; `util` gives ServiceExt::oneshot for requests that come over the relay.\ntower = { version = \"0.5\", default-features = false, features = [\"util\"] }\n\n[profile.release]\nopt-level = \"s\"\nlto = true\ncodegen-units = 1\nstrip = true\npanic = \"abort\"\n\n[target.'cfg(windows)'.dependencies]\nwebview2-com = \"0.39.1\"\nwindows = { version = \"0.62.2\", features = [\"Win32_Networking_WinHttp\", \"Win32_Networking_WinSock\", \"Win32_Storage_FileSystem\", \"Win32_System_SystemInformation\", \"Win32_System_Threading\"] }\n",
+"gemma": 442
+}
+]

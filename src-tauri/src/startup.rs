@@ -1,0 +1,482 @@
+//! Launch state for the main window.
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Cow,
+    sync::{atomic::{AtomicBool, Ordering}, Mutex},
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager, Webview};
+use tokio::sync::{watch, Notify};
+use crate::log::{self, Event};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    Engine,
+    Signin,
+    Tools,
+    Models,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    SignIn,
+    RobotCheck,
+    ShowGemini,
+    Setup,
+    Retry,
+    Restart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    SignInRequired,
+    RobotCheck,
+    EngineOpenFailed,
+    EngineWakeFailed,
+    EngineRecoveryFailed,
+    GeminiPageStalled,
+    NetworkUnavailable,
+    GeminiServerError,
+    AccountMismatch,
+    CustomAppsUnavailable,
+    CustomAppRefused,
+    CustomAppLinkFailed,
+    CloudflaredMissing,
+    CloudflaredStartFailed,
+    TunnelUnavailable,
+    TunnelClosed,
+    RelayUnavailable,
+    RelayRefused,
+    RelayOutdated,
+    RelayTokenRefused,
+    RelayUpdateFailed,
+    LocalServerFailed,
+    ConnectionStopped,
+    ModelsUnavailable,
+    SavedStateLocked,
+    SavedStateCorrupt,
+    SavedStateRestoreFailed,
+    SavedStateTooLarge,
+    SavedStateUnavailable,
+    DataFolderUnavailable,
+    PreviousBrowserRunning,
+    MainWindowFailed,
+    MainWindowRecoveryFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct Issue {
+    reason: Reason,
+    action: Action,
+    detail: &'static str,
+}
+
+impl Reason {
+    pub fn issue(self) -> Issue {
+        use Action::{Restart, Retry, Setup, ShowGemini};
+        let (action, detail) = match self {
+            Self::SignInRequired => (Action::SignIn, "Gemini needs your Google sign-in, so sign in in Gemini’s window."),
+            Self::RobotCheck => (Action::RobotCheck, "Google needs you to complete its robot check in Gemini’s window."),
+            Self::EngineOpenFailed => (Restart, "Gemini’s window could not open, so restart Progravity."),
+            Self::EngineWakeFailed => (Restart, "Gemini’s window could not wake up, so restart Progravity."),
+            Self::EngineRecoveryFailed => (Restart, "Gemini’s page could not reopen, so restart Progravity."),
+            Self::GeminiPageStalled => (Retry, "Gemini’s page stopped loading, so retry now."),
+            Self::NetworkUnavailable => (Retry, "Gemini’s page could not load, so check your internet connection and retry."),
+            Self::GeminiServerError => (Retry, "Google’s server returned an error, so retry now."),
+            Self::AccountMismatch => (ShowGemini, "Progravity could not confirm the expected Google account, so open Gemini to check which account is signed in."),
+            Self::CustomAppsUnavailable => (ShowGemini, "Gemini did not show Create custom app, so open Gemini to check whether custom apps are available for your account."),
+            Self::CustomAppRefused => (Retry, "Google refused the custom app connection, so retry now."),
+            Self::CustomAppLinkFailed => (Retry, "Progravity could not finish linking its custom app in Gemini, so retry now."),
+            Self::CloudflaredMissing => (Setup, "The quick tunnel program that comes with Progravity is missing, so reinstall Progravity or set up a stable address in Connection settings."),
+            Self::CloudflaredStartFailed => (Setup, "The quick tunnel program could not start, so open Connection settings to set up a stable address."),
+            Self::TunnelUnavailable => (Retry, "The quick tunnel did not become reachable, so check your internet connection and retry."),
+            Self::TunnelClosed => (Retry, "The quick tunnel closed, so retry now."),
+            Self::RelayUnavailable => (Retry, "The stable address is unreachable, so check your internet connection and retry."),
+            Self::RelayRefused => (Setup, "The stable address refused this installation, so open Connection settings and set it up again."),
+            Self::RelayOutdated => (Setup, "The stable address needs an update, so open Connection settings to update it."),
+            Self::RelayTokenRefused => (Setup, "Cloudflare no longer accepts the saved token, so add a new one in Connection settings."),
+            Self::RelayUpdateFailed => (Retry, "Progravity could not update the stable address. Check your internet connection and retry."),
+            Self::LocalServerFailed => (Restart, "Progravity could not start its local tool server, so restart Progravity."),
+            Self::ConnectionStopped => (Restart, "Progravity’s connection stopped, so restart Progravity."),
+            Self::ModelsUnavailable => (Retry, "Progravity could not read Gemini’s model list, so retry now."),
+            Self::SavedStateLocked => (Restart, "Another program is using a Progravity data file, so close that program and restart Progravity."),
+            Self::SavedStateCorrupt => (Restart, "A Progravity data file is damaged, so preserve it and restore a valid copy before restarting Progravity."),
+            Self::SavedStateRestoreFailed => (Restart, "Progravity could not restore a damaged data file, so check free space and file permissions before restarting Progravity."),
+            Self::SavedStateTooLarge => (Restart, "A Progravity data file is too large, so keep a copy and restore a smaller valid file before restarting Progravity."),
+            Self::SavedStateUnavailable => (Restart, "Progravity could not use its saved data, so check free space and file permissions before restarting Progravity."),
+            Self::DataFolderUnavailable => (Restart, "Progravity could not prepare its data folder, so check its permissions before restarting Progravity."),
+            Self::PreviousBrowserRunning => (Restart, "Progravity could not finish waiting for its previous browser, so restart Progravity when that browser closes."),
+            Self::MainWindowFailed => (Restart, "Progravity’s window could not open, so restart Progravity."),
+            Self::MainWindowRecoveryFailed => (Restart, "Progravity’s window could not reopen, so restart Progravity."),
+        };
+        Issue { reason: self, action, detail }
+    }
+
+    pub fn detail(self) -> &'static str { self.issue().detail }
+
+    pub fn retryable(self) -> bool { self.issue().action == Action::Retry }
+
+    pub fn progress(self) -> Progress {
+        let issue = self.issue();
+        match issue.action {
+            Action::SignIn | Action::RobotCheck | Action::Setup => Progress::NeedsUser { issue },
+            Action::ShowGemini | Action::Retry | Action::Restart => Progress::Failed { issue },
+        }
+    }
+
+    pub fn saved_state(error: &str) -> Self {
+        // Store errors name the kind before their advice, which can also mention a damaged file.
+        let cause = error.split_once(". ").map_or(error, |(cause, _)| cause);
+        if cause.ends_with(" is locked") {
+            Self::SavedStateLocked
+        } else if cause.ends_with(" is corrupt") {
+            Self::SavedStateCorrupt
+        } else if cause.ends_with("its backup could not be restored") {
+            Self::SavedStateRestoreFailed
+        } else if cause.ends_with("exceeds its size limit") {
+            Self::SavedStateTooLarge
+        } else {
+            Self::SavedStateUnavailable
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Progress {
+    Waiting,
+    Running { detail: Cow<'static, str> },
+    Done,
+    NeedsUser { #[serde(flatten)] issue: Issue },
+    Failed { #[serde(flatten)] issue: Issue },
+}
+
+/// What the diagnostic report may say about a step: its state and reason code, never its text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticState {
+    Waiting, Running, Done, NeedsUser(Reason), Failed(Reason),
+}
+
+impl Progress {
+    fn diagnostic_state(&self) -> DiagnosticState {
+        match self {
+            Self::Waiting => DiagnosticState::Waiting,
+            Self::Running { .. } => DiagnosticState::Running,
+            Self::Done => DiagnosticState::Done,
+            Self::NeedsUser { issue } => DiagnosticState::NeedsUser(issue.reason),
+            Self::Failed { issue } => DiagnosticState::Failed(issue.reason),
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Row {
+    id: Step,
+    #[serde(flatten)]
+    progress: Progress,
+    #[serde(skip)]
+    timing: Option<Timing>,
+    /// When the step last changed state, from startup or the last reset (diagnostic report).
+    #[serde(skip)]
+    changed_ms: u128,
+}
+
+#[derive(Clone, Copy)]
+struct Timing {
+    since: Instant,
+    detail: &'static str,
+    slow: u64,
+}
+
+impl Timing {
+    fn progress(self, now: Instant) -> Progress {
+        let seconds = now.duration_since(self.since).as_secs();
+        let detail = if seconds >= self.slow {
+            Cow::Owned(format!("{} ({seconds} seconds so far)", self.detail))
+        } else {
+            Cow::Borrowed(self.detail)
+        };
+        Progress::Running { detail }
+    }
+}
+
+#[derive(Clone, Serialize)]
+struct Fatal {
+    title: &'static str,
+    #[serde(flatten)]
+    issue: Issue,
+}
+
+#[derive(Clone, Serialize)]
+pub struct Snapshot {
+    steps: [Row; 4],
+    ready: bool,
+    started_ms: u64,
+    #[serde(skip)]
+    started: Instant,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fatal: Option<Fatal>,
+}
+
+impl Snapshot {
+    fn new(started_ms: u64) -> Self {
+        Self {
+            steps: [Step::Engine, Step::Signin, Step::Tools, Step::Models]
+                .map(|id| Row { id, progress: Progress::Waiting, timing: None, changed_ms: 0 }),
+            ready: false,
+            started_ms,
+            started: Instant::now(),
+            fatal: None,
+        }
+    }
+
+    fn update(&mut self, step: Step, progress: Progress) -> bool {
+        if self.fatal.is_some() { return false; }
+        let row = &mut self.steps[step as usize];
+        if !matches!(progress, Progress::Running { .. }) { row.timing = None; }
+        if row.progress == progress { return false; }
+        let state = progress.diagnostic_state();
+        if row.progress.diagnostic_state() != state {
+            // The clock's detail changes every second; only a new state is a diagnostic event.
+            row.changed_ms = self.started.elapsed().as_millis();
+            log::record(Event::Startup(step, state));
+        }
+        row.progress = progress;
+        self.ready = self.steps.iter().all(|row| row.progress == Progress::Done);
+        true
+    }
+
+    fn work(&mut self, step: Step, detail: &'static str, slow: u64, now: Instant) -> bool {
+        if self.fatal.is_some() { return false; }
+        let row = &mut self.steps[step as usize];
+        let since = row.timing.map_or(now, |timing| timing.since);
+        let timing = Timing { since, detail, slow };
+        row.timing = Some(timing);
+        self.update(step, timing.progress(now))
+    }
+
+    fn fail(&mut self, title: &'static str, reason: Reason) {
+        self.ready = false;
+        self.fatal = Some(Fatal { title, issue: reason.issue() });
+    }
+}
+
+pub struct Startup {
+    snapshot: Mutex<Snapshot>,
+    initialized: AtomicBool,
+    retry: [watch::Sender<()>; 4],
+    running: Notify,
+}
+
+impl Startup {
+    pub fn new(started_ms: u64) -> Self {
+        Self {
+            snapshot: Mutex::new(Snapshot::new(started_ms)),
+            initialized: AtomicBool::new(false),
+            retry: std::array::from_fn(|_| watch::channel(()).0),
+            running: Notify::new(),
+        }
+    }
+}
+
+pub fn initialized(app: &AppHandle) -> bool {
+    app.state::<Startup>().initialized.load(Ordering::Acquire)
+}
+
+pub fn mark_initialized(app: &AppHandle) {
+    app.state::<Startup>().initialized.store(true, Ordering::Release);
+}
+
+pub fn fatal(app: &AppHandle, title: &'static str, reason: Reason) {
+    let startup = app.state::<Startup>();
+    let mut snapshot = startup.snapshot.lock().unwrap();
+    snapshot.fail(title, reason);
+    log::record(Event::Fatal(reason));
+    emit(app, &snapshot);
+}
+
+pub fn diagnostics(startup: &Startup) -> [(Step, DiagnosticState, u128); 4] {
+    startup.snapshot.lock().unwrap().steps.clone()
+        .map(|row| (row.id, row.progress.diagnostic_state(), row.changed_ms))
+}
+
+#[tauri::command]
+pub fn startup_quit(app: AppHandle, startup: tauri::State<'_, Startup>) -> Result<(), String> {
+    if startup.snapshot.lock().unwrap().fatal.is_none() { return Err("Startup has not failed.".into()); }
+    app.exit(1);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn startup_restart(app: AppHandle, startup: tauri::State<'_, Startup>) -> Result<(), String> {
+    {
+        let snapshot = startup.snapshot.lock().unwrap();
+        let offered = snapshot.fatal.as_ref().is_some_and(|f| f.issue.action == Action::Restart)
+            || snapshot.steps.iter().any(|r| matches!(r.progress, Progress::Failed { issue } if issue.action == Action::Restart));
+        if !offered { return Err("Restart is no longer needed.".into()); }
+    }
+    crate::api::app_restart(app).await
+}
+
+#[tauri::command]
+pub fn startup_retry(startup: tauri::State<'_, Startup>, step: Step) -> Result<(), String> {
+    let snapshot = startup.snapshot.lock().unwrap();
+    if snapshot.fatal.is_some() || !matches!(
+        snapshot.steps[step as usize].progress,
+        Progress::Failed { issue } if issue.action == Action::Retry
+    ) {
+        return Err("This step is no longer waiting for a retry.".into());
+    }
+    startup.retry[step as usize].send_replace(());
+    Ok(())
+}
+
+pub fn retries(app: &AppHandle, step: Step) -> watch::Receiver<()> {
+    app.state::<Startup>().retry[step as usize].subscribe()
+}
+
+pub async fn pause(retry: &mut watch::Receiver<()>, seconds: u64) {
+    tokio::select! {
+        _ = retry.changed() => {},
+        _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
+    }
+}
+
+#[tauri::command]
+pub fn startup_get(webview: Webview, startup: tauri::State<'_, Startup>) -> Result<Snapshot, String> {
+    crate::attach::main_only(&webview)?;
+    Ok(startup.snapshot.lock().unwrap().clone())
+}
+
+fn emit(app: &AppHandle, snapshot: &Snapshot) {
+    // Keep concurrent changes and their emissions in the same order.
+    let _ = app.emit_to("main", "startup", snapshot);
+}
+
+pub fn set(app: &AppHandle, step: Step, progress: Progress) {
+    let startup = app.state::<Startup>();
+    let mut snapshot = startup.snapshot.lock().unwrap();
+    if snapshot.update(step, progress) { emit(app, &snapshot); }
+}
+
+pub fn fail(app: &AppHandle, step: Step, reason: Reason) {
+    set(app, step, reason.progress());
+}
+
+pub fn reset(app: &AppHandle) {
+    let startup = app.state::<Startup>();
+    let mut snapshot = startup.snapshot.lock().unwrap();
+    *snapshot = Snapshot::new(crate::store::now());
+    emit(app, &snapshot);
+}
+
+pub fn ready(app: &AppHandle) -> bool {
+    app.state::<Startup>().snapshot.lock().unwrap().ready
+}
+
+pub fn begin_signin(app: &AppHandle) {
+    let startup = app.state::<Startup>();
+    let mut snapshot = startup.snapshot.lock().unwrap();
+    if matches!(snapshot.steps[Step::Signin as usize].progress, Progress::Waiting)
+        && snapshot.work(Step::Signin, "Checking whether you’re signed in to Google", 5, Instant::now())
+    {
+        emit(app, &snapshot);
+        startup.running.notify_one();
+    }
+}
+
+pub fn work(app: &AppHandle, step: Step, detail: &'static str, slow: u64) {
+    let startup = app.state::<Startup>();
+    let mut snapshot = startup.snapshot.lock().unwrap();
+    if snapshot.work(step, detail, slow, Instant::now()) {
+        emit(app, &snapshot);
+        startup.running.notify_one();
+    }
+}
+
+/// Keep an elapsed value moving even while the underlying operation has nothing new to report.
+pub async fn report_slow_steps(app: AppHandle) {
+    let startup = app.state::<Startup>();
+    loop {
+        let running = {
+            let mut snapshot = startup.snapshot.lock().unwrap();
+            let now = Instant::now();
+            let mut changed = false;
+            let mut running = false;
+            for step in [Step::Engine, Step::Signin, Step::Tools, Step::Models] {
+                if let Some(timing) = snapshot.steps[step as usize].timing {
+                    changed |= snapshot.update(step, timing.progress(now));
+                    running = true;
+                }
+            }
+            if changed { emit(&app, &snapshot); }
+            running && snapshot.fatal.is_none()
+        };
+        if running {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } else {
+            startup.running.notified().await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, to_value};
+
+    #[test]
+    fn failure_has_one_action_and_keeps_the_existing_snapshot_shape() {
+        let mut snapshot = Snapshot::new(123);
+        for step in [Step::Engine, Step::Signin, Step::Tools, Step::Models] {
+            snapshot.update(step, Progress::Done);
+        }
+        assert!(snapshot.ready);
+        snapshot.update(Step::Tools, Reason::RelayOutdated.progress());
+        let value = to_value(&snapshot).unwrap();
+        assert_eq!(value["ready"], false);
+        assert_eq!(value["steps"][2], json!({
+            "id": "tools", "status": "needs_user", "reason": "relay_outdated", "action": "setup",
+            "detail": Reason::RelayOutdated.issue().detail
+        }));
+        snapshot.fail("Could not start", Reason::SavedStateLocked);
+        assert!(!snapshot.update(Step::Tools, Progress::Done));
+        assert_eq!(to_value(snapshot).unwrap()["fatal"]["action"], "restart");
+    }
+
+    #[test]
+    fn stored_errors_offer_the_repair_that_matches_the_cause() {
+        use Reason::*;
+        assert_eq!(Reason::saved_state("chats.json backup is locked. Close other apps."), SavedStateLocked);
+        assert_eq!(Reason::saved_state("settings.json is corrupt. Keep a copy."), SavedStateCorrupt);
+        assert_eq!(Reason::saved_state("settings.json is corrupt and its backup could not be restored. Check space."), SavedStateRestoreFailed);
+        assert_eq!(Reason::saved_state("agents.json exceeds its size limit. Keep a copy."), SavedStateTooLarge);
+        assert_eq!(Reason::saved_state("chats.json cannot be read."), SavedStateUnavailable);
+        assert_eq!(SignInRequired.issue().action, Action::SignIn);
+        assert_eq!(RobotCheck.issue().action, Action::RobotCheck);
+        assert_eq!(CustomAppsUnavailable.issue().action, Action::ShowGemini);
+        assert_eq!(CustomAppRefused.issue().action, Action::Retry);
+    }
+
+    #[test]
+    fn progress_clock_keeps_its_start_across_details_and_stops_on_failure() {
+        let mut snapshot = Snapshot::new(123);
+        let start = Instant::now();
+        snapshot.work(Step::Tools, "Starting the quick tunnel", 60, start);
+        snapshot.work(Step::Tools, "Linking Gemini", 60, start + Duration::from_secs(61));
+        assert_eq!(to_value(&snapshot).unwrap()["steps"][2]["detail"], "Linking Gemini (61 seconds so far)");
+        snapshot.update(Step::Tools, Reason::TunnelClosed.progress());
+        assert!(snapshot.steps[2].timing.is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_skips_backoff_even_if_pressed_before_the_pause() {
+        let (send, mut retry) = watch::channel(());
+        send.send_replace(());
+        tokio::time::timeout(Duration::from_secs(1), pause(&mut retry, 900)).await.unwrap();
+        assert!(!retry.has_changed().unwrap());
+    }
+}

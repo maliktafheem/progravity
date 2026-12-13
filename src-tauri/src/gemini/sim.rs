@@ -1,0 +1,448 @@
+//! Offline Gemini engine simulator, for tests only (handoff task 6).
+//!
+//! The Rust side reaches Gemini only through `hollow.js` steps (`hollow::run_step`). In test
+//! builds `run_step` and `hollow::open` ask this module first: while a [`Sim`] is installed, every
+//! step is answered here from a script, so `hollow::run_turn_streaming_with_id` and everything above
+//! it (`chat::turn_hollow` with its card hops, `drive_turn` with its recovery loop, snapshots and
+//! subagents) runs unchanged, with no WebView2, no network and no Google account.
+//!
+//! Every downlink chunk is built by hand below in the shapes `gemini/protocol.rs` parses. Nothing
+//! here comes from a captured frame: raw downlink frames carry location data and may never be
+//! stored (AGENTS.md §2). Release builds never compile this file.
+//!
+//! A scenario lists one [`Reply`] per `start_turn` Gemini will get, in order. A reply is a list of
+//! [`Ev`]: a chunk of frames, a tool call Gemini makes to our MCP server (sent through the entry's
+//! real router with a valid access token, so binding and the mode gate decide it as they would
+//! live), or a stream that never ends (for Stop). Each `start_turn` is counted: [`Sim::sends`] is
+//! the request count a scenario pins, so a change that adds a hidden Gemini request fails a test.
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+use tauri::{AppHandle, Manager};
+
+/// The connector Gemini lists for each entry (`cYRIkd`), by entry index.
+pub(crate) fn connector_id(entry: usize) -> String {
+    format!("custom_mcp__5130{entry}")
+}
+
+/// The model the scripted catalog offers (`otAQ7b`).
+pub(crate) const MODEL: &str = "4 Sim";
+pub(crate) const MODEL_HEX: &str = "5150000000000001";
+
+/// One event of a scripted downlink.
+#[derive(Clone, Debug)]
+pub(crate) enum Ev {
+    /// One `drain_stream` answer: a WebChannel chunk of frames (see [`Frame`]).
+    Chunk(String),
+    /// Gemini calls a Progravity tool through the given entry before the next chunk.
+    Call { entry: usize, tool: String, args: Value },
+    /// Nothing more arrives and the stream stays open (until Stop closes it).
+    Hang,
+    /// Gemini takes this long before the next event (the page answers "no data yet").
+    Wait(Duration),
+    /// `drain_stream` fails (the page dropped the stream).
+    Fail(String),
+    /// Nothing more arrives until the scenario calls [`Sim::open`] with this name, so it can act
+    /// at an exact point of the reply (steer, crash the page).
+    Gate(&'static str),
+}
+
+/// The downlink of one `start_turn`, or a refused start.
+#[derive(Clone, Debug)]
+pub(crate) enum Reply {
+    Stream(Vec<Ev>),
+    /// `start_turn` answers `{ ok: false, stage }` (for example a rejected uplink).
+    Refuse(Value),
+}
+
+/// What one scripted `start_turn` received.
+#[derive(Clone, Debug)]
+pub(crate) struct Send {
+    pub prompt: String,
+    pub conversation: Option<String>,
+    pub parent_response: Option<String>,
+    pub tool_mentions: usize,
+    /// The `fileRef`s the request carried (see [`Sim::uploads`]).
+    pub attachments: Vec<String>,
+}
+
+/// One file `hollow.js` `upload_file` received.
+#[derive(Clone, Debug)]
+pub(crate) struct Upload {
+    pub filename: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub file_ref: String,
+}
+
+#[derive(Default)]
+struct State {
+    replies: VecDeque<Reply>,
+    streams: HashMap<String, VecDeque<Ev>>,
+    sends: Vec<Send>,
+    calls: Vec<(String, Value)>,
+    steps: Vec<String>,
+    deleted: Vec<String>,
+    closed: Vec<String>,
+    usage: Option<Value>,
+    uploads: Vec<Upload>,
+    open: Vec<&'static str>,
+}
+
+static SIM: Mutex<Option<State>> = Mutex::new(None);
+/// Serializes scenarios: the run slots, the store and the engine caches are process-wide.
+pub(crate) static SCENARIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// An installed simulator. Dropping it uninstalls it.
+pub(crate) struct Sim;
+
+impl Sim {
+    pub(crate) fn install(replies: Vec<Reply>) -> Sim {
+        super::hollow::clear_caches();
+        *SIM.lock().unwrap() = Some(State { replies: replies.into(), ..Default::default() });
+        Sim
+    }
+    /// Queue more Gemini replies (for example the next user turn).
+    pub(crate) fn push(&self, reply: Reply) {
+        with(|s| s.replies.push_back(reply));
+    }
+    /// What the usage read answers from now on (`hollow.js` `fetch_usage`, see [`usage`]).
+    pub(crate) fn set_usage(&self, usage: Value) {
+        with(|s| s.usage = Some(usage));
+    }
+    /// Every `start_turn` Gemini received, oldest first: the scenario's request count.
+    pub(crate) fn sends(&self) -> Vec<Send> {
+        with(|s| s.sends.clone())
+    }
+    /// Tool calls Gemini made, with each call's MCP result.
+    pub(crate) fn calls(&self) -> Vec<(String, Value)> {
+        with(|s| s.calls.clone())
+    }
+    /// Every `hollow.js` step the engine asked for, in order.
+    pub(crate) fn steps(&self) -> Vec<String> {
+        with(|s| s.steps.clone())
+    }
+    /// Conversations deleted with `delete_failed_chat`.
+    pub(crate) fn deleted(&self) -> Vec<String> {
+        with(|s| s.deleted.clone())
+    }
+    /// Streams the engine closed.
+    pub(crate) fn closed(&self) -> Vec<String> {
+        with(|s| s.closed.clone())
+    }
+    /// Files uploaded with `upload_file`, oldest first.
+    pub(crate) fn uploads(&self) -> Vec<Upload> {
+        with(|s| s.uploads.clone())
+    }
+    /// Let a stream waiting at [`Ev::Gate`] `name` go on.
+    pub(crate) fn open(&self, name: &'static str) {
+        with(|s| s.open.push(name));
+    }
+    /// Whether some stream reached [`Ev::Gate`] `name` and waits there.
+    pub(crate) fn waiting_at(&self, name: &'static str) -> bool {
+        with(|s| !s.open.contains(&name) && s.streams.values().any(|e| matches!(e.front(), Some(Ev::Gate(g)) if *g == name)))
+    }
+    /// Replies not yet asked for (a scenario that ends with some left sent fewer requests).
+    pub(crate) fn unused(&self) -> usize {
+        with(|s| s.replies.len())
+    }
+}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        *SIM.lock().unwrap() = None;
+        super::hollow::clear_caches();
+    }
+}
+
+fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    f(SIM.lock().unwrap().as_mut().expect("no Gemini simulator installed"))
+}
+
+pub(crate) fn active() -> bool {
+    SIM.lock().unwrap().is_some()
+}
+
+/// Answer one `hollow.js` step from the script.
+pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Value, String> {
+    with(|s| s.steps.push(step.to_string()));
+    match step {
+        "ping" => Ok(json!({ "bootstrapped": true })),
+        "bootstrap" => Ok(json!({ "bgReady": false, "hasApiKey": true, "hasServerToken": true })),
+        "batchexecute" => Ok(match args["rpcId"].as_str() {
+            Some("otAQ7b") => json!({ "ok": true, "body": models_body() }),
+            Some("cYRIkd") => json!({ "ok": true, "body": connectors_body(app) }),
+            other => json!({ "ok": false, "error": format!("unscripted RPC {other:?}") }),
+        }),
+        "fetch_usage" => Ok(with(|s| s.usage.clone()).unwrap_or_else(|| usage(10, None))),
+        "start_turn" => {
+            let id = args["id"].as_str().unwrap_or_default().to_string();
+            with(|s| {
+                s.sends.push(Send {
+                    prompt: args["prompt"].as_str().unwrap_or_default().into(),
+                    conversation: args["conversationId"].as_str().map(str::to_owned),
+                    parent_response: args["parentResponseId"].as_str().map(str::to_owned),
+                    tool_mentions: args["toolMentions"].as_array().map_or(0, Vec::len),
+                    attachments: args["attachments"].as_array().into_iter().flatten()
+                        .filter_map(|a| a["fileRef"].as_str().or_else(|| a["file_ref"].as_str()).map(str::to_owned)).collect(),
+                });
+                match s.replies.pop_front() {
+                    Some(Reply::Stream(events)) => {
+                        s.streams.insert(id, events.into());
+                        Ok(json!({ "ok": true, "stage": "ok", "ofs0Status": 200, "ofs1Status": 200 }))
+                    }
+                    Some(Reply::Refuse(answer)) => Ok(answer),
+                    None => Err(format!("the scenario has no Gemini reply for request {}", s.sends.len())),
+                }
+            })
+        }
+        "drain_stream" => drain(app, args["id"].as_str().unwrap_or_default()).await,
+        "finish_turn" => Ok(json!({ "ok": true })),
+        "close_stream" => {
+            with(|s| {
+                let id = args["id"].as_str().unwrap_or_default().to_string();
+                s.streams.remove(&id);
+                s.closed.push(id);
+            });
+            Ok(json!({ "ok": true }))
+        }
+        "upload_file" => {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(args["base64"].as_str().unwrap_or_default())
+                .map_err(|e| e.to_string())?;
+            with(|s| {
+                let file_ref = format!("/contrib_service/ttl_1d/sim{}", s.uploads.len() + 1);
+                s.uploads.push(Upload {
+                    filename: args["filename"].as_str().unwrap_or_default().into(),
+                    mime: args["mime"].as_str().unwrap_or_default().into(),
+                    bytes,
+                    file_ref: file_ref.clone(),
+                });
+                Ok(json!({ "ok": true, "fileRef": file_ref, "mime": args["mime"], "filename": args["filename"] }))
+            })
+        }
+        "delete_failed_chat" => {
+            with(|s| s.deleted.push(args["conversationId"].as_str().unwrap_or_default().into()));
+            Ok(json!({ "ok": true }))
+        }
+        other => Err(format!("the Gemini simulator has no step '{other}'")),
+    }
+}
+
+async fn drain(app: &AppHandle, id: &str) -> Result<Value, String> {
+    loop {
+        let next = with(|s| match s.streams.get_mut(id) {
+            None => Some(None),
+            Some(events) => match events.front() {
+                Some(Ev::Hang) => None,
+                Some(Ev::Gate(name)) if !s.open.contains(name) => None,
+                Some(Ev::Gate(_)) => { events.pop_front(); Some(Some(Ev::Wait(Duration::ZERO))) }
+                _ => Some(events.pop_front()),
+            },
+        });
+        match next {
+            // The stream was closed (Stop): the page reports it missing.
+            Some(None) if !with(|s| s.streams.contains_key(id)) => return Ok(json!({ "missing": true })),
+            Some(None) => return Ok(json!({ "done": true })),
+            Some(Some(Ev::Chunk(data))) => return Ok(json!({ "data": data })),
+            Some(Some(Ev::Fail(error))) => return Err(error),
+            Some(Some(Ev::Call { entry, tool, args })) => {
+                let result = call(app, entry, &tool, args.clone()).await;
+                with(|s| s.calls.push((tool, result)));
+            }
+            Some(Some(Ev::Wait(time))) => {
+                tokio::time::sleep(time).await;
+                return Ok(json!({ "data": "" }));
+            }
+            Some(Some(Ev::Hang | Ev::Gate(_))) => unreachable!(),
+            // Hang or a closed gate: answer "no data yet", as the page does while it waits.
+            None => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                return Ok(json!({ "data": "" }));
+            }
+        }
+    }
+}
+
+/// Make the MCP request Gemini would make, through the entry's real router.
+async fn call(app: &AppHandle, entry: usize, tool: &str, args: Value) -> Value {
+    use tower::ServiceExt;
+    let state = app.state::<crate::server::Shared>().inner().clone();
+    let token = crate::server::test_access(&state, entry);
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let response = crate::server::router(state, entry).oneshot(request).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 4 << 20).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+/// A `fetch_usage` answer whose five-hour pool is `used` percent full, resetting at `reset_at` (ms).
+pub(crate) fn usage(used: u64, reset_at: Option<u64>) -> Value {
+    json!({ "ok": true, "status": 200,
+        "current": { "used": used, "resets": "", "reset_at": reset_at },
+        "weekly": { "used": 5, "resets": "", "reset_at": null } })
+}
+
+fn models_body() -> String {
+    let inner = json!([
+        1, null, null, null, null, null, null, null, null, null, null, null, null, null, null,
+        [[MODEL_HEX, "Sim", MODEL, [], 2, null, [], false, "", 1, "Sim", "Simulated", MODEL,
+          null, null, false, "", 3, null, MODEL]],
+        null, null, null, null, null, null, null,
+        ["sim_policy", [[["", 3], [[1, "Low", "Fast"], [2, "High", "Thorough"]]]]]
+    ]);
+    format!(")]}}'\n\n{}\n", json!([["wrb.fr", "otAQ7b", inner.to_string(), null, null, null, "generic"]]))
+}
+
+fn connectors_body(app: &AppHandle) -> String {
+    let apps: Vec<Value> = (0..crate::server::ENTRIES)
+        .map(|i| {
+            let title = crate::server::title(app, i);
+            json!([[connector_id(i), title], title, "", null, ""])
+        })
+        .collect();
+    let inner = json!([apps, []]).to_string();
+    format!(")]}}'\n\n{}\n", json!([["wrb.fr", "cYRIkd", inner, null, null, null, "generic"]]))
+}
+
+/// One synthetic `processSession` content frame (`detail = response[3][3]`, protocol.rs).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Frame {
+    /// Conversation and reply ids, hex without their `c_` / `r_` prefixes.
+    pub conversation: Option<String>,
+    pub reply: Option<String>,
+    pub text: Option<String>,
+    pub thoughts: Option<String>,
+    pub done: bool,
+    /// `(entry title, status)` of a tool announcement for that entry's connector.
+    pub tool: Option<(usize, String, i64)>,
+    pub card: Option<Card>,
+    pub title: Option<String>,
+    pub token: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Gemini's consent card (`remy-confirmation-card-v2`).
+#[derive(Clone, Debug)]
+pub(crate) struct Card {
+    pub entry_title: String,
+    /// The tool's name as Gemini shows it, with spaces (`write file`).
+    pub tool: String,
+    pub details: String,
+    pub options: Vec<String>,
+}
+
+impl Frame {
+    /// A frame of the reply `reply` in conversation `conversation`.
+    pub(crate) fn of(conversation: &str, reply: &str) -> Frame {
+        Frame { conversation: Some(conversation.into()), reply: Some(reply.into()), ..Default::default() }
+    }
+    pub(crate) fn text(mut self, text: &str) -> Frame { self.text = Some(text.into()); self }
+    pub(crate) fn thoughts(mut self, thoughts: &str) -> Frame { self.thoughts = Some(thoughts.into()); self }
+    pub(crate) fn done(mut self) -> Frame { self.done = true; self }
+    pub(crate) fn title(mut self, title: &str) -> Frame { self.title = Some(title.into()); self }
+    pub(crate) fn token(mut self, token: &str) -> Frame { self.token = Some(token.into()); self }
+    pub(crate) fn model(mut self, model: &str) -> Frame { self.model = Some(model.into()); self }
+    /// Status 1 announces a call, status 4 reports its result came back (protocol.rs).
+    pub(crate) fn tool(mut self, entry: usize, title: &str, status: i64) -> Frame {
+        self.tool = Some((entry, title.into(), status));
+        self
+    }
+    pub(crate) fn card(mut self, card: Card) -> Frame { self.card = Some(card); self }
+
+    fn payload(&self, counter: u64) -> Value {
+        let mut detail: Vec<Value> = vec![Value::Null; 43];
+        let reply = self.reply.as_ref().map(|r| format!("r_{r}"));
+        detail[1] = json!([self.conversation.as_ref().map(|c| format!("c_{c}")), reply]);
+        let mut cand: Vec<Value> = vec![Value::Null; 38];
+        if let Some(t) = &self.text { cand[1] = json!([t]); }
+        if let Some(t) = &self.thoughts { cand[37] = json!([[t]]); }
+        if let Some(card) = &self.card {
+            let mut slot: Vec<Value> = vec![Value::Null; 12];
+            slot[1] = json!(card.entry_title);
+            slot[2] = json!(format!("Allow **{}** to run?", card.tool));
+            for (i, option) in card.options.iter().take(3).enumerate() {
+                slot[6 + i] = json!([[option]]);
+            }
+            slot[11] = json!([[null, null, card.details]]);
+            let mut s12: Vec<Value> = vec![Value::Null; 35];
+            s12[34] = json!([[[format!("{}0", super::protocol::ACTION_CARD_PREFIX)], slot]]);
+            cand[12] = Value::Array(s12);
+        }
+        if self.text.is_some() || self.thoughts.is_some() || self.card.is_some() {
+            detail[4] = json!([cand]);
+        }
+        if let Some((entry, title, status)) = &self.tool {
+            let marker = "Connecting to {tool_logo_placeholder} {tool_name_placeholder}";
+            detail[6] = json!([null, [connector_id(*entry), [null, null, title, null, null, marker], status]]);
+        }
+        if let Some(t) = &self.title { detail[10] = json!([t]); }
+        if let Some(t) = &self.token { detail[25] = json!(t); }
+        if let Some(m) = &self.model { detail[42] = json!(m); }
+        let first = json!([if self.done { 1 } else { 0 }, [reply], null, [null, null, null, detail]]);
+        json!([[null, [counter, null, null, null, null, null, [first]]]])
+    }
+}
+
+/// Builds the WebChannel chunks of one stream with increasing sequence numbers and counters.
+pub(crate) struct Downlink {
+    seq: u64,
+    counter: u64,
+}
+
+impl Downlink {
+    pub(crate) fn new() -> Downlink { Downlink { seq: 1, counter: 1 } }
+
+    /// One chunk holding these frames (`<len>\n[[seq, payload], ...]`).
+    pub(crate) fn chunk(&mut self, frames: &[Frame]) -> Ev {
+        let items: Vec<Value> = frames
+            .iter()
+            .map(|f| {
+                let item = json!([self.seq, f.payload(self.counter)]);
+                self.seq += 1;
+                self.counter += 1;
+                item
+            })
+            .collect();
+        let body = Value::Array(items).to_string();
+        Ev::Chunk(format!("{}\n{body}", body.len()))
+    }
+
+    /// A WebChannel status error (`{"__sm__": {"status": [[[code, message]]]}}`).
+    pub(crate) fn status_error(&mut self, code: i64, message: &str) -> Ev {
+        let body = json!([[self.seq, { "__sm__": { "status": [[[code, message]]] } }]]).to_string();
+        self.seq += 1;
+        Ev::Chunk(format!("{}\n{body}", body.len()))
+    }
+}
+
+/// The app every scenario runs in: a real Tauri app that is built but never run, with the state the
+/// turn path reads. Built once per test process (the event loop can be created once).
+pub(crate) fn app() -> AppHandle {
+    static APP: OnceLock<AppHandle> = OnceLock::new();
+    APP.get_or_init(|| {
+        // One fixed folder, emptied at each test run, so runs never leave folders behind.
+        let path = std::env::temp_dir().join("progravity-test-sim-app");
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let conn = crate::server::load(path.join("connection.json")).expect("test connection.json");
+        let app = tauri::Builder::default()
+            .any_thread()
+            .manage(crate::startup::Startup::new(crate::store::now()))
+            .manage(conn)
+            .build(tauri::generate_context!())
+            .expect("the scenario app (on Linux, run the tests with a display, e.g. xvfb-run)");
+        let handle = app.handle().clone();
+        // Never run or dropped: dropping the App would end its runtime.
+        std::mem::forget(app);
+        handle
+    })
+    .clone()
+}

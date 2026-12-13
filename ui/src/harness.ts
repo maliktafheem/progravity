@@ -1,0 +1,192 @@
+// Harness² runs in plain words: the stages a run goes through, how far it got, and what to tell the
+// owner before it starts. Pure functions, so the panel, the dialog and the tests share one reading.
+import type { HarnessEdit, HarnessLabel, HarnessRun, HarnessStage, Usage } from './tauri';
+
+/** What each output is, in the owner's words. INV and DOM are Harness²'s two editing dimensions. */
+export const LABEL_NAME: Record<HarnessLabel, string> = {
+  base: 'Your current harness',
+  inv: 'How-it-works edit',
+  dom: 'Codebase-knowledge edit',
+  final: 'Combined edit',
+};
+
+type StageKey = 'base' | 'propose' | 'probe' | 'compose' | 'final' | 'select' | 'reflect';
+const ORDER: StageKey[] = ['base', 'propose', 'probe', 'compose', 'final', 'select', 'reflect'];
+const TITLE: Record<StageKey, string> = {
+  base: 'Attempt with your harness',
+  propose: 'Propose two edits',
+  probe: 'Try the edits',
+  compose: 'Combine the edits',
+  final: 'Attempt with the combined edit',
+  select: 'Pick the best output, blind',
+  reflect: 'Write the lesson',
+};
+
+export type StepState = 'done' | 'current' | 'todo' | 'skipped' | 'failed';
+export interface HarnessStep { key: StageKey; title: string; state: StepState; detail: string }
+
+/** A stage a run is working on, has paused in, or that ended it. */
+function position(run: HarnessRun): number | 'done' | null {
+  const stage: HarnessStage = run.stage.kind === 'paused' ? run.resume ?? { kind: 'base' } : run.stage;
+  if (stage.kind === 'done') return 'done';
+  const i = ORDER.indexOf(stage.kind as StageKey);
+  return i >= 0 ? i : null;
+}
+
+function editLine(e: HarnessEdit | undefined): string {
+  if (!e) return '';
+  switch (e.outcome.kind) {
+    case 'changed': {
+      const n = e.outcome.changes.length;
+      return `changed ${n} ${n === 1 ? 'file' : 'files'}`;
+    }
+    case 'keep_base': return 'kept your harness';
+    case 'invalid': return 'proposed an edit that failed checks';
+    case 'failed': return 'did not finish';
+  }
+}
+
+const upper = (s: string) => s && s[0].toUpperCase() + s.slice(1);
+
+/** One line per stage: what happened, or that it has not happened yet. */
+export function harnessSteps(run: HarnessRun): HarnessStep[] {
+  const r = run.record;
+  const at = position(run);
+  const ended = run.stage.kind === 'failed' || run.stage.kind === 'stopped';
+  // A failed or stopped run ended in the first stage it had not finished.
+  const reached = at === 'done' ? ORDER.length : at ?? (ended ? firstOpen(run) : 0);
+  return ORDER.map((key, i) => {
+    let state: StepState = at === 'done' || i < reached ? 'done' : i === reached ? (ended ? (run.stage.kind === 'failed' ? 'failed' : 'todo') : 'current') : 'todo';
+    let detail = '';
+    if (key === 'base' || key === 'final') {
+      const a = r?.attempts[key];
+      if (a?.same_as) { detail = `Not needed: same harness as ${LABEL_NAME[a.same_as].toLowerCase()}`; if (state === 'done') state = 'skipped'; }
+      else if (a?.error) detail = a.error;
+      else if (a && state === 'done') detail = a.delivered ? 'Delivered' : 'Did not deliver';
+    } else if (key === 'propose') {
+      const parts = (['inv', 'dom'] as const).filter(l => r?.edits[l]).map(l => `${LABEL_NAME[l]} ${editLine(r?.edits[l])}`);
+      detail = upper(parts.join('; '));
+    } else if (key === 'probe') {
+      const runs = (['inv', 'dom'] as const).filter(l => r?.attempts[l]);
+      const tried = runs.filter(l => !r?.attempts[l]?.same_as);
+      if (state === 'done' && runs.length && !tried.length) { state = 'skipped'; detail = 'Not needed: neither edit changed the harness'; }
+      else if (runs.length) detail = tried.map(l => `${LABEL_NAME[l]}: ${r?.attempts[l]?.error ?? (r?.attempts[l]?.delivered ? 'delivered' : 'did not deliver')}`).join('; ');
+    } else if (key === 'compose') {
+      const e = r?.edits.final;
+      if (e && !e.chat && e.outcome.kind === 'keep_base' && state === 'done') { state = 'skipped'; detail = 'Not needed: no edit to combine'; }
+      else detail = upper(editLine(e));
+    } else if (key === 'select') {
+      const s = r?.selection;
+      if (s && !s.chat && state === 'done') { state = 'skipped'; detail = 'Not needed: only one distinct output'; }
+      else if (s) detail = `Picked: ${LABEL_NAME[s.choice].toLowerCase()}`;
+    } else if (key === 'reflect') {
+      const x = r?.reflection;
+      if (x?.error) detail = x.error;
+      else if (x?.experience) detail = x.experience.lesson;
+    }
+    return { key, title: TITLE[key], state, detail };
+  });
+}
+
+/** The first stage a run has no record of finishing (for a run that ended early). */
+function firstOpen(run: HarnessRun): number {
+  const r = run.record;
+  if (!r?.attempts.base || r.attempts.base.error) return 0;
+  if (!r.edits.inv || !r.edits.dom) return 1;
+  if (!r.attempts.inv || !r.attempts.dom) return 2;
+  if (!r.edits.final) return 3;
+  if (!r.attempts.final) return 4;
+  if (!r.selection) return 5;
+  return 6;
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+
+/** The harness files a finished run offers: the changes of the edit whose harness made the chosen output. */
+export function harnessOffered(run: HarnessRun): string[] {
+  const label = run.record?.selection?.harness;
+  const outcome = label && label !== 'base' ? run.record?.edits[label]?.outcome : undefined;
+  return outcome?.kind === 'changed' ? outcome.changes.map(c => c.path) : [];
+}
+
+/** Whether the panel shows a run: while it works or waits; once done, until the owner decided about the
+ *  attempt and, for a week, while offered harness files wait; a day after it failed, so the error can be
+ *  read. A stopped run needs nothing more. */
+export function harnessShown(run: HarnessRun, now: number): boolean {
+  switch (run.stage.kind) {
+    case 'stopped': return false;
+    case 'done': {
+      if (run.record?.attempt == null) return true;
+      const adopted = new Set(run.record.adopted);
+      return now - run.created_at < 7 * DAY && harnessOffered(run).some(p => !adopted.has(p));
+    }
+    case 'failed': return now - run.created_at < DAY;
+    default: return true;
+  }
+}
+
+export const harnessEnded = (run: HarnessRun) => ['done', 'failed', 'stopped'].includes(run.stage.kind);
+
+/** How a run stands, in one sentence. `time` formats a moment for display. */
+export function harnessStatus(run: HarnessRun, time: (ms: number) => string): string {
+  const s = run.stage;
+  switch (s.kind) {
+    case 'done': return 'Finished. The result is ready for you to review.';
+    case 'stopped': return 'Stopped.';
+    case 'failed': return `Ended with an error: ${s.error}`;
+    case 'paused': return s.resume_at ? `${s.reason.replace(/\.?$/, '.')} Resumes at ${time(s.resume_at)}.` : s.reason;
+    default: {
+      const step = harnessSteps(run).find(x => x.state === 'current');
+      return step ? `Working: ${step.title.toLowerCase()}.` : 'Working.';
+    }
+  }
+}
+
+/** Gemini chats the run has opened so far; each is one Neon High turn or a little more. */
+export const harnessTurns = (run: HarnessRun) => run.chats.length;
+
+/** The cost note on the start dialog, from Gemini's last usage reading and the run's pause limits. */
+export function harnessEstimate(usage: Usage | null, window = 90, weekly = 95): { text: string; waits: boolean } {
+  const cost = 'A run takes 4 to 9 Neon High turns, about a third of a 5-hour window. That is an estimate until a run measures it.';
+  const now = usage?.current?.used;
+  const week = usage?.weekly?.used;
+  if (now == null || now < 0) return { text: `${cost} Usage has not been read yet, so the run checks it before its first step.`, waits: false };
+  const waits = now >= window || (week != null && week >= weekly);
+  const weekText = week != null && week >= 0 ? ` and this week at ${week} %` : '';
+  const limit = `Runs pause at ${window} % of the window or ${weekly} % of the week.`;
+  return {
+    text: `${cost} Your 5-hour window is at ${now} %${weekText}. ${limit}${waits ? ' The run will wait until usage resets before it starts.' : ''}`,
+    waits,
+  };
+}
+
+/** The task a run would tune with: the chat's last message of the owner's own. */
+export function harnessTask(messages: { role: string; text?: string }[]): string {
+  return [...messages].reverse().find(m => m.role === 'user' && m.text?.trim())?.text?.trim() ?? '';
+}
+
+/** A unified diff of one harness file, for the review: every line, marked kept, removed or added.
+ *  Harness files are small; past about two million line pairs it shows the old text removed and the new added. */
+export function harnessFileDiff(path: string, before: string | null, after: string | null): string {
+  const a = before == null || before === '' ? [] : before.replace(/\n$/, '').split('\n');
+  const b = after == null || after === '' ? [] : after.replace(/\n$/, '').split('\n');
+  const head = `--- ${before == null ? '/dev/null' : `a/${path}`}\n+++ ${after == null ? '/dev/null' : `b/${path}`}\n@@ -${a.length ? 1 : 0},${a.length} +${b.length ? 1 : 0},${b.length} @@`;
+  const out: string[] = [];
+  if (a.length * b.length > 2_000_000) {
+    out.push(...a.map(l => `-${l}`), ...b.map(l => `+${l}`));
+  } else {
+    // Longest common subsequence, filled from the end so the walk below goes forward.
+    const w = b.length + 1;
+    const lcs = new Uint32Array((a.length + 1) * w);
+    for (let i = a.length - 1; i >= 0; i--)
+      for (let j = b.length - 1; j >= 0; j--)
+        lcs[i * w + j] = a[i] === b[j] ? lcs[(i + 1) * w + j + 1] + 1 : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+    let i = 0, j = 0;
+    while (i < a.length || j < b.length) {
+      if (i < a.length && j < b.length && a[i] === b[j]) { out.push(` ${a[i]}`); i++; j++; }
+      else if (i < a.length && (j >= b.length || lcs[(i + 1) * w + j] >= lcs[i * w + j + 1])) out.push(`-${a[i++]}`);
+      else out.push(`+${b[j++]}`);
+    }
+  }
+  return [head, ...out].join('\n');
+}

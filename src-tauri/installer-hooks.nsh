@@ -1,0 +1,74 @@
+Var DeleteProgravityData
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; Use the link-safe remover for the old AppData folders too.
+  StrCpy $DeleteProgravityData $DeleteAppDataCheckboxState
+  StrCpy $DeleteAppDataCheckboxState 0
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    ReadRegStr $0 HKCU "Software\Classes\progravity-chat\shell\open\command" ""
+    ${If} $0 == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"--open-chat=%1$\""
+      DeleteRegKey HKCU "Software\Classes\progravity-chat"
+      DeleteRegKey HKCU "Software\Classes\AppUserModelId\${BUNDLEID}"
+    ${EndIf}
+    ${If} $DeleteProgravityData = 1
+      DeleteRegKey HKCU "${MANUPRODUCTKEY}"
+      DeleteRegKey /ifempty HKCU "${MANUKEY}"
+      SetShellVarContext current
+      ${If} $PROFILE != ""
+        Push "$PROFILE\.progravity"
+        Call un.RemoveProgravityData
+      ${EndIf}
+      ${If} $APPDATA != ""
+        Push "$APPDATA\${BUNDLEID}"
+        Call un.RemoveProgravityData
+      ${EndIf}
+      ${If} $LOCALAPPDATA != ""
+        Push "$LOCALAPPDATA\${BUNDLEID}"
+        Call un.RemoveProgravityData
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; NSIS RMDir /r follows directory junctions. Remove directory links without enumerating them.
+Function un.RemoveProgravityData
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1'
+  ${If} $1 == -1
+    Goto done
+  ${EndIf}
+  IntOp $2 $1 & 0x10
+  ${If} $2 == 0
+    Delete "$0"
+    Goto done
+  ${EndIf}
+  IntOp $2 $1 & 0x400
+  ${If} $2 == 0
+    ClearErrors
+    FindFirst $2 $3 "$0\*"
+    ${IfNot} ${Errors}
+      ${Do}
+        ${If} $3 != "."
+        ${AndIf} $3 != ".."
+          Push "$0\$3"
+          Call un.RemoveProgravityData
+        ${EndIf}
+        ClearErrors
+        FindNext $2 $3
+      ${LoopUntil} ${Errors}
+      FindClose $2
+    ${EndIf}
+  ${EndIf}
+  System::Call 'kernel32::RemoveDirectoryW(w r0) i .r1'
+done:
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd

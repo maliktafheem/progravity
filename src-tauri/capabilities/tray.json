@@ -1,0 +1,6 @@
+{
+  "identifier": "tray",
+  "description": "The local tray popup.",
+  "windows": ["tray"],
+  "permissions": ["core:default"]
+}

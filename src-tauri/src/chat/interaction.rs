@@ -1,0 +1,2132 @@
+//! Durable user questions and input that arrives while the engine is busy.
+use super::*;
+use serde::{Deserialize, Serialize};
+
+pub const TOOLS: [&str; 3] = ["ask_user", "exit_plan_mode", "step_for_you"];
+const QUEUE_LIMIT: usize = 20;
+const TEXT_LIMIT: usize = 32 * 1024;
+/// Files Gemini asked to see (view_media) that go with one message: Gemini's upload limit.
+const MEDIA_LIMIT: usize = attach::MAX_FILES;
+pub(crate) const MEDIA_ROOT_ONLY: &str = "attach is available only in the root chat. Call view_media with a question instead, or name the file in your result so the parent chat can attach it.";
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Input {
+    queue: Vec<Queued>,
+    steering: Vec<Queued>,
+    paused: Option<String>,
+    request: Option<Request>,
+    #[serde(skip)]
+    ready_answer: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Queued {
+    id: String,
+    #[serde(default)]
+    order: u64,
+    text: String,
+    kind: Kind,
+    config: Config,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    background: Option<BackgroundOrigin>,
+    /// Media: the project files Gemini asked to see, relative to the project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<attach::QueuedFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BackgroundOrigin {
+    Bridge,
+    Schedule(String),
+}
+
+static NEXT_ITEM: AtomicU64 = AtomicU64::new(1);
+
+impl Queued {
+    fn new(text: String, kind: Kind, config: Config) -> Self {
+        Self {
+            id: store::new_id(), order: NEXT_ITEM.fetch_add(1, Ordering::Relaxed), text,
+            kind, config, background: None, files: vec![], attachments: vec![], mentions: vec![], account: None,
+        }
+    }
+
+    fn check_bridge_permission(&self, (enabled, full_access): (bool, bool)) -> Result<(), String> {
+        if matches!(self.background, Some(BackgroundOrigin::Bridge))
+            && (!enabled || (self.config.permission == Some(Permission::FullAccess) && !full_access))
+        {
+            return Err("The local bridge is disabled or no longer permits this queued mode.".into());
+        }
+        Ok(())
+    }
+
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Message,
+    Steer,
+    Answer,
+    /// Files Gemini asked to see; they go with the next message (view_media).
+    Media,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Config {
+    mode: Option<String>,
+    level: Option<String>,
+    #[serde(default, deserialize_with = "queued_permission")]
+    permission: Option<Permission>,
+}
+
+fn queued_permission<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Permission>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(d)?).ok())
+}
+
+impl From<&Run> for Config {
+    fn from(run: &Run) -> Self {
+        let choice = run.choice.as_ref();
+        let field = |name: &str| choice.and_then(|c| c[name].as_str()).map(str::to_owned);
+        let (mode, level) = run.seen.as_ref().filter(|(mode, _)| !mode.is_empty()).map_or_else(
+            || (field("mode"), field("level")),
+            |(mode, level)| (Some(mode.clone()), (!level.is_empty()).then(|| level.clone())),
+        );
+        Self { mode, level, permission: Some(run.chosen) }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Request {
+    id: String,
+    reply: String,
+    config: Config,
+    #[serde(default)]
+    staged: Option<Decision>,
+    #[serde(flatten)]
+    prompt: Prompt,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Prompt {
+    Question { questions: Vec<Question> },
+    Plan { plan: String },
+    Step { step: ManualStep, folder: Option<String> },
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManualStep {
+    command: String,
+    workdir: String,
+    expected_files: Vec<String>,
+}
+
+impl ManualStep {
+    fn folder(&self, root: &std::path::Path) -> Result<String, String> {
+        use std::path::{Component, Path};
+        tools::check_workspace_root(root)?;
+        let folder = tools::resolve_at(root, Path::new(&self.workdir), false)?;
+        if !folder.is_dir() { return Err("The step's workdir is not a folder.".into()); }
+        let ignores = crate::agent_files::ProjectIgnores::new(root);
+        ignores.check(&folder, true)?;
+        for name in &self.expected_files {
+            let rel = Path::new(name);
+            if !rel.components().any(|c| matches!(c, Component::Normal(_)))
+                || rel.components().any(|c| !matches!(c, Component::CurDir | Component::Normal(_))) {
+                return Err("Use file paths relative to the step's workdir.".into());
+            }
+            let file = tools::resolve_at(root, &Path::new(&self.workdir).join(rel), true)?;
+            if file.is_dir() { return Err("The step's expected files must be files.".into()); }
+            ignores.check(&file, false)?;
+            if file.exists() { tools::open_verified(&file, std::fs::File::options().read(true)).map_err(|e| e.to_string())?; }
+        }
+        Ok(crate::browse::display_path(&folder))
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Question {
+    header: String,
+    question: String,
+    options: Vec<Choice>,
+    #[serde(default)]
+    multi_select: bool,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    label: String,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+    #[serde(default)]
+    options: Vec<usize>,
+    other: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Decision {
+    result: Value,
+    permission: Option<Permission>,
+}
+
+pub(super) struct Gate {
+    card: Value,
+    key: String,
+    tool: String,
+    request: String,
+    prompt: Prompt,
+    answer: Option<Decision>,
+    dismiss: bool,
+    issued: Option<Instant>,
+}
+
+impl Input {
+    /// A question, plan or step the user has not decided yet.
+    pub fn waits(&self) -> bool {
+        self.request.as_ref().is_some_and(|r| r.staged.is_none())
+    }
+
+    pub(super) fn is_user_message(&self, queued: Option<&str>) -> bool {
+        queued.is_none_or(|id| self.queue.iter().find(|item| item.id == id).is_some_and(|item| {
+            item.id == id && matches!(item.kind, Kind::Message | Kind::Steer)
+        }))
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.request.is_some() || !self.queue.is_empty() || !self.steering.is_empty()
+    }
+
+    pub fn check_move(&self) -> Result<(), String> {
+        if self.has_queue() || self.request.as_ref().is_some_and(|r| r.staged.is_some()) {
+            return Err("Resolve the queued messages and files before moving this chat.".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn can_dispatch(&self) -> bool {
+        self.queue.first().is_some_and(|q| self.paused.is_none() || self.ready_answer.as_ref() == Some(&q.id))
+    }
+
+    pub fn claim(&mut self, id: &str) -> Result<(), String> {
+        let index = self.queue.iter().position(|q| q.id == id)
+            .filter(|_| self.paused.is_none() || self.ready_answer.as_deref() == Some(id))
+            .ok_or("That queued message changed.")?;
+        self.queue.remove(index);
+        if self.ready_answer.as_deref() == Some(id) {
+            self.ready_answer = None;
+        }
+        self.clear_empty_pause();
+        Ok(())
+    }
+
+    pub fn has_queue(&self) -> bool { !self.queue.is_empty() || !self.steering.is_empty() }
+    pub(crate) fn has_queue_item(&self, id: &str) -> bool { self.queue.iter().any(|item| item.id == id) }
+
+    pub fn queued_files(&self) -> impl Iterator<Item = &attach::QueuedFile> {
+        self.queue.iter().chain(&self.steering).flat_map(|q| &q.attachments)
+    }
+
+    pub fn paused(&self) -> Option<&str> { self.paused.as_deref() }
+    /// Tests only: the queued messages' text, in order, then the steering not yet delivered.
+    #[cfg(test)]
+    pub(crate) fn queued_texts(&self) -> (Vec<String>, Vec<String>) {
+        let texts = |items: &[Queued]| items.iter().map(|q| q.text.clone()).collect();
+        (texts(&self.queue), texts(&self.steering))
+    }
+
+    pub fn resume(&mut self) { self.paused = None; }
+
+    pub fn restore_order(chats: &mut [store::Chat]) {
+        let items = |c: &store::Chat| c.input.queue.iter().chain(&c.input.steering).map(|q| q.order).max();
+        // Legacy items had no cross-chat order. Keep each chat's saved order and use oldest chat first.
+        let newest = chats.iter().filter_map(items).max().unwrap_or(0);
+        NEXT_ITEM.fetch_max(newest.saturating_add(1), Ordering::Relaxed);
+        let mut legacy: Vec<_> = chats.iter_mut().collect();
+        legacy.sort_by(|a, b| (a.updated, &a.id).cmp(&(b.updated, &b.id)));
+        for chat in legacy {
+            for item in chat.input.queue.iter_mut().chain(&mut chat.input.steering) {
+                if item.order == 0 { item.order = NEXT_ITEM.fetch_add(1, Ordering::Relaxed); }
+            }
+        }
+    }
+
+    fn clear_empty_pause(&mut self) {
+        if self.queue.is_empty() && self.steering.is_empty() {
+            self.paused = None;
+        }
+    }
+
+    pub fn interrupt(&mut self) {
+        if self.has_pending() {
+            self.finish(Some("The app restarted. Resume the queue when ready."));
+        }
+    }
+
+    pub(crate) fn finish(&mut self, pause: Option<&str>) {
+        if let Some(mut request) = self.request.take() {
+            if let Some(decision) = request.staged.take() {
+                self.queue_answer(request, decision, false);
+            } else {
+                self.request = Some(request);
+            }
+        }
+        if !self.steering.is_empty() {
+            self.queue.append(&mut self.steering);
+            self.queue.sort_by_key(|q| q.order);
+        }
+        if let Some(reason) = pause.filter(|_| !self.queue.is_empty()) {
+            self.paused = Some(reason.into());
+            self.ready_answer = None;
+        }
+    }
+
+    fn queue_answer(&mut self, request: Request, decision: Decision, send_while_paused: bool) {
+        let i = if send_while_paused { 0 } else { self.queue.len() };
+        let permission = decision.permission.or(request.config.permission);
+        let config = Config { permission, ..request.config };
+        let context = match request.prompt {
+            Prompt::Plan { plan } => format!("Plan submitted for approval:\n{plan}\n\n"),
+            Prompt::Question { .. } => String::new(),
+            Prompt::Step { step, folder } => format!("Manual step request:\n{}\n\n", json!({ "step": step, "folder": folder })),
+        };
+        let text = format!("{context}My response to your request:\n{}", decision.result);
+        if send_while_paused { self.ready_answer = Some(request.id.clone()); }
+        let mut item = Queued::new(text, Kind::Answer, config);
+        item.id = request.id;
+        self.queue.insert(i, item);
+    }
+}
+
+fn bounded(s: &str, max: usize) -> bool {
+    !s.trim().is_empty() && s.len() <= max
+}
+
+/// The call sends the steps as a string array. Gemini's card shows that array as compact JSON
+/// rendered as Markdown, so code spans and escapes are gone and the JSON may not parse: there the
+/// steps are read between the `","` separators. A JSON string argument made Gemini's model run
+/// the value on into its next call (live), so the plan is never one string.
+fn plan_steps(value: &Value) -> Option<Vec<String>> {
+    let steps: Vec<String> = match value {
+        Value::Array(items) => items.iter().map(|v| v.as_str().map(|s| s.trim().to_owned())).collect::<Option<_>>()?,
+        Value::String(text) => {
+            let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
+            inner.strip_prefix('"')?.strip_suffix('"')?.split("\",").enumerate()
+                .map(|(i, s)| if i == 0 { Some(s) } else { s.trim_start().strip_prefix('"') })
+                .map(|s| s.map(|s| s.trim().to_owned()))
+                .collect::<Option<_>>()?
+        }
+        _ => return None,
+    };
+    ((1..=50).contains(&steps.len()) && steps.iter().all(|s| !s.is_empty())).then_some(steps)
+}
+
+impl Prompt {
+    /// Is this call's prompt the one its card showed? A plan's card lost its Markdown, so a plan
+    /// matches on letters and digits (the key already ties the call to the card). Questions match
+    /// exactly: their JSON sits in a code span that keeps it literal.
+    fn shown_on(&self, card: &Self) -> bool {
+        let words = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+        match (self, card) {
+            (Self::Plan { plan }, Self::Plan { plan: shown }) => words(plan) == words(shown),
+            (Self::Step { step, .. }, Self::Step { step: shown, .. }) => step == shown,
+            _ => self == card,
+        }
+    }
+
+    fn parse(tool: &str, args: Value) -> Result<Self, String> {
+        if tool == TOOLS[1] {
+            let steps = args.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("plan")).and_then(plan_steps)
+                .ok_or("Provide plan as an array of 1 to 50 non-empty step strings.")?;
+            let plan = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
+            if !bounded(&plan, TEXT_LIMIT) {
+                return Err("Provide a plan of up to 32 KiB.".into());
+            }
+            return Ok(Self::Plan { plan });
+        }
+        let (field, kind) = if tool == TOOLS[2] { ("step", "step") } else { ("questions", "question") };
+        let raw = args
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.get(field))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("Expected a single {field} text argument."))?;
+        let raw = raw.trim();
+        if raw.len() > 128 * 1024 || raw.contains(['\r', '\n']) {
+            return Err("Use compact JSON on one line for this card.".into());
+        }
+        // Markdown inline code preserves the JSON. The card's textContent omits the fence.
+        let payload = if raw.starts_with('`') {
+            let ticks = raw.bytes().take_while(|&b| b == b'`').count();
+            raw.get(ticks..raw.len().saturating_sub(ticks))
+                .filter(|_| raw[raw.len() - ticks..].bytes().all(|b| b == b'`'))
+                .ok_or("The card's inline code fence is incomplete.")?
+                .trim()
+        } else {
+            raw
+        };
+        let data: Value =
+            serde_json::from_str(payload).map_err(|_| format!("Could not read {field} as compact JSON."))?;
+        let mut value = json!({ "kind": kind });
+        value[field] = data;
+        let prompt: Self = serde_json::from_value(value).map_err(|_| format!("Invalid {tool} payload."))?;
+        match &prompt {
+            Self::Question { questions } => {
+                if !(1..=4).contains(&questions.len()) {
+                    return Err("Provide one to four questions.".into());
+                }
+                for q in questions {
+                    if q.header.trim().is_empty() || q.header.chars().count() > 16 || !bounded(&q.question, 2048) {
+                        return Err("Each question needs a header of at most 16 characters and a question of at most 2048 bytes.".into());
+                    }
+                    if !(2..=4).contains(&q.options.len()) {
+                        return Err("Provide two to four options per question. The app adds Other.".into());
+                    }
+                    for (i, option) in q.options.iter().enumerate() {
+                        let label = option.label.trim();
+                        if !bounded(label, 120)
+                            || label.eq_ignore_ascii_case("other")
+                            || q.options[..i].iter().any(|o| o.label.trim().eq_ignore_ascii_case(label))
+                            || option.description.as_ref().is_some_and(|d| d.len() > 500)
+                        {
+                            return Err("Use unique option labels (up to 120 bytes) and descriptions of up to 500 bytes. Other is reserved.".into());
+                        }
+                    }
+                }
+            }
+            Self::Plan { .. } => {}
+            Self::Step { step, .. } => {
+                if !bounded(&step.command, 8192) || step.command.chars().any(char::is_control) {
+                    return Err("Provide one exact command on one line, up to 8192 bytes.".into());
+                }
+                if step.workdir.len() > 1024 || step.workdir.chars().any(char::is_control)
+                    || step.expected_files.len() > 20 || step.expected_files.iter().any(|file| {
+                        !bounded(file, 1024) || file.chars().any(char::is_control)
+                    }) {
+                    return Err("Provide a workdir and up to 20 expected file paths, each up to 1024 bytes.".into());
+                }
+            }
+        }
+        Ok(prompt)
+    }
+}
+
+/// Keep the question/plan field readable by clients that predate manual steps.
+pub fn expose_step(input: &mut Value) {
+    let step = (input["request"]["kind"] == "step").then(|| input["request"].take());
+    input["step_request"] = json!(step);
+    for key in ["queue", "steering"] {
+        if let Some(items) = input[key].as_array_mut() {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                item.remove("order");
+                item.remove("account");
+                if let Some(files) = item.remove("attachments") {
+                    item.insert("attachment_names".into(), json!(files.as_array().into_iter().flatten()
+                        .map(|f| std::path::Path::new(f["path"].as_str().unwrap_or_default())
+                            .file_name().and_then(|n| n.to_str()).unwrap_or("Attachment")).collect::<Vec<_>>()));
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn emit_input(app: &AppHandle, chat: &str, input: &Input) {
+    let mut input = json!(input);
+    expose_step(&mut input);
+    let _ = app.emit("chat-input", json!({ "chat": chat, "input": input }));
+}
+
+fn update<T>(chat: &str, f: impl FnOnce(&mut store::Chat) -> Result<T, String>) -> Result<T, String> {
+    let (result, input, waiting_changed) = store::update_chat_atomic(chat, |c| {
+        let waited = c.input.waits();
+        let result = f(c)?;
+        Ok((result, c.input.clone(), waited != c.input.waits()))
+    })?;
+    if let Some(app) = app() {
+        emit_input(&app, chat, &input);
+        if waiting_changed { attention_changed(&app); }
+    }
+    Ok(result)
+}
+
+pub(super) fn prepare_card(r: &mut Run, tool: &str, card: &Value) -> Result<Option<bool>, String> {
+    if r.worker.is_some() {
+        return Err(format!("{tool} is available only in the root chat."));
+    }
+    if tool == TOOLS[1] && (r.permission != Permission::Plan || r.chosen != Permission::Plan) {
+        return Err("exit_plan_mode is available only in Plan mode.".into());
+    }
+    if let Some(gate) = r.gate.as_mut().filter(|g| g.card == *card) {
+        if gate.issued.is_some_and(|at| at.elapsed() >= GRANT_LIFE) {
+            r.gate = None;
+            return Err("Gemini did not claim the answered card. Its answer will follow this turn.".into());
+        }
+        if gate.dismiss {
+            return Ok(Some(false));
+        }
+        if gate.answer.is_some() && gate.issued.is_none() {
+            // The request can arrive before the consent continuation finishes.
+            r.question_keys.insert(gate.key.clone());
+            gate.issued = Some(Instant::now());
+            return Ok(Some(true));
+        }
+        return Ok(None);
+    }
+    if r.gate.as_ref().and_then(|g| g.issued).is_some_and(|t| t.elapsed() < GRANT_LIFE) {
+        return Ok(None); // Leave the next card untouched until the previous call claims its grant.
+    }
+    if card["instance"].as_str().is_none_or(str::is_empty) {
+        return Err("Gemini's confirmation card has no element identity.".into());
+    }
+    r.gate = None;
+    let mut args = card_args(card).ok_or("Could not read Gemini's confirmation card.")?;
+    let key = take_key(&mut args)?;
+    if !key.strip_prefix(&r.msg).and_then(|s| s.strip_prefix('-')).is_some_and(|s|
+        !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_digit())) || r.question_keys.contains(&key) {
+        return Err("Use this reply's key prefix and a fresh number for each card.".into());
+    }
+    let mut prompt = Prompt::parse(tool, args)?;
+    if let Prompt::Step { step, folder } = &mut prompt {
+        *folder = Some(step.folder(&r.project)?);
+    }
+    let id = store::new_id();
+    let request = Request {
+        id: id.clone(),
+        reply: r.msg.clone(),
+        config: Config::from(&*r),
+        staged: None,
+        prompt: prompt.clone(),
+    };
+    update(&r.chat, |c| {
+        if c.input.queue.len() + c.input.steering.len() > QUEUE_LIMIT {
+            return Err("Remove a queued message before opening another request.".into());
+        }
+        if c.input.request.as_ref().is_some_and(|p| p.reply != r.msg) {
+            return Err("This chat already has an open request from an earlier reply.".into());
+        }
+        if c.input.request.as_ref().is_some_and(|p| p.staged.is_some()) {
+            return Err("The earlier card closed after you answered. Its answer will follow this turn.".into());
+        }
+        c.input.request = Some(request);
+        Ok(())
+    })?;
+    r.has_input = true;
+    r.card_error = None;
+    r.gate = Some(Gate {
+        card: card.clone(),
+        key,
+        tool: tool.into(),
+        request: id,
+        prompt,
+        answer: None,
+        dismiss: false,
+        issued: None,
+    });
+    if let Some(app) = app() {
+        use crate::notifications::{self, Event};
+        let event = match tool {
+            "exit_plan_mode" => Event::Plan,
+            "step_for_you" => Event::Step,
+            _ => Event::Question,
+        };
+        notifications::show(&app, &r.chat, event);
+    }
+    Ok(None)
+}
+
+fn take_key(args: &mut Value) -> Result<String, String> {
+    args.as_object_mut().and_then(|o| o.remove("key"))
+        .and_then(|v| v.as_str().map(str::to_owned)).ok_or_else(|| "The request key is missing.".into())
+}
+
+pub async fn call(admit: Admit, tool: &str, args: Value) -> Result<Value, String> {
+    if admit.dest.worker.is_some() {
+        return Err(format!("{tool} is available only in the root chat. Ask the parent chat to handle it."));
+    }
+    let arrived = admit.deadline - ANSWER_WINDOW;
+    let page = {
+        let mut runs = RUN.lock().unwrap();
+        let page = Page::all().find(|p| runs[p.i()].as_ref().is_some_and(|r| {
+            r.turn == admit.dest.turn && !r.stop && r.gate.as_ref().is_some_and(|g|
+                g.tool == tool && args["key"] == g.key && g.issued.is_some_and(|at| arrived >= at))
+        }));
+        match page {
+            Some(page) => page,
+            // A card the app could not open was allowed without a grant: report why.
+            None => return Err(runs.iter_mut().flatten().find(|r| r.turn == admit.dest.turn)
+                .and_then(|r| r.card_error.take())
+                .unwrap_or_else(|| "There is no matching user decision for this confirmation card.".into())),
+        }
+    };
+    // The request can arrive before DevTools reports a failed or replaced click.
+    let _clicks = tokio::time::timeout_at(admit.deadline.into(), async {
+        if tool != TOOLS[1] {
+            vec![CARD_CLICK[page.i()].lock().await]
+        } else {
+            lock_card_clicks().await
+        }
+    }).await
+        .map_err(|_| "The confirmation click could not be verified before the call expired.")?;
+    if Instant::now() >= admit.deadline { return Err("The tool call expired.".into()); }
+    consume(&mut RUN.lock().unwrap(), admit.dest.turn, tool, args, arrived)
+}
+
+fn consume(runs: &mut [Option<Run>; PAGES], turn: u64, tool: &str, mut args: Value, arrived: Instant) -> Result<Value, String> {
+    let another_plan = runs.iter().flatten().any(|r| r.turn != turn && r.chosen == Permission::Plan);
+    let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
+    if tool == TOOLS[1] && (r.permission != Permission::Plan || r.chosen != Permission::Plan) {
+        return Err("exit_plan_mode is available only in Plan mode.".into());
+    }
+    let key = take_key(&mut args)?;
+    let gate = r
+        .gate
+        .take_if(|g| g.key == key && g.tool == tool && g.issued.is_some_and(|at| arrived >= at))
+        .filter(|g| g.issued.is_some_and(|t| t.elapsed() < GRANT_LIFE))
+        .ok_or("There is no matching user decision for this confirmation card.")?;
+    let answer = gate.answer.ok_or("The card has no user decision.")?;
+    let refusal = if !Prompt::parse(tool, args).is_ok_and(|p| p.shown_on(&gate.prompt)) {
+        Some("The tool arguments differ from the confirmation card. The user decision was not used.")
+    } else if another_plan && answer.permission.is_some() {
+        Some("Another running chat or subagent still requires Plan mode.")
+    } else {
+        None
+    };
+    if let Some(reason) = refusal {
+        // A refused approval must not switch modes later through the automatic follow-up.
+        update(&r.chat, |c| {
+            if let Some(p) = c.input.request.as_mut().filter(|p| p.id == gate.request) {
+                p.staged = None;
+            }
+            Ok(())
+        })?;
+        return Err(reason.into());
+    }
+    let chat = r.chat.clone();
+    update(&chat, |c| {
+        if c.input.request.as_ref().is_none_or(|p| p.id != gate.request) {
+            return Err("That request is no longer open.".into());
+        }
+        c.input.request = None;
+        c.reply(&r.msg)?.user_responses.push(answer.result.clone());
+        Ok(())
+    })?;
+    if let Some(permission) = answer.permission {
+        set_permission_locked(runs, turn, permission)?;
+        if let Some(app) = app() {
+            let _ = app.emit("chat-permission", json!({ "chat": chat, "turn": turn, "permission": permission }));
+        }
+    }
+    Ok(answer.result)
+}
+
+fn question_result(questions: &[Question], answers: Vec<Answer>) -> Result<Value, String> {
+    if questions.len() != answers.len() {
+        return Err("Answer every question in order.".into());
+    }
+    let mut results = vec![];
+    for (q, a) in questions.iter().zip(answers) {
+        let count = a.options.len() + usize::from(a.other.is_some());
+        if count == 0
+            || (!q.multi_select && count > 1)
+            || a.other.as_ref().is_some_and(|s| !bounded(s, 2048))
+            || a.options.iter().enumerate().any(|(i, n)| *n >= q.options.len() || a.options[..i].contains(n))
+        {
+            return Err("Choose valid options or enter an Other answer of up to 2048 bytes.".into());
+        }
+        let selected: Vec<_> = a.options.into_iter().map(|i| &q.options[i].label).collect();
+        results.push(json!({ "question": q.question, "selected": selected, "other": a.other }));
+    }
+    Ok(json!({ "status": "answered", "answers": results }))
+}
+
+#[tauri::command]
+pub fn chat_answer(
+    webview: tauri::Webview,
+    chat: String,
+    request_id: String,
+    answers: Vec<Answer>,
+) -> Result<Value, String> {
+    attach::main_only(&webview)?;
+    let mut runs = RUN.lock().unwrap();
+    let request = open_request(&chat, &request_id)?;
+    let Prompt::Question { questions } = &request.prompt else {
+        return Err("That request is not a question.".into());
+    };
+    let result = question_result(questions, answers)?;
+    let delivery = resolve(&mut runs, &chat, request, result, None)?;
+    Ok(json!({ "delivery": delivery }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepDecision {
+    Done,
+    Skip,
+}
+
+#[tauri::command]
+pub fn chat_step_decide(
+    webview: tauri::Webview, chat: String, request_id: String, decision: StepDecision,
+) -> Result<Value, String> {
+    attach::main_only(&webview)?;
+    let mut runs = RUN.lock().unwrap();
+    let delivery = decide_step(&mut runs, &chat, &request_id, decision)?;
+    Ok(json!({ "delivery": delivery }))
+}
+
+fn decide_step(runs: &mut [Option<Run>; PAGES], chat: &str, request_id: &str, decision: StepDecision) -> Result<&'static str, String> {
+    let request = open_request(chat, request_id)?;
+    if !matches!(request.prompt, Prompt::Step { .. }) {
+        return Err("That request is not a manual step.".into());
+    }
+    let status = match decision { StepDecision::Done => "done", StepDecision::Skip => "skipped" };
+    resolve(runs, chat, request, json!({ "status": status }), None)
+}
+
+#[tauri::command]
+pub async fn chat_plan_decide(
+    webview: tauri::Webview,
+    chat: String,
+    request_id: String,
+    permission: Option<Permission>,
+    feedback: Option<String>,
+) -> Result<Value, String> {
+    attach::main_only(&webview)?;
+    let result = plan_result(permission, feedback)?;
+    let _clicks = lock_card_clicks().await;
+    let mut runs = RUN.lock().unwrap();
+    let request = open_request(&chat, &request_id)?;
+    if !matches!(request.prompt, Prompt::Plan { .. }) {
+        return Err("That request is not a plan.".into());
+    }
+    let delivery = resolve(&mut runs, &chat, request, result, permission)?;
+    Ok(json!({ "delivery": delivery }))
+}
+
+fn plan_result(permission: Option<Permission>, feedback: Option<String>) -> Result<Value, String> {
+    match permission {
+        Some(Permission::Plan) => Err("Choose Ask first, Accept edits, Auto, or Full access to approve the plan.".into()),
+        Some(p) if feedback.is_none() => Ok(
+            json!({ "status": "approved", "permission": p, "message": format!("The user approved the plan. Proceed with implementation now. {}", mode_note(p, false)) }),
+        ),
+        Some(_) => Err("Feedback is only accepted with Keep planning.".into()),
+        None if feedback.as_ref().is_some_and(|s| s.len() > 4096) => {
+            Err("Plan feedback may be up to 4096 bytes.".into())
+        }
+        None => Ok(
+            json!({ "status": "keep_planning", "feedback": feedback, "message": "The user chose Keep planning. Stay in Plan mode and address their feedback." }),
+        ),
+    }
+}
+
+fn open_request(chat: &str, id: &str) -> Result<Request, String> {
+    store::chat(chat)
+        .and_then(|c| c.input.request)
+        .filter(|r| r.id == id)
+        .ok_or_else(|| "That request is no longer open.".into())
+}
+
+fn resolve(
+    runs: &mut [Option<Run>; PAGES],
+    chat: &str,
+    request: Request,
+    mut result: Value,
+    permission: Option<Permission>,
+) -> Result<&'static str, String> {
+    if RESTARTING.load(Ordering::Relaxed) {
+        return Err("Wait for the account change or restart before answering.".into());
+    }
+    let another_plan = runs.iter().flatten().any(|r| !r.snapshot && r.chat != chat && r.chosen == Permission::Plan);
+    let mut active = runs.iter_mut().flatten().find(|r| r.chat == chat);
+    result["requestId"] = json!(request.id);
+    let decision = Decision { result, permission };
+    let gate =
+        active.as_deref_mut().filter(|r| !r.stop).and_then(|r| r.gate.as_mut()).filter(|g| g.request == request.id);
+    if let Some(gate) = gate {
+        if gate.answer.is_some() || gate.dismiss {
+            return Err("That card already has a decision.".into());
+        }
+        if another_plan && permission.is_some() {
+            return Err(
+                "Another running chat or subagent still requires Plan mode. Wait for it to finish before approving."
+                    .into(),
+            );
+        }
+        update(chat, |c| {
+            c.input.request.as_mut().ok_or("That request is no longer open.")?.staged = Some(decision.clone());
+            Ok(())
+        })?;
+        gate.answer = Some(decision);
+        return Ok("card");
+    }
+    let send_while_paused = store::inspect_chats(|chats, pause| pause_reason(chats, pause).is_some());
+    update(chat, |c| {
+        c.input.request = None;
+        c.input.queue_answer(request, decision, send_while_paused);
+        Ok(())
+    })?;
+    if let Some(app) = app() { queue_changed(&app); }
+    if let Some(r) = active {
+        r.has_input = true;
+    }
+    Ok("queued")
+}
+
+#[tauri::command]
+pub fn chat_request_dismiss(webview: tauri::Webview, chat: String, request_id: String) -> Result<(), String> {
+    attach::main_only(&webview)?;
+    dismiss(&mut RUN.lock().unwrap(), &chat, &request_id)
+}
+
+fn dismiss(runs: &mut [Option<Run>; PAGES], chat: &str, request_id: &str) -> Result<(), String> {
+    let gate = runs
+        .iter_mut()
+        .flatten()
+        .find(|r| r.chat == chat && !r.stop)
+        .and_then(|r| r.gate.as_mut())
+        .filter(|g| g.request == request_id);
+    if gate.as_ref().is_some_and(|g| g.issued.is_some()) {
+        return Err("Gemini is already receiving your decision.".into());
+    }
+    open_request(chat, request_id)?;
+    update(chat, |c| {
+        c.input.request = None;
+        Ok(())
+    })?;
+    if let Some(gate) = gate {
+        gate.dismiss = true;
+        gate.answer = None;
+    }
+    Ok(())
+}
+
+pub(super) fn change_request_mode(r: &mut Run, permission: Permission) -> Result<(), String> {
+    if !r.has_input {
+        return Ok(());
+    }
+    update(&r.chat, |c| {
+        for item in c.input.queue.iter_mut().filter(|q| q.kind == Kind::Media) {
+            item.config.permission = Some(permission);
+        }
+        if let Some(p) = c.input.request.as_mut().filter(|p| p.reply == r.msg) {
+            if matches!(p.prompt, Prompt::Plan { .. }) && permission != Permission::Plan {
+                c.input.request = None;
+            } else {
+                p.config.permission = Some(permission);
+            }
+        }
+        Ok(())
+    })?;
+    if permission != Permission::Plan && r.gate.as_ref().is_some_and(|g| g.tool == TOOLS[1]) {
+        r.gate = None;
+    }
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(())
+}
+
+pub(crate) fn check_queued_text(text: &str) -> Result<(), String> {
+    let command = text.split_whitespace().next().unwrap_or_default();
+    if command.eq_ignore_ascii_case("/imagine") || command.eq_ignore_ascii_case("/video") {
+        return Err("Send /imagine or /video from the composer to confirm media generation.".into());
+    }
+    Ok(())
+}
+
+fn enqueue(turn: u64, text: Option<String>, kind: Kind, queued_id: Option<&str>) -> Result<String, String> {
+    let text = text.as_deref().map(str::trim);
+    if queued_id.is_none() && !text.is_some_and(|text| bounded(text, TEXT_LIMIT)) {
+        return Err("Write a message of up to 32 KiB.".into());
+    }
+    if let Some(text) = text { check_queued_text(text)?; }
+    let mut runs = RUN.lock().unwrap();
+    let r = runs
+        .iter_mut()
+        .flatten()
+        .find(|r| r.turn == turn && !r.harness && r.worker.is_none() && (!r.snapshot || kind == Kind::Message))
+        .ok_or("That reply has already finished.")?;
+    if r.stop {
+        return Err(STOPPED.into());
+    }
+    let id = update(&r.chat, |c| {
+        if c.archived { return Err("Unarchive the chat before queueing a message.".into()); }
+        let entry = if let Some(id) = queued_id {
+            let index = c.input.queue.iter().position(|q| q.id == id && q.kind == Kind::Message)
+                .ok_or("That queued message is no longer waiting.")?;
+            check_queued_text(&c.input.queue[index].text)?;
+            if !c.input.queue[index].attachments.is_empty() || !c.input.queue[index].mentions.is_empty() {
+                return Err("Steering takes text only. Leave this message queued to send its files.".into());
+            }
+            let mut entry = c.input.queue.remove(index);
+            entry.kind = Kind::Steer;
+            entry
+        } else {
+            if c.input.queue.len() + c.input.steering.len() >= QUEUE_LIMIT {
+                return Err("The message queue is full. Edit or remove a queued message first.".into());
+            }
+            Queued::new(text.unwrap_or_default().into(), kind, Config::from(&*r))
+        };
+        let id = entry.id.clone();
+        match kind {
+            Kind::Steer => c.input.steering.push(entry),
+            _ => c.input.queue.push(entry),
+        }
+        Ok(id)
+    })?;
+    r.has_input = true;
+    r.steering |= kind == Kind::Steer;
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn chat_queue(webview: tauri::Webview, turn: u64, text: String) -> Result<String, String> {
+    attach::main_only(&webview)?;
+    enqueue(turn, Some(text), Kind::Message, None)
+}
+
+#[tauri::command]
+pub fn chat_steer(webview: tauri::Webview, turn: u64, text: Option<String>, queued_id: Option<String>) -> Result<String, String> {
+    attach::main_only(&webview)?;
+    enqueue(turn, text, Kind::Steer, queued_id.as_deref())
+}
+
+#[tauri::command]
+pub fn chat_queue_edit(webview: tauri::Webview, chat: String, id: String, text: Option<String>) -> Result<(), String> {
+    attach::main_only(&webview)?;
+    let _runs = RUN.lock().unwrap();
+    let files = update(&chat, |c| {
+        let queue = &mut c.input.queue;
+        let i = queue.iter().position(|q| q.id == id).ok_or("That queued message is no longer waiting.")?;
+        if let Some(text) = text.as_deref() {
+            let text = text.trim();
+            if !bounded(text, TEXT_LIMIT) {
+                return Err("Write a message of up to 32 KiB.".into());
+            }
+            check_queued_text(text)?;
+            match queue[i].kind {
+                Kind::Answer => return Err("An answer can only be removed from the queue.".into()),
+                Kind::Media => return Err("Files Gemini asked to see can be removed or added to your message.".into()),
+                Kind::Message | Kind::Steer => {}
+            }
+            queue[i].text = text.into();
+            Ok(vec![])
+        } else {
+            let files = queue.remove(i).attachments;
+            if c.input.ready_answer.as_deref() == Some(id.as_str()) {
+                c.input.ready_answer = None;
+            }
+            c.input.clear_empty_pause();
+            Ok(files)
+        }
+    })?;
+    for file in files { file.discard(); }
+    if text.is_none() { crate::schedules::turn_status(&chat, Some(&id), "cancelled"); }
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn chat_queue_resume(app: AppHandle, webview: tauri::Webview, chat: Option<String>) -> Result<(), String> {
+    attach::main_only(&webview)?;
+    let runs = RUN.lock().unwrap();
+    if runs.iter().flatten().any(|r| r.stop && !r.harness && r.worker.is_none()) {
+        return Err("Wait for the stopped turn to finish before resuming the queue.".into());
+    }
+    let affected = store::inspect_chats(|chats, _| chats.iter().filter(|c| c.input.paused().is_some())
+        .map(|c| c.id.clone()).collect::<Vec<_>>());
+    store::resume_queue(chat.as_deref())?;
+    for id in affected {
+        if let Some(c) = store::chat(&id) { emit_input(&app, &id, &c.input); }
+    }
+    queue_changed(&app);
+    Ok(())
+}
+
+pub(super) fn finish(r: &Run, failed: bool) {
+    if r.worker.is_some() {
+        return;
+    }
+    let reason = if r.page_failed {
+        Some(gemini::PAGE_FAILED)
+    } else if r.stop {
+        Some("The turn was stopped.")
+    } else if failed && holding() {
+        None // Held until the usage limit resets: the queue waits without a pause.
+    } else if failed {
+        Some("The turn ended with an error.")
+    } else {
+        None
+    };
+    if r.has_input {
+        let result = update(&r.chat, |c| {
+            for item in c.input.queue.iter_mut().filter(|q| q.kind == Kind::Media) {
+                item.config.permission = Some(r.chosen);
+            }
+            c.input.finish(if receipt::unresolved(c).is_some() { Some(receipt::UNCERTAIN) } else { reason });
+            Ok(())
+        });
+        if let Err(e) = result {
+            // Keep automatic dispatch closed if the durable transition could not be made.
+            store::hold_queue(&r.chat);
+            if let Some(app) = app() { store_failed(&app, &e); }
+        }
+    }
+    if let Some(reason) = reason { pause(reason); }
+}
+
+pub(super) fn pause(reason: &str) {
+    let reason = if store::has_uncertain_delivery() { receipt::UNCERTAIN } else { reason };
+    let result = store::pause_queue(reason);
+    if let Some(app) = app() {
+        if let Err(e) = result { store_failed(&app, &e); }
+        queue_changed(&app);
+    }
+}
+
+static QUEUE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Flow feature 5: Gemini's usage limit, with no other account free. While the hold stands, queued
+/// messages wait and new ones join the queue; at Gemini's own reset time they go in order. It is set
+/// when the turn fails (`until` unknown) and settled from the usage read that follows. Memory only:
+/// after a restart the queue is paused as before. A switch of account ends it. Editing a held message
+/// or sending one early waits on the owner's queue reorder decision.
+struct Hold { until: Option<u64> }
+static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
+/// Gemini's reset can come a little after the time it shows.
+pub(crate) const RESET_MARGIN_MS: u64 = 60_000;
+#[cfg(not(test))]
+fn reset_margin() -> u64 { RESET_MARGIN_MS }
+/// Tests only: scenarios shorten the margin so "a minute after the reset" runs in a moment.
+#[cfg(test)]
+pub(crate) static TEST_RESET_MARGIN: AtomicU64 = AtomicU64::new(RESET_MARGIN_MS);
+#[cfg(test)]
+fn reset_margin() -> u64 { TEST_RESET_MARGIN.load(Ordering::Relaxed) }
+const LIMIT_PAUSE: &str = "Gemini's usage limit was reached. Resume when it resets.";
+
+pub(crate) fn hold_at_limit() { *HOLD.lock().unwrap() = Some(Hold { until: None }); }
+
+/// The queue waits for a usage limit (its reset time may still be unknown).
+pub(crate) fn holding() -> bool {
+    HOLD.lock().unwrap().as_ref().is_some_and(|h| h.stands(store::now()))
+}
+
+/// When held messages go, once the reset time is known.
+pub(crate) fn held_until() -> Option<u64> {
+    HOLD.lock().unwrap().as_ref().filter(|h| h.stands(store::now())).and_then(|h| h.until)
+}
+
+impl Hold {
+    /// Until the reset time is known, and then until a minute past it.
+    fn stands(&self, now: u64) -> bool { self.stands_with(now, reset_margin()) }
+    fn stands_with(&self, now: u64, margin: u64) -> bool { self.until.is_none_or(|t| now < t + margin) }
+}
+
+pub(crate) fn clear_hold(app: &AppHandle) {
+    if HOLD.lock().unwrap().take().is_some() { queue_changed(app); }
+}
+
+/// The time Gemini's usage resets for the pools at their limit (the later one when both are), from a
+/// usage read (`hollow.js` `fetch_usage`). None when no pool is full or the time is missing or odd.
+pub(crate) fn limit_reset(usage: &Value, now: u64) -> Option<u64> {
+    const WEEK: u64 = 8 * 24 * 60 * 60 * 1_000;
+    ["current", "weekly"].iter()
+        .filter(|pool| usage[**pool]["used"].as_u64().is_some_and(|u| u >= 100))
+        .map(|pool| usage[*pool]["reset_at"].as_u64().filter(|t| *t > now && *t - now <= WEEK))
+        .collect::<Option<Vec<u64>>>()?
+        .into_iter().max()
+}
+
+/// After the usage read: hold until the reset, or, when its time is unknown, pause the queue as before.
+pub(crate) fn settle_hold(app: &AppHandle, usage: &Value) {
+    let until = limit_reset(usage, store::now());
+    let settled = {
+        let mut hold = HOLD.lock().unwrap();
+        match (hold.as_mut(), until) {
+            (Some(h), Some(t)) if h.until.is_none() => { h.until = Some(t); true }
+            (Some(h), None) if h.until.is_none() => { hold.take(); false }
+            _ => return,
+        }
+    };
+    if settled { queue_changed(app); } else { pause(LIMIT_PAUSE); }
+}
+
+/// The reset came: held messages go now, in order.
+fn end_hold(app: &AppHandle, until: u64) {
+    let mut hold = HOLD.lock().unwrap();
+    if hold.as_ref().is_some_and(|h| h.until == Some(until)) {
+        hold.take();
+        drop(hold);
+        crate::log::add("queue: usage limit reset, sending held messages".into());
+        queue_changed(app);
+    }
+}
+
+pub fn wake_queue() { QUEUE_WAKE.notify_one(); }
+
+pub fn queue_changed(app: &AppHandle) {
+    let _ = app.emit_to("main", "queue-changed", ());
+    wake_queue();
+}
+
+pub(super) fn has_queue() -> bool {
+    store::inspect_chats(|chats, _| chats.iter().any(|c| c.input.has_queue()))
+}
+
+fn pause_reason<'a>(chats: &'a [store::Chat], pause: Option<&'a str>) -> Option<&'a str> {
+    if chats.iter().any(|c| receipt::unresolved(c).is_some()) { return Some(receipt::UNCERTAIN); }
+    pause.or_else(|| chats.iter().find_map(|c| c.input.paused()))
+}
+
+pub(super) fn check_queue_not_paused() -> Result<(), String> {
+    store::inspect_chats(|chats, pause| {
+        if pause_reason(chats, pause).is_some() { Err("The chat queue is paused.".into()) } else { Ok(()) }
+    })
+}
+
+#[cfg(windows)]
+pub(super) fn remove_bridge_queue_item(chat: &str, id: &str) -> Result<(), String> {
+    let files = update(chat, |c| {
+        let index = c.input.queue.iter().position(|item| item.id == id && item.kind == Kind::Message)
+            .ok_or("That queued message has already started or been removed.")?;
+        let files = c.input.queue.remove(index).attachments;
+        c.input.clear_empty_pause();
+        Ok(files)
+    })?;
+    for file in files { file.discard(); }
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(())
+}
+
+fn ordered_items(chats: &[store::Chat]) -> Vec<(&store::Chat, &Queued)> {
+    let mut items: Vec<_> = chats.iter().flat_map(|c| c.input.queue.iter().map(move |item| (c, item))).collect();
+    items.sort_by_key(|(_, item)| item.order);
+    items
+}
+
+#[tauri::command]
+pub fn queue_list(webview: tauri::Webview) -> Result<Value, String> {
+    attach::main_only(&webview)?;
+    let _runs = RUN.lock().unwrap();
+    Ok(store::inspect_chats(|chats, pause| {
+        let paused = pause_reason(chats, pause);
+        let items: Vec<_> = ordered_items(chats).into_iter().enumerate().map(|(i, (c, q))| json!({
+            "id": q.id, "chat": c.id, "title": c.title, "project": c.project, "kind": q.kind,
+            "preview": q.text.chars().take(160).collect::<String>(), "position": i + 1, "config": q.config,
+            "attachment_names": q.attachments.iter().map(attach::QueuedFile::name).collect::<Vec<_>>(),
+        })).collect();
+        json!({ "items": items, "paused": paused, "held_until": held_until() })
+    }))
+}
+
+pub(super) fn enqueue_send(app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES]) -> Result<Value, String> {
+    enqueue_with_title(app, t, mentions, runs, None, None)
+}
+
+pub(super) fn enqueue_with_title(
+    app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES], requested_title: Option<&str>,
+    background: Option<BackgroundOrigin>,
+) -> Result<Value, String> {
+    if RESTARTING.load(Ordering::Relaxed) { return Err("Wait for the account change or restart before queueing a message.".into()); }
+    if t.text.len() > TEXT_LIMIT { return Err("Write a queued message of up to 32 KiB.".into()); }
+    check_queued_text(&t.text)?;
+    let existing = t.chat.as_deref().map(|id| store::chat(id).ok_or("That chat no longer exists.")).transpose()?;
+    let project = existing.as_ref().map_or(t.project.as_str(), |c| c.project.as_str());
+    if workspace_mutating(project) { return Err(WORKSPACE_BUSY.into()); }
+    let p = store::workspace_project(project, t.chat.as_deref())?;
+    let root = crate::files::workspace_root(project, t.chat.as_deref())?;
+    crate::files::validate_mentions(&root, &mentions)?;
+    let mut item = Queued::new(t.text, Kind::Message, Config { mode: t.mode, level: t.level, permission: Some(t.permission) });
+    item.background = background;
+    bind_model(&mut item.config, &models())?;
+    item.mentions = mentions;
+    let account = crate::accounts::active_id(app);
+    item.account = Some(account.clone());
+    let id = item.id.clone();
+    let active = active_chats(runs);
+    let (chat, _) = attach::claim(&t.files, |files| {
+        let name = if !item.text.trim().is_empty() { item.text.as_str() }
+            else { files.first().map_or("Mentioned files", |a| a.name.as_str()) };
+        let title = title(name);
+        item.attachments = files.iter().map(attach::QueuedFile::save).collect::<Result<_, _>>()?;
+        store::enqueue_message(t.chat.as_deref(), &active, &p, &title, &account, |c| {
+            if c.parent.is_some() || c.harness_run.is_some() || c.archived { return Err("Open a regular, unarchived chat to queue a message.".into()); }
+            if c.input.queue.len() + c.input.steering.len() >= QUEUE_LIMIT {
+                return Err("The message queue is full. Edit or remove a queued message first.".into());
+            }
+            if let Some(title) = requested_title.filter(|_| t.chat.is_none()) { c.rename(title)?; }
+            c.input.queue.push(item);
+            Ok(())
+        })
+    })?;
+    if let Some(r) = runs.iter_mut().flatten().find(|r| r.chat == chat) { r.has_input = true; }
+    if let Some(c) = store::chat(&chat) { emit_input(app, &chat, &c.input); }
+    queue_changed(app);
+    Ok(json!({ "chat": chat, "queued": id }))
+}
+
+fn bind_model(config: &mut Config, menu: &Value) -> Result<(), String> {
+    let selected = menu["modes"].as_array().into_iter().flatten().find(|m|
+        config.mode.as_deref().map_or(m["on"] == true, |mode| m["label"] == mode));
+    if config.mode.is_none() {
+        config.mode = selected.and_then(|m| m["label"].as_str()).map(str::to_owned);
+    }
+    if config.mode.is_none() { return Err("Choose a model before queueing the message.".into()); }
+    if config.level.is_none() {
+        config.level = selected.and_then(|m| m["levels"].as_array()).into_iter().flatten()
+            .find(|l| l["on"] == true).and_then(|l| l["label"].as_str()).map(str::to_owned);
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Dispatch {
+    chat: String,
+    project: String,
+    account: String,
+    archived: bool,
+    item: Queued,
+}
+
+impl Dispatch {
+    fn next_turn(&self, files: Vec<attach::Attachment>) -> Result<NewTurn, String> {
+        if matches!(self.item.background, Some(BackgroundOrigin::Bridge)) {
+            #[cfg(windows)]
+            let bridge = crate::api::bridge_settings();
+            #[cfg(not(windows))]
+            let bridge = (false, false);
+            self.item.check_bridge_permission(bridge)?;
+        }
+        if matches!(self.item.kind, Kind::Message | Kind::Steer) {
+            check_queued_text(&self.item.text)?;
+        }
+        let permission = self.item.config.permission.ok_or("This queued permission mode is no longer available.")?;
+        if let Some(BackgroundOrigin::Schedule(id)) = &self.item.background {
+            crate::schedules::check_dispatch(id, &self.chat, &self.item.id, permission)?;
+        }
+        let mode = self.item.config.mode.clone().filter(|m| !m.trim().is_empty())
+            .ok_or("Remove and send this message again with an observed model.")?;
+        Ok(NewTurn {
+            chat: Some(self.chat.clone()), project: self.project.clone(), text: self.item.text.clone(),
+            files: vec![], media: files, mode: Some(mode), level: self.item.config.level.clone(),
+            permission, worker: None, resend: None,
+        })
+    }
+
+    fn check_files(&self) -> Result<Vec<attach::Attachment>, String> {
+        if self.archived { return Err("Unarchive the chat or remove its queued message.".into()); }
+        let root = crate::files::workspace_root(&self.project, Some(&self.chat))?;
+        if self.item.files.is_empty() && self.item.attachments.is_empty() { return Ok(vec![]); }
+        let ignores = crate::agent_files::ProjectIgnores::new(&root);
+        self.item.files.iter().map(|f| tools::project_media(&root, f, &ignores).map_err(|e| format!("{f}: {e}")))
+            .chain(self.item.attachments.iter().map(|file| file.open(&root))).collect()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn queued_bridge_turn_obeys_current_settings() {
+    let mut item = Queued::new("plan a change".into(), Kind::Message,
+        Config { permission: Some(Permission::FullAccess), mode: None, level: None });
+    assert!(item.check_bridge_permission((false, false)).is_ok());
+    item.background = Some(BackgroundOrigin::Bridge);
+    assert!(item.check_bridge_permission((true, true)).is_ok());
+    assert!(item.check_bridge_permission((true, false)).is_err());
+    assert!(item.check_bridge_permission((false, true)).is_err());
+}
+
+fn select_next(chats: &[store::Chat], pause: Option<&str>) -> Option<Dispatch> {
+    let paused = pause_reason(chats, pause);
+    if paused == Some(receipt::UNCERTAIN) { return None; }
+    let (c, item) = ordered_items(chats).into_iter().find(|(c, item)| {
+        (paused.is_none() && c.input.paused().is_none()) || c.input.ready_answer.as_deref() == Some(&item.id)
+    })?;
+    Some(Dispatch {
+        chat: c.id.clone(), project: c.project.clone(), archived: c.archived,
+        account: item.account.clone().unwrap_or_else(|| c.account_id.clone()), item: item.clone(),
+    })
+}
+
+type PageGuard = tokio::sync::MutexGuard<'static, ()>;
+
+enum Admission {
+    Idle,
+    Maintenance(Page),
+    Ready { next: Box<Dispatch>, main: PageGuard, extras: Vec<PageGuard> },
+}
+
+fn admission(runs: &[Option<Run>; PAGES]) -> Admission {
+    if runs.iter().any(Option::is_some) || holding() || Page::all().any(lent) || RESTARTING.load(Ordering::Relaxed)
+        || crate::relay::setup_running() || ready().is_err()
+    {
+        return Admission::Idle;
+    }
+    admit_next()
+}
+
+fn admit_next() -> Admission {
+    let Some(next) = store::inspect_chats(select_next) else { return Admission::Idle; };
+    if workspace_mutating(&next.project) { return Admission::Idle; }
+    let Ok(main) = engine_lock(Page::MAIN).try_lock() else { return Admission::Maintenance(Page::MAIN); };
+    let mut extras = Vec::with_capacity(PAGES - 1);
+    for page in Page::all().skip(1) {
+        let Ok(guard) = engine_lock(page).try_lock() else { return Admission::Maintenance(page); };
+        extras.push(guard);
+    }
+    Admission::Ready { next: Box::new(next), main, extras }
+}
+
+pub(super) async fn run_queue(app: AppHandle) {
+    loop {
+        match held_until() {
+            Some(until) => {
+                let wait = (until + reset_margin()).saturating_sub(store::now());
+                tokio::select! {
+                    _ = QUEUE_WAKE.notified() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(wait)) => end_hold(&app, until),
+                }
+            }
+            None => QUEUE_WAKE.notified().await,
+        }
+        loop {
+            let check = admission(&RUN.lock().unwrap());
+            let next = match check {
+                Admission::Idle => break,
+                Admission::Maintenance(page) => {
+                    drop(engine_lock(page).lock().await);
+                    continue;
+                }
+                Admission::Ready { next, main, extras } => {
+                    drop((main, extras));
+                    *next
+                }
+            };
+            let checked = next.clone();
+            let files = tauri::async_runtime::spawn_blocking(move || checked.check_files()).await
+                .map_err(|e| e.to_string()).and_then(|r| r);
+            if dispatch(&app, next, files) { break; }
+        }
+    }
+}
+
+/// Check the head again after file work. Only the same item, still eligible, can claim the page.
+fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attachment>, String>) -> bool {
+    let mut runs = RUN.lock().unwrap();
+    let (next, engine, _extras) = match admission(&runs) {
+        Admission::Idle => return true,
+        Admission::Maintenance(_) => return false,
+        Admission::Ready { next, main, extras } => (next, main, extras),
+    };
+    if (next.item.id.as_str(), &next.item.files, next.archived, &next.project, &next.account)
+        != (checked.item.id.as_str(), &checked.item.files, checked.archived, &checked.project, &checked.account) {
+        return false;
+    }
+    let item = &next.item;
+    let start = files.map_err(Refused::Fail).and_then(|files| {
+        if next.account != crate::accounts::active_id(app) {
+            return Err(Refused::Fail("Switch back to the Google account that queued this message.".into()));
+        }
+        let turn = next.next_turn(files).map_err(Refused::Fail)?;
+        start_turn_with_mentions(app, turn, Pick::User, &mut runs, Some(&item.id), item.mentions.clone())
+    });
+    match start {
+        Ok(mut started) => {
+            started.engine = Some(Engine::new(Page::MAIN, engine));
+            let _ = app.emit_to("main", "chat-started", json!({
+                "chat": next.chat, "turn": started.turn, "reply": started.msg, "id": item.id,
+                "text": item.text, "permission": item.config.permission, "mode": item.config.mode, "level": item.config.level,
+            }));
+            if let Some(c) = store::chat(&next.chat) { emit_input(app, &next.chat, &c.input); }
+            queue_changed(app);
+            tauri::async_runtime::spawn(drive(app.clone(), started, None));
+        }
+        Err(Refused::Wait(_)) => {}
+        Err(Refused::Fail(e)) => {
+            crate::schedules::turn_status(&next.chat, Some(&item.id), "failed");
+            if let Err(err) = store::pause_queue(&e) { store_failed(app, &err); }
+            if let Err(err) = update(&next.chat, |c| {
+                c.input.finish(Some(&e));
+                Ok(())
+            }) {
+                store::hold_queue(&next.chat);
+                store_failed(app, &err);
+            }
+            crate::notifications::show(app, &next.chat, crate::notifications::Event::Failed(&e));
+            queue_changed(app);
+        }
+    }
+    true
+}
+
+/// The message that brings the files Gemini asked to see.
+/// Plain text: the chat shows it as the user's message, which is not Markdown.
+fn media_text(files: &[String]) -> String {
+    format!("Here are the files you asked to see with view_media: {}. Continue the task.", files.join(", "))
+}
+
+/// view_media, after the file was checked: Gemini's page takes no input during a reply, so the file
+/// goes with the next message. Every file asked for in a turn goes in one message, before the
+/// user's queued messages, so Gemini can carry on where it stopped.
+pub fn queue_media(dest: &Dest, file: &Value) -> Result<Value, String> {
+    if dest.worker.is_some() {
+        return Err(MEDIA_ROOT_ONLY.into());
+    }
+    let path = file["path"].as_str().ok_or("path is missing.")?.replace('\\', "/");
+    let mut runs = RUN.lock().unwrap();
+    let r = runs.iter_mut().flatten().find(|r| r.turn == dest.turn).ok_or("That reply has already finished.")?;
+    if r.stop {
+        return Err(STOPPED.into());
+    }
+    let config = Config::from(&*r);
+    update(&r.chat, |c| {
+        let queue = &mut c.input.queue;
+        let i = match queue.iter().position(|q| q.kind == Kind::Media) {
+            Some(i) => i,
+            None if queue.len() + c.input.steering.len() >= QUEUE_LIMIT => {
+                return Err("The user's message queue is full, so the file cannot be added. Ask the user to attach it.".into());
+            }
+            None => {
+                queue.push(Queued::new(String::new(), Kind::Media, config));
+                queue.len() - 1
+            }
+        };
+        let item = &mut queue[i];
+        if !item.files.contains(&path) {
+            if item.files.len() >= MEDIA_LIMIT {
+                return Err(format!("Up to {MEDIA_LIMIT} files go with one message. Ask for the others after these arrive."));
+            }
+            item.files.push(path.clone());
+            item.text = media_text(&item.files);
+        }
+        Ok(())
+    })?;
+    r.has_input = true;
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(json!({ "path": path, "name": file["name"], "bytes": file["bytes"],
+        "note": "The app queued this file for upload after your reply ends and the queue can send it. End this reply now by saying what you will check; do not describe the file before it arrives." }))
+}
+
+/// "Add to my message": the files Gemini asked to see leave the queue for the composer, where the
+/// user can write a message with them.
+#[tauri::command]
+pub async fn chat_media_take(webview: tauri::Webview, chat: String, id: String) -> Result<Value, String> {
+    attach::main_only(&webview)?;
+    let page = attach::draft_page();
+    tokio::task::spawn_blocking(move || take_media(&chat, &id, page)).await.map_err(|e| e.to_string())?
+}
+
+fn take_media(chat: &str, id: &str, page: u64) -> Result<Value, String> {
+    let c = store::chat(chat).ok_or("That chat no longer exists.")?;
+    let item = c.input.queue.iter().find(|q| q.id == id && q.kind == Kind::Media).ok_or("Those files are no longer waiting.")?;
+    let root = crate::files::workspace_root(&c.project, Some(chat))?;
+    let ignores = crate::agent_files::ProjectIgnores::new(&root);
+    // A file that is gone or no longer allowed leaves the queue; one the composer has no room for stays.
+    let (mut files, mut paths, mut refused, mut done) = (vec![], vec![], vec![], vec![]);
+    for f in &item.files {
+        match tools::project_media(&root, f, &ignores) {
+            Ok(a) => {
+                files.push(a);
+                paths.push(f.clone());
+            }
+            Err(e) => { refused.push(json!(format!("{f}: {e}"))); done.push(f.clone()); }
+        }
+    }
+    // Claim against the same queue item after validation, with neither side changed on save failure.
+    let _runs = RUN.lock().unwrap();
+    let (files, full) = attach::add_media(files, page, |added| {
+        done.extend(paths.into_iter().take(added.len()));
+        store::update_chat_atomic(chat, |c| {
+            let i = c.input.queue.iter().position(|q| q.kind == Kind::Media && q.id == id && q.files == item.files)
+                .ok_or("Those files changed or are no longer waiting.")?;
+            let q = &mut c.input.queue[i];
+            q.files.retain(|f| !done.contains(f));
+            if q.files.is_empty() {
+                c.input.queue.remove(i);
+            } else {
+                q.text = media_text(&q.files);
+            }
+            c.input.clear_empty_pause();
+            Ok(())
+        })
+    })?;
+    if full { refused.push(json!(format!("Gemini takes up to {MEDIA_LIMIT} files per message."))); }
+    if let Some(c) = store::chat(chat) {
+        if let Some(app) = app() {
+            emit_input(&app, chat, &c.input);
+            queue_changed(&app);
+        }
+    }
+    Ok(json!({ "files": files, "refused": refused }))
+}
+
+/// `tokens`: what the call and its result add to the conversation before any steering.
+pub(super) fn record_tool(dest: &Dest, ev: &mut Value, result: &mut Value, rpc_id: &Value, mut tokens: u64) -> Result<(), String> {
+    let mut recorded = ev.clone();
+    let augmented = update(&dest.chat, |c| {
+        let steered: Vec<_> = c.input.steering.iter().map(|q| json!({ "id": q.id, "text": q.text })).collect();
+        let mut candidate = result.clone();
+        candidate["userSteering"] = json!({ "message": "Messages from the user that arrived during this turn.", "messages": steered });
+        let wire = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": crate::server::tool_result(&candidate, ev["ok"] != true) });
+        let fits = wire.to_string().len() <= crate::relay::REPLY_LIMIT;
+        if fits {
+            recorded["steered"] = json!(steered);
+            c.input.steering.clear();
+            tokens += crate::tokens::byte_estimate(candidate["userSteering"].to_string().len() as u64 + 18);
+        }
+        let reply = c.reply(&dest.msg)?;
+        reply.tools.push(recorded.clone());
+        reply.add_tokens(tokens);
+        Ok(fits.then_some(candidate))
+    })?;
+    *ev = recorded;
+    if let Some(candidate) = augmented { *result = candidate; }
+    Ok(())
+}
+
+pub fn steering_pending(dest: &Dest) -> bool {
+    RUN.lock().unwrap().iter().flatten().any(|r| r.turn == dest.turn && r.steering && !r.stop)
+}
+
+/// Tests only: queue a message behind the running turn `turn`, as `chat_queue` does (chat/scenarios.rs).
+#[cfg(test)]
+pub(crate) fn queue_message(turn: u64, text: &str) -> Result<String, String> {
+    enqueue(turn, Some(text.into()), Kind::Message, None)
+}
+
+/// Tests only: steer the running turn, as the composer's Steer does through `chat_steer`.
+#[cfg(test)]
+pub(crate) fn steer_message(turn: u64, text: &str) -> Result<String, String> {
+    enqueue(turn, Some(text.into()), Kind::Steer, None)
+}
+
+/// Tests only: approve (`permission`) or keep planning (`None`, with feedback) on the chat's open
+/// plan card, as `chat_plan_decide` does (chat/scenarios.rs).
+#[cfg(test)]
+pub(crate) fn decide_open_plan(chat: &str, permission: Option<Permission>, feedback: Option<String>) -> Result<&'static str, String> {
+    let result = plan_result(permission, feedback)?;
+    let mut runs = RUN.lock().unwrap();
+    let request = store::chat(chat).and_then(|c| c.input.request).ok_or("No open request.")?;
+    if !matches!(request.prompt, Prompt::Plan { .. }) {
+        return Err("That request is not a plan.".into());
+    }
+    resolve(&mut runs, chat, request, result, permission)
+}
+
+/// Tests only: mark the chat's open manual step done or skipped, as `chat_step_decide` does.
+#[cfg(test)]
+pub(crate) fn decide_open_step(chat: &str, done: bool) -> Result<&'static str, String> {
+    let mut runs = RUN.lock().unwrap();
+    let id = store::chat(chat).and_then(|c| c.input.request).ok_or("No open request.")?.id;
+    decide_step(&mut runs, chat, &id, if done { StepDecision::Done } else { StepDecision::Skip })
+}
+
+/// Tests only: whether the chat has an open card request (chat/scenarios.rs).
+#[cfg(test)]
+pub(crate) fn has_open_request(chat: &str) -> bool {
+    store::chat(chat).is_some_and(|c| c.input.request.is_some())
+}
+
+/// Tests only: answer the chat's open question card with these option indexes, one per question,
+/// as the user's click does through `chat_answer` (chat/scenarios.rs).
+#[cfg(test)]
+pub(crate) fn answer_open_question(chat: &str, options: Vec<Vec<usize>>) -> Result<&'static str, String> {
+    let mut runs = RUN.lock().unwrap();
+    let request = store::chat(chat).and_then(|c| c.input.request).ok_or("No open request.")?;
+    let Prompt::Question { questions } = &request.prompt else {
+        return Err("That request is not a question.".into());
+    };
+    let answers = options.into_iter().map(|options| Answer { options, other: None }).collect();
+    let result = question_result(questions, answers)?;
+    resolve(&mut runs, chat, request, result, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_limit_hold_waits_for_geminis_own_reset_time() {
+        let now = 1_000_000;
+        let usage = |cur: Value, week: Value| json!({ "current": cur, "weekly": week });
+        let full = |at: u64| json!({ "used": 100, "reset_at": at });
+        let open = json!({ "used": 40, "reset_at": now + 5 });
+        assert_eq!(limit_reset(&usage(full(now + 3_600_000), open.clone()), now), Some(now + 3_600_000));
+        // Both pools full: the later reset is when messages can go.
+        assert_eq!(limit_reset(&usage(full(now + 10), full(now + 99_000)), now), Some(now + 99_000));
+        // No pool full (a single model's limit), a past, missing or far-off time: no hold, the queue pauses.
+        assert_eq!(limit_reset(&usage(open.clone(), open.clone()), now), None);
+        assert_eq!(limit_reset(&usage(full(now - 1), open.clone()), now), None);
+        assert_eq!(limit_reset(&usage(json!({ "used": 100 }), open.clone()), now), None);
+        assert_eq!(limit_reset(&usage(full(now + 9 * 24 * 3_600_000), open.clone()), now), None);
+        assert_eq!(limit_reset(&usage(full(now + 10), json!({ "used": 100, "reset_at": null })), now), None);
+        assert_eq!(limit_reset(&Value::Null, now), None);
+        // A hold stands while its time is unknown, and until a minute past the reset.
+        assert!(Hold { until: None }.stands(now));
+        assert!(Hold { until: Some(now) }.stands_with(now + RESET_MARGIN_MS - 1, RESET_MARGIN_MS));
+        assert!(!Hold { until: Some(now) }.stands_with(now + RESET_MARGIN_MS, RESET_MARGIN_MS));
+    }
+
+    #[test]
+    fn queued_user_text_requires_media_commands_to_use_confirmation() {
+        for text in ["/imagine", "  /IMAGINE\tline", "/Video\nscene", "/video\u{00a0}scene"] {
+            assert!(check_queued_text(text).unwrap_err().contains("confirm media generation"));
+            assert!(enqueue(0, Some(text.into()), Kind::Message, None).unwrap_err().contains("confirm media generation"));
+        }
+        for text in ["", "/imagined", "/video-edit scene", "Explain /video"] {
+            check_queued_text(text).unwrap();
+        }
+        let dispatch = Dispatch {
+            chat: "chat".into(), project: "project".into(), account: "account".into(), archived: false,
+            item: Queued::new("/Video sunset".into(), Kind::Message, Config { mode: Some("Model".into()), level: None, permission: Some(Permission::Ask) }),
+        };
+        assert!(matches!(dispatch.next_turn(vec![]), Err(error) if error.contains("confirm media generation")));
+    }
+
+    #[tokio::test]
+    async fn global_queue_keeps_fifo_binding_and_restart_pause() {
+        let _runs = super::super::tests::RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap();
+        let dir = crate::agent_files::tests::Fixture::new();
+        let path = dir.0.join("chats.json");
+        store::load(path.clone()).unwrap();
+        let a = store::add_project(dir.0.display().to_string());
+        let second = dir.0.join("second");
+        std::fs::create_dir(&second).unwrap();
+        let b = store::add_project(second.display().to_string());
+        let chat_a = store::start_turn(None, &[], None, &a.id, "Older chat", [store::Message::default(), store::Message::default()], None).unwrap();
+        let enqueue = |chat: Option<&str>, project: &store::Project, model: &str, level: &str, permission| {
+            let item = Queued::new(model.into(), Kind::Message, Config { mode: Some(model.into()), level: Some(level.into()), permission: Some(permission) });
+            let id = item.id.clone();
+            let chat = store::enqueue_message(chat, &[], project, model, "saved-account", |c| {
+                c.input.queue.push(item);
+                Ok(())
+            }).unwrap();
+            (chat, id)
+        };
+        let (chat_b, first) = enqueue(None, &b, "Model B", "High", Permission::Plan);
+        let (_, second_id) = enqueue(Some(&chat_a), &a, "Model A", "Low", Permission::AcceptEdits);
+        let (_, third) = enqueue(Some(&chat_b), &b, "Model C", "Low", Permission::Ask);
+        let order = || store::inspect_chats(|chats, _| ordered_items(chats).iter().map(|(_, q)| q.id.clone()).collect::<Vec<_>>());
+        assert_eq!(order(), [first.clone(), second_id.clone(), third]);
+        assert!(store::chat(&chat_b).unwrap().messages.is_empty(), "a queued first send creates only the chat and its input");
+        assert!(background_busy(&*RUN.lock().unwrap(), &chat_b));
+        assert!(!background_busy(&*RUN.lock().unwrap(), "missing-chat"));
+
+        let maintenance = engine_lock(Page::MAIN).try_lock().unwrap();
+        assert!(matches!(admit_next(), Admission::Maintenance(Page::MAIN)));
+        drop(maintenance);
+        let Admission::Ready { next, main, extras } = admit_next() else { panic!("the first item should take the free engine"); };
+        assert_eq!(next.item.id, first);
+        assert_eq!(next.account, "saved-account");
+        let turn = next.next_turn(next.check_files().unwrap()).unwrap();
+        assert_eq!((turn.chat, turn.project), (Some(chat_b.clone()), b.id.clone()));
+        assert_eq!((turn.mode.as_deref(), turn.level.as_deref(), turn.permission), (Some("Model B"), Some("High"), Permission::Plan));
+        drop((main, extras));
+
+        finish(&Run { stop: true, has_input: false, chat: "different-chat".into(), ..super::super::tests::run(Permission::Ask) }, false);
+        assert!(matches!(admit_next(), Admission::Idle), "stopping a chat with no queued messages pauses the other chats");
+        store::resume_queue(None).unwrap();
+        assert!(matches!(admit_next(), Admission::Ready { next, .. } if next.item.id == first));
+        store::load(path).unwrap();
+        assert!(matches!(admit_next(), Admission::Idle));
+        store::resume_queue(None).unwrap();
+        assert_eq!(order()[..2], [first, second_id.clone()]);
+        assert!(move_chat(&chat_b, &a.id).is_err());
+        assert!(organize_archive(&chat_b, true).is_err());
+        std::fs::remove_dir(&second).unwrap();
+        let head = store::inspect_chats(select_next).unwrap();
+        assert!(head.check_files().err().unwrap().contains("folder is missing"));
+        store::delete_chat(&chat_b).unwrap();
+        let mut next = store::inspect_chats(select_next).unwrap();
+        assert_eq!(next.item.id, second_id);
+        assert_eq!(next.project, a.id);
+        next.item.config = serde_json::from_value(json!({"mode": "Model A", "permission": "retired"})).unwrap();
+        assert!(next.next_turn(vec![]).is_err());
+    }
+
+    #[tokio::test]
+    async fn tray_counts_saved_questions_and_live_approvals_once_per_chat() {
+        let _runs = super::super::tests::RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap();
+        let dir = crate::agent_files::tests::Fixture::new();
+        store::load(dir.0.join("chats.json")).unwrap();
+        let project = store::add_project(dir.0.display().to_string());
+        let chat = || store::start_turn(None, &[], None, &project.id, "Chat", [store::Message::default(), store::Message::default()], None).unwrap();
+        let (saved, active, idle) = (chat(), chat(), chat());
+        store::update_chat_atomic(&saved, |c| {
+            c.archived = true;
+            c.input.request = Some(Request { id: "q".into(), reply: "r".into(), staged: None, prompt: question(),
+                config: Config { mode: None, level: None, permission: Some(Permission::Ask) } });
+            Ok(())
+        }).unwrap();
+        let approval = || vec![Ask {
+            id: 1,
+            tool: "exec_command".into(),
+            args: json!({ "cmd": "git status" }),
+            due: Instant::now() + ASK_WINDOW,
+            answer: tokio::sync::oneshot::channel().0,
+        }];
+        {
+            let mut runs = RUN.lock().unwrap();
+            runs[0] = Some(Run { chat: active.clone(), asks: approval(), ..super::super::tests::run(Permission::Ask) });
+            runs[1] = Some(Run { chat: "worker".into(), asks: approval(),
+                worker: Some(Worker { job: "job".into(), handle: "agent-1".into(), parent: active.clone(), tools: None }),
+                ..super::super::tests::run(Permission::Ask) });
+            runs[2] = Some(Run { chat: idle, asks: approval(), stop: true, ..super::super::tests::run(Permission::Ask) });
+        }
+        let waiting = || waiting_chats().into_iter().map(|c| c.chat).collect::<std::collections::HashSet<_>>();
+        assert_eq!(waiting(), [saved.clone(), active].into_iter().collect());
+        *RUN.lock().unwrap() = [const { None }; PAGES];
+        assert_eq!(waiting(), [saved].into_iter().collect());
+        assert!(waiting_input(false, false, true), "a held account-limit decision counts");
+        assert!(!waiting_input(false, false, false));
+    }
+
+    fn question_args() -> Value {
+        json!({ "questions": json!([{
+            "header": "Scope", "question": "Which files?", "multiSelect": true,
+            "options": [{ "label": "Docs" }, { "label": "Code", "description": "*Rust* source" }]
+        }]).to_string() })
+    }
+
+    fn question() -> Prompt {
+        Prompt::parse(TOOLS[0], question_args()).unwrap()
+    }
+
+    fn card(tool: &str, id: &str, args: &Value) -> Value {
+        let (field, label) = match tool {
+            "ask_user" => ("questions", "Questions"),
+            "step_for_you" => ("step", "Step"),
+            _ => ("plan", "Plan"),
+        };
+        json!({ "instance": id, "tool": tool, "args": [format!("Key: {}",args["key"].as_str().unwrap()),
+            format!("{label}: {}", args[field].as_str().map_or_else(|| args[field].to_string(), str::to_owned))] })
+    }
+
+    fn observe(tool: &str, card: &Value) -> Result<Option<bool>, String> {
+        prepare_card(RUN.lock().unwrap()[0].as_mut().unwrap(), tool, card)
+    }
+
+    fn receive(tool: &str, args: Value) -> Result<Value, String> {
+        consume(&mut RUN.lock().unwrap(), 7, tool, args, Instant::now())
+    }
+
+    fn request_id(chat: &str) -> String {
+        store::chat(chat).unwrap().input.request.unwrap().id
+    }
+
+    fn response(prompt: &Prompt) -> Value {
+        let Prompt::Question { questions } = prompt else {
+            panic!("expected question");
+        };
+        question_result(questions, vec![Answer { options: vec![0, 1], other: Some("Tests".into()) }]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn manual_step_holds_exact_command_and_survives_restart() {
+        let _runs = super::super::tests::RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap();
+        let dir = crate::agent_files::tests::Fixture::new();
+        let path = dir.0.join("chats.json");
+        store::load(path.clone()).unwrap();
+        let project = store::add_project(dir.0.display().to_string());
+        let other = store::add_project(dir.0.join("other").display().to_string());
+        let chat = store::start_turn(None, &[], None, &project.id, "test", [store::Message::default(),
+            store::Message { id: "m".into(), role: "gemini".into(), ..Default::default() }], None).unwrap();
+        RUN.lock().unwrap()[0] = Some(Run { chat: chat.clone(), project: dir.0.clone(), ..super::super::tests::run(Permission::Auto) });
+
+        let tool = "step_for_you";
+        let command = "Set-Content 'manual.txt' 'test string'";
+        let args = |number, command, expected_file| json!({ "key": format!("m-{number}"), "step":
+            format!("\x60\x60 {} \x60\x60", json!({"command": command, "workdir": ".", "expected_files": [expected_file]})) });
+        let invalid = args(1, command, "../outside.txt");
+        assert!(observe(tool, &card(tool, "unsafe-path", &invalid)).is_err());
+        let first = args(1, command, "manual.txt");
+        let preview = card(tool, "first", &first);
+        assert_eq!(observe(tool, &preview).unwrap(), None);
+        assert_eq!(crate::chat::move_chat(&chat, &other.id).unwrap_err(), "Stop this chat or wait for it to finish before moving it.");
+        let id = request_id(&chat);
+        let mut wire = json!(store::chat(&chat).unwrap().input);
+        expose_step(&mut wire);
+        assert!(wire["request"].is_null());
+        assert_eq!(wire["step_request"]["step"]["command"], command);
+        assert_eq!(wire["step_request"]["folder"], crate::browse::display_path(&dir.0));
+        assert!(receive(tool, first.clone()).is_err(), "the call needs the user's decision");
+        assert_eq!(decide_step(&mut RUN.lock().unwrap(), &chat, &id, StepDecision::Done).unwrap(), "card");
+        assert_eq!(observe(tool, &preview).unwrap(), Some(true));
+        let changed = args(1, "Set-Content 'manual.txt' 'changed'", "manual.txt");
+        assert!(receive(tool, changed).unwrap_err().contains("differ"));
+        assert!(!dir.0.join("manual.txt").exists());
+
+        let second = args(2, command, "manual.txt");
+        let preview = card(tool, "second", &second);
+        assert_eq!(observe(tool, &preview).unwrap(), None);
+        let id = request_id(&chat);
+        assert_eq!(decide_step(&mut RUN.lock().unwrap(), &chat, &id, StepDecision::Skip).unwrap(), "card");
+        assert_eq!(observe(tool, &preview).unwrap(), Some(true));
+        assert_eq!(receive(tool, second).unwrap(), json!({"status": "skipped", "requestId": id}));
+        assert!(!dir.0.join("manual.txt").exists());
+
+        let third = args(3, command, "manual.txt");
+        assert_eq!(observe(tool, &card(tool, "third", &third)).unwrap(), None);
+        let id = request_id(&chat);
+        RUN.lock().unwrap()[0] = None;
+        store::load(path).unwrap();
+        assert_eq!(crate::chat::move_chat(&chat, &other.id).unwrap()["project"], other.id);
+        assert_eq!(decide_step(&mut RUN.lock().unwrap(), &chat, &id, StepDecision::Done).unwrap(), "queued");
+        let saved = store::chat(&chat).unwrap();
+        assert!(saved.input.request.is_none());
+        assert!(saved.input.queue[0].text.contains(command));
+        assert!(saved.input.queue[0].text.contains("\"status\":\"done\""));
+        assert!(saved.input.queue[0].text.contains(&crate::browse::display_path(&dir.0).replace('\\', "\\\\")));
+        assert!(!dir.0.join("manual.txt").exists());
+    }
+
+    #[test]
+    fn questions_validate_choices_and_other() {
+        let prompt = question();
+        let wire = question_args();
+        let fenced = json!({ "questions": format!("`{}`", wire["questions"].as_str().unwrap()) });
+        assert!(Prompt::parse(TOOLS[0], fenced).is_ok_and(|decoded| decoded == prompt));
+        assert!(Prompt::parse(TOOLS[0], json!({ "questions": "`[]" })).is_err());
+        let result = response(&prompt);
+        assert_eq!(result["answers"][0]["selected"], json!(["Docs", "Code"]));
+        assert_eq!(result["answers"][0]["other"], "Tests");
+        let Prompt::Question { mut questions } = prompt else { unreachable!() };
+        for options in [vec![], vec![0, 0], vec![2]] {
+            assert!(question_result(&questions, vec![Answer { options, other: None }]).is_err());
+        }
+        questions[0].multi_select = false;
+        assert!(question_result(&questions, vec![Answer { options: vec![0], other: Some("also".into()) }]).is_err());
+        assert!(Prompt::parse("ask_user", json!({ "questions": "[]" })).is_err());
+        assert!(Prompt::parse("exit_plan_mode", json!({ "plan": "  " })).is_err());
+        // The call sends steps; the card shows them as rendered Markdown (live shape: code spans
+        // gone, escapes gone). They still match, and a different plan does not.
+        let call = Prompt::parse(TOOLS[1], json!({ "plan": ["Create `a.txt`.", " Reply \"done\"."] })).unwrap();
+        assert!(call == Prompt::Plan { plan: "1. Create `a.txt`.\n2. Reply \"done\".".into() });
+        let shown = Prompt::parse(TOOLS[1], json!({ "plan": r#"["Create a.txt.", "Reply "done"."]"# })).unwrap();
+        assert!(shown == Prompt::Plan { plan: "1. Create a.txt.\n2. Reply \"done\".".into() });
+        assert!(call.shown_on(&shown));
+        let other = Prompt::parse(TOOLS[1], json!({ "plan": ["Create b.txt.", "Reply done."] })).unwrap();
+        assert!(!other.shown_on(&shown));
+        for bad in [json!("one string"), json!([]), json!(["ok", ""]), json!(["ok", 2]), json!(42)] {
+            assert!(Prompt::parse(TOOLS[1], json!({ "plan": bad })).is_err(), "{bad}");
+        }
+        assert!(plan_result(Some(Permission::Plan), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn view_media_sends_the_files_with_the_next_message() {
+        let _runs = super::super::tests::RUNS.lock().await;
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _store = store::TEST_STORE.lock().unwrap();
+            runtime.block_on(media_turn());
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn media_turn() {
+        let dir = crate::agent_files::tests::Fixture::new();
+        let root = dir.0.clone();
+        for (name, bytes) in [("shot.png", &b"\x89PNG"[..]), ("spec.pdf", b"%PDF-1.4"), ("notes.txt", b"text")] {
+            std::fs::write(root.join(name), bytes).unwrap();
+        }
+        dir.write(".agents/ignore", "private/\n");
+        dir.write("private/secret.png", "x");
+        let path = dir.0.join("chats.json");
+        store::load(path.clone()).unwrap();
+        let project = store::add_project(root.display().to_string());
+        let chat = store::start_turn(None, &[], None, &project.id, "test", [
+            store::Message { role: "user".into(), ..Default::default() },
+            store::Message { id: "m".into(), role: "gemini".into(), ..Default::default() },
+        ], None).unwrap();
+        RUN.lock().unwrap()[0] = Some(Run { chat: chat.clone(), project: root.clone(), ..super::super::tests::run(Permission::Ask) });
+        let dest = Dest { turn: 7, chat: chat.clone(), msg: "m".into(), worker: None };
+        let view = |path: &str| {
+            let (chat, root, dest, args) = (chat.clone(), root.clone(), dest.clone(), json!({ "path": path }));
+            async move {
+                let file = tools::call_in(chat, root, Instant::now() + Duration::from_secs(30), "view_media", &args).await?;
+                queue_media(&dest, &file)
+            }
+        };
+
+        let first = view("shot.png").await.unwrap();
+        assert!(first["note"].as_str().unwrap().contains("queued"));
+        assert_eq!(first["bytes"], 4);
+        enqueue(7, Some("then update the docs".into()), Kind::Message, None).unwrap();
+        view("spec.pdf").await.unwrap();
+        view("./shot.png").await.unwrap();
+        assert!(view("notes.txt").await.unwrap_err().contains("not an image or a PDF"));
+        assert!(view("private/secret.png").await.unwrap_err().contains("ignored"));
+        assert!(view("../outside.png").await.is_err());
+        assert!(view("missing.png").await.is_err());
+        dir.write(".env.png", "secret");
+        assert!(view(".env.png").await.is_err());
+        dir.write(".progravity/private.png", "secret");
+        assert!(view(".progravity/private.png").await.is_err());
+        std::fs::hard_link(root.join("shot.png"), root.join("linked.png")).unwrap();
+        assert!(view("linked.png").await.unwrap_err().contains("linked"));
+        std::fs::remove_file(root.join("linked.png")).unwrap();
+        let worker = Worker { job: "j".into(), handle: "agent-1".into(), parent: chat.clone(), tools: None };
+        assert!(queue_media(&Dest { worker: Some(worker), ..dest.clone() }, &json!({ "path": "shot.png" })).unwrap_err().contains("root chat"));
+
+        // One message brings every file asked for, before the user's own queued message.
+        let queue = store::chat(&chat).unwrap().input.queue;
+        assert_eq!(queue.len(), 2);
+        assert!(queue[0].kind == Kind::Media && queue[1].kind == Kind::Message);
+        assert_eq!(queue[0].files, ["shot.png", "spec.pdf"]);
+        assert_eq!(queue[0].text, media_text(&queue[0].files));
+        assert!(queue[0].text.contains(": shot.png, spec.pdf. Continue"));
+        assert!(RUN.lock().unwrap()[0].as_ref().unwrap().has_input, "the queue is handled when the turn ends");
+        enqueue(7, Some("undelivered steer".into()), Kind::Steer, None).unwrap();
+        chat_set_permission(7, Permission::Plan).await.unwrap();
+        store::load(path).unwrap();
+        let restored = store::chat(&chat).unwrap().input;
+        assert!(!restored.can_dispatch(), "restart pauses media and unsent user input");
+        assert!(restored.queue[0].kind == Kind::Media && restored.queue[2].kind == Kind::Steer);
+        assert_eq!(restored.queue[0].config.permission, Some(Permission::Plan), "a queued upload cannot restore its stale mode");
+        // Checked again when the message starts: the attachment is the project file itself.
+        let a = tools::project_media(&root, "spec.pdf", &Default::default()).unwrap();
+        assert_eq!((a.path, a.image, a.size), (root.join("spec.pdf"), false, 8));
+
+        // Up to Gemini's ten files per message.
+        for i in 0..8 {
+            std::fs::write(root.join(format!("{i}.png")), "x").unwrap();
+            view(&format!("{i}.png")).await.unwrap();
+        }
+        std::fs::write(root.join("eleventh.png"), "x").unwrap();
+        assert!(view("eleventh.png").await.unwrap_err().contains("Up to 10"));
+        RUN.lock().unwrap()[0] = None;
+    }
+
+    // A single fixture covers card grants and both orders at the finish boundary, with the real
+    // chat store and run lock. Tokio's clock is not needed to manufacture scheduler delays.
+    #[tokio::test]
+    async fn durable_input_follows_card_identity_modes_and_stop() {
+        let _runs = super::super::tests::RUNS.lock().await;
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _store = store::TEST_STORE.lock().unwrap();
+            runtime.block_on(exercise_turns());
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn exercise_turns() {
+        use Permission::{Ask, Auto, Plan};
+        // A test folder, so the store's backup file is removed with it.
+        let folder = crate::test_dir::test_dir();
+        let path = folder.path().join("chats.json");
+        store::load(path.clone()).unwrap();
+        let project = store::add_project(std::env::temp_dir().display().to_string());
+        let chat = store::start_turn(
+            None,
+            &[],
+            None,
+            &project.id,
+            "test",
+            [
+                store::Message { role: "user".into(), ..Default::default() },
+                store::Message { id: "m".into(), role: "gemini".into(), ..Default::default() },
+            ],
+            None,
+        )
+        .unwrap();
+        let run = |permission| Run { chat: chat.clone(), ..super::super::tests::run(permission) };
+        RUN.lock().unwrap()[0] = Some(run(Plan));
+        let mut plan = json!({ "key": "m-1", "plan": ["Update docs", "Keep **this**"] });
+        let mut plan_card = card(TOOLS[1], "first", &plan);
+        let mut ask_args = question_args();
+        ask_args["key"] = json!("m-3");
+        let ask_card = card(TOOLS[0], "ask", &ask_args);
+        let answer = |id: &str, permission| {
+            let mut g = RUN.lock().unwrap();
+            let request = open_request(&chat, id).unwrap();
+            let result = if matches!(request.prompt, Prompt::Plan { .. }) {
+                plan_result(permission, None).unwrap()
+            } else {
+                response(&request.prompt)
+            };
+            resolve(&mut g, &chat, request, result, permission).unwrap()
+        };
+
+        assert!(receive(TOOLS[1], plan.clone()).is_err(), "uncarded plan call");
+        assert_eq!(observe(TOOLS[1], &plan_card).unwrap(), None);
+        let id = request_id(&chat);
+        assert_eq!(observe(TOOLS[1], &plan_card).unwrap(), None);
+        assert_eq!(request_id(&chat), id, "the same waiting element keeps its request");
+        assert_eq!(answer(&id, None), "card");
+        assert!(receive(TOOLS[1], plan.clone()).is_err(), "answer before Allow is not a grant");
+        let before_allow = Instant::now() - Duration::from_secs(1);
+        assert_eq!(observe(TOOLS[1], &plan_card).unwrap(), Some(true));
+        assert!(consume(&mut RUN.lock().unwrap(), 7, TOOLS[1], plan.clone(), before_allow).is_err());
+        assert_eq!(observe(TOOLS[0], &ask_card).unwrap(), None, "second card waits for the first call");
+        let mut foreign = plan.clone();
+        foreign["key"] = json!("anotherchat-1");
+        assert!(receive(TOOLS[1], foreign).is_err(), "a different reply cannot claim the grant");
+        assert_eq!(receive(TOOLS[1], plan.clone()).unwrap()["status"], "keep_planning");
+        assert_eq!(run_info(7).unwrap().permission, Plan);
+        assert!(receive(TOOLS[1], plan.clone()).is_err(), "a grant can be consumed once");
+
+        assert!(observe(TOOLS[1], &plan_card).is_err(), "a used key cannot open another card");
+        plan["key"] = json!("m-2");
+        plan_card = card(TOOLS[1], "second", &plan);
+        assert_eq!(observe(TOOLS[1], &plan_card).unwrap(), None);
+        let id = request_id(&chat);
+        assert_eq!(answer(&id, Some(Auto)), "card");
+        assert_eq!(observe(TOOLS[1], &plan_card).unwrap(), Some(true));
+        assert_eq!(run_info(7).unwrap().permission, Plan, "mode changes only after a matching call");
+        assert_eq!(receive(TOOLS[1], plan.clone()).unwrap()["status"], "approved");
+        assert_eq!(run_info(7).unwrap().permission, Auto);
+        assert!(observe(TOOLS[1], &plan_card).unwrap_err().contains("only in Plan"));
+        {
+            let mut runs = RUN.lock().unwrap();
+            let r = runs[0].as_mut().unwrap();
+            r.worker = Some(Worker { job: "child".into(), handle: "agent-1".into(), parent: chat.clone(), tools: None });
+            assert!(prepare_card(r, TOOLS[0], &ask_card).unwrap_err().contains("root chat"));
+            r.worker = None;
+        }
+        assert_eq!(observe(TOOLS[0], &ask_card).unwrap(), None, "Auto still holds the question");
+        let id = request_id(&chat);
+        dismiss(&mut RUN.lock().unwrap(), &chat, &id).unwrap();
+        assert_eq!(observe(TOOLS[0], &ask_card).unwrap(), Some(false));
+        assert!(receive(TOOLS[0], ask_args.clone()).is_err());
+
+        // A new card can follow a dismissal. Stop invalidates its grant while a call is waiting.
+        ask_args["key"] = json!("m-6");
+        let ask_card = card(TOOLS[0], "after-dismissal", &ask_args);
+        assert_eq!(observe(TOOLS[0], &ask_card).unwrap(), None);
+        let interrupted = request_id(&chat);
+        assert_eq!(answer(&interrupted, None), "card");
+        let click = CARD_CLICK[0].lock().await;
+        assert_eq!(observe(TOOLS[0], &ask_card).unwrap(), Some(true));
+        let admit = authorize(TOOLS[0], &ask_args, Instant::now()).await.unwrap();
+        let unheld = call(admit.clone(), TOOLS[0], json!({"key": "foreign-1"}));
+        assert!(tokio::time::timeout(Duration::from_millis(100), unheld).await.unwrap().is_err());
+        let pending = call(admit, TOOLS[0], ask_args.clone());
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut pending).await.is_err());
+        chat_stop(Some(7));
+        drop(click);
+        assert!(pending.await.is_err());
+        let mut stopped = store::chat(&chat).unwrap().input;
+        stopped.finish(Some("The turn was stopped."));
+        stopped.finish(None);
+        assert!(stopped.request.is_none() && !stopped.can_dispatch());
+        assert_eq!(stopped.queue.len(), 1);
+        assert_eq!(stopped.queue[0].id, interrupted);
+        // Restart reads the staged decision from disk. Repeated recovery produces one paused item.
+        store::load(path.clone()).unwrap();
+        let recovered = store::chat(&chat).unwrap().input;
+        assert!(recovered.request.is_none() && !recovered.can_dispatch());
+        assert_eq!(recovered.queue.len(), 1);
+        assert_eq!(recovered.queue[0].id, interrupted);
+        assert!(recovered.queue[0].text.contains("Tests"));
+        update(&chat, |c| { c.input = Input::default(); Ok(()) }).unwrap();
+        RUN.lock().unwrap()[0] = Some(run(Auto));
+        ask_args["key"] = json!("m-5");
+        let ask_card = card(TOOLS[0], "new-question", &ask_args);
+        chat_set_permission(7, Plan).await.unwrap();
+        plan["key"] = json!("m-4");
+        plan_card = card(TOOLS[1], "third", &plan);
+        assert_eq!(observe(TOOLS[1], &plan_card).unwrap(), None);
+        let id = request_id(&chat);
+        chat_set_permission(7, Ask).await.unwrap();
+        assert!(open_request(&chat, &id).is_err());
+        assert!(observe(TOOLS[1], &plan_card).is_err());
+        chat_set_permission(7, Plan).await.unwrap();
+
+        assert_eq!(observe(TOOLS[1], &plan_card).unwrap(), None);
+        let previous = request_id(&chat);
+        let replaced = card(TOOLS[1], "replacement", &plan);
+        assert_eq!(observe(TOOLS[1], &replaced).unwrap(), None);
+        assert!(open_request(&chat, &previous).is_err(), "a replacement requires a fresh answer");
+        let id = request_id(&chat);
+        assert_eq!(answer(&id, Some(Auto)), "card");
+        assert_eq!(observe(TOOLS[1], &replaced).unwrap(), Some(true));
+        assert!(receive(TOOLS[1], json!({"key": "m-4", "plan": ["Different plan"]})).is_err());
+        assert_eq!(run_info(7).unwrap().permission, Plan, "a mismatched plan cannot elevate mode");
+        assert!(open_request(&chat, &id).unwrap().staged.is_none(), "a refused approval cannot elevate a follow-up");
+        assert!(receive(TOOLS[1], plan.clone()).is_err(), "a mismatch burns the grant");
+        dismiss(&mut RUN.lock().unwrap(), &chat, &id).unwrap();
+
+        assert_eq!(observe(TOOLS[0], &ask_card).unwrap(), None);
+        let id = request_id(&chat);
+        chat_set_permission(7, Ask).await.unwrap();
+        assert_eq!(open_request(&chat, &id).unwrap().config.permission, Some(Ask));
+        let queue = enqueue(7, Some("queued normally".into()), Kind::Message, None).unwrap();
+        let queued = enqueue(7, Some("go ahead with docs".into()), Kind::Message, None).unwrap();
+        let delivered = enqueue(7, None, Kind::Steer, Some(&queued)).unwrap();
+        assert_eq!(delivered, queued);
+        assert!(enqueue(7, None, Kind::Steer, Some(&queued)).is_err());
+        let input = store::chat(&chat).unwrap().input;
+        assert_eq!(input.queue.len(), 1);
+        assert_eq!(input.steering.len(), 1);
+        let dest = Dest { turn: 7, chat: chat.clone(), msg: "m".into(), worker: None };
+        let mut result = json!({ "ok": true });
+        let mut large = json!({ "content": "x".repeat(2 << 20) });
+        tool_event(Page::MAIN, Some(dest.clone()), json!({"name":"read_file"}), &mut large, Some(&json!(1)), 100).await;
+        assert!(large.get("userSteering").is_none(), "keep steering for a result the relay can deliver");
+        tool_event(Page::MAIN, Some(dest), json!({"name":"read_file"}), &mut result, Some(&json!(2)), 100).await;
+        assert_eq!(result["userSteering"]["messages"][0]["id"], delivered);
+        let steer = enqueue(7, Some("undelivered steer".into()), Kind::Steer, None).unwrap();
+        chat_stop(Some(7));
+        assert!(receive(TOOLS[0], ask_args).unwrap_err().contains(STOPPED));
+        finish_run(Page::MAIN, false).await;
+        assert!(enqueue(7, Some("too late".into()), Kind::Steer, None).is_err());
+        store::load(path.clone()).unwrap();
+        assert_eq!(open_request(&chat, &id).unwrap().id, id);
+        let before = store::chat(&chat).unwrap();
+        assert_eq!(before.messages[1].tools[1]["steered"][0]["id"], delivered);
+        assert!(before.messages[1].tokens.unwrap() > 200, "delivered steering adds to the call counts");
+        assert_eq!(before.messages[1].user_responses.len(), 2);
+        assert!(!before.input.can_dispatch());
+        assert_eq!(before.input.queue[0].id, queue);
+        assert_eq!(before.input.queue[1].id, steer);
+
+        assert_eq!(answer(&id, None), "queued");
+        let after = store::chat(&chat).unwrap();
+        assert_eq!(after.input.queue[0].id, id);
+        assert!(after.input.can_dispatch());
+        assert!(open_request(&chat, &id).is_err());
+        assert!(store::update_chat_atomic(&chat, |c| {
+            c.input.claim("unexpected")?;
+            Ok(())
+        })
+        .is_err());
+        store::start_turn(
+            Some(&chat),
+            &[],
+            None,
+            &project.id,
+            "",
+            [
+                store::Message { role: "user".into(), text: after.input.queue[0].text.clone(), ..Default::default() },
+                store::Message { role: "gemini".into(), id: "next".into(), ..Default::default() },
+            ],
+            Some(&id),
+        )
+        .unwrap();
+        let claimed = store::chat(&chat).unwrap();
+        assert_eq!(claimed.input.queue.len(), 2);
+        assert!(!claimed.input.can_dispatch(), "the older queue remains paused");
+        assert_eq!(claimed.messages[2].text, after.input.queue[0].text);
+        std::fs::remove_file(path).unwrap();
+    }
+}

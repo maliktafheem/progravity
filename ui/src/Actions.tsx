@@ -1,0 +1,235 @@
+// Settings → Actions: the named commands Gemini may run in the open project (ADR 0013). Gemini runs
+// one by name only, exactly as defined here. "Allow and remember" on its approval grants that exact
+// action until the action, or a project file it reads, changes.
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { Check, Plus, TriangleAlert } from 'lucide-react';
+import type { ActionDefinition, ProjectAction } from './tauri';
+import { bridge } from './tauri';
+import { commandLine, duration } from './logic';
+import { showNotice, useApp } from './store';
+import { Group } from './Settings';
+import { Button, cx } from './ui';
+
+const err = (e: unknown) => String(e);
+const NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const INPUT = 'h-8 w-full rounded-lg border border-line-2 bg-panel px-2.5 font-mono text-[12.5px] outline-none placeholder:font-sans placeholder:text-muted focus:border-accent';
+
+const STATE: Record<ProjectAction['grant_state'], { text: string; tone: string }> = {
+  granted: { text: 'Runs without asking', tone: 'text-ok' },
+  ungranted: { text: 'Asks each time', tone: 'text-muted' },
+  changed: { text: 'Changed, so it asks again', tone: 'text-auto' },
+  unavailable: { text: 'Cannot run', tone: 'text-bad' },
+};
+
+/** Add or edit one action. The core resolves the program and checks every field; its error shows here. */
+function ActionForm({ project, initial, remembered, onDone }: { project: string; initial?: ActionDefinition; remembered?: boolean; onDone: (saved: string | null) => void }) {
+  const id = useId();
+  const [name, setName] = useState(initial?.name ?? '');
+  const [program, setProgram] = useState(initial?.program ?? '');
+  const [args, setArgs] = useState(initial?.args.join('\n') ?? '');
+  const [folder, setFolder] = useState(initial?.folder ?? '.');
+  const [limit, setLimit] = useState(initial?.timeout_ms ? String(initial.timeout_ms / 1000) : '');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+  const secs = limit.trim() ? Number(limit) : null;
+  const badLimit = secs != null && !(secs >= 0.1 && secs <= 86_400); // the core takes 100 ms to 24 h
+  const badName = !!name && !NAME.test(name);
+  const valid = NAME.test(name) && !!program.trim() && !badLimit;
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!valid || saving) return;
+    // One argument per line, exactly as typed; blank lines are not arguments.
+    const definition: ActionDefinition = {
+      name, program: program.trim(), args: args.split('\n').map(a => a.replace(/\r$/, '')).filter(a => a !== ''),
+      folder: folder.trim() || '.', timeout_ms: secs == null ? null : Math.round(secs * 1000),
+    };
+    setSaving(true);
+    try {
+      await (initial ? bridge.invoke('action_edit', { project, name: initial.name, definition }) : bridge.invoke('action_add', { project, definition }));
+      onDone(name);
+    } catch (e) { setError(err(e)); setSaving(false); }
+  };
+  // Each field is described by its hint or its error (`<id>-hint`).
+  const field = (key: string, label: string, hint?: string) => ({ label: <label htmlFor={`${id}-${key}`} className="text-xs text-text-2">{label}</label>, id: `${id}-${key}`, hint: hint && <p id={`${id}-${key}-hint`} className="text-[11px] leading-relaxed text-muted">{hint}</p> });
+  const hint = (key: string) => `${id}-${key}-hint`;
+  const f = {
+    name: field('name', 'Name', 'Gemini asks for the action by this name.'),
+    program: field('program', 'Program', 'A program on PATH, such as cargo or node, or ./tools/name.exe in the project. Shells and .cmd or .bat files cannot be used.'),
+    args: field('args', 'Arguments, one per line', 'For a package.json script, use the program npm with the two arguments run and the script name.'),
+    folder: field('folder', 'Folder in the project'),
+    limit: field('limit', 'Stop after (seconds)'),
+  };
+  return (
+    <form onSubmit={e => void save(e)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onDone(null); } }}
+      className="flex flex-col gap-3 bg-fill/50 px-4 py-3.5" aria-label={initial ? `Edit ${initial.name}` : 'New action'}>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="flex flex-col gap-1">{f.name.label}
+          <input id={f.name.id} autoFocus value={name} onChange={e => { setName(e.target.value.toLowerCase()); setError(''); }} maxLength={48} placeholder="test" spellCheck={false}
+            aria-invalid={badName} aria-describedby={hint('name')} className={INPUT} />
+          {badName ? <p id={hint('name')} className="text-[11px] text-bad">Use lowercase letters, digits, hyphens and underscores. Start with a letter or digit.</p> : f.name.hint}
+        </div>
+        <div className="flex flex-col gap-1">{f.program.label}
+          <input id={f.program.id} value={program} onChange={e => { setProgram(e.target.value); setError(''); }} placeholder="cargo" spellCheck={false} aria-describedby={hint('program')} className={INPUT} />
+          {f.program.hint}
+        </div>
+      </div>
+      <div className="flex flex-col gap-1">{f.args.label}
+        <textarea id={f.args.id} value={args} onChange={e => { setArgs(e.target.value); setError(''); }} rows={3} spellCheck={false} placeholder={'test\n--workspace'} aria-describedby={hint('args')}
+          className={cx(INPUT, 'h-auto resize-y py-1.5 leading-[1.55]')} />
+        {f.args.hint}
+      </div>
+      <div className="grid grid-cols-2 gap-3">
+        <div className="flex flex-col gap-1">{f.folder.label}
+          <input id={f.folder.id} value={folder} onChange={e => { setFolder(e.target.value); setError(''); }} placeholder="." spellCheck={false} className={INPUT} />
+        </div>
+        <div className="flex flex-col gap-1">{f.limit.label}
+          <input id={f.limit.id} value={limit} onChange={e => { setLimit(e.target.value); setError(''); }} inputMode="numeric" placeholder="No limit"
+            aria-invalid={badLimit} aria-describedby={badLimit ? hint('limit') : undefined} className={INPUT} />
+          {badLimit && <p id={hint('limit')} className="text-[11px] text-bad">Enter 0.1 to 86400 seconds, or leave it empty.</p>}
+        </div>
+      </div>
+      {error && <p role="alert" className="flex items-start gap-1.5 text-xs text-bad"><TriangleAlert size={12} className="mt-0.5 shrink-0" />{error}</p>}
+      <div className="flex items-center gap-2">
+        {/* Not disabled while saving: a disabled button drops focus, and Esc would then leave Settings. */}
+        <Button type="submit" variant="primary" className="h-7" disabled={!valid}>{saving ? 'Saving' : initial ? 'Save changes' : 'Add action'}</Button>
+        <Button variant="ghost" className="h-7" onClick={() => onDone(null)}>Cancel</Button>
+        {remembered && <span className="text-xs text-muted">After a change, its next run asks again.</span>}
+      </div>
+    </form>
+  );
+}
+
+/** One action. `focus` (a counter, 0 for none) puts focus on its Edit button: after Save, Forget
+ *  approval or Add, the button that was pressed is gone. `onChange` reloads the list. */
+function ActionRow({ project, item, focus, onChange }: { project: string; item: ProjectAction; focus: number; onChange: (focus: string | null) => void }) {
+  const [editing, setEditing] = useState(false);
+  const [confirming, setConfirming] = useState(false);
+  const busy = useRef(false);
+  const editBtn = useRef<HTMLButtonElement>(null);
+  const deleteBtn = useRef<HTMLButtonElement>(null);
+  useEffect(() => { if (focus) editBtn.current?.focus(); }, [focus]);
+  const d = item.definition;
+  const s = STATE[item.grant_state];
+  const remembered = item.grant_state === 'granted' || item.grant_state === 'changed';
+  // Cancel (or Esc) goes back to the button that opened the form or the question.
+  const back = (to: typeof editBtn) => requestAnimationFrame(() => to.current?.focus());
+  if (editing) return <ActionForm project={project} initial={d} remembered={remembered} onDone={saved => { setEditing(false); if (saved) onChange(saved); else back(editBtn); }} />;
+  const call = async (command: 'action_revoke' | 'action_delete') => {
+    if (busy.current) return;
+    busy.current = true;
+    try { await bridge.invoke(command, { project, name: d.name }); onChange(command === 'action_revoke' ? d.name : null); } catch (e) { showNotice(err(e)); }
+    busy.current = false;
+  };
+  const cancelDelete = () => { setConfirming(false); back(deleteBtn); };
+  return (
+    <div className="flex flex-col gap-1.5 px-4 py-3">
+      <div className="flex min-h-7 flex-wrap items-center gap-x-3 gap-y-1">
+        <span className="font-mono text-sm font-medium break-all">{d.name}</span>
+        <span className={cx('flex items-center gap-1 text-xs whitespace-nowrap', s.tone)}>
+          {item.grant_state === 'granted' ? <Check size={12} className="shrink-0" /> : item.grant_state !== 'ungranted' && <TriangleAlert size={12} className="shrink-0" />}{s.text}
+        </span>
+        {confirming ? (
+          // Keyed: a fresh group, so Delete takes focus (autoFocus) instead of React reusing the row's buttons.
+          <span key="confirm" role="group" aria-label={`Delete ${d.name}?`} className="ml-auto flex items-center gap-1"
+            onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); cancelDelete(); } }}>
+            <span className="mr-1 text-xs text-bad">Delete this action?</span>
+            <Button className="h-7 text-xs text-bad" autoFocus onClick={() => void call('action_delete')}>Delete</Button>
+            <Button variant="ghost" className="h-7 text-xs" onClick={cancelDelete}>Cancel</Button>
+          </span>
+        ) : (
+          <span key="buttons" className="ml-auto flex items-center gap-1">
+            {remembered && <Button variant="ghost" className="h-7 text-xs" aria-label={`Forget approval for ${d.name}`} onClick={() => void call('action_revoke')}>Forget approval</Button>}
+            <Button ref={editBtn} variant="ghost" className="h-7 text-xs" aria-label={`Edit ${d.name}`} onClick={() => setEditing(true)}>Edit</Button>
+            <Button ref={deleteBtn} variant="ghost" className="h-7 text-xs hover:text-bad" aria-label={`Delete ${d.name}`} onClick={() => setConfirming(true)}>Delete</Button>
+          </span>
+        )}
+      </div>
+      <p className="font-mono text-[12.5px] break-all text-text-2">{commandLine(d.program, d.args)}</p>
+      <p className="flex flex-wrap gap-x-3 text-xs text-muted">
+        <span>in {d.folder === '.' ? 'the project folder' : <span className="font-mono">{d.folder}</span>}</span>
+        {d.timeout_ms ? <span>stops after {duration(d.timeout_ms)}</span> : null}
+        {item.grant_state !== 'unavailable' && <span className="min-w-0 font-mono break-all">{item.program_path}</span>}
+      </p>
+      {item.changes.length > 0 && (
+        <ul className={cx('flex flex-col gap-0.5 text-xs', s.tone)}>
+          {item.changes.map(c => <li key={c}>{c}</li>)}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function Actions({ project, name }: { project: string; name: string }) {
+  const [items, setItems] = useState<ProjectAction[] | null>(null);
+  const [listError, setListError] = useState('');
+  const [suggestions, setSuggestions] = useState<ActionDefinition[]>([]);
+  const [suggestError, setSuggestError] = useState('');
+  const [version, setVersion] = useState(0);
+  const [adding, setAdding] = useState(false);
+  const [focus, setFocus] = useState({ name: '', n: 0 });
+  const newBtn = useRef<HTMLButtonElement>(null);
+  const addBusy = useRef(false);
+  useEffect(() => {
+    let stale = false;
+    bridge.invoke('actions_list', { project }).then(r => { if (!stale) { setItems(r); setListError(''); } }, e => { if (!stale) { setItems([]); setListError(err(e)); } });
+    bridge.invoke('actions_suggest', { project }).then(r => { if (!stale) { setSuggestions(r); setSuggestError(''); } }, e => { if (!stale) setSuggestError(err(e)); });
+    return () => { stale = true; };
+  }, [project, version]);
+  // Reload; focus goes to the named action's Edit button, or to New action.
+  const changed = (to: string | null) => {
+    setVersion(v => v + 1);
+    if (to) setFocus(f => ({ name: to, n: f.n + 1 }));
+    else newBtn.current?.focus();
+  };
+  const add = async (definition: ActionDefinition) => {
+    if (addBusy.current) return;
+    addBusy.current = true;
+    try { await bridge.invoke('action_add', { project, definition }); changed(definition.name); } catch (e) { showNotice(err(e)); }
+    addBusy.current = false;
+  };
+  const fresh = suggestions.filter(s => !items?.some(i => i.definition.name === s.name));
+  return (
+    <>
+      <Group title={`Actions for ${name}`}
+        note="Gemini can list these and run one by name, exactly as written here; it cannot change them. In Ask first, Accept edits and Auto, each run asks until you choose Allow and remember, and asks again when the action or a project file it reads changes. Plan never runs them; Full access runs them without asking.">
+        {items == null ? <p className="px-4 py-3.5 text-xs text-muted">Reading</p>
+          : items.map(item => <ActionRow key={item.definition.name} project={project} item={item} focus={focus.name === item.definition.name ? focus.n : 0} onChange={changed} />)}
+        {listError && <p role="alert" className="flex items-start gap-1.5 px-4 py-3 text-xs text-bad"><TriangleAlert size={12} className="mt-0.5 shrink-0" />{listError}</p>}
+        {items?.length === 0 && !listError && !adding && <p className="px-4 py-3.5 text-xs text-muted">No actions yet. Add one, or add a suggestion from this project below.</p>}
+        {adding ? <ActionForm project={project} onDone={saved => { setAdding(false); if (saved) setVersion(v => v + 1); requestAnimationFrame(() => newBtn.current?.focus()); }} /> : (
+          <button ref={newBtn} type="button" onClick={() => setAdding(true)} className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm text-text-2 hover:text-text">
+            <Plus size={14} />New action
+          </button>
+        )}
+      </Group>
+      {(fresh.length > 0 || suggestError) && (
+        <Group title="Suggested from this project" note="From package.json scripts, Cargo.toml and the Makefile. Nothing is added until you choose Add.">
+          {suggestError && <p className="flex items-start gap-1.5 px-4 py-3 text-xs text-bad"><TriangleAlert size={12} className="mt-0.5 shrink-0" />{suggestError}</p>}
+          {fresh.map(s => (
+            <div key={s.name} className="flex items-center gap-3 px-4 py-2.5">
+              <span className="w-28 shrink-0 truncate font-mono text-sm">{s.name}</span>
+              <span className="min-w-0 flex-1 truncate font-mono text-xs text-muted">{commandLine(s.program, s.args)}</span>
+              <Button className="h-7 text-xs" aria-label={`Add ${s.name}`} onClick={() => void add(s)}><Plus size={12} />Add</Button>
+            </div>
+          ))}
+        </Group>
+      )}
+    </>
+  );
+}
+
+export function ProjectActions() {
+  const { project, name } = useApp(useShallow(s => {
+    const p = s.projects.find(x => x.id === s.project);
+    return { project: p?.id ?? null, name: p?.name ?? '' };
+  }));
+  if (!project) {
+    return (
+      <Group title="Actions">
+        <p className="px-4 py-3.5 text-sm text-text-2">Open a project in the sidebar to set up the commands Gemini may run in it, such as its tests or its build.</p>
+      </Group>
+    );
+  }
+  return <Actions key={project} project={project} name={name} />;
+}

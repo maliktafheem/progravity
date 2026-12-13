@@ -1,0 +1,178 @@
+// Steps of the custom-app connect flow, run inside Gemini's page by connect.rs.
+// A step returns { click: [x, y] } when the next action needs a trusted click, other data, or throws.
+// Selectors and flow: docs/gemini-ui.md.
+async (step, a) => {
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const until = async (what, f, ms = 20000) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) { const v = f(); if (v) return v; }
+    throw new Error('timed out waiting for ' + what);
+  };
+  const center = e => { const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; };
+  const btn = (root, text) => [...root.querySelectorAll('button')].find(b => b.innerText.trim() === text);
+  const scrollDown = root => [document.scrollingElement, ...root.querySelectorAll('*')].forEach(e => {
+    if (e && e.scrollHeight > e.clientHeight + 10) e.scrollTop = e.scrollHeight;
+  });
+  const type = (input, v) => { input.focus(); input.select(); document.execCommand('insertText', false, v); return input.value === v; };
+  const ours = () => [...document.querySelectorAll('customize-card')]
+    .filter(c => c.querySelector('.title-text')?.textContent.trim() === a.name);
+  const riskDialog = () => [...document.querySelectorAll('[role=dialog]')].reverse()
+    .find(d => d.querySelector('input[type=checkbox]') && btn(d, 'Connect'));
+  const review = () => document.querySelector('custom-mcp-app-review-dialog');
+  // Seen 2026-11-30: a click on a button that is not enabled yet does nothing.
+  const live = b => b && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && b;
+  const connectorRefused = () => location.origin === 'https://gemini.google.com'
+    && [...document.querySelectorAll('[role=dialog],[role=alertdialog],mat-snack-bar-container')]
+      .some(e => e.getClientRects().length && (
+        e.innerText.includes('We had trouble connecting to this server')
+        || e.innerText.includes('The MCP server could not be reached')
+        || e.innerText.includes('Account linking is required to use this custom app. Please try again.')
+      ));
+  const linkFrame = () => [...document.querySelectorAll('iframe')]
+    .find(f => f.src.includes('/accountlinking/') && f.getBoundingClientRect().height > 0);
+
+  switch (step) {
+    case 'ready': {
+      if (location.protocol === 'chrome-error:') return { failed: true };
+      // Google's own error page ("500. That’s an error. … Please try again later.", title "Error 500 (Server Error)!!1").
+      if (/^Error \d{3}\b/.test(document.title) && /That.s an error/.test(document.body?.innerText || '')) {
+        return { signedIn: false, serverError: true };
+      }
+      const account = document.querySelector('a[aria-label^="Google Account"]');
+      // Google's "unusual traffic" check (google.com/sorry, reCAPTCHA): only the user can answer it.
+      if (location.pathname.startsWith('/sorry') || (!account && /unusual traffic/i.test(document.body?.innerText || ''))) {
+        return { signedIn: false, robotCheck: true };
+      }
+      const gemini = location.origin === 'https://gemini.google.com';
+      const signInUrl = gemini && !account && document.querySelector('a[href^="https://accounts.google.com/ServiceLogin"], a[href^="https://accounts.google.com/signin/"], a[href^="https://accounts.google.com/v3/signin/"]')?.href;
+      return {
+        signedIn: gemini && (location.pathname === '/app' || location.pathname.startsWith('/app/'))
+          && !!account && !!document.querySelector('rich-textarea'),
+        googleAccounts: location.origin === 'https://accounts.google.com',
+        accountLabel: gemini ? account?.getAttribute('aria-label') : undefined,
+        signInUrl,
+      };
+    }
+    case 'open_connectors': {
+      if (!location.pathname.startsWith('/customize/connectors')) {
+        // One click once the button exists opened the menu on 8 of 8 fresh page loads (2026-12-01).
+        (await until('Settings button', () => document.querySelector('button[aria-label=Settings]'))).click();
+        (await until('settings menu', () => document.querySelector('a[href="/personalization-settings"]'))).click();
+        (await until('connectors link', () => document.querySelector('a[href="/customize/connectors"]'))).click();
+      }
+      const create = await until('connectors page', () => document.querySelector('[aria-label="Create custom app"]'))
+        .catch(error => {
+          const create = document.querySelector('[aria-label="Create custom app"]');
+          if (create) return create;
+          // Existing cards prove the catalog rendered; an empty or broken document proves nothing.
+          if (location.origin === 'https://gemini.google.com' && location.pathname === '/customize/connectors'
+              && document.querySelector('customize-card .title-text')) return null;
+          throw error;
+        });
+      if (!create) return { problem: 'custom_apps_unavailable' };
+      await sleep(1500); // custom-app cards render after the catalog
+      return {};
+    }
+    case 'remove_old': {
+      let n = 0;
+      for (let card; (card = ours()[0]); n++) {
+        if (n >= 5) throw new Error('old entries keep coming back');
+        card.scrollIntoView({ block: 'center' });
+        await sleep(300);
+        const more = card.querySelector('button[aria-label="More options"]');
+        if (more.closest('[aria-expanded]')?.getAttribute('aria-expanded') !== 'true') more.click();
+        (await until('Delete item', () => [...document.querySelectorAll('[role=menuitem]')].find(e => e.innerText.trim() === 'Delete'))).click();
+        const d = await until('remove dialog', () => [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].find(x => btn(x, 'Remove')));
+        btn(d, 'Remove').click();
+        await until('entry to disappear', () => !document.contains(card), 15000);
+        await until('dialog to close', () => !document.contains(d), 5000).catch(() => {});
+      }
+      return { removed: n };
+    }
+    case 'fill_form': {
+      document.querySelector('[aria-label="Create custom app"]').click();
+      const d = await until('custom app form', () => document.querySelector('input[name=url]')?.closest('[role=dialog]'));
+      if (!d.querySelector('input[name=clientSecret]')) [...d.querySelectorAll('div,button')].find(e => e.innerText?.trim() === 'Show more')?.click();
+      await until('credential fields', () => d.querySelector('input[name=clientSecret]'));
+      const ok = type(d.querySelector('input[name=url]'), a.url)
+        && type(d.querySelector('input[name=clientId]'), a.clientId)
+        && type(d.querySelector('input[name=clientSecret]'), a.clientSecret);
+      if (!ok) throw new Error('Gemini did not accept the typed values');
+      return { click: center(btn(d, 'Next')) };
+    }
+    case 'next': { // after clicking Next: the risk dialog, or Next again (a click can land before the form is ready)
+      if (await until('risk dialog', riskDialog, 8000).catch(() => null)) return { done: true };
+      const d = document.querySelector('input[name=url]')?.closest('[role=dialog]');
+      if (!d || !btn(d, 'Next')) throw new Error('custom app form closed without the risk dialog');
+      return { click: center(btn(d, 'Next')) };
+    }
+    case 'accept_risks': {
+      const d = await until('risk dialog', riskDialog, 30000);
+      scrollDown(d);
+      await sleep(600);
+      const box = d.querySelector('input[type=checkbox]');
+      return box.checked ? {} : { click: center(box) };
+    }
+    case 'risk_connect': {
+      const d = riskDialog();
+      if (!d?.querySelector('input[type=checkbox]').checked) throw new Error('risk checkbox did not tick');
+      return { click: center(await until('Connect to enable', () => !btn(d, 'Connect').disabled && btn(d, 'Connect'), 5000)) };
+    }
+    case 'link_or_save': {
+      // Google's consent frame, the review dialog, or (rarely) our entry already saved.
+      const saved = () => !riskDialog() && !document.querySelector('[role=dialog]') && ours().length;
+      const next = await until('Google account linking', () => (
+        linkFrame() || review() || saved() ? 'continue' : connectorRefused() && 'refused'
+      ), 30000);
+      if (next === 'refused') return { problem: 'custom_app_refused' };
+      const f = linkFrame();
+      if (!f) return {};
+      const r = f.getBoundingClientRect();
+      return { frame: [r.x + f.clientLeft, r.y + f.clientTop] };
+    }
+    case 'agree': { // runs inside Google's account-linking frame
+      // The page re-renders while it loads, so keep scrolling until the button sits fully on
+      // screen at the same spot for over a second.
+      let last = '', same = 0;
+      const b = await until('Agree and continue', () => {
+        const b = btn(document, 'Agree and continue');
+        if (!b) return null;
+        document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
+        const r = b.getBoundingClientRect(), key = `${r.x},${r.y}`;
+        same = key === last ? same + 1 : 0;
+        last = key;
+        return r.height > 0 && r.top >= 0 && r.bottom <= innerHeight && same >= 5 && b;
+      });
+      return { click: center(b) };
+    }
+    case 'linked': {
+      const refused = await until('Google to accept', () => (
+        review() ? 'continue' : connectorRefused() ? 'refused' : !linkFrame() && 'continue'
+      ), 20000);
+      return refused === 'refused' ? { problem: 'custom_app_refused' } : {};
+    }
+    case 'save': {
+      // Usually a review dialog with Connect. Sometimes Gemini saves the entry without it.
+      const d = await until('save dialog', () => review()
+        || (!linkFrame() && !document.querySelector('[role=dialog]') && ours().length && 'saved')
+        || (connectorRefused() && 'refused'), 30000);
+      if (d === 'refused') return { problem: 'custom_app_refused' };
+      if (d === 'saved') return { saved: true };
+      return { click: center(await until('save button', () => live(btn(d, 'Connect')))) };
+    }
+    case 'finish': { // -> { again, click } when the review dialog ignored Connect
+      // Seen 2026-11-30: the dialog once stayed open after the Connect click.
+      // Click again only when the dialog looks idle: no progress shown, Connect enabled.
+      if (!await until('save dialog to close', () => !review(), 8000).then(() => true, () => false)) {
+        const d = review(), busy = d && d.querySelector('[role=progressbar], mat-spinner, mat-progress-spinner, mat-progress-bar');
+        const b = d && !busy && live(btn(d, 'Connect'));
+        if (b) return { again: true, click: center(b) };
+        await until('save dialog to close', () => !review());
+      }
+      await until('new entry', () => ours().length, 10000);
+      // No way back to a chat here: after every successful connect the usage read goes through
+      // Settings (also on this page) and ends on a new chat.
+      return { entries: ours().length };
+    }
+  }
+  throw new Error('unknown step ' + step);
+}

@@ -1,0 +1,387 @@
+use serde_json::{Value, json};
+
+#[derive(Default)]
+pub(super) struct Trace {
+    pub before: Option<u64>,
+    pub final_index: Option<u64>,
+    pub earlier: Vec<(u64, Value)>,
+    anchors: Vec<Option<Anchor>>,
+}
+
+pub(super) struct Anchor {
+    reply_index: u64,
+    blocks: Vec<String>,
+    paragraph: bool,
+}
+
+impl Anchor {
+    #[cfg(test)]
+    pub fn read(view: &Value) -> Option<Self> {
+        let blocks = view["blocks"].as_array()?;
+        Some(Self {
+            reply_index: view["replyIndex"].as_u64()?,
+            paragraph: blocks.last().is_some_and(|block| block["t"] == "p"),
+            blocks: blocks.iter().map(plain).collect(),
+        })
+    }
+
+    fn reanchor(&self, final_text: &[String], blocks: &[&Value]) -> Option<Point> {
+        // Earlier blocks must still match in full. Only the last paragraph can grow past the cut.
+        let Some((last, earlier)) = self.blocks.split_last() else {
+            return Some(Point(0, 0));
+        };
+        let i = earlier.len();
+        if final_text.get(..i)? != earlier {
+            return None;
+        }
+        let text = final_text.get(i)?;
+        if text == last {
+            return Some(Point(i + 1, 0));
+        }
+        (self.paragraph && blocks[i]["t"] == "p" && text.starts_with(last))
+            .then_some(Point(i, last.len()))
+    }
+}
+
+impl Trace {
+    pub fn next_prompt(&mut self) {
+        self.before = None;
+        self.final_index = None;
+        self.earlier.clear();
+        self.anchors.iter_mut().for_each(|anchor| *anchor = None);
+    }
+
+    pub fn record(&mut self, event: &mut Value, anchor: Option<Anchor>) {
+        if let Some(anchor) = &anchor {
+            let (block, chars) = match anchor.blocks.last().filter(|_| anchor.paragraph) {
+                Some(last) => (anchor.blocks.len() - 1, last.chars().count()),
+                None => (anchor.blocks.len(), 0),
+            };
+            event["at"] =
+                json!({ "block": block, "chars": chars, "replyIndex": anchor.reply_index });
+        }
+        self.anchors.push(anchor);
+    }
+
+    pub fn finish(
+        self,
+        blocks: &mut Value,
+        tools: &mut [Value],
+        same_tools: bool,
+    ) -> Option<Value> {
+        for tool in tools.iter_mut().filter_map(Value::as_object_mut) {
+            tool.remove("at");
+        }
+        if !same_tools {
+            return None;
+        }
+        let (joined, segments) = self.split(blocks, self.final_index?, tools.len(), Some(tools))?;
+        *blocks = json!(joined);
+        Some(segments)
+    }
+
+    #[cfg(test)]
+    pub fn live(&self, blocks: &Value, reply_index: u64) -> Option<Value> {
+        self.split(blocks, reply_index, self.anchors.len(), None)
+            .map(|(_, segments)| segments)
+    }
+
+    fn split<'a>(
+        &'a self,
+        blocks: &'a Value,
+        reply_index: u64,
+        tool_count: usize,
+        mut saved_tools: Option<&mut [Value]>,
+    ) -> Option<(Vec<&'a Value>, Value)> {
+        if self.anchors.iter().all(Option::is_none) {
+            return None;
+        }
+        let mut joined = vec![];
+        let mut spans = vec![];
+        for (index, reply) in self
+            .earlier
+            .iter()
+            .filter(|(i, _)| *i < reply_index)
+            .map(|(i, b)| (*i, b))
+            .chain(std::iter::once((reply_index, blocks)))
+        {
+            let start = joined.len();
+            joined.extend(reply.as_array().into_iter().flatten());
+            spans.push((index, start, joined.len()));
+        }
+        let final_text: Vec<_> = joined.iter().map(|block| plain(block)).collect();
+        let mut work = vec![];
+        let mut start = Point(0, 0);
+        let mut matched = false;
+        for i in 0..tool_count {
+            let anchor = self.anchors.get(i).and_then(Option::as_ref);
+            let end = anchor
+                .and_then(|a| {
+                    let (_, from, to) =
+                        *spans.iter().find(|(index, _, _)| *index == a.reply_index)?;
+                    let Point(block, byte) =
+                        a.reanchor(&final_text[from..to], &joined[from..to])?;
+                    Some(Point(from + block, byte))
+                })
+                .filter(|end| *end >= start);
+            // A growing paragraph can turn a formerly safe boundary into part of a formula.
+            if let Some(end) = end.filter(|end| !end.splits_math(&joined)) {
+                if let Some(tools) = &mut saved_tools {
+                    tools[i]["at"] = json!({ "block": end.0, "chars": final_text.get(end.0)
+                        .map_or(0, |text| text[..end.1].chars().count()) });
+                }
+                if end > start {
+                    work.push(json!({ "blocks": slice(&joined, start, end) }));
+                }
+                start = end;
+                matched = true;
+            } else if saved_tools.is_none() && anchor.is_some() {
+                return None;
+            }
+            work.push(json!({ "tool": i }));
+        }
+        matched.then(|| {
+            let answer = slice(&joined, start, Point(joined.len(), 0));
+            (joined, json!({ "work": work, "answer": answer }))
+        })
+    }
+}
+
+fn plain(block: &Value) -> String {
+    fn inlines(value: &Value) -> String {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|span| span["s"].as_str())
+            .collect()
+    }
+    match block["t"].as_str() {
+        Some("ul" | "ol") => block["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, item)| {
+                let mut text = inlines(item);
+                for sub in block["subs"]
+                    .get(i)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    text.push('\n');
+                    text.push_str(&plain(sub));
+                }
+                text
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some("table") => block["cells"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                row.as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(inlines)
+                    .collect::<Vec<_>>()
+                    .join("\t")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some("code" | "math") => block["s"].as_str().unwrap_or("").to_owned(),
+        _ => inlines(&block["c"]),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Point(usize, usize);
+
+impl Point {
+    fn splits_math(self, blocks: &[&Value]) -> bool {
+        if self.1 == 0 {
+            return false;
+        }
+        let mut start = 0;
+        blocks[self.0]["c"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|span| {
+                let end = start + span["s"].as_str().unwrap_or("").len();
+                let inside = span.get("m").is_some() && start < self.1 && self.1 < end;
+                start = end;
+                inside
+            })
+    }
+}
+
+fn slice(blocks: &[&Value], start: Point, end: Point) -> Vec<Value> {
+    let stop = end.0 + usize::from(end.1 > 0);
+    (start.0..stop)
+        .map(|i| {
+            let mut block = blocks[i].clone();
+            let from = if i == start.0 { start.1 } else { 0 };
+            let to = if i == end.0 { end.1 } else { usize::MAX };
+            if from != 0 || to != usize::MAX {
+                let mut at = 0;
+                block["c"].as_array_mut().unwrap().retain_mut(|span| {
+                    let text = span["s"].as_str().unwrap_or("");
+                    let (lo, hi) = (
+                        from.saturating_sub(at),
+                        to.saturating_sub(at).min(text.len()),
+                    );
+                    at += text.len();
+                    if lo >= hi {
+                        return false;
+                    }
+                    if lo > 0 || hi < text.len() {
+                        span["s"] = json!(&text[lo..hi]);
+                    }
+                    true
+                });
+            }
+            block
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn para(text: &str) -> Value {
+        json!({ "t": "p", "c": [{ "s": text }] })
+    }
+
+    fn record(trace: &mut Trace, tools: &mut Vec<Value>, index: u64, blocks: Value) {
+        let mut event = json!({ "name": "read_file" });
+        trace.record(
+            &mut event,
+            Anchor::read(&json!({ "replyIndex": index, "blocks": blocks })),
+        );
+        tools.push(event);
+    }
+
+    #[test]
+    fn records_a_stream_position_and_reanchors_equal_text_at_the_block_boundary() {
+        let mut trace = Trace {
+            final_index: Some(2),
+            ..Trace::default()
+        };
+        let mut tools = vec![];
+        let mut blocks = json!([para("Read 🐱")]);
+        record(&mut trace, &mut tools, 2, blocks.clone());
+        assert_eq!(
+            tools[0]["at"],
+            json!({ "block": 0, "chars": 6, "replyIndex": 2 })
+        );
+        let split = trace.finish(&mut blocks, &mut tools, true).unwrap();
+        assert_eq!(tools[0]["at"], json!({ "block": 1, "chars": 0 }));
+        assert_eq!(
+            split,
+            json!({ "work": [{ "blocks": blocks }, { "tool": 0 }], "answer": [] })
+        );
+    }
+
+    #[test]
+    fn splits_appended_text_inside_a_formatted_inline() {
+        let mut trace = Trace {
+            final_index: Some(0),
+            ..Trace::default()
+        };
+        let mut tools = vec![];
+        record(&mut trace, &mut tools, 0, json!([para("Read 🐱. ")]));
+        assert_eq!(
+            trace.live(&json!([para("Read 🐱. Then list. ")]), 0).unwrap(),
+            json!({
+                "work": [{ "blocks": [para("Read 🐱. ")] }, { "tool": 0 }],
+                "answer": [para("Then list. ")]
+            })
+        );
+        record(
+            &mut trace,
+            &mut tools,
+            0,
+            json!([para("Read 🐱. Then list. ")]),
+        );
+        let formatted =
+            |s: &str| json!({ "s": s, "b": 1, "i": 1, "code": 1, "href": "https://example.test/" });
+        let p = |s: &str| json!({ "t": "p", "c": [formatted(s)] });
+        let math = json!({ "s": "x", "m": ["mi", {}, "x"] });
+        let mut blocks = json!([{ "t": "p", "c": [formatted("Read 🐱. Then list. Done "), math] }]);
+        let live = trace.live(&blocks, 0).unwrap();
+        let split = trace.finish(&mut blocks, &mut tools, true).unwrap();
+        assert_eq!(split, live);
+        assert_eq!(tools[0]["at"], json!({ "block": 0, "chars": 8 }));
+        assert_eq!(tools[1]["at"], json!({ "block": 0, "chars": 19 }));
+        assert_eq!(
+            split,
+            json!({
+                "work": [{ "blocks": [p("Read 🐱. ")] }, { "tool": 0 }, { "blocks": [p("Then list. ")] }, { "tool": 1 }],
+                "answer": [{ "t": "p", "c": [formatted("Done "), math] }]
+            })
+        );
+    }
+
+    #[test]
+    fn drops_rewritten_text_lookalikes_and_cuts_inside_math() {
+        let mut trace = Trace {
+            final_index: Some(1),
+            ..Trace::default()
+        };
+        let mut tools = vec![];
+        record(&mut trace, &mut tools, 1, json!([para("Read b")]));
+        record(&mut trace, &mut tools, 0, json!([para("ab")]));
+        record(&mut trace, &mut tools, 1, json!([para("a")]));
+        let mut blocks = json!([{ "t": "p", "c": [{ "s": "ab", "m": ["mi", {}, "ab"] }] }]);
+        assert!(trace.finish(&mut blocks, &mut tools, true).is_none());
+        assert!(tools.iter().all(|event| event.get("at").is_none()));
+    }
+
+    #[test]
+    fn spans_responses_from_the_same_send_and_keeps_unmatched_steps() {
+        let before = json!([para("Before the card.")]);
+        let mut trace = Trace {
+            final_index: Some(2),
+            earlier: vec![(1, before.clone())],
+            ..Trace::default()
+        };
+        let mut tools = vec![];
+        record(&mut trace, &mut tools, 1, before.clone());
+        let mut blocks = json!([para("Answer.")]);
+        assert_eq!(
+            trace.live(&blocks, 2).unwrap(),
+            json!({ "work": [{ "blocks": before }, { "tool": 0 }], "answer": blocks })
+        );
+        record(&mut trace, &mut tools, 1, json!([para("Rewritten.")]));
+        assert!(trace.live(&blocks, 2).is_none());
+        let split = trace.finish(&mut blocks, &mut tools, true).unwrap();
+        assert_eq!(blocks, json!([para("Before the card."), para("Answer.")]));
+        assert_eq!(
+            split,
+            json!({ "work": [{ "blocks": before }, { "tool": 0 }, { "tool": 1 }], "answer": [para("Answer.")] })
+        );
+        assert!(tools[1].get("at").is_none());
+    }
+
+    #[test]
+    fn live_rejects_a_cut_inside_math_even_with_a_valid_earlier_cut() {
+        let mut trace = Trace::default();
+        let mut tools = vec![];
+        let first = para("Start.");
+        record(&mut trace, &mut tools, 0, json!([first]));
+        record(&mut trace, &mut tools, 0, json!([first, para("a")]));
+        let blocks = json!([first, { "t": "p", "c": [{ "s": "ab", "m": ["mi", {}, "ab"] }] }]);
+        assert!(trace.live(&blocks, 0).is_none());
+    }
+
+    #[test]
+    fn old_replies_round_trip_without_positions_or_segments() {
+        let stored = json!({ "role": "gemini", "blocks": [para("Answer.")], "tools": [{ "name": "read_file" }] });
+        let reply: crate::store::Message = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(json!(reply), stored);
+    }
+}

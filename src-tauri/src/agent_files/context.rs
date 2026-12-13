@@ -1,0 +1,1084 @@
+use super::*;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde_json::Value;
+
+const CUT: &str = "\n[Additional agent context truncated at 32 KiB.]\n";
+const SKILL_LIST_LIMIT: usize = 8_000;
+
+#[derive(Serialize)]
+struct FileStatus {
+    scope: Scope,
+    path: String,
+    bytes: usize,
+    included: bool,
+}
+
+#[derive(Serialize)]
+pub struct Issue {
+    pub scope: Scope,
+    pub name: String,
+    pub reason: String,
+}
+
+#[derive(Default, Serialize)]
+struct Counts {
+    skills: usize,
+    commands: usize,
+    agents: usize,
+    rules: usize,
+}
+
+#[derive(Default, Serialize)]
+pub struct Status {
+    project_enabled: Option<bool>,
+    files: Vec<FileStatus>,
+    counts: Counts,
+    errors: Vec<Issue>,
+}
+
+#[derive(Default)]
+struct Context {
+    text: String,
+    included: Vec<Included>,
+    status: Status,
+}
+
+impl Context {
+    fn issue(&mut self, scope: Scope, path: &Path, reason: String) {
+        self.status.errors.push(Issue {
+            scope,
+            name: path.to_string_lossy().into_owned(),
+            reason,
+        });
+    }
+
+    fn section(&mut self, header: &str, body: &str) -> usize {
+        if body.is_empty() {
+            return 0;
+        }
+        let remaining = LIMIT - self.text.len();
+        if remaining <= CUT.len() || self.text.ends_with(CUT) {
+            return 0;
+        }
+        if header.len() + body.len() + 2 > remaining - CUT.len() {
+            let space = (remaining - CUT.len()).saturating_sub(header.len());
+            let body = utf8_prefix(body, space);
+            if !body.is_empty() {
+                self.text.push_str(header);
+                self.text.push_str(body);
+            }
+            self.text.push_str(CUT);
+            return body.len();
+        }
+        self.text.push_str(header);
+        self.text.push_str(body);
+        self.text.push_str("\n\n");
+        body.len()
+    }
+
+    fn record(&mut self, scope: Scope, path: &Path, bytes: usize, included: bool) {
+        self.status.files.push(FileStatus {
+            scope,
+            path: path.to_string_lossy().into_owned(),
+            bytes,
+            included,
+        });
+    }
+
+    fn instruction(
+        &mut self,
+        scope: Scope,
+        files: &InstructionFiles<'_>,
+        path: &Path,
+        header: &str,
+        enabled: bool,
+    ) -> bool {
+        let file = match files.read(path) {
+            Ok(None) => return false,
+            Ok(Some(file)) => file,
+            Err(e) => {
+                self.issue(scope, path, e);
+                return true;
+            }
+        };
+        let bytes = if enabled {
+            self.section(header, &file.text)
+        } else {
+            0
+        };
+        if bytes != 0 {
+            self.included.push(Included {
+                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                bytes,
+            });
+            if file.truncated {
+                self.section("", "[Instruction file truncated at 32 KiB.]");
+            }
+        }
+        self.record(scope, path, file.text.len(), bytes != 0);
+        true
+    }
+}
+
+#[derive(Clone)]
+struct Entry {
+    source: Source,
+    file: PathBuf,
+    name: String,
+    description: String,
+    bytes: usize,
+}
+
+fn named(source: &Source, file: PathBuf) -> Result<Option<Entry>, String> {
+    let Some(raw) = source.read(&file, FILE_LIMIT, false)? else {
+        return Ok(None);
+    };
+    let (header, _) = frontmatter(&raw.text)?;
+    let name = header.required("name")?;
+    validate_name(name)?;
+    let description = header.required("description")?;
+    Ok(Some(Entry {
+        source: source.clone(),
+        file,
+        name: name.into(),
+        description: description.into(),
+        bytes: raw.text.len(),
+    }))
+}
+
+fn entries(source: &Source, dir: &str, ctx: &mut Context) -> Vec<Entry> {
+    let paths = match source.entries(Path::new(dir)) {
+        Ok(paths) => paths,
+        Err(e) => {
+            ctx.issue(source.scope, Path::new(dir), e);
+            return vec![];
+        }
+    };
+    let mut out = BTreeMap::new();
+    for path in paths {
+        let file = if dir == "skills" {
+            path.join("SKILL.md")
+        } else {
+            if path.extension().and_then(|s| s.to_str()) != Some("md") {
+                continue;
+            }
+            path
+        };
+        let result = named(source, file.clone()).and_then(|entry| {
+            if let Some(entry) = &entry {
+                if dir == "skills"
+                    && file
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|n| n.to_str())
+                        != Some(&entry.name)
+                {
+                    return Err("Skill name must match its folder name.".into());
+                }
+                if dir == "agents" {
+                    load_definition(entry)?;
+                }
+            }
+            Ok(entry)
+        });
+        match result {
+            Ok(Some(entry)) if !out.contains_key(&entry.name) => {
+                out.insert(entry.name.clone(), entry);
+            }
+            Ok(Some(_)) => ctx.issue(
+                source.scope,
+                &file,
+                "Definition name is duplicated in this scope.".into(),
+            ),
+            Ok(None) => (),
+            Err(e) => ctx.issue(source.scope, &file, e),
+        }
+    }
+    out.into_values().collect()
+}
+
+fn catalog(
+    home: Option<&Source>,
+    local: Option<&Source>,
+    kind: &str,
+    enabled: bool,
+    include: bool,
+    ctx: &mut Context,
+) -> usize {
+    let global = home.map_or_else(Vec::new, |s| entries(s, kind, ctx));
+    let project = local.map_or_else(Vec::new, |s| entries(s, kind, ctx));
+    let mut selected = BTreeMap::new();
+    for entry in global.iter().chain(project.iter().filter(|_| enabled)) {
+        selected.insert(entry.name.as_str(), entry);
+    }
+    let header = if kind == "skills" {
+        "Available skills (load with use_skill):\n"
+    } else {
+        "Available subagent definitions:\n"
+    };
+    let mut lines = String::new();
+    let mut ranges = BTreeMap::new();
+    for entry in selected.values() {
+        let scope = if entry.source.scope == Scope::Global {
+            "global"
+        } else {
+            "project"
+        };
+        let description = entry
+            .description
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let description = utf8_prefix(&description, 320);
+        let line = format!("- {} ({scope}): {description}\n", entry.name);
+        if lines.len() + line.len() > SKILL_LIST_LIMIT - 44 {
+            lines.push_str("[More definitions omitted from this list.]\n");
+            break;
+        }
+        lines.push_str(&line);
+        ranges.insert(entry.name.as_str(), lines.len());
+    }
+    let bytes = if include {
+        ctx.section(header, &lines)
+    } else {
+        0
+    };
+    for entry in global.iter().chain(&project) {
+        let visible = selected
+            .get(entry.name.as_str())
+            .is_some_and(|selected| std::ptr::eq(*selected, entry))
+            && ranges
+                .get(entry.name.as_str())
+                .is_some_and(|end| *end <= bytes);
+        ctx.record(entry.source.scope, &entry.file, entry.bytes, visible);
+    }
+    selected.len()
+}
+
+pub(crate) struct Definition {
+    pub body: String,
+    pub model: Option<String>,
+    pub level: Option<String>,
+    pub tools: Option<Vec<String>>,
+}
+
+fn load_definition(entry: &Entry) -> Result<Definition, String> {
+    let raw = entry
+        .source
+        .read(&entry.file, LIMIT, false)?
+        .ok_or("Subagent definition disappeared.")?;
+    let (header, body) = frontmatter(&raw.text)?;
+    let allowlist = header.list("tools");
+    if let Some(names) = allowlist {
+        let tools = tools::list();
+        if names.iter().any(|name| {
+            !tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == *name)
+        }) {
+            return Err("Subagent allowlist contains an unknown tool.".into());
+        }
+    }
+    Ok(Definition {
+        body: body.into(),
+        model: header.scalar("model")?.map(str::to_owned),
+        level: header.scalar("level")?.map(str::to_owned),
+        tools: allowlist.map(<[_]>::to_vec),
+    })
+}
+
+pub(crate) fn definition(project: &str, name: &str) -> Result<Definition, String> {
+    validate_name(name)?;
+    let mut ctx = Context::default();
+    for source in [project_source(Some(project))?, Some(Source::global()?)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(agent) = entries(&source, "agents", &mut ctx)
+            .into_iter()
+            .find(|agent| agent.name == name)
+        {
+            return load_definition(&agent);
+        }
+    }
+    Err("Subagent definition is unavailable or invalid. Check Agent files status.".into())
+}
+
+pub(crate) fn use_skill(owner: &str, args: &Value) -> Result<Value, String> {
+    let name = args["name"].as_str().ok_or("Skill name is missing.")?;
+    let file = args
+        .get("file")
+        .map(|file| file.as_str().ok_or("Skill file must be a relative path."))
+        .transpose()?;
+    let project = store::chat_project_effective(owner).ok_or("The chat's workspace is unavailable.")?;
+    let home = if store::chat_harness(owner).is_some() { None } else { Some(Source::global()?) };
+    let project = if project.instructions_enabled {
+        Some(Source::project(&crate::files::workspace_root(&project.id, Some(owner))?))
+    } else {
+        None
+    };
+    skill(home.as_ref(), project.as_ref(), name, file)
+}
+
+fn skill(
+    home: Option<&Source>,
+    project: Option<&Source>,
+    name: &str,
+    file: Option<&str>,
+) -> Result<Value, String> {
+    use serde_json::json;
+    validate_name(name)?;
+    let dir = Path::new("skills").join(name);
+    for source in project.into_iter().chain(home) {
+        let Ok(Some(entry)) = named(source, dir.join("SKILL.md")) else {
+            continue;
+        };
+        if entry.name != name {
+            continue;
+        }
+        let root = if source.scope == Scope::Global {
+            source.target(Path::new(""))?
+        } else {
+            source.root.clone()
+        };
+        let ignores = super::ignores::load(
+            &root,
+            home,
+            source.scope == Scope::Project,
+            |_, _, _, _| (),
+        );
+        ignores.check(&source.target(&entry.file)?, false)?;
+        if let Some(file) = file {
+            let file = Path::new(file);
+            tools::check_rel(file, false)?;
+            ignores.check(&source.target(&dir.join(file))?, false)?;
+            let text = source
+                .read(&dir.join(file), FILE_LIMIT, false)?
+                .ok_or("Skill file was not found.")?;
+            return Ok(
+                json!({ "name": name, "scope": source.scope, "file": file, "content": text.text }),
+            );
+        }
+        let raw = source
+            .read(&entry.file, FILE_LIMIT, false)?
+            .ok_or("Skill file disappeared.")?;
+        let (_, body) = frontmatter(&raw.text)?;
+        let mut files = vec![];
+        let mut dirs = vec![dir.clone()];
+        while let Some(next) = dirs.pop() {
+            for path in source.entries(&next)? {
+                let Ok(Some(checked)) = source.existing(&path) else {
+                    continue;
+                };
+                if ignores.check(&checked, checked.is_dir()).is_err() {
+                    continue;
+                }
+                if checked.is_dir() {
+                    dirs.push(path);
+                } else if tools::open_plain_file(&checked, tools::SHARE_ALL).is_ok() {
+                    files.push(
+                        path.strip_prefix(&dir)
+                            .unwrap()
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    );
+                }
+                if files.len() + dirs.len() >= 256 {
+                    break;
+                }
+            }
+            if files.len() + dirs.len() >= 256 {
+                break;
+            }
+        }
+        files.sort_unstable();
+        return Ok(json!({ "name": name, "scope": source.scope, "content": body, "files": files }));
+    }
+    Err("Skill was not found.".into())
+}
+
+struct Rule {
+    path: PathBuf,
+    body: String,
+    paths: Option<GlobSet>,
+    bytes: usize,
+}
+
+fn read_rules(source: &Source, ctx: &mut Context) -> Vec<Rule> {
+    let dir = Path::new("rules");
+    let files = match source.entries(dir) {
+        Ok(files) => files,
+        Err(e) => {
+            ctx.issue(source.scope, dir, e);
+            return vec![];
+        }
+    };
+    files
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "md"))
+        .filter_map(|path| {
+            let read = || {
+                let raw = source
+                    .read(&path, LIMIT, false)?
+                    .ok_or("Rule file disappeared.")?;
+                let (header, body) = frontmatter(&raw.text)?;
+                let mut paths = None;
+                if let Some(patterns) = header.list("paths") {
+                    let mut globs = GlobSetBuilder::new();
+                    for pattern in patterns {
+                        let glob = GlobBuilder::new(&pattern.replace('\\', "/"))
+                            .literal_separator(true)
+                            .case_insensitive(true)
+                            .build()
+                            .map_err(|_| "Rule has an invalid path glob.")?;
+                        globs.add(glob);
+                    }
+                    paths = Some(
+                        globs
+                            .build()
+                            .map_err(|_| "Rule paths could not be compiled.")?,
+                    );
+                }
+                Ok(Rule {
+                    path: path.clone(),
+                    body: body.into(),
+                    paths,
+                    bytes: raw.text.len(),
+                })
+            };
+            match read() {
+                Ok(rule) => Some(rule),
+                Err(e) => {
+                    ctx.issue(source.scope, &path, e);
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+fn build(
+    home: Result<Option<Source>, String>,
+    root: Option<(&Path, &str, bool)>,
+    agents: bool,
+    inventory: bool,
+) -> Context {
+    let mut ctx = Context::default();
+    let home = match home {
+        Ok(home) => home,
+        Err(e) => {
+            ctx.issue(Scope::Global, Path::new(HOME_DIR), e);
+            None
+        }
+    };
+    let local = root.map(|(root, _, _)| Source::project(root));
+    let enabled = root.is_some_and(|(_, _, enabled)| enabled);
+    ctx.status.project_enabled = root.map(|(_, _, enabled)| enabled);
+    if let Some(home) = &home {
+        let ignores = home
+            .target(Path::new(""))
+            .ok()
+            .map_or_else(ProjectIgnores::default, |root| {
+                super::ignores::load(&root, Some(home), false, |_, _, _, _| ())
+            });
+        let files = InstructionFiles {
+            root: &home.root,
+            base: &home.prefix,
+            ignores: &ignores,
+            global: true,
+        };
+        ctx.instruction(
+            Scope::Global,
+            &files,
+            Path::new(GLOBAL),
+            "Instructions for all projects:\n",
+            true,
+        );
+    }
+    if let Some((root, _, _)) = root.filter(|_| enabled || inventory) {
+        let ignores = super::ignores::load(root, home.as_ref(), true, |_, _, _, _| ());
+        let files = InstructionFiles {
+            root,
+            base: Path::new(""),
+            ignores: &ignores,
+            global: false,
+        };
+        let mut selected = false;
+        for name in PROJECT_NAMES {
+            if selected {
+                if !inventory {
+                    break;
+                }
+                let path = Path::new(name);
+                match read_at(root, path, LIMIT, true) {
+                    Ok(Some(file)) => ctx.record(Scope::Project, path, file.text.len(), false),
+                    Ok(None) => (),
+                    Err(e) => ctx.issue(Scope::Project, path, e),
+                }
+                continue;
+            }
+            selected = ctx.instruction(
+                Scope::Project,
+                &files,
+                Path::new(name),
+                &format!("Project instructions ({name}):\n"),
+                enabled,
+            );
+        }
+        ctx.instruction(
+            Scope::Project,
+            &files,
+            Path::new(LOCAL),
+            "Personal project instructions (AGENTS.local.md):\n",
+            enabled,
+        );
+    }
+    let local_files = local.as_ref().filter(|_| enabled || inventory);
+    for source in home.iter().chain(local_files) {
+        for rule in read_rules(source, &mut ctx) {
+            let used = rule.paths.is_none()
+                && (source.scope == Scope::Global || enabled)
+                && ctx.section(
+                    &format!(
+                        "Rule ({}):\n",
+                        rule.path.file_name().unwrap().to_string_lossy()
+                    ),
+                    &rule.body,
+                ) > 0;
+            ctx.record(source.scope, &rule.path, rule.bytes, used);
+            if source.scope == Scope::Global || enabled {
+                ctx.status.counts.rules += 1;
+            }
+        }
+    }
+    ctx.status.counts.skills = catalog(
+        home.as_ref(),
+        local_files,
+        "skills",
+        enabled,
+        true,
+        &mut ctx,
+    );
+    if agents || inventory {
+        ctx.status.counts.agents = catalog(
+            home.as_ref(),
+            local_files,
+            "agents",
+            enabled,
+            agents,
+            &mut ctx,
+        );
+    }
+    if let Some(home) = &home {
+        for (scope, project, include) in [
+            (Scope::Global, None, true),
+            (Scope::Project, root.map(|(_, id, _)| id), enabled),
+        ] {
+            if !include && !(inventory && project.is_some()) {
+                continue;
+            }
+            let Ok(path) = memory::file(scope, project) else {
+                continue;
+            };
+            match home.read(&path, memory::LIMIT, true) {
+                Ok(Some(file)) => {
+                    let body = memory::prefix(&file.text);
+                    let header = if scope == Scope::Global {
+                        "Global memory:\n"
+                    } else {
+                        "Project memory:\n"
+                    };
+                    let bytes = if include {
+                        ctx.section(header, body)
+                    } else {
+                        0
+                    };
+                    ctx.record(scope, &path, file.text.len(), bytes != 0);
+                }
+                Ok(None) => (),
+                Err(e) => ctx.issue(scope, &path, e),
+            }
+        }
+    }
+    if inventory {
+        let (commands, files, errors) =
+            crate::prompts::inventory(home.as_ref(), local_files, enabled);
+        ctx.status.counts.commands = commands;
+        ctx.status.errors.extend(errors);
+        for file in files {
+            ctx.record(file.scope, &file.path, file.bytes, file.selected);
+        }
+        if let Some(base) = root
+            .map(|(root, _, _)| root)
+            .or_else(|| home.as_ref().map(|s| s.root.as_path()))
+        {
+            super::ignores::load(
+                base,
+                home.as_ref(),
+                root.is_some(),
+                |scope, path, bytes, error| {
+                    if let Some(error) = error {
+                        ctx.issue(scope, path, error);
+                    } else {
+                        ctx.record(scope, path, bytes, true);
+                    }
+                },
+            );
+        }
+        for source in home.iter().chain(local_files) {
+            for dir in ["skills", "commands", "agents", "rules"].map(Path::new) {
+                if !source
+                    .existing(dir)
+                    .is_ok_and(|path| path.is_some_and(|path| path.is_dir()))
+                {
+                    continue;
+                }
+                let (bytes, included) = ctx
+                    .status
+                    .files
+                    .iter()
+                    .filter(|file| {
+                        file.scope == source.scope && Path::new(&file.path).starts_with(dir)
+                    })
+                    .fold((0, false), |(bytes, included), file| {
+                        (bytes + file.bytes, included || file.included)
+                    });
+                ctx.record(source.scope, dir, bytes, included);
+            }
+        }
+    }
+    ctx
+}
+
+pub fn first_message(
+    root: &Path,
+    project: &store::Project,
+    agents: bool,
+) -> (String, Vec<Included>) {
+    let ctx = build(
+        Source::global().map(Some),
+        Some((root, &project.id, project.instructions_enabled)),
+        agents,
+        false,
+    );
+    let aliases: Vec<_> = project.context_folders.iter()
+        .map(|folder| folder.name.as_str())
+        .filter(|alias| store::valid_context_folder_name(alias))
+        .map(|alias| format!("`{alias}`"))
+        .collect();
+    let mut message = crate::prompt::system(&project.name, agents);
+    if !aliases.is_empty() {
+        message.push_str(&format!(
+            "\nRead-only context folders: {}. Pass a folder alias as context_folder to list_files, read_file, glob, grep_search or read_many_files. Use list_context_folders to see the current aliases.\n",
+            aliases.join(", ")
+        ));
+    }
+    message.push_str(&ctx.text);
+    (message, ctx.included)
+}
+
+pub(crate) fn harness_message(root: &Path, project: &store::Project) -> (String, Vec<Included>) {
+    let ctx = build(Ok(None), Some((root, &project.id, project.instructions_enabled)), false, false);
+    let mut message = crate::prompt::system(&project.name, false);
+    message.push_str(&ctx.text);
+    (message, ctx.included)
+}
+
+#[tauri::command]
+pub fn agent_files_status(webview: Webview, project: Option<String>) -> Result<Status, String> {
+    attach::main_only(&webview)?;
+    let project = project.as_deref().map(super::project).transpose()?;
+    Ok(build(
+        Source::global().map(Some),
+        project
+            .as_ref()
+            .map(|(p, root)| (root.as_path(), p.id.as_str(), p.instructions_enabled)),
+        crate::agents::enabled(),
+        true,
+    )
+    .status)
+}
+
+pub fn with_path_context(owner: &str, root: &Path, name: &str, args: &Value, result: &mut Value) {
+    if !matches!(
+        name,
+        "read_file"
+            | "edit_file"
+            | "write_file"
+            | "list_files"
+            | "glob"
+            | "grep_search"
+            | "read_many_files"
+    ) {
+        return;
+    }
+    let home = store::chat_harness(owner).is_none().then(|| Source::global().ok()).flatten();
+    path_context(
+        owner,
+        root,
+        name,
+        args,
+        result,
+        home.as_ref(),
+    );
+}
+
+fn path_context(
+    owner: &str,
+    root: &Path,
+    name: &str,
+    args: &Value,
+    result: &mut Value,
+    home: Option<&Source>,
+) {
+    let Some(chat) = store::chat(owner) else {
+        return;
+    };
+    let enabled = store::project(&chat.project).is_some_and(|project| project.instructions_enabled);
+    let normalize =
+        |path: &str| PathBuf::from(path.trim_start_matches(['/', '\\']).replace('\\', "/"));
+    let mut paths = Vec::new();
+    let mut dirs = Vec::new();
+    for key in ["path", "dir_path"] {
+        if let Some(path) = args[key].as_str() {
+            let path = normalize(path);
+            if name == "list_files" || key == "dir_path" {
+                dirs.push(path.clone());
+            }
+            paths.push(path);
+        }
+    }
+    for key in ["files", "matches"] {
+        paths.extend(
+            result[key]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.as_str().or_else(|| value["path"].as_str()))
+                .map(normalize),
+        );
+    }
+    if enabled {
+        dirs.extend(
+            paths
+                .iter()
+                .filter_map(|path| path.parent().map(Path::to_owned)),
+        );
+    }
+    let mut updates = BTreeMap::new();
+    let mut budget = LIMIT;
+    let seen: HashSet<_> = chat.agent_context.into_iter().collect();
+    let mut add = |key: String, header: String, body: &str| {
+        if body.is_empty()
+            || seen.contains(&key)
+            || updates.contains_key(&key)
+            || header.len() + 2 >= budget
+        {
+            return;
+        }
+        let body = utf8_prefix(body, budget - header.len() - 2);
+        let text = format!("{header}{body}\n\n");
+        budget -= text.len();
+        updates.insert(key, text);
+    };
+    let mut nested = dirs
+        .iter()
+        .flat_map(|p| p.ancestors())
+        .filter(|p| {
+            !p.as_os_str().is_empty()
+                && p.components()
+                    .any(|c| matches!(c, std::path::Component::Normal(_)))
+        })
+        .map(Path::to_owned)
+        .collect::<Vec<_>>();
+    nested.sort_unstable();
+    nested.dedup();
+    let ignores = super::ignores::load(root, home, true, |_, _, _, _| ());
+    let files = InstructionFiles {
+        root,
+        base: Path::new(""),
+        ignores: &ignores,
+        global: false,
+    };
+    for dir in nested.into_iter().filter(|_| enabled).take(256) {
+        let path = dir.join(GLOBAL);
+        let key = format!(
+            "nested:{}",
+            path.to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        );
+        if seen.contains(&key) {
+            continue;
+        }
+        if let Ok(Some(file)) = files.read_nested(&path) {
+            let body = if file.truncated {
+                format!("{}\n[Instruction file truncated at 32 KiB.]", file.text)
+            } else {
+                file.text
+            };
+            add(
+                key,
+                format!(
+                    "Instructions for {}/ (AGENTS.md):\n",
+                    dir.to_string_lossy().replace('\\', "/")
+                ),
+                &body,
+            );
+        }
+    }
+    let local = enabled.then(|| Source::project(root));
+    for source in home.into_iter().chain(local.as_ref()) {
+        for rule in read_rules(source, &mut Context::default()) {
+            if rule
+                .paths
+                .is_some_and(|globs| paths.iter().any(|path| globs.is_match(path)))
+            {
+                let scope = if source.scope == Scope::Project {
+                    "project"
+                } else {
+                    "global"
+                };
+                add(
+                    format!("{scope}:{}", rule.path.display()),
+                    format!("Rule ({}):\n", rule.path.display()),
+                    &rule.body,
+                );
+            }
+        }
+    }
+    if updates.is_empty() {
+        return;
+    }
+    if let Ok(context) = store::update_chat_atomic(owner, |chat| {
+        let mut text = String::new();
+        for (key, value) in updates {
+            if !chat.agent_context.contains(&key) {
+                chat.agent_context.push(key);
+                text.push_str(&value);
+            }
+        }
+        Ok(text)
+    }) {
+        if !context.is_empty() {
+            result["instructions"] = Value::String(context);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{super::tests::Fixture, *};
+    use serde_json::json;
+
+    #[test]
+    fn preamble_priority_disabled_project_and_first_prompt_receipt() {
+        let fixture = Fixture::new();
+        let home = fixture.home();
+        atomic(
+            &home.target(Path::new(GLOBAL)).unwrap(),
+            "global instructions",
+            LIMIT,
+        )
+        .unwrap();
+        fixture.write("project/CLAUDE.md", "project instructions");
+        fixture.write("project/GEMINI.md", "project instructions");
+        fixture.write("project/AGENTS.local.md", "personal instructions");
+        fixture.write("project/.agents/rules/always.md", "always-on project rule");
+        fixture.write(
+            "project/.agents/rules/scoped.md",
+            "---\npaths: [src/**]\n---\nscoped rule",
+        );
+        fixture.write(
+            "project/.agents/skills/check/SKILL.md",
+            "---\nname: check\ndescription: Project skill\n---\nproject skill body",
+        );
+        fixture.write(
+            "project/.agents/skills/bad/SKILL.md",
+            "---\nname: bad\n---\nbad",
+        );
+        fixture.write(
+            "project/.agents/agents/reader.md",
+            "---\nname: reader\ndescription: Read files\ntools:\n- read_file\n---\nRead the files.",
+        );
+        let root = fixture.0.join("project");
+        atomic(
+            &home.target(Path::new("memory/MEMORY.md")).unwrap(),
+            "global memory",
+            memory::LIMIT,
+        )
+        .unwrap();
+        atomic(
+            &home.target(Path::new("projects/P123/MEMORY.md")).unwrap(),
+            "project memory",
+            memory::LIMIT,
+        )
+        .unwrap();
+        let build_for = |enabled, inventory| {
+            build(
+                Ok(Some(home.clone())),
+                Some((&root, "P123", enabled)),
+                true,
+                inventory,
+            )
+        };
+        let run = build(Ok(None), Some((&root, "P123", true)), false, false);
+        assert!(run.text.contains("project instructions"));
+        assert!(!run.text.contains("global instructions"));
+        assert!(!run.text.contains("global memory"));
+        assert!(!run.text.contains("project memory"));
+        let ctx = build_for(true, true);
+        let ordered = [
+            "global instructions",
+            "project instructions",
+            "personal instructions",
+            "always-on project rule",
+            "Available skills",
+            "Available subagent definitions",
+            "global memory",
+            "project memory",
+        ];
+        assert!(ordered
+            .windows(2)
+            .all(|pair| ctx.text.find(pair[0]).unwrap() < ctx.text.find(pair[1]).unwrap()));
+        assert!(!ctx.text.contains("project skill body") && !ctx.text.contains("scoped rule"));
+        assert_eq!(ctx.status.errors.len(), 1);
+        assert_eq!(ctx.status.counts.skills, 1);
+        assert_eq!(ctx.status.counts.agents, 1);
+        let receipt = serde_json::to_value(ctx.included).unwrap();
+        assert_eq!(
+            receipt,
+            json!([
+                {"name":"AGENTS.md", "bytes":19}, {"name":"GEMINI.md", "bytes":20}, {"name":"AGENTS.local.md", "bytes":21}
+            ])
+        );
+        assert!(ctx
+            .status
+            .files
+            .iter()
+            .any(|file| file.path == "CLAUDE.md" && !file.included));
+        let disabled = build_for(false, true);
+        assert!(disabled.text.contains("global memory"));
+        assert!(
+            !disabled.text.contains("project instructions")
+                && !disabled.text.contains("project memory")
+        );
+        assert_eq!(disabled.status.counts.rules, 0);
+        let oversized = "é".repeat(LIMIT / 2);
+        atomic(&home.target(Path::new(GLOBAL)).unwrap(), &oversized, LIMIT).unwrap();
+        let cropped = build_for(true, false);
+        assert!(cropped.text.len() <= LIMIT && cropped.text.ends_with(CUT));
+        assert_eq!(cropped.included.len(), 1);
+    }
+
+    #[test]
+    fn selected_skill_stays_in_its_folder_and_invalid_definitions_are_isolated() {
+        let fixture = Fixture::new();
+        let home = fixture.home();
+        let project = Source::project(&fixture.0);
+        let skill_file = Path::new("skills/reader/SKILL.md");
+        atomic(
+            &home.target(skill_file).unwrap(),
+            "---\nname: reader\ndescription: Global reader\n---\nGlobal body.",
+            LIMIT,
+        )
+        .unwrap();
+        fixture.write(
+            ".agents/skills/reader/SKILL.md",
+            "---\nname: reader\ndescription: Project reader\n---\nProject body.",
+        );
+        fixture.write(
+            ".agents/skills/reader/references/note.md",
+            "Project reference.",
+        );
+        fixture.write(".agents/skills/reader/references/.env", "hidden");
+        let body = skill(Some(&home), Some(&project), "reader", None).unwrap();
+        assert_eq!(body["content"], "Project body.");
+        assert!(body["files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("references/note.md")));
+        assert!(!body["files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("references/.env")));
+        assert_eq!(
+            skill(Some(&home), Some(&project), "reader", Some("references/note.md")).unwrap()["content"],
+            "Project reference."
+        );
+        assert!(skill(Some(&home), Some(&project), "reader", Some("../other.md")).is_err());
+        assert!(skill(Some(&home), Some(&project), "reader", Some("references/.env")).is_err());
+        fixture.write(".agents/skills/reader/SKILL.md", "missing frontmatter");
+        assert_eq!(
+            skill(Some(&home), Some(&project), "reader", None).unwrap()["content"],
+            "Global body."
+        );
+        fixture.write(".agents/agents/reader.md", "---\nname: reader\ndescription: Agent\nmodel: Model A\nlevel: High\ntools: [read_file]\n---\nDo the work.");
+        let mut ctx = Context::default();
+        let defs = entries(&project, "agents", &mut ctx);
+        let agent = load_definition(&defs[0]).unwrap();
+        assert_eq!(
+            (
+                agent.body.as_str(),
+                agent.model.as_deref(),
+                agent.level.as_deref(),
+                agent.tools.unwrap()
+            ),
+            (
+                "Do the work.",
+                Some("Model A"),
+                Some("High"),
+                vec!["read_file".to_owned()]
+            )
+        );
+        fixture.write(
+            ".agents/agents/reader.md",
+            "---\nname: reader\ndescription: Agent\ntools: [made_up_tool]\n---\nDo the work.",
+        );
+        assert!(entries(&project, "agents", &mut ctx).is_empty());
+        assert!(ctx.status.errors[0].reason.contains("unknown tool"));
+    }
+
+    #[test]
+    fn nested_context_and_matching_rules_are_delivered_once_per_chat() {
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = Fixture::new();
+        fixture.write("src/AGENTS.md", "Nested instructions.");
+        fixture.write("src/hidden/AGENTS.md", "Ignored instructions.");
+        fixture.write(".agents/ignore", "src/hidden/AGENTS.md\n");
+        fixture.write(
+            ".agents/rules/rust.md",
+            "---\npaths:\n- '**/*.rs'\n---\nRust rule.",
+        );
+        store::load(fixture.0.join("chats.json")).unwrap();
+        let project = store::add_project(fixture.0.display().to_string());
+        let chat =
+            store::start_turn(None, &[], None, &project.id, "", Default::default(), None).unwrap();
+        let call = |chat: &str, path: &str| {
+            let mut result = json!({});
+            path_context(
+                chat,
+                &fixture.0,
+                "read_file",
+                &json!({ "path": path }),
+                &mut result,
+                None,
+            );
+            result
+        };
+        assert!(call(&chat, "README.md")["instructions"].is_null());
+        let first = call(&chat, "src/hidden/lib.rs");
+        let instructions = first["instructions"].as_str().unwrap();
+        assert!(instructions.contains("Instructions for src/ (AGENTS.md):\nNested instructions."));
+        assert!(instructions.contains("Rust rule."));
+        assert!(!instructions.contains("Ignored instructions."));
+        store::load(fixture.0.join("chats.json")).unwrap();
+        assert!(call(&chat, "src/lib.rs")["instructions"].is_null());
+        store::set_project_instructions(&project.id, false).unwrap();
+        let next =
+            store::start_turn(None, &[], None, &project.id, "", Default::default(), None).unwrap();
+        assert!(call(&next, "src/lib.rs")["instructions"].is_null());
+    }
+}

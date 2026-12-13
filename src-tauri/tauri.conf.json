@@ -1,0 +1,76 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Progravity",
+  "version": "1.0.0",
+  "identifier": "com.progravity.app",
+  "build": {
+    "frontendDist": "../ui/dist",
+    "beforeBuildCommand": "node scripts/fetch-cloudflared.mjs && npm --prefix ui run build && node scripts/third-party-notices.mjs"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "Progravity",
+        "width": 1100,
+        "height": 760,
+        "minWidth": 720,
+        "minHeight": 480,
+        "center": true,
+        "maximized": true,
+        "decorations": false,
+        "browserAcceleratorKeys": false,
+        "generalAutofillEnabled": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' blob:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "publisher": "Progravity",
+    "targets": [
+      "nsis"
+    ],
+    "createUpdaterArtifacts": true,
+    "licenseFile": "../LICENSE",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "../LICENSE": "licenses/LICENSE.txt",
+      "assets/THIRD-PARTY-NOTICES.txt": "licenses/THIRD-PARTY-NOTICES.txt",
+      "assets/gemma4-NOTICE.txt": "licenses/gemma4-NOTICE.txt",
+      "assets/gemma4-LICENSE.txt": "licenses/gemma4-LICENSE.txt"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "headerImage": "icons/nsis-header.bmp",
+        "sidebarImage": "icons/nsis-sidebar.bmp",
+        "installerHooks": "./installer-hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE3RTk2QjYxQTM4MzFFQkEKUldTNkhvT2pZV3ZwcDdNeDMxWjlzajFLRnZreEdodTlzYkk4cThxbUh3QU10OHJjcU12U3ZhY3oK",
+      "endpoints": [
+        "https://github.com/maliktafheem/progravity-releases/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  }
+}

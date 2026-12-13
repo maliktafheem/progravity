@@ -1,0 +1,15 @@
+Gemma 4 tokenizer in Progravity
+
+Progravity estimates how many tokens a chat holds with the tokenizer of Google's Gemma 4 models.
+The file gemma4.tok, built into the program, holds that tokenizer's vocabulary and merge rules,
+taken from tokenizer.json of google/gemma-4-E4B-it:
+https://huggingface.co/google/gemma-4-E4B-it/resolve/main/tokenizer.json
+(SHA-256 91d9cf86906f78e197021fda88214d448e5c120665d0243a8e776e046986c6bc)
+
+Changes: the vocabulary, the merges and the list of special tokens were repacked into a smaller
+binary layout (scripts/pack-tokenizer.py in Progravity's source). No token or merge was added,
+removed or reordered.
+
+Gemma 4 is made by Google and licensed under the Apache License, Version 2.0. A copy of the
+licence is in gemma4-LICENSE.txt next to this file, and at
+http://www.apache.org/licenses/LICENSE-2.0

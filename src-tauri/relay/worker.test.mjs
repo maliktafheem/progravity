@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
+import test from 'node:test';
+
+// Only the Workers host objects are mocked. Fetch, Headers and streams are Node's implementations.
+registerHooks({
+  resolve(name, ctx, next) {
+    if (name === 'cloudflare:workers') return {
+      url: 'data:text/javascript,export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } }',
+      shortCircuit: true,
+    };
+    const result = next(name, ctx);
+    return name === './worker.js' ? { ...result, format: 'module' } : result;
+  },
+});
+globalThis.WebSocketRequestResponsePair = class {};
+const { Relay, default: worker } = await import('./worker.js');
+
+function fixture(send) {
+  const ws = { readyState: WebSocket.OPEN, deserializeAttachment: () => ({ conn: 'one' }), send };
+  const relay = new Relay({ getWebSockets: () => [ws], setWebSocketAutoResponse() {} }, {});
+  return { relay, ws };
+}
+
+test('relay preserves UTF-8 and redirect headers and drops wrong-connection replies', async () => {
+  const bytes = new TextEncoder().encode('✓');
+  const body = new ReadableStream({ start(c) { c.enqueue(bytes.slice(0, 1)); c.enqueue(bytes.slice(1)); c.close(); } });
+  const { relay, ws } = fixture(msg => {
+    const { id, body, headers } = JSON.parse(msg);
+    assert.equal(body, '✓');
+    assert.equal(headers.some(([k]) => k === 'x-private'), false);
+    relay.webSocketMessage({ deserializeAttachment: () => ({ conn: 'old' }) }, JSON.stringify({ id, status: 500 }));
+    relay.webSocketMessage(ws, JSON.stringify({ id, status: 302, headers: [['location', '/complete']] }));
+  });
+  const res = await relay.fetch(new Request('https://relay.test/token', {
+    method: 'POST', body, duplex: 'half', headers: { connection: 'x-private', 'x-private': 'hop' },
+  }));
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/complete');
+  assert.equal(relay.waiting.size, 0);
+});
+
+test('relay bounds streamed bodies and releases failed sends and disconnected uploads', async () => {
+  const { relay, ws } = fixture(() => { throw new Error('closed'); });
+  const request = body => new Request('https://relay.test/mcp', { method: 'POST', body, duplex: 'half' });
+  assert.equal((await relay.fetch(request(new Uint8Array((2 << 20) + 1)))).status, 413);
+  assert.equal((await relay.fetch(request(''))).status, 502);
+  assert.equal(relay.waiting.size, 0);
+  const pending = Array.from({ length: 8 }, () => relay.fetch(request(new ReadableStream())));
+  assert.equal((await relay.fetch(request(''))).status, 503);
+  relay.drop(ws);
+  for (const res of await Promise.all(pending)) assert.equal(res.status, 502);
+  assert.equal((await worker.fetch(new Request('https://relay.test/unknown'), {})).status, 404);
+});
+
+test('relay rejects browser origins and oversized queries before forwarding, and accepts bodyless navigation', async () => {
+  let forwarded = 0;
+  const { relay, ws } = fixture(msg => {
+    const { id, body, path } = JSON.parse(msg);
+    assert.equal(path, '/authorize?client_id=example');
+    assert.equal(body, '');
+    forwarded++;
+    relay.webSocketMessage(ws, JSON.stringify({ id, status: 303, headers: [['location', '/complete']] }));
+  });
+  for (const path of ['mcp', 'authorize', 'token', 'connect']) {
+    for (const origin of ['https://untrusted.example', 'null']) {
+      const res = await relay.fetch(new Request(`https://relay.test/${path}`, { headers: { origin, connection: 'origin' } }));
+      assert.equal(res.status, 403);
+    }
+  }
+  assert.equal((await relay.fetch(new Request(`https://relay.test/authorize?state=${'a'.repeat(8192)}`))).status, 414);
+  const oversizeForm = new Request('https://relay.test/token', { method: 'POST', body: 'a'.repeat(16 * 1024 + 1) });
+  assert.equal((await relay.fetch(oversizeForm)).status, 413);
+  assert.equal(forwarded, 0);
+  assert.equal((await relay.fetch(new Request('https://relay.test/authorize?client_id=example'))).status, 303);
+  assert.equal(forwarded, 1);
+});
+
+test('relay ends stalled uploads at the deadline and keeps upload and app-call slots apart', async () => {
+  const answers = [];
+  const { relay, ws } = fixture(msg => answers.push(JSON.parse(msg).id));
+  relay.uploadDeadline = 50;
+  const request = body => new Request('https://relay.test/mcp', { method: 'POST', body, duplex: 'half' });
+  // Eight calls the app has not answered yet.
+  const calls = Array.from({ length: 8 }, () => relay.fetch(request('{}')));
+  while (answers.length < 8) await new Promise(r => setTimeout(r, 1));
+  // Eight stalled uploads still get their own slots, and end at the deadline.
+  const stalled = Array.from({ length: 8 }, () => relay.fetch(request(new ReadableStream())));
+  assert.equal((await relay.fetch(request(new ReadableStream()))).status, 503, 'upload slots are full');
+  for (const res of await Promise.all(stalled)) assert.equal(res.status, 408);
+  assert.equal(relay.count(true), 0, 'a stalled upload frees its slot');
+  assert.equal((await relay.fetch(request('{}'))).status, 503, 'app-call slots are still full');
+  for (const id of answers) relay.webSocketMessage(ws, JSON.stringify({ id, status: 200, body: 'ok' }));
+  for (const res of await Promise.all(calls)) assert.equal(res.status, 200);
+  assert.equal(relay.waiting.size, 0);
+});

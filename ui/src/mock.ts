@@ -1,0 +1,734 @@
+// A stand-in for the Rust core, used only by `npm run dev` outside the app (never in a build), to
+// render every state for design review: ?s=welcome|new|chat|live|ask|question|plan|queue|settings[&section=…]&theme=light|dark
+// ?harness=running|paused|failed|done|result|start: a Harness² run in the panel, its result, or the start dialog (&data=worst: long paths).
+import type { AppState, Bridge, Chat, ChatSummary, CheckResult, CoreSettings, HarnessRun, Input, Modes, ProjectAction, ToolEvent } from './tauri';
+
+const MIN = 60_000;
+const now = Date.now();
+const params = new URLSearchParams(location.search);
+const scene = params.get('s') ?? 'chat';
+// ?data=worst: realistic worst-case data for break-ui reviews (unbreakable names, CJK, emoji, a one-letter
+// project, an empty title, deep paths, a long branch and account, 30 more chats). ?data=demo shows the switch only; &bare hides it for screenshots.
+const worst = params.get('data') === 'worst';
+const pick = <T>(demo: T, bad: T): T => (worst ? bad : demo);
+const longFile = 'src/features/notifications/settings/__tests__/Benachrichtigungseinstellungen.migration.integration.test.tsx';
+const removedFile = {
+  chat: 'c1', reply: 'r1', id: 'removed1', path: pick('src/new.txt', longFile), size: 0,
+  sha256: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+  removed_at: Date.now(),
+};
+// ?removed: a file Undo deleted is already kept (the panel lists it); ?undo=removed: the next Undo deletes one.
+let hasRemovedFile = params.has('removed');
+const trustReview = (name: 'hooks.json' | 'mcp.json') => name === 'hooks.json'
+  ? { state: 'new' as const, sha256: 'a1'.repeat(32), text: JSON.stringify({ PreToolUse: [{ matcher: 'write_file|edit_file', command: 'npm run lint --silent', timeout_ms: 10000 }], Stop: [{ command: 'node scripts/notify.mjs' }] }, null, 2) }
+  : { state: 'changed' as const, sha256: 'b2'.repeat(32), text: JSON.stringify({ mcpServers: { docs: { command: 'node', args: ['tools/docs-server.mjs'] } } }, null, 2) };
+
+const projects = pick([
+  { id: 'p1', name: 'invoice-cli', path: 'C:\\Users\\dev\\code\\invoice-cli' },
+  { id: 'p2', name: 'portfolio-site', path: 'C:\\Users\\dev\\code\\portfolio-site' },
+], [
+  { id: 'p1', name: 'benachrichtigungseinstellungen-migrationswerkzeug', path: 'C:\\Users\\Aleksandra Wiśniewska-Kowalczyk\\OneDrive - Northwind Industries Holdings\\Documents\\GitHub\\benachrichtigungseinstellungen-migrationswerkzeug' },
+  { id: 'p2', name: 'jo', path: 'D:\\jo' },
+]);
+const chats: ChatSummary[] = [
+  { id: 'c1', project: 'p1', title: pick('Add a --json flag to the export command', 'Fix bartholomew.fitzgerald@northwind-industries-holdings.example.com getting duplicate invoices after the Q3 migration'), updated: now - 3 * MIN },
+  { id: 'c2', project: 'p1', title: pick('Why does the date parser fail on 29 Feb?', 'Hi'), updated: now - 5 * 60 * MIN, interrupted: params.has('interrupted') },
+  { id: 'c3', project: 'p1', title: pick('Explain the tax rounding rules', '为什么二月二十九日的发票导出会失败'), updated: now - 2 * 24 * 60 * MIN, pinned: params.has('organize') },
+  { id: 'c4', project: 'p2', title: pick('Make the gallery load lazily', '<script>alert(1)</script> shows up in the PDF preview'), updated: now - 9 * 24 * 60 * MIN, waiting: params.has('waiting'), interrupted: params.has('interrupted'), unread: params.has('unread') },
+  { id: 'c5', project: 'p2', title: pick('Fix the dark mode contrast on buttons', ''), updated: now - 40 * 24 * 60 * MIN },
+  ...(worst ? Array.from({ length: 30 }, (_, i) => ({ id: `cw${i}`, project: 'p2', title: `Spike ${i + 1}: 👩🏽‍💻 try the ${['canvas', 'WebGL', 'SVG'][i % 3]} renderer`, updated: now - (60 + i) * 24 * 60 * MIN })) : []),
+];
+
+const plan = (n: number) => ['Read the export command and its tests', 'Add the --json flag and a JSON writer', 'Cover the flag with a test', 'Run the test suite']
+  .map((step, i) => ({ step, status: (i < n ? 'completed' : i === n ? 'in_progress' : 'pending') as 'completed' | 'in_progress' | 'pending' }));
+
+const tools: ToolEvent[] = [
+  { name: 'update_plan', ok: true, args: { explanation: 'Four steps', plan: plan(0) }, summary: '4 steps' },
+  { name: 'list_files', ok: true, args: { path: 'src' }, summary: '14 entries' },
+  { name: 'read_file', ok: true, args: { path: 'src/commands/export.ts' }, summary: '182 lines' },
+  // &steer: a message typed while Gemini worked, delivered with this step's result.
+  { name: 'read_file', ok: true, args: { path: 'test/export.test.ts' }, summary: '64 lines', ...(params.has('steer') ? { steered: [{ id: 'q9', text: 'Pretty-print the JSON with two spaces.' }] } : {}) },
+  {
+    name: 'edit_file', ok: true, args: { path: pick('src/commands/export.ts', longFile) }, summary: pick('+9 −2', '+1284 −1009'),
+    detail: '--- a/src/commands/export.ts\n+++ b/src/commands/export.ts\n@@ -41,8 +41,15 @@\n   .option(\'--from <date>\', \'first invoice date\')\n-  .action(async (opts) => {\n-    await writeCsv(await load(opts), process.stdout);\n+  .option(\'--json\', \'write JSON instead of CSV\')\n+  .action(async (opts) => {\n+    const rows = await load(opts);\n+    if (opts.json) {\n+      process.stdout.write(JSON.stringify(rows, null, 2) + \'\\n\');\n+      return;\n+    }\n+    await writeCsv(rows, process.stdout);\n   });\n',
+  },
+  { name: 'update_plan', ok: true, args: { plan: plan(2) }, summary: '2 of 4' },
+  { name: 'write_file', ok: false, args: { path: 'test/export-json.test.ts' }, summary: 'denied' },
+  { name: 'view_media', ok: true, args: { path: 'docs/export-dialog.png', question: 'Which formats does the export dialog offer?' }, summary: 'answered',
+    detail: 'The dialog lists three formats: CSV (selected), JSON and PDF.' },
+  { name: 'screenshot', ok: true, args: { window: 'invoice-cli preview', question: 'Does the preview show the JSON option?' }, summary: 'answered',
+    detail: 'Yes. The format menu is open and shows CSV, JSON and PDF; JSON is highlighted.' },
+  { name: 'exec_command', ok: true, args: { cmd: 'npm test -- export' }, summary: 'exit 0', detail: '> invoice-cli@2.3.0 test\n> vitest run export\n\n ✓ test/export.test.ts (6 tests) 41ms\n\n Test Files  1 passed (1)\n      Tests  6 passed (6)\n' },
+];
+
+const answer: Chat['messages'][number] = {
+  id: 'r1', role: 'gemini', mode: 'Pro, extended thinking', tools, time: Date.now() - 180_000, done: Date.now() - 77_000,
+  blocks: [
+    { t: 'p', c: [{ s: 'The export command now takes ' }, { s: '--json', code: true }, { s: '. With the flag it writes the loaded rows as indented JSON and skips the CSV writer; without it nothing changes.' }] },
+    { t: 'h', l: 3, c: [{ s: 'What changed' }] },
+    { t: 'ul', items: [[{ s: 'src/commands/export.ts', code: true }, { s: ': the new option and an early return for JSON.' }], [{ s: 'You denied the new test file, so the flag has ' }, { s: 'no test yet', b: true }, { s: '. The existing six tests pass.' }]] },
+    { t: 'code', lang: 'shell', s: 'invoice-cli export --from 2026-11-01 --json > november.json' },
+    { t: 'p', c: [{ s: 'Want me to add the test in ' }, { s: 'test/export.test.ts', code: true }, { s: ' instead of a new file?' }] },
+  ],
+};
+
+const messages: Record<string, Chat['messages']> = {
+  c1: [{ role: 'user', text: pick('Add a --json flag to the export command so I can pipe invoices into other tools. Keep CSV as the default and cover the flag with a test.',
+    'Customers get two invoices since the migration, see https://example.com/workspaces/northwind/projects/q3-launch/issues/9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f?tab=comments&filter=unresolved') }, answer],
+  c2: [{ role: 'user', text: 'Why does the date parser fail on 29 Feb?' }, { id: 'r2', role: 'gemini', blocks: [{ t: 'p', c: [{ s: 'It builds the date from the year of the previous invoice.' }] }] }],
+  // Every reply format chat.js extracts: maths, coloured code, a nested list and a table with formatted cells.
+  c3: [{ role: 'user', text: 'Explain the tax rounding rules' }, { id: 'r3', role: 'gemini', mode: 'Pro', blocks: [
+    { t: 'p', c: [{ s: 'Tax is rounded half up to the cent, once per invoice. For an amount ' }, { s: 'a', m: ['math', {}, ['mi', {}, 'a']] }, { s: ' in euros:' }] },
+    { t: 'math', s: 'r = \\frac{\\lfloor 100a + 0.5 \\rfloor}{100}', m: ['math', { display: 'block' }, ['mrow', {}, ['mi', {}, 'r'], ['mo', {}, '='],
+      ['mfrac', {}, ['mrow', {}, ['mo', {}, '⌊'], ['mn', {}, '100'], ['mi', {}, 'a'], ['mo', {}, '+'], ['mn', {}, '0.5'], ['mo', {}, '⌋']], ['mn', {}, '100']]]] },
+    { t: 'ul', items: [[{ s: 'Lines are summed first', b: true }, { s: ', then rounded.' }], [{ s: 'Credit notes use the same rule.' }]],
+      subs: [[{ t: 'ul', items: [[{ s: 'So ' }, { s: '3 × 0.333', code: true }, { s: ' gives 1.00, not 0.99.' }]] }], null] },
+    { t: 'table', rows: [['Amount', 'Rounded'], ['0.125', '0.13'], ['2.344', '2.34']],
+      cells: [[[{ s: 'Amount' }], [{ s: 'Rounded' }]], [[{ s: '0.125', code: true }], [{ s: '0.13', b: true }]], [[{ s: '2.344', code: true }], [{ s: '2.34', b: true }]]] },
+    { t: 'code', lang: 'python', s: 'def round_tax(a):\n    # half up, to the cent\n    return math.floor(a * 100 + 0.5) / 100',
+      tok: [{ s: 'def', k: 'keyword' }, { s: ' ' }, { s: 'round_tax', k: 'title' }, { s: '(a):\n    ' }, { s: '# half up, to the cent', k: 'comment' },
+        { s: '\n    ' }, { s: 'return', k: 'keyword' }, { s: ' math.floor(a * ' }, { s: '100', k: 'number' }, { s: ' + ' }, { s: '0.5', k: 'number' }, { s: ') / ' }, { s: '100', k: 'number' }] },
+  ] }],
+};
+
+// A chat that moved to a fresh Gemini conversation (?chat=c2), with text between a reply's steps.
+messages.c2 = [
+  ...messages.c2,
+  { role: 'user', text: 'Now fix it and add a regression test for 29 Feb 2028.',
+    handoff: { reason: 'auto', tokens: 402_118, preamble_tokens: 6_240, previous: '/app/0f3c9a1b2d4e5f60',
+      preamble: 'You are continuing a coding chat in a fresh conversation. Summary so far:\n- The user asked why the date parser fails on 29 Feb.\n- Cause: parseDate builds the date from the previous invoice year.\n\nFiles read: src/dates.ts, test/dates.test.ts.' } },
+  { id: 'r5', role: 'gemini', mode: '4 Neon High · Ask first', tools: [tools[2], tools[4], tools[9]],
+    account_note: params.has('moved') ? 'Continued on Sam (work). The limit on Sam Taylor resets at 18:40.' : undefined,
+    blocks: [
+      { t: 'p', c: [{ s: 'The parser takes the year from the previous invoice, so I will read the export command first.' }] },
+      { t: 'p', c: [{ s: 'Found it: ' }, { s: 'parseDate', code: true }, { s: ' reuses ' }, { s: 'prev.year', code: true }, { s: '. Fixing that now.' }] },
+      { t: 'p', c: [{ s: 'Fixed. ' }, { s: 'parseDate', code: true }, { s: ' now uses the invoice’s own year, and the new test covers 29 Feb 2028.' }] },
+    ],
+    segments: { work: [
+      { blocks: [{ t: 'p', c: [{ s: 'The parser takes the year from the previous invoice, so I will read the export command first.' }] }] },
+      { tool: 0 },
+      { blocks: [{ t: 'p', c: [{ s: 'Found it: ' }, { s: 'parseDate', code: true }, { s: ' reuses ' }, { s: 'prev.year', code: true }, { s: '. Fixing that now.' }] }] },
+      { tool: 1 }, { tool: 2 },
+    ], answer: [{ t: 'p', c: [{ s: 'Fixed. ' }, { s: 'parseDate', code: true }, { s: ' now uses the invoice’s own year, and the new test covers 29 Feb 2028.' }] }] } },
+];
+
+// Google accounts (?accounts=1|2|3): the first has a name; the third has not signed in yet.
+const people = [
+  { id: 'default', label: 'Account 1', googleName: pick('Sam Taylor', 'Christopher Alexander Montgomery III'), googleEmail: pick('sam.taylor@example.com', 'bartholomew.fitzgerald@northwind-industries-holdings.example.com'), createdAt: 0, lastUsedAt: now, usage: { current: { used: pick(64, 99), resets: '18:40' } }, linked: true },
+  { id: 'a2', label: 'Account 2', googleName: pick('Sam (work)', '🦊 Fox'), googleEmail: pick('sam@work.example.com', 'a@b.test'), createdAt: now - 9e6, lastUsedAt: now - 9e6, usage: { current: { used: 12 } }, linked: true },
+  { id: 'a3', label: 'Account 3', googleName: null, googleEmail: null, createdAt: now - 1e6, lastUsedAt: now - 1e6, usage: null, linked: false },
+];
+const accounts = { activeId: 'default', accounts: people.slice(0, Number(params.get('accounts') ?? 2)) };
+
+const modes: Modes = {
+  modes: [
+    { label: 'Fast', hint: 'Answers quickly', on: false, levels: [] },
+    { label: 'Pro', hint: 'Reasons through harder tasks', on: true, levels: [{ label: 'Standard', hint: 'Balanced', on: true }, { label: 'Extended thinking', hint: 'Takes longer on hard problems', on: false }] },
+  ],
+};
+
+// Design review of the activity panel's subagents (?agents): one per state that reads differently.
+const agents = [
+  { handle: 'agent-1', status: 'done', task: 'Check which tests cover the CSV writer', steps: 5, model: '4 Neon High', chat: 'a1', result: 'Only export.test.ts covers it; the JSON path has no test yet.' },
+  { handle: 'agent-2', status: 'running', task: 'Find other callers of formatRow', steps: 3, model: '4 Neon High', chat: 'a2', recent_steps: ['Read src/report.ts'] },
+  { handle: 'agent-3', status: 'queued', task: 'Draft the changelog entry', steps: 0, waiting: 'a free Gemini page (2 of 2 in use)' },
+];
+messages.a2 = [
+  { role: 'user', text: 'Find every caller of formatRow and say which would break if it returned JSON. Read only; change nothing.' },
+  { role: 'gemini', mode: '4 Neon High · Ask first', tools: [
+    { name: 'list_files', ok: true, args: { path: 'src' }, summary: '14 entries' },
+    { name: 'read_file', ok: true, args: { path: 'src/report.ts' }, summary: '96 lines' },
+  ] },
+];
+messages.a1 = [
+  { role: 'user', text: 'Check which tests cover the CSV writer.' },
+  { role: 'gemini', mode: '4 Neon High · Ask first', tools: [{ name: 'read_file', ok: true, args: { path: 'test/export.test.ts' }, summary: '64 lines' }],
+    blocks: [{ t: 'p', c: [{ s: 'Only ' }, { s: 'export.test.ts', code: true }, { s: ' covers it; the JSON path has no test yet.' }] }] },
+];
+
+// Design review of what Gemini waits for (?s=question|plan) and of the queue (?s=queue).
+const config = { mode: '4 Neon', level: 'High', permission: 'ask' as const };
+const inputs: Record<string, Input> = {
+  question: { queue: [], steering: [], paused: null, request: { id: 'q1', reply: 'r1', config, kind: 'question', questions: [
+    { header: 'Test file', question: 'Where should the test for the --json flag go?', options: [
+      { label: 'In test/export.test.ts', description: 'Next to the six existing export tests.' },
+      { label: 'In a new test/export-json.test.ts', description: 'You denied this file once; it would ask again.' },
+    ] },
+    { header: 'Formats', question: 'Which other formats should the export take?', multiSelect: true, options: [{ label: 'NDJSON' }, { label: 'YAML' }, { label: 'None for now' }] },
+  ] } },
+  plan: { queue: [], steering: [], paused: null, request: { id: 'p1', reply: 'r1', config, kind: 'plan',
+    plan: ['Read `src/commands/export.ts` and `test/export.test.ts`.', 'Add a `--json` option that writes the rows as indented JSON.',
+      'Add two tests to `test/export.test.ts`: with and without the flag.', 'Run `npm test -- export` and fix what fails.'].map((s, i) => `${i + 1}. ${s}`).join('\n') } },
+  step: { queue: [], steering: [], paused: null, request: null, step_request: { id: 'm1', reply: 'r1', config, kind: 'step', folder: 'C:\\Users\\sam\\code\\invoice-cli',
+    step: { command: 'npx playwright install chromium', workdir: 'packages/cli', expected_files: ['node_modules/.cache/ms-playwright/chromium-1187'] } } },
+  queue: { request: null, paused: 'Gemini stopped with an error, so the next message waits for you.', steering: [
+    { id: 's1', kind: 'steer', text: 'Use the existing writeJson helper instead of JSON.stringify', config },
+  ], queue: [
+    { id: 'v1', kind: 'media', text: 'Here are the files you asked to see with view_media: docs/export-dialog.png, docs/spec.pdf. Continue the task.', files: ['docs/export-dialog.png', 'docs/spec.pdf'], config },
+    { id: 'm1', kind: 'message', text: 'Then update the README section on exports', config },
+    { id: 'm2', kind: 'message', text: 'And bump the minor version in package.json once the tests pass, with a changelog line that names the new flag', config },
+  ] },
+};
+
+export async function mockBridge(): Promise<Bridge> {
+  const state: AppState = {
+    projects: scene === 'welcome' ? [] : projects,
+    chats: scene === 'welcome' ? [] : chats,
+    connection: params.get('conn') ?? 'connected',
+    relay: params.has('norelay') ? null : 'https://progravity-relay.example.workers.dev',
+    relayNotice: null,
+    tokenKept: true,
+    // UI scenes show Harness²; ?dev=0 shows the app as users see it.
+    developer: params.get('dev') !== '0',
+  };
+  // ?s=uncertain: the last message may not have reached Gemini (Delivery uncertain card).
+if (scene === 'uncertain') {
+  messages.c1 = [{ role: 'user', text: messages.c1[0].text, files: [{ name: 'invoice-2026-11.pdf', size: 248_000 }] },
+    { id: 'r1', role: 'gemini', mode: '4 Neon High · Ask first', tools: tools.slice(0, 2), blocks: [],
+      error: 'Delivery uncertain. Gemini may have received this message. Check the conversation before sending it again.',
+      receipt: { mode: 'ask', input_sha256: 'x', delivery: 'uncertain', attempts: [] } }];
+}
+
+// ?commands: the chat's commands in the panel (&cmd=<id> opens one with its output).
+const SEC = 1000;
+const commandList = [
+  { id: 14, command: 'npm run dev -- --port 5180', folder: 'C:\\Users\\dev\\code\\invoice-cli', started_at: now - 95 * SEC, ended_at: null, exit_code: null, stopped: false, expires_at: null, stop_reason: null, output_bytes: 2_400 },
+  { id: 13, command: 'npx tsc --noEmit -p packages\\cli', folder: 'C:\\Users\\dev\\code\\invoice-cli\\packages\\cli', started_at: now - 4 * MIN, ended_at: now - 4 * MIN + 6_300, exit_code: 2, stopped: false, expires_at: null, stop_reason: null, output_bytes: 412 },
+  { id: 12, command: 'npm test -- export', folder: 'C:\\Users\\dev\\code\\invoice-cli', started_at: now - 6 * MIN, ended_at: now - 6 * MIN + 4_200, exit_code: 0, stopped: false, expires_at: null, stop_reason: null, output_bytes: 1_020 },
+  { id: 11, command: 'npm run watch:css', folder: 'C:\\Users\\dev\\code\\invoice-cli', started_at: now - 9 * MIN, ended_at: now - 7 * MIN, exit_code: 1, stopped: true, expires_at: null, stop_reason: 'user', output_bytes: 88_000 },
+];
+const commandOutput: Record<number, { output: string; dropped_bytes: number }> = {
+  14: { output: '\x1b[32m> invoice-cli@2.4.0 dev\x1b[0m\n> vite --port 5180\n\n  VITE v6.3.5  ready in 412 ms\n\n  ->  Local:   http://localhost:5180/\n  ->  press h + enter to show help\n\n12:41:07 [vite] page reload src/commands/export.ts\n12:41:52 [vite] hmr update /src/App.tsx\n', dropped_bytes: 0 },
+  13: { output: "packages/cli/src/commands/export.ts(48,19): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.\n  Type 'undefined' is not assignable to type 'string'.\n\nFound 1 error in packages/cli/src/commands/export.ts:48\n", dropped_bytes: 0 },
+  12: { output: '\n> invoice-cli@2.4.0 test\n> vitest run export\n\n RUN  v3.2.4 C:/Users/dev/code/invoice-cli\n\n \u2713 test/export.test.ts (8 tests) 41ms\n\n Test Files  1 passed (1)\n      Tests  8 passed (8)\n   Duration  1.18s\n', dropped_bytes: 0 },
+  11: { output: 'Rebuilding...\rRebuilding... 40%\rRebuilding... done\nwatching for changes\n'.repeat(3), dropped_bytes: 23_552 },
+};
+
+// ?checks: the latest result of three actions in invoice-cli (ADR 0014), and r1 ran two of them.
+const cliDir = 'C:\\Users\\dev\\code\\invoice-cli\\packages\\cli';
+const mockChecks: CheckResult[] = [
+  { id: 'k3', name: 'typecheck', program: 'C:\\Program Files\\nodejs\\node.exe', args: ['node_modules/typescript/bin/tsc', '--noEmit'], folder: cliDir,
+    started_at: now - 3 * MIN - 6_200, ended_at: now - 3 * MIN, exit_code: 2, stop_reason: 'exited', state: 'failed', output_bytes: 231,
+    tested: { action_fingerprint: 'f', workspace: { kind: 'git', head: '4ee4aed9c1b07f5f3d5e2d1a0b9c8d7e6f5a4b3c', fingerprint: 'w' } },
+    output_tail: "src/commands/export.ts(48,19): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.\n  Type 'undefined' is not assignable to type 'string'.\n\nFound 1 error in src/commands/export.ts:48\n", error: null },
+  { id: 'k2', name: 'test', program: 'C:\\Program Files\\nodejs\\node.exe', args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'test'], folder: cliDir,
+    started_at: now - 9 * MIN - 1_400, ended_at: now - 9 * MIN, exit_code: 0, stop_reason: 'exited', state: 'stale', output_bytes: 133,
+    tested: { action_fingerprint: 'f', workspace: { kind: 'git', head: '4ee4aed9c1b07f5f3d5e2d1a0b9c8d7e6f5a4b3c', fingerprint: 'v' } },
+    output_tail: '\n> invoice-cli@2.4.0 test\n> vitest run\n\n \u2713 test/export.test.ts (8 tests) 41ms\n\n Test Files  1 passed (1)\n      Tests  8 passed (8)\n', error: null },
+  { id: 'k1', name: 'lint', program: 'C:\\Program Files\\nodejs\\node.exe', args: ['node_modules/eslint/bin/eslint.js', 'src'], folder: cliDir,
+    started_at: now - 2 * 60 * MIN - 2_000, ended_at: now - 2 * 60 * MIN, exit_code: 0, stop_reason: 'exited', state: 'passed', output_bytes: 0,
+    tested: { action_fingerprint: 'f', workspace: { kind: 'git', head: '170eccb2d4f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7', fingerprint: 'u' } },
+    output_tail: '', error: null },
+];
+if (params.has('checks')) tools.push({ name: 'run_action', ok: true, args: { name: 'test' }, summary: 'exit 0' }, { name: 'run_action', ok: true, args: { name: 'typecheck' }, summary: 'exit 2' });
+
+const projectActions = new Map<string, ProjectAction[]>(params.has('actions') ? [['p1', [
+  { definition: { name: 'test', program: 'npm', args: ['run', 'test'], folder: 'packages/cli' }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'test'], grant_state: 'granted', changes: [] },
+  { definition: { name: 'build', program: 'npm', args: ['run', 'build'], folder: '.', timeout_ms: 300_000 }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'build'], grant_state: 'changed', changes: ['Project input changed: package.json'] },
+  { definition: { name: 'lint', program: 'eslint', args: ['src'], folder: '.' }, program_path: 'eslint', launch_args: ['src'], grant_state: 'unavailable', changes: ['That executable was not found on PATH.'] },
+  { definition: { name: 'typecheck', program: 'node', args: ['node_modules/typescript/bin/tsc', '--noEmit'], folder: '.' }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['node_modules/typescript/bin/tsc', '--noEmit'], grant_state: 'ungranted', changes: [] },
+]]] : []);
+let coreSettings: CoreSettings = {
+  hardwareAcceleration: params.get('gpu') === 'on', subagents: 1,
+  notifications: { replies: 'background', approvals: true, questions: true },
+  keepAwake: true, compactAt: 400_000, compactSnapshot: true,
+  autoSwitchAccount: params.has('auto'), closeToTray: true, privacyAccepted: !params.has('privacy'),
+};
+
+// ?harness=…: one run of project p1 at the stage the scene names.
+const harnessScene = params.get('harness');
+const harnessRun = (): HarnessRun => {
+  const done = harnessScene === 'done' || harnessScene === 'result';
+  const changed = { kind: 'changed' as const, changes: [{ path: 'AGENTS.md', status: 'changed' as const }, { path: '.agents/skills/export-check/SKILL.md', status: 'added' as const }] };
+  return {
+    id: 'run1', project: 'p1', created_at: now - 95 * MIN, in_flight: false, excluded_paths: ['.env'],
+    task: pick('Add a --json flag to the export command that prints the rows as JSON instead of CSV, and cover it with a test.', `Make ${longFile} pass on Windows again; it fails at C:\\Users\\aleksandra.wisniewska-kowalczyk\\code\\invoice-cli\\node_modules\\.vite\\deps_temp_9f3a1c2b\\chunk-ZK4QF7LM.js:1`),
+    chats: done ? ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'h7', 'h8'] : ['h1', 'h2', 'h3', 'h4'],
+    stage: harnessScene === 'paused' ? { kind: 'paused', reason: 'Your 5-hour window is at 72 %', resume_at: now + 48 * MIN }
+      : harnessScene === 'failed' ? { kind: 'failed', error: pick('The sandbox could not start: CreateProcessSecurityEnvironment returned 0x80070005.', 'The sandbox could not start: C:\\Users\\aleksandra.wisniewska-kowalczyk\\.progravity\\harness\\run1\\workspace\\psec-launcher-stderr.log says CreateProcessSecurityEnvironment returned 0x80070005.') }
+      : done ? { kind: 'done' } : { kind: 'probe' },
+    resume: harnessScene === 'paused' ? { kind: 'probe' } : null,
+    record: {
+      attempts: {
+        base: { chat: 'h1', same_as: null, delivered: true, error: null },
+        ...(harnessScene === 'failed' ? {} : { dom: { chat: 'h4', same_as: null, delivered: true, error: null } }),
+        ...(done ? { inv: { chat: 'h5', same_as: null, delivered: true, error: null }, final: { chat: 'h7', same_as: null, delivered: true, error: null } } : {}),
+      },
+      edits: {
+        inv: { chat: 'h2', outcome: changed, notes: '' },
+        dom: { chat: 'h3', outcome: { kind: 'keep_base' }, notes: '' },
+        ...(done ? { final: { chat: 'h6', outcome: changed, notes: 'Kept the INV edit: a short checklist in AGENTS.md to run the export tests before replying, and an on-demand skill that explains the CSV and JSON writers. DOM proposed no change.' } } : {}),
+      },
+      pool: done ? [{ id: 'A', labels: ['final'] }, { id: 'B', labels: ['base'] }, { id: 'C', labels: ['inv'] }] : [],
+      selection: done ? { choice: 'final', why: 'It is the only output whose test covers an empty export, and its JSON matches the CSV columns.', harness: 'final', chat: 'h8' } : null,
+      reflection: done ? { edits: '', error: null, experience: { cue: 'A task adds an output format to an existing command', lesson: 'Point the agent at the existing writer tests before it starts; it then extends them instead of writing new fixtures.', evidence: pick('Base wrote a new fixture and missed the empty case; Final extended export.test.ts and caught it.', `Base wrote a new fixture in ${longFile} and missed the empty case.`), confidence: 'medium' } } : null,
+      adopted: [],
+      attempt: null,
+    },
+  };
+};
+const harnessDiff = `diff --git a/src/commands/export.ts b/src/commands/export.ts
+--- a/src/commands/export.ts
++++ b/src/commands/export.ts
+@@ -40,6 +40,10 @@ export async function exportRows(opts: ExportOptions) {
+   const rows = await loadRows(opts);
++  if (opts.json) {
++    process.stdout.write(JSON.stringify(rows, null, 2) + '\\n');
++    return;
++  }
+   writeCsv(rows, process.stdout);
+ }
+`;
+const handlers: Record<string, (args: never) => unknown> = {
+  actions_list: ({ project }: { project: string }) => projectActions.get(project) ?? [],
+  checks_running: () => [],
+  checks_list: ({ project }: { project: string }) => (params.has('checks') && project === 'p1' ? mockChecks.map(({ tested: _t, output_tail: _o, error: _e, ...c }) => c) : []),
+  check_get: ({ id }: { id: string }) => {
+    const c = mockChecks.find(c => c.id === id);
+    if (!c) throw new Error('That check result is no longer available in this project.');
+    return c;
+  },
+  actions_suggest: () => [{ name: 'test', program: 'npm', args: ['run', 'test'], folder: '.' }, { name: 'dev', program: 'npm', args: ['run', 'dev'], folder: '.' }, { name: 'format', program: 'npm', args: ['run', 'format'], folder: '.' }],
+  action_add: ({ project, definition }: { project: string; definition: ProjectAction['definition'] }) => {
+    const items = projectActions.get(project) ?? [];
+    if (items.some(item => item.definition.name === definition.name)) throw new Error('An action with this name already exists.');
+    items.push({ definition, program_path: definition.program, launch_args: definition.args, grant_state: 'ungranted', changes: [] });
+    projectActions.set(project, items);
+  },
+  action_edit: ({ project, name, definition }: { project: string; name: string; definition: ProjectAction['definition'] }) => {
+    const items = projectActions.get(project) ?? [];
+    const item = items.find(item => item.definition.name === name);
+    if (!item) throw new Error('That action no longer exists.');
+    if (name !== definition.name && items.some(item => item.definition.name === definition.name)) throw new Error('An action with this name already exists.');
+    if (item.grant_state === 'granted') {
+      item.grant_state = 'changed';
+      item.changes = ['Action definition changed.'];
+    }
+    Object.assign(item, { definition, program_path: definition.program, launch_args: definition.args });
+  },
+  action_delete: ({ project, name }: { project: string; name: string }) => {
+    projectActions.set(project, (projectActions.get(project) ?? []).filter(item => item.definition.name !== name));
+  },
+  action_revoke: ({ project, name }: { project: string; name: string }) => {
+    const item = projectActions.get(project)?.find(item => item.definition.name === name);
+    if (!item) throw new Error('That action no longer exists.');
+    item.grant_state = 'ungranted';
+    item.changes = [];
+  },
+  command_list: ({ chat }: { chat: string }) => (params.has('commands') && chat === 'c1' ? commandList : []),
+  command_output: ({ id }: { id: number }) => commandOutput[id] ?? { output: '', dropped_bytes: 0 },
+  command_stop: ({ id }: { id: number }) => { const c = commandList.find(x => x.id === id); if (c) c.stopped = true; },
+  // ?undo (on the default chat): r1's edits have a checkpoint; the first undo meets a later save.
+  chat_checkpoints: ({ chat }: { chat: string }) => (chat === 'c1' && scene !== 'uncertain' ? ['r1'] : []),
+  chat_undo_edits: ({ force }: { force?: boolean }) => {
+    const rows = [
+      { path: 'src/commands/export.ts', status: force ? 'restored' : 'conflict' },
+      { path: 'src/lib/write-json.ts', status: 'restored' },
+      { path: 'README.md', status: 'unchanged' },
+    ];
+    if (params.get('undo') !== 'removed' || hasRemovedFile) return rows;
+    hasRemovedFile = true;
+    return [...rows, { path: removedFile.path, status: 'removed', kept: removedFile.id }];
+  },
+  chat_removed_list: ({ chat }: { chat: string }) => hasRemovedFile && chat === removedFile.chat ? [removedFile] : [],
+  chat_restore_removed: ({ chat, id }: { chat: string; id: string }) => {
+    if (!hasRemovedFile || chat !== removedFile.chat || id !== removedFile.id) {
+      throw new Error('This removed file is no longer available.');
+    }
+    hasRemovedFile = false;
+    return removedFile.path;
+  },
+  chat_check_delivery: () => false,
+    state_get: () => state,
+    relay_forget_token: () => {
+      state.tokenKept = false;
+      emit('relay-info', { relay: state.relay, relayNotice: state.relayNotice, tokenKept: false });
+    },
+    chat_seen: ({ chat }: { chat: string | null }) => {
+      const viewed = chats.find(c => c.id === chat);
+      if (viewed?.unread) {
+        viewed.unread = false;
+        emit('chat-organized', viewed);
+      }
+    },
+    chat_get: ({ id }: { id: string }) => ({ ...(chats.find(c => c.id === id) ?? { id, project: 'p1', title: id, updated: now }), messages: messages[id] ?? [], input: id === 'c1' ? inputs[scene] : undefined }),
+    chat_context: () => ({ tokens: 412_300, window: 1_048_576, unseen: 10_000, estimated: false }),
+    usage_get: () => ({ current: { used: 64, resets: '18:40' }, weekly: { used: 31, resets: '7 Dec' } }),
+    models_get: () => modes,
+    // ?launch=steps|signin|robot|setup|line|failed|fatal: startup progress, an action, or a fatal error.
+  startup_get: () => {
+    const l = params.get('launch');
+    if (!l) return null;
+    const at = l === 'signin' || l === 'robot' ? 1 : l === 'setup' || l === 'failed' ? 2 : l === 'line' ? 3 : 2;
+    const ids = ['engine', 'signin', 'tools', 'models'] as const;
+    return {
+      ready: false, started_ms: l === 'line' ? Date.now() - 10_000 : Date.now() + 600_000,
+      ...(l === 'fatal' ? { fatal: { title: 'Could not restart Progravity', detail: 'Progravity could not finish waiting for its previous browser, so restart Progravity when that browser closes.', reason: 'previous_browser_running' as const, action: 'restart' as const } } : {}),
+      steps: ids.map((id, i) => i < at ? { id, status: 'done' } : i > at ? { id, status: 'waiting' }
+        : l === 'signin' ? { id, status: 'needs_user', action: 'sign_in', reason: 'sign_in_required', detail: 'Gemini needs your Google sign-in, so sign in in Gemini’s window.' }
+        : l === 'robot' ? { id, status: 'needs_user', action: 'robot_check', reason: 'robot_check', detail: 'Google needs you to complete its robot check in Gemini’s window.' }
+        : l === 'setup' ? { id, status: 'needs_user', action: 'setup', reason: 'cloudflared_missing', detail: 'The quick tunnel program is missing, so open Connection settings to set up a stable address.' }
+        : l === 'failed' ? { id, status: 'failed', action: 'retry', reason: 'tunnel_unavailable', detail: 'The quick tunnel did not become reachable, so check your internet connection and retry.' }
+        : { id, status: 'running' }),
+    };
+  },
+    startup_quit: () => undefined,
+    diagnostic_report: () => 'Progravity (preview)\nConnection: quick tunnel\nAccounts: 1\n',
+    startup_restart: () => undefined,
+    startup_retry: () => undefined,
+    accounts_get: () => accounts,
+    // ?organize: a pinned chat and an archived one (the chat menu: rename, pin, move, archive).
+    // ?interrupted: c2 and c4 were cut off when the app closed (the start-up list); Keep paused takes them off.
+    chat_keep_paused: ({ ids }: { ids: string[] }) => { for (const c of chats) if (ids.includes(c.id)) c.interrupted = false; return null; },
+    // ?scene=settings&section=storage
+    storage_report: () => ({ total: 412_000_000 + 9_400_000 + 6_100_000 + 2_300_000 + 880_000 + 41_000, partial: false, leftovers: 120_000, parts: [
+      { id: 'chats', bytes: 9_400_000, files: 214 }, { id: 'browser', bytes: 412_000_000, files: 3810 }, { id: 'undo', bytes: 6_100_000, files: 96 },
+      { id: 'checks', bytes: 880_000, files: 7 }, { id: 'looks', bytes: 2_300_000, files: 31 }, { id: 'attachments', bytes: 0, files: 0 },
+      { id: 'worktrees', bytes: 0, files: 0 }, { id: 'harness', bytes: 0, files: 0 }, { id: 'other', bytes: 41_000, files: 12 }] }),
+    storage_clean: () => 120_000,
+    checkpoints_clear: () => 42,
+    chat_search: () => [...chats, ...(params.has('organize') ? [{ id: 'c9', project: 'p2', title: 'Old spike: canvas charts', updated: now - 60 * 24 * 60 * MIN, archived: true }] : [])],
+    account_switch: ({ id }: { id: string }) => ({ ...accounts, activeId: (accounts.activeId = id) }),
+    account_limit_reply: () => undefined, chat_compact: () => undefined,
+    chat_handoff_preview: () => ({ tokens: 412_300, preamble: 'Context handoff from the previous Gemini conversation.\n\nOriginal goal:\nAdd a --json flag to the export command.', preamble_tokens: 48, has_snapshot: false }),
+    chat_fork: ({ title }: { title?: string | null }) => ({ id: `fork-${Date.now()}`, project: 'p1', title: title || 'Forked chat', updated: Date.now() }),
+    // ?upnext[=paused|held]: messages waiting across chats (Gemini works in c2), in the panel's Up next;
+    // held: Gemini's usage limit holds them until 18:40 today.
+    queue_list: () => (params.has('upnext') ? {
+      paused: params.get('upnext') === 'paused' ? 'The app restarted. Resume the queue when ready.' : null,
+      held_until: params.get('upnext') === 'held' ? new Date(new Date().setHours(18, 40, 0, 0)).getTime() : null,
+      items: [
+        { id: 'g1', chat: 'c1', title: chats[0].title, project: 'p1', kind: 'message', preview: 'Then update the README section on exports', position: 1, config, attachment_names: [] },
+        { id: 'g2', chat: 'c4', title: chats[3].title, project: 'p2', kind: 'message', preview: 'Check the gallery on a slow 3G profile and list what still loads eagerly', position: 2, config, attachment_names: ['network-profile.json'] },
+        { id: 'g3', chat: 'c3', title: chats[2].title, project: 'p1', kind: 'message', preview: 'Add a worked example for half-cent rounding', position: 3, config, attachment_names: [] },
+      ],
+    } : { items: [], paused: null }),
+    tray_waiting: () => chats.filter(chat => chat.waiting).map(chat => ({ chat: chat.id, title: chat.title })),
+  // ?update: a newer version waits; ?update=failed: the last check failed; ?update=busy: Restart is refused.
+  update_status: () => params.get('update') === 'failed' ? { state: 'failed', reason: 'offline' }
+    : params.has('update') ? { state: 'available', version: '0.9.0', notes: 'Commands that outlive their turn now stop by themselves.\nNarrow windows keep the Send button in view.', date: '2026-12-12T09:00:00Z' }
+    : { state: 'current' },
+  update_check: () => ({ state: 'current' }),
+  update_install: () => {
+    if (params.get('update') === 'busy') throw 'busy';
+    let percent = 0;
+    const tick = setInterval(() => { percent += 20; emit('update-status', percent > 100 ? { state: 'ready' } : { state: 'downloading', percent }); if (percent > 100) clearInterval(tick); }, 400);
+  },
+    settings_get: () => ({ settings: coreSettings, gpuNow: false, subagentsAvailable: params.has('agents') }),
+    settings_set: ({ settings }: { settings: CoreSettings }) => { coreSettings = { ...settings, closeToTray: settings.closeToTray ?? true }; },
+    data_folder_open: () => {},
+    // &term=busy: a dev server still printing (closing asks first); &term=exited: the shell ended, with Restart.
+    terminal_open: ({ project, chat, restart }: { project: string; chat?: string; restart?: boolean }) => {
+      const term = restart ? null : params.get('term');
+      const prompt = 'PS C:\\Users\\dev\\code\\invoice-cli> ';
+      const buffer = term === 'busy' ? `${prompt}npm run dev\r\n\r\n  \x1b[32mVITE v6.0.3\x1b[0m  ready in 412 ms\r\n  Local: http://localhost:5173/\r\n`
+        : term === 'exited' ? `${prompt}exit 1\r\n` : prompt;
+      return { id: 1, project, chat: chat ?? null, running: term !== 'exited', buffer, dropped_bytes: 0, exit_code: term === 'exited' ? 1 : null };
+    },
+    terminal_write: () => {},
+    terminal_resize: () => {},
+    terminal_clear: () => {},
+    // &term=busy: the shell's job runs a program; &term=guess: the core cannot tell, so the output decides.
+    terminal_busy: () => params.get('term') === 'guess' ? null : params.get('term') === 'busy',
+    terminal_close: () => {},
+    project_context_folder_add: ({ project, path }: { project: string; path: string }) => {
+      const p = state.projects.find(x => x.id === project);
+      if (!p) throw new Error('That project no longer exists.');
+      const next = { id: `cf-${Date.now()}`, name: path.split(/[\\/]/).filter(Boolean).pop() ?? 'folder', path };
+      p.context_folders = [...(p.context_folders ?? []), next];
+      return { ...p, context_folders: [...p.context_folders] };
+    },
+    project_context_folder_remove: ({ project, id }: { project: string; id: string }) => {
+      const p = state.projects.find(x => x.id === project);
+      if (!p) throw new Error('That project no longer exists.');
+      p.context_folders = (p.context_folders ?? []).filter(f => f.id !== id);
+      return { ...p, context_folders: [...p.context_folders] };
+    },
+    project_context_folder_open: () => {},
+    permission_rules_list: () => ({ global: [], project: [] }),
+    permission_rule_add: () => ({ global: [], project: [] }),
+    permission_rule_remove: () => ({ global: [], project: [] }),
+    chat_rewind_preview: () => ({ turns: [], running: false }),
+    chat_rewind: () => ({ ok: true, applied: true, files: [], rolled_back_replies: 0, new_chat: null, message: null }),
+    hooks_status: () => ({
+      global_path: 'C:\\Users\\dev\\.progravity\\hooks.json',
+      project_path: 'C:\\Users\\dev\\code\\invoice-cli\\.agents\\hooks.json',
+      project_enabled: true,
+      // ?s=settings&section=instructions&trust shows a project file waiting for approval.
+      project_trust: params.has('trust') ? trustReview('hooks.json') : { state: 'absent' },
+      global: { PreToolUse: [], PostToolUse: [], Stop: [] },
+      project: { PreToolUse: [], PostToolUse: [], Stop: [] },
+      errors: [],
+    }),
+    project_config_trust: () => null,
+    chat_bang_run: ({ chat, command }: { chat?: string; command: string }) => ({
+      chat: chat ?? 'c1',
+      entry: { id: `bang-${Date.now()}`, command, exit_code: 0, output: 'Mock command output\n', truncated: false, duration_ms: 42, time: Date.now(), included: true },
+    }),
+    chat_bang_toggle: () => [],
+    mcp_servers_list: () => ({
+      global_path: 'C:\\Users\\dev\\.progravity\\mcp.json',
+      project_path: 'C:\\Users\\dev\\code\\invoice-cli\\.agents\\mcp.json',
+      project_enabled: true,
+      project_trust: params.has('trust') ? trustReview('mcp.json') : { state: 'absent' },
+      servers: [],
+      errors: [],
+    }),
+    mcp_server_refresh: ({ name }: { name: string }) => ({ name, source: 'global', enabled: true, running: false, tools: [], error: null }),
+    schedules_list: () => [],
+    harness_run_list: () => harnessScene && harnessScene !== 'start' ? [harnessRun()] : [],
+    harness_run_start: ({ task }: { task: string }) => ({ ...harnessRun(), task, stage: { kind: 'base' }, chats: [], record: { attempts: {}, edits: {}, pool: [], selection: null, reflection: null, adopted: [], attempt: null } }),
+    harness_run_pause: () => ({ ...harnessRun(), stage: { kind: 'paused', reason: 'Paused by the owner.', resume_at: null } }),
+    harness_run_resume: () => harnessRun(),
+    harness_run_stop: () => ({ ...harnessRun(), stage: { kind: 'stopped' } }),
+    harness_run_result: () => ({
+      run: harnessRun(), attempt_diff: harnessDiff, attempt_truncated: false,
+      reply: 'Added `--json` to `export`. It prints the rows as pretty JSON and skips the CSV writer. `npm test` passes, including a new case for an empty export.',
+      notes: harnessRun().record!.edits.final!.notes,
+      files: [
+        { path: 'AGENTS.md', status: 'changed', adopted: false, before: '# invoice-cli\n\nUse pnpm.\nKeep functions small.\n', after: '# invoice-cli\n\nUse pnpm.\nKeep functions small.\n\n## Before you reply\n\n- Run `pnpm test -- export` after changing the export command.\n' },
+        { path: '.agents/skills/export-check/SKILL.md', status: 'added', adopted: false, before: null, after: '---\nname: export-check\ndescription: How the CSV and JSON writers are tested.\n---\n\nThe writers share fixtures in test/fixtures/rows.ts.\n' },
+      ],
+    }),
+    harness_apply_attempt: () => ['src/commands/export.ts', 'test/export.test.ts'],
+    harness_discard_attempt: () => harnessRun(),
+    harness_adopt_file: ({ path }: { path: string }) => ({ ...harnessRun(), record: { ...harnessRun().record!, adopted: [path] } }),
+    harness_library_get: () => harnessScene ? {
+      index: '- 2026-12-09 run 7f3a: chose `base`; 0 harness file(s) offered; lesson: A question about the tax rules\n- 2026-12-11 run run1: chose `final`; 2 harness file(s) offered; lesson: A task adds an output format to an existing command\n',
+      experience: '\n## 2026-12-11 run run1\n\ncue: A task adds an output format to an existing command\nlesson: Point the agent at the existing writer tests before it starts.\nevidence: Base wrote a new fixture and missed the empty case.\nconfidence: medium\n',
+    } : { index: '', experience: '' },
+    schedule_upsert: ({ input }: { input: Record<string, unknown> }) => ({ ...input, id: `sched-${Date.now()}`, last_run_at: null, next_run_at: Date.now() + 900_000, last_chat: null, last_status: null, history: [] }),
+    schedule_delete: () => null,
+    schedule_toggle: () => ({ id: 'sched', project: 'p1', name: 'Check', prompt: 'Run tests', permission: 'plan', cadence: { type: 'interval', minutes: 60 }, enabled: false, last_run_at: null, next_run_at: null, last_chat: null, last_status: null, history: [] }),
+    schedule_run_now: () => ({ id: 'sched', project: 'p1', name: 'Check', prompt: 'Run tests', permission: 'plan', cadence: { type: 'interval', minutes: 60 }, enabled: true, last_run_at: Date.now(), next_run_at: Date.now() + 3_600_000, last_chat: 'c1', last_status: 'queued', history: [] }),
+    local_bridge_status: () => ({ enabled: false, allow_full_access: false, running: false, pipe_name: '\\\\.\\pipe\\progravity-bridge-mock', connected_clients: 0 }),
+    local_bridge_set: ({ enabled, allowFullAccess }: { enabled: boolean; allowFullAccess?: boolean }) => ({ enabled, allow_full_access: !!allowFullAccess, running: enabled, pipe_name: '\\\\.\\pipe\\progravity-bridge-mock', connected_clients: 0 }),
+    git_review_bundle: ({ scope }: { scope: 'uncommitted' | 'base' }) => ({
+      scope,
+      branch: 'feat/export-json',
+      base: 'main',
+      files: [{ path: 'src/commands/export.ts', status: 'M', added: 9, removed: 2, binary: false }],
+      diff: '--- a/src/commands/export.ts\n+++ b/src/commands/export.ts\n@@ -1,2 +1,3 @@\n+export const json = true;\n',
+      truncated: false,
+      skipped_hidden: 0,
+    }),
+    attach_pick: ({ paths }: { paths: string[] }) => ({ files: paths.map((p, i) => ({ id: `f${Date.now()}${i}`, name: p.split(/[\\/]/).pop()!, size: 248_000, image: /\.(png|jpe?g)$/i.test(p) })), refused: [] }),
+    spell_suggest: ({ word }: { word: string }) => (word === 'recieve' ? ['receive', 'relieve', 'reprieve'] : []),
+    project_add: ({ path }: { path: string }) => ({ id: 'p9', name: path.split(/[\\/]/).pop()!, path }),
+    // The app's own folder and file picker (Add project, or + in the composer).
+    browse_places: () => [
+      { name: 'Home', path: 'C:\\Users\\dev', kind: 'home' }, { name: 'Desktop', path: 'C:\\Users\\dev\\Desktop', kind: 'desktop' },
+      { name: 'Documents', path: 'C:\\Users\\dev\\Documents', kind: 'documents' }, { name: 'Downloads', path: 'C:\\Users\\dev\\Downloads', kind: 'downloads' },
+      { name: 'Pictures', path: 'C:\\Users\\dev\\Pictures', kind: 'pictures' },
+      { name: 'invoice-cli', path: 'C:\\Users\\dev\\code\\invoice-cli', kind: 'project' },
+      { name: 'Local Disk (C:)', path: 'C:\\', kind: 'drive' }, { name: 'Data (D:)', path: 'D:\\', kind: 'drive' },
+    ],
+    browse_list: ({ path, files }: { path: string; files: boolean }) => {
+      if (path.endsWith('nope')) throw new Error('This folder could not be opened.');
+      const parts = path.replace(/\\$/, '').split('\\');
+      const dirs = ['code', 'Desktop', 'Documents', 'Downloads', 'invoice-cli', 'Pictures', 'Screenshots', 'old projects with a long name'];
+      const docs = [['Quarterly report 2026.pdf', 1_248_000], ['Screenshot 2026-12-04 101422.png', 182_000], ['notes.txt', 2_100], ['budget.xlsx', 48_300]] as const;
+      return {
+        path, parent: parts.length > 1 ? (parts.length === 2 ? `${parts[0]}\\` : parts.slice(0, -1).join('\\')) : null,
+        entries: [...dirs.map(name => ({ name, dir: true, size: null, modified: now - 86_400_000 * 3 })),
+          ...(files ? docs.map(([name, size], i) => ({ name, dir: false, size, modified: now - 3_600_000 * (i + 1) * 7 })) : [])],
+      };
+    },
+    attach_add: ({ paths }: { paths: string[] }) => ({ files: paths.map((p, i) => ({ id: `d${Date.now()}${i}`, name: p.split(/[\\/]/).pop()!, size: 1000, image: false })), refused: [] }),
+    attach_read: () => { throw new Error('no preview in the mock'); },
+    agents_list: ({ chat }: { chat: string }) => (params.has('agents') && chat === 'c1' ? agents : []),
+    agents_cancel: () => undefined,
+    project_open: () => undefined,
+    // Git for the panel (?git): a feature branch with uncommitted work and a comparison with main.
+    git_status: () => (params.has('git') ? {
+      repo: true, branch: pick('feat/json-export', 'aleksandra/NOTIF-1284-benachrichtigungseinstellungen-migration-backfill'), upstream: 'origin/feat/json-export', ahead: pick(1, 1284), behind: 0, base: 'main',
+      uncommitted: [
+        { path: pick('src/commands/export.ts', longFile), status: 'M', added: 9, removed: 2, binary: false },
+        { path: 'test/export-json.test.ts', status: '?', added: 24, removed: 0, binary: false },
+        { path: 'docs/old-export.md', status: 'D', added: 0, removed: 31, binary: false },
+      ],
+      staged: [
+        { path: 'src/commands/export.ts', status: 'M', added: 9, removed: 2, binary: false },
+      ],
+      unstaged: [
+        { path: 'test/export-json.test.ts', status: '?', added: 24, removed: 0, binary: false },
+        { path: 'docs/old-export.md', status: 'D', added: 0, removed: 31, binary: false },
+      ],
+      vs_base: { added: 41, removed: 35, files: [
+        { path: 'src/commands/export.ts', status: 'M', added: 17, removed: 4, binary: false },
+        { path: 'src/writers/csv.ts -> src/writers/table.ts', status: 'R', added: 0, removed: 0, binary: false },
+      ] },
+    } : { repo: false }),
+    git_stage_file: () => null,
+    git_unstage_file: () => null,
+    git_stage_hunk: () => null,
+    git_unstage_hunk: () => null,
+    git_worktree_create: ({ project, branch, title }: { project: string; branch?: string; title?: string }) => {
+      const id = `wt${Date.now().toString(36)}`;
+      const name = branch || `progravity/${id}`;
+      const created = {
+        id, project, title: title || `Worktree: ${name}`, updated: Date.now(),
+        worktree: { root: `C:\\Users\\dev\\.progravity\\worktrees\\${project}\\${id}`, path: `C:\\Users\\dev\\.progravity\\worktrees\\${project}\\${id}`, branch: name, base: '4ee4aed9c1b07f5f3d5e2d1a0b9c8d7e6f5a4b3c' },
+      };
+      chats.unshift(created);
+      emit('chat-organized', created);
+      return created;
+    },
+    git_worktree_handoff: ({ chat, mode, remove }: { chat: string; mode: 'apply' | 'merge'; remove?: boolean }) => {
+      const found = chats.find(c => c.id === chat);
+      const branch = found?.worktree?.branch ?? 'progravity/wt';
+      if (remove && found) { found.worktree = null; emit('chat-organized', found); }
+      return { mode, branch, removed: !!remove, summary: mode === 'merge' ? 'Merged the worktree commits into the original checkout.' : 'Applied the worktree patch to the original checkout.' };
+    },
+    git_worktree_remove: ({ chat }: { chat: string }) => {
+      const found = chats.find(c => c.id === chat);
+      if (found) { found.worktree = null; emit('chat-organized', found); }
+    },
+    git_suggest_message: () => 'Update export.ts and 2 more files',
+    // Agent files, commands and project files for Settings → Instructions, the @ and / pickers and the file tree.
+    instructions_get_global: () => ({ text: '# How I work\n\n- Prefer small, reviewable diffs.\n- Run the tests before saying something works.\n- Write plain English in docs.\n', path: 'C:\\Users\\dev\\.progravity\\AGENTS.md' }),
+    instructions_get_local: () => ({ text: '', path: 'C:\\Users\\dev\\code\\invoice-cli\\AGENTS.local.md' }),
+    instructions_set_global: () => null, instructions_set_local: () => null, memory_set: () => null, prompts_save: () => null, prompts_delete: () => null,
+    memory_get: ({ scope }: { scope: string }) => ({ text: scope === 'global' ? '- 2026-12-02: The user prefers pnpm over npm.\n' : '', path: '' }),
+    agent_files_status: () => ({ project_enabled: true, counts: { skills: 2, commands: 1, agents: 1, rules: 3 }, errors: [{ scope: 'project', name: 'skills/broken', reason: 'SKILL.md has no description.' }], files: [
+      { scope: 'global', path: 'AGENTS.md', bytes: 182, included: true },
+      { scope: 'project', path: 'AGENTS.md', bytes: 2_410, included: true },
+      { scope: 'project', path: 'CLAUDE.md', bytes: 900, included: false },
+    ] }),
+    prompts_list: () => [
+      { name: 'explain', description: 'Explain the selected code', scope: 'builtin' },
+      { name: 'release', description: 'Bump the version and write the changelog', 'argument-hint': '<version>', scope: 'project', path: 'x' },
+      { name: 'review', description: 'Review the current changes', scope: 'builtin' },
+      { name: 'test', description: 'Test the current change', scope: 'builtin' },
+    ],
+    files_find: ({ query }: { query: string }) => ({ truncated: false, paths: ['src/commands/export.ts', 'src/commands/import.ts', 'test/export.test.ts', 'src/writers/csv.ts'].filter(p => [...query].every(c => p.includes(c))) }),
+    files_list: ({ dir }: { dir?: string }) => ({ truncated: false, entries: dir ? [{ name: 'export.ts', dir: false, size: 5_400, dimmed: false }, { name: 'import.ts', dir: false, size: 2_100, dimmed: false }]
+      : [{ name: 'node_modules', dir: true, size: 0, dimmed: true }, { name: 'src', dir: true, size: 0, dimmed: false }, { name: 'test', dir: true, size: 0, dimmed: false }, { name: 'package.json', dir: false, size: 812, dimmed: false }, { name: 'README.md', dir: false, size: 3_900, dimmed: false }] }),
+    files_read: () => ({ text: "import { load } from '../load';\nimport { writeCsv } from '../writers/csv';\n\nexport function register(cli) {\n  cli.command('export')\n    .option('--json', 'write JSON instead of CSV')\n    .action(async (opts) => { /* … */ });\n}\n", truncated: false, size: 5_400 }),
+    git_diff: () => ({ text: tools[4].detail ?? '', truncated: false }),
+  };
+  const store = await import('./store');
+  store.useApp.setState({ project: 'p1', chat: scene === 'new' || scene === 'welcome' ? null : params.get('chat') ?? 'c1' });
+  const theme = params.get('theme');
+  if (theme === 'light' || theme === 'dark') store.setTheme(theme);
+  if (params.has('data') && !params.has('bare')) {
+    // Dev-only Demo / Worst case switch, at the top centre over the empty middle of the title bar.
+    const bar = document.createElement('div');
+    bar.style.cssText = 'position:fixed;top:5px;left:50%;transform:translateX(-50%);z-index:99999;display:flex;gap:2px;padding:2px;border-radius:7px;background:#d4d4d8;font:12px system-ui;-webkit-app-region:no-drag';
+    for (const [value, label] of [['demo', 'Demo data'], ['worst', 'Worst case']]) {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.style.cssText = `padding:2px 10px;border:0;border-radius:5px;color:#18181b;background:${params.get('data') === value ? '#fff' : 'transparent'}`;
+      b.onclick = () => { params.set('data', value); location.search = params.toString(); };
+      bar.append(b);
+    }
+    document.body.append(bar);
+  }
+  if (params.get('files')) {
+    // Design review of the attachment chips: a screenshot (drawn here), a document and a long name.
+    const c = Object.assign(document.createElement('canvas'), { width: 160, height: 100 });
+    const g = c.getContext('2d')!;
+    g.fillStyle = '#e8eefc'; g.fillRect(0, 0, 160, 100); g.fillStyle = '#4285f4'; g.fillRect(14, 16, 90, 10); g.fillStyle = '#9aa6bd'; g.fillRect(14, 36, 130, 6); g.fillRect(14, 48, 110, 6);
+    const preview = c.toDataURL();
+    store.useApp.setState({ draft: 'Why does the total on this invoice differ from the CSV export?', attachments: [
+      { id: 'a1', name: 'Screenshot 2026-12-02 101422.png', size: 182_000, image: true, preview },
+      { id: 'a2', name: 'invoice-2026-11.pdf', size: 248_000, image: false },
+      { id: 'a3', name: 'export-with-a-rather-long-file-name.csv', size: 3_400_000, image: false },
+    ] });
+    messages.c2 = [{ role: 'user', text: 'What is wrong with this export?', files: [{ name: 'export.csv', size: 3_400_000 }, { name: 'Screenshot 2026-12-02 101422.png', size: 182_000, image: true }] }, ...messages.c2.slice(1)];
+  }
+  // ?interrupted: c2's last reply was cut off by the app closing (its steps saved, no answer).
+  if (params.has('interrupted')) messages.c2 = [...messages.c2.slice(0, -1), { id: 'r9', role: 'gemini', mode: '4 Neon High · Full access', tools: [{ name: 'list_files', ok: true, summary: '3 entries' }, { name: 'exec_command', ok: true, args: { cmd: 'Start-Sleep 20' } }] }];
+  if (params.get('agent')) setTimeout(() => void store.openAgent(params.get('agent')), 600);
+  if (params.get('diff')) setTimeout(() => void store.openDiff(params.get('diff')), 600);
+  // &comment: a comment on a diff line, shown in the diff and above the composer.
+  if (params.has('comment')) setTimeout(() => store.addComment({ path: params.get('diff') ?? 'src/commands/export.ts', line: 46, removed: false, code: '+    process.stdout.write(JSON.stringify(rows, null, 2));', text: 'Pretty-print this with two spaces so it is readable in a terminal.' }), 700);
+  if (params.get('file')) setTimeout(() => void store.openFile(params.get('file')), 600);
+  // ?browse=folder|files: the app's own picker (Add project, or + in the composer).
+  if (params.get('browse')) setTimeout(() => void (params.get('browse') === 'files' ? store.pickFiles() : store.addProject()), 500);
+  // ?fold: open every reply's work; ?accountmenu: the account switcher at the foot of the sidebar.
+  if (params.has('fold')) setTimeout(() => document.querySelectorAll<HTMLElement>('[data-fold]').forEach(b => b.click()), 900);
+  if (params.has('chatmenu')) setTimeout(() => document.querySelector<HTMLElement>('[aria-label^="More for Add a --json"]')?.click(), 900);
+  if (params.has('modemenu')) setTimeout(() => document.querySelector<HTMLElement>('[data-mode-menu]')?.click(), 900);
+  // &picked: three chats selected in the sidebar, with the bar for Move to project and Archive.
+  if (params.has('picked')) setTimeout(() => store.useApp.setState({ picked: [...document.querySelectorAll<HTMLElement>('[data-chat-row]')].slice(0, 3).map(el => el.dataset.chatRow!) }), 900);
+  if (params.has('term')) setTimeout(() => store.useApp.setState({ terminalOpen: true }), 600);
+  if (params.has('planmenu')) setTimeout(() => document.querySelector<HTMLElement>('[aria-label="Other ways to approve"]')?.click(), 900);
+  const press = (label: string) => [...document.querySelectorAll<HTMLElement>('button')].find(b => b.textContent?.trim() === label)?.click();
+  if (params.has('undo')) setTimeout(() => press('Undo file edits'), 900);
+  if (params.get('undo') === 'done') setTimeout(() => press('Undo edits'), 1300);
+  if (params.get('undo') === 'force') { setTimeout(() => press('Undo edits'), 1300); setTimeout(() => press('Replace anyway'), 1700); }
+  if (params.has('resend')) setTimeout(() => press('Send again…'), 900);
+  if (params.get('cmd')) setTimeout(() => void store.openCommand(Number(params.get('cmd'))), 900);
+  if (params.get('check')) setTimeout(() => void store.openCheck(params.get('check')), 900);
+  if (harnessScene === 'result') setTimeout(() => void store.openHarnessResult('run1'), 900);
+  if (harnessScene === 'start') setTimeout(() => void store.openHarnessStart('c1'), 900);
+  if (params.get('fileline')) setTimeout(() => void store.openFile('src/commands/export.ts', Number(params.get('fileline'))), 900);
+  if (params.has('accountmenu')) setTimeout(() => document.querySelector<HTMLElement>('[aria-label^="Google account:"]')?.click(), 900);
+  if (params.get('pending')) setTimeout(() => store.useApp.setState({ pendingSend: true }), 400);
+  if (params.has('nav')) setTimeout(() => store.useApp.setState({ navOpen: true }), 600);
+if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!); document.getElementById('prompt')?.focus(); }, 700);
+  if (scene === 'settings') setTimeout(() => store.openSettings((params.get('section') as never) ?? 'general'), 300);
+  if (inputs[scene]) setTimeout(() => store.useApp.setState({ input: inputs[scene] }), 300);
+  if (params.has('upnext')) setTimeout(() => store.useApp.setState({ running: 'c2', turn: 3, live: { blocks: [], status: 'Reading the parser', tools: [], segments: null, started: Date.now() - 40_000, heard: Date.now() - 40_000 } }), 300);
+  if (scene === 'live' || scene === 'ask' || scene === 'shot' || scene === 'queue' || scene === 'limit') {
+    setTimeout(() => {
+      const last = messages.c1[1];
+      messages.c1 = [messages.c1[0], { ...last, blocks: [], tools: [] }];
+      store.useApp.setState({ messages: messages.c1, running: 'c1', turn: 1, perm: 'ask', ...(scene === 'queue' ? { draft: 'Also print a summary line' } : {}) });
+      store.useApp.setState({
+        live: {
+          // &between: the text Gemini wrote between its steps, placed live.
+          ...(params.has('between') ? (() => {
+            const p = (s: string) => ({ t: 'p' as const, c: [{ s }] });
+            const a = p('I will read the export command and its tests first.'), b = p('The flag fits next to --csv. Now the JSON writer and a test.'), c = p('Running the export tests to check the new flag.');
+            return { blocks: [a, b, c], segments: { work: [{ blocks: [a] }, { tool: 0 }, { tool: 1 }, { blocks: [b] }, { tool: 2 }, { tool: 3 }, { tool: 4 }], answer: [c] } };
+          })() : { blocks: [], segments: null }),
+          // &quiet: nothing new from Gemini for 2 minutes and 10 seconds.
+          status: 'Reading the test suite', started: Date.now() - (params.has('quiet') ? 300_000 : 74_000), heard: Date.now() - (params.has('quiet') ? 130_000 : 2_000),
+          tools: tools.slice(0, scene === 'ask' ? 6 : 5),
+          offer: scene === 'limit' ? { chat: 'c1', turn: 1, fromId: 'default', fromLabel: 'Account 1', toId: 'a2', toLabel: 'Account 2', reset: 'Limit resets at 18:40', automatic: params.has('auto'), due: Date.now() + 96_000 } : null,
+          ask: scene === 'shot' ? { id: 8, kind: 'call', tool: 'screenshot', args: { window: 'invoice-cli preview', question: 'Does the preview show the JSON option?' }, due: Date.now() + 42_000 }
+            : scene === 'limit' ? null
+            : scene === 'ask' && params.has('action') ? { id: 9, kind: 'call', tool: 'run_action', args: { action: { definition: { name: 'build', program: 'npm', args: ['run', 'build'], folder: 'packages/cli', timeout_ms: 300_000 }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'build'] }, changes: params.get('action') === 'changed' ? ['Project input changed: packages/cli/package.json'] : [] }, due: Date.now() + 42_000 }
+            : scene === 'ask' && params.has('rule') ? { id: 10, kind: 'call', tool: 'exec_command', args: { cmd: 'cargo test --workspace', yield_ms: 10000 }, due: Date.now() + 42_000,
+                suggest_rule: { kind: 'command', pattern: 'cargo test', label: "Always allow 'cargo test' in this project" } }
+            : scene === 'ask' && params.has('long') ? { id: 11, kind: 'call', tool: 'exec_command', args: { cmd: 'npm ci --no-audit --no-fund --prefer-offline --loglevel=error && npm run build -- --mode production --sourcemap && npm test -- --runInBand --reporters=default --coverage && Remove-Item -Recurse -Force dist-old', workdir: 'packages/cli', yield_ms: 10000 }, due: Date.now() + 42_000 }
+            : scene === 'ask' ? { id: 7, kind: 'call', tool: 'exec_command', args: { cmd: 'npm run build && npm test', workdir: 'packages/cli', yield_ms: 10000 }, due: Date.now() + 42_000 } : null,
+        },
+      });
+    }, 300);
+  }
+  const listeners = new Map<string, ((p: unknown) => void)[]>();
+  const emit = (event: string, payload: unknown) => listeners.get(event)?.forEach(h => h(payload));
+  // ?snapshot: Gemini writes its handoff notes in c1's old conversation.
+  if (params.has('snapshot')) setTimeout(() => emit('compact-snapshot', { chat: 'c1', turn: 9, status: 'running' }), 300);
+  // ?menu=edit|link: our right-click menu as WebView2 would ask for it over the message box or a link.
+  if (params.get('menu')) setTimeout(() => emit('context-menu', {
+    id: 1, x: 420, y: 300, editable: params.get('menu') === 'edit', link: params.get('menu') === 'link' ? 'https://example.com/docs' : null, selection: params.get('menu') === 'edit' ? 'recieve' : null, kind: 'page',
+    items: params.get('menu') === 'edit' ? [
+      { id: 50, name: 'spellCheckSuggestion', label: 'receive', enabled: true, separator: false },
+      { id: 51, name: 'spellCheckAddToDictionary', label: 'Add to dictionary', enabled: true, separator: false },
+      { id: 0, name: 'separator', label: '', enabled: true, separator: true },
+      { id: 1, name: 'undo', label: 'Undo', enabled: true, separator: false }, { id: 2, name: 'redo', label: 'Redo', enabled: false, separator: false },
+      { id: 0, name: 'separator', label: '', enabled: true, separator: true },
+      { id: 3, name: 'cut', label: 'Cut', enabled: true, separator: false }, { id: 4, name: 'copy', label: 'Copy', enabled: true, separator: false },
+      { id: 5, name: 'paste', label: 'Paste', enabled: true, separator: false }, { id: 6, name: 'pasteAndMatchStyle', label: 'Paste as plain text', enabled: true, separator: false },
+      { id: 0, name: 'separator', label: '', enabled: true, separator: true },
+      { id: 7, name: 'selectAll', label: 'Select all', enabled: true, separator: false },
+      { id: 0, name: 'separator', label: '', enabled: true, separator: true },
+      { id: 8, name: 'inspectElement', label: 'Inspect', enabled: true, separator: false },
+    ] : [{ id: 9, name: 'back', label: 'Back', enabled: false, separator: false }, { id: 10, name: 'copyLinkLocation', label: 'Copy link', enabled: true, separator: false }],
+  }), 900);
+  return {
+    invoke: (async (cmd: string, args?: object) => (handlers[cmd] ? handlers[cmd](args as never) : undefined)) as Bridge['invoke'],
+    listen: (event: string, handle: (p: never) => void) => { listeners.set(event, [...(listeners.get(event) ?? []), handle as (p: unknown) => void]); },
+    win: { minimize() {}, toggleMaximize() {}, close() {}, startDragging() {}, isMaximized: async () => params.has('max'), onResized() {} },
+    // The browser has no page zoom to set from script; CSS zoom stands in for the design mock.
+    setZoom: scale => { document.documentElement.style.zoom = String(scale); },
+    setTheme: () => {},
+    version: async () => '1.0.0',
+    paste: async (name: string, bytes: ArrayBuffer) => ({ id: `p${Date.now()}`, name, size: bytes.byteLength, image: /\.(png|jpe?g|gif|webp)$/i.test(name) }),
+    onDragDrop: () => {},
+  };
+}

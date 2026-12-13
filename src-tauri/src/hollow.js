@@ -1,0 +1,1121 @@
+// Hollow-origin same-origin transport bridge running inside the zero-Angular
+// `https://gemini.google.com/app` host (ADR 0023: real `/app` HTML/CSS/fonts +
+// 66 KB `www.google.com/js/bg/*.js` BotGuard VM only; all 79 Angular/Wiz JS bundles stripped).
+//
+// Security invariant (AGENTS.md §1): Google cookies, WIZ tokens (d2zJAe, SNlM0e,
+// qKIAYe, Ylro7b, PI9WOb, FdrFJe), SAPISIDHASH headers, and WebChannel session IDs
+// (gsessionid, SID) NEVER leave this page. Rust passes only non-secret parameters
+// (stream ID, model/mode/think IDs, prompt/toolMentions/conversationId) and receives
+// only booleans, status metadata, and reply frames.
+async (step, a) => {
+  const ORIGIN = 'https://gemini.google.com';
+  const ENDPOINT = 'https://geminiweb-pa.clients6.google.com/v1/processSession';
+  const BATCH_ENDPOINT = 'https://gemini.google.com/_/BardChatUi/data/batchexecute';
+  const USAGE_GRAPHQL_ENDPOINT = 'https://gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery';
+  const USAGE_QUERY_SIGNATURE = '2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=';
+  const USAGE_VARIABLES = JSON.stringify({
+    includeUsageLimits: true,
+    g1Request: {
+      entrypoints: [
+        'GEMINI_USAGE_SETTINGS_UPGRADE_BANNER',
+        'GEMINI_USAGE_SETTINGS_AI_CREDITS_UPSELL_CARD',
+        'GEMINI_USAGE_SETTINGS_UPGRADE_AND_CREDITS_BANNER',
+      ],
+    },
+    workspaceRequest: {
+      recommendationsForSurfaceRequests: [
+        {
+          recommendationSurface: { rpOnramp: 'GEMINI_CHAT_USAGE_LIMITS_UPSELL', version: '1' },
+          maxRecommendationCount: 1,
+        },
+      ],
+    },
+  });
+  const UPLOAD_ENDPOINT = 'https://push.clients6.google.com/upload/';
+  const UPLOAD_TENANT_ID = 'bard-storage';
+  const ALLOWED_MEDIA_STARTS = [
+    'https://lh3.googleusercontent.com/gg-dl/',
+    'https://lh3.googleusercontent.com/gg/',
+  ];
+  const ALLOWED_MEDIA_HOP_HOSTS = [
+    'https://lh3.googleusercontent.com/',
+    'https://lh3.google.com/',
+    'https://work.fife.usercontent.google.com/',
+  ];
+  const withAlrYes = rawUrl => {
+    const u = new URL(rawUrl);
+    u.searchParams.set('alr', 'yes');
+    return u.toString();
+  };
+  const state = (window.__pgHollow ||= { tokens: {}, streams: new Map(), reqId: 100000 });
+  const { tokens, streams } = state;
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const zx = () => Math.random().toString(36).slice(2, 14).padEnd(12, 'a');
+  const hexNonce = () => {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    return Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  };
+
+  const b64ToBytes = b64 => {
+    const bin = atob(String(b64 || ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  };
+
+  const bytesToB64 = bytes => {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  };
+
+  const getCookie = name => {
+    const prefix = name + '=';
+    for (const part of document.cookie.split(';')) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith(prefix)) return trimmed.slice(prefix.length);
+    }
+    return null;
+  };
+
+  const sapisidPart = async (scheme, cookieVal, ts) => {
+    const data = new TextEncoder().encode(`${ts} ${cookieVal} ${ORIGIN}`);
+    const digest = await crypto.subtle.digest('SHA-1', data);
+    const hex = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    return `${scheme} ${ts}_${hex}`;
+  };
+
+  const buildAuthorizationHeader = async () => {
+    const ts = Math.floor(Date.now() / 1000);
+    const parts = [];
+    const sapisid = getCookie('SAPISID') || getCookie('__Secure-3PAPISID') || '';
+    const p1 = getCookie('__Secure-1PAPISID') || '';
+    const p3 = getCookie('__Secure-3PAPISID') || '';
+    if (sapisid) parts.push(await sapisidPart('SAPISIDHASH', sapisid, ts));
+    if (p1) parts.push(await sapisidPart('SAPISID1PHASH', p1, ts));
+    if (p3) parts.push(await sapisidPart('SAPISID3PHASH', p3, ts));
+    return parts.join(' ');
+  };
+
+  const sha256Hex = async text => {
+    const data = new TextEncoder().encode(String(text));
+    const digest = await crypto.subtle.digest('SHA-256', data);
+    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+  };
+
+  // BotGuard: run ONLY the 66 KB `www.google.com/js/bg/*.js` VM inside the zero-Angular
+  // `/app` document (with real CSS, fonts, SSR DOM, and WIZ_global_data) using Gemini's
+  // exact `Waa/Create` + `JRb` initialization parameters. If a full page's `default_BardChatUi`
+  // manager is already present (e.g. unit tests), reuse it without spawning a second VM.
+  const WAA_CREATE_URL = 'https://waa-pa.clients6.google.com/$rpc/google.internal.waa.v1.Waa/Create';
+  const WAA_API_KEY = 'AIzaSyBGb5fGAyC-pRcRU6MUHb__b_vKha71HRE';
+  const WAA_REQUEST_KEY = 'br1aemAN9owlYRs9NnsA';
+
+  const findPageBotguardManager = () => {
+    const N = window.default_BardChatUi;
+    if (!N || typeof N !== 'object') return null;
+    if (state.bgMgrKey && typeof N[state.bgMgrKey] === 'function') {
+      try {
+        const mgr = N[state.bgMgrKey]();
+        if (mgr && typeof mgr.snapshot === 'function') return mgr;
+      } catch {}
+    }
+    for (const k of Object.keys(N)) {
+      const fn = N[k];
+      if (typeof fn !== 'function' || fn.length > 1) continue;
+      let src = '';
+      try { src = Function.prototype.toString.call(fn); } catch { continue; }
+      if (src.includes('isDisposed()') && src.includes('new ')) {
+        try {
+          const mgr = fn();
+          if (mgr && typeof mgr.snapshot === 'function' && typeof mgr.pause === 'function') {
+            state.bgMgrKey = k;
+            return mgr;
+          }
+        } catch {}
+      }
+    }
+    return null;
+  };
+
+  const loadScriptOnce = url => new Promise((resolve, reject) => {
+    const full = url.startsWith('//') ? `https:${url}` : url;
+    if (!full.startsWith('https://www.google.com/js/bg/')) {
+      return reject(new Error('unexpected_bg_script_origin'));
+    }
+    state.loadedBgScripts ||= new Set();
+    if (state.loadedBgScripts.has(full)) return resolve();
+    const s = document.createElement('script');
+    const existingNonce = document.querySelector('script[nonce]')?.nonce;
+    if (existingNonce) s.nonce = existingNonce;
+    let srcVal = full;
+    if (window.trustedTypes && typeof window.trustedTypes.createPolicy === 'function') {
+      state.bgTtPolicy ||= window.trustedTypes.createPolicy('progravity-bg', {
+        createScriptURL: u => {
+          if (typeof u !== 'string' || !u.startsWith('https://www.google.com/js/bg/')) {
+            throw new Error('blocked_non_bg_script_url');
+          }
+          return u;
+        },
+      });
+      srcVal = state.bgTtPolicy.createScriptURL(full);
+    }
+    s.src = srcVal;
+    s.onload = () => {
+      state.loadedBgScripts.add(full);
+      try { s.remove(); } catch {}
+      resolve();
+    };
+    s.onerror = () => {
+      try { s.remove(); } catch {}
+      reject(new Error('bg_script_load_failed'));
+    };
+    (document.head || document.documentElement).appendChild(s);
+  });
+
+  const BG_TTL_MS = 45 * 60 * 1000;
+
+  const initStandaloneBotguard = async (forceRefresh = false) => {
+    const bg = (state.bg ||= { ready: false, initPromise: null, asyncSnapshot: null, dispose: null, createdAt: 0, lastStage: 'uninitialized' });
+    const expired = bg.createdAt > 0 && (Date.now() - bg.createdAt) > BG_TTL_MS;
+    if (!forceRefresh && !expired && bg.ready && typeof bg.asyncSnapshot === 'function') {
+      return { ok: true, stage: 'ok' };
+    }
+    if (bg.initPromise) return bg.initPromise;
+    bg.initPromise = (async () => {
+      try {
+        if (typeof bg.dispose === 'function') {
+          try { bg.dispose(); } catch {}
+          bg.dispose = null;
+        }
+        bg.ready = false;
+        bg.asyncSnapshot = null;
+        const res = await fetch(WAA_CREATE_URL, {
+          method: 'POST',
+          credentials: 'omit',
+          headers: {
+            'Content-Type': 'application/json+protobuf',
+            'X-Goog-Api-Key': WAA_API_KEY,
+            'X-User-Agent': 'grpc-web-javascript/0.1',
+          },
+          body: JSON.stringify([WAA_REQUEST_KEY]),
+        });
+        if (!res.ok) {
+          bg.lastStage = `waa_create_http_${res.status}`;
+          return { ok: false, stage: bg.lastStage };
+        }
+        const data = await res.json();
+        let challenge = null;
+        if (Array.isArray(data) && typeof data[1] === 'string' && data[1].length > 0) {
+          const bin = atob(data[1]);
+          const shifted = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) shifted[i] = (bin.charCodeAt(i) + 97) & 0xff;
+          challenge = JSON.parse(new TextDecoder().decode(shifted));
+        } else if (Array.isArray(data) && Array.isArray(data[0])) {
+          challenge = data[0];
+        }
+        if (!Array.isArray(challenge)) {
+          bg.lastStage = 'waa_challenge_missing';
+          return { ok: false, stage: bg.lastStage };
+        }
+        const off = challenge[0] === 'bfkj' ? 1 : 0;
+        const scriptUrlField = challenge[off + 1];
+        const scriptUrl = Array.isArray(scriptUrlField)
+          ? scriptUrlField.find(x => typeof x === 'string' && x.includes('/js/bg/'))
+          : (typeof scriptUrlField === 'string' ? scriptUrlField : null);
+        const bytecode = challenge[off + 3];
+        const progName = challenge[off + 4];
+        const oaRaw = challenge[off + 6];
+        if (!scriptUrl || typeof bytecode !== 'string' || typeof progName !== 'string') {
+          bg.lastStage = 'waa_challenge_malformed';
+          return { ok: false, stage: bg.lastStage };
+        }
+        await loadScriptOnce(scriptUrl);
+        const entry = window[progName];
+        if (!entry || typeof entry.a !== 'function') {
+          bg.lastStage = 'bg_global_missing';
+          return { ok: false, stage: bg.lastStage };
+        }
+        // Mirror Gemini's JRb flags (HQb/IQb from challenge field 7).
+        const cFlags = [];
+        const xFlags = [];
+        let oa5;
+        if (typeof oaRaw === 'string' && oaRaw.length > 0) {
+          try {
+            const oa = JSON.parse(oaRaw);
+            if (Array.isArray(oa)) {
+              oa5 = oa[4];
+              if (Array.isArray(oa[5])) {
+                for (const item of oa[5]) {
+                  if (!Array.isArray(item)) continue;
+                  if (Number(item[1]) <= 53) { cFlags.push(Number(item[0])); xFlags.push(1); }
+                  else { cFlags.push(Number(item[0])); xFlags.push(2); }
+                }
+              }
+            }
+          } catch {}
+        }
+        const noop = () => {};
+        const vm = await Promise.race([
+          new Promise(resolve => {
+            entry.a(bytecode, (fn, disposeFn) => resolve({ fn, disposeFn }), true, undefined, noop, [cFlags, xFlags], oa5, false, [noop, noop, noop, noop], undefined);
+          }),
+          sleep(15000).then(() => { throw new Error('bg_vm_init_timeout'); }),
+        ]);
+        const snapFn = vm && vm.fn;
+        if (typeof snapFn !== 'function') {
+          bg.lastStage = 'bg_snapfn_missing';
+          return { ok: false, stage: bg.lastStage };
+        }
+        bg.asyncSnapshot = snapFn;
+        bg.dispose = typeof vm.disposeFn === 'function' ? vm.disposeFn : null;
+        // Warm up with one initial snapshot to confirm the VM is live before priming.
+        const tok = await Promise.race([
+          new Promise(resolve => snapFn(resolve, [undefined, undefined, undefined, undefined])),
+          sleep(10000).then(() => { throw new Error('bg_warmup_timeout'); }),
+        ]);
+        bg.ready = typeof tok === 'string' && tok.startsWith('!');
+        bg.createdAt = bg.ready ? Date.now() : 0;
+        bg.lastStage = bg.ready ? 'ok' : 'invalid_token';
+        return { ok: bg.ready, stage: bg.lastStage };
+      } catch (err) {
+        bg.ready = false;
+        bg.lastStage = String(err && err.message || err);
+        return { ok: false, stage: bg.lastStage };
+      } finally {
+        bg.initPromise = null;
+      }
+    })();
+    return bg.initPromise;
+  };
+
+  const ensureBotguard = async () => {
+    const bg = (state.bg ||= { ready: false, initPromise: null, asyncSnapshot: null, lastStage: 'uninitialized' });
+    const mgr = findPageBotguardManager();
+    if (mgr) {
+      try {
+        const tok = await Promise.race([
+          mgr.snapshot({}),
+          sleep(15000).then(() => { throw new Error('bg_init_timeout'); }),
+        ]);
+        bg.ready = typeof tok === 'string' && tok.startsWith('!');
+        bg.lastStage = bg.ready ? 'ok' : 'invalid_token';
+      } catch (err) {
+        bg.ready = false;
+        bg.lastStage = String(err && err.message || err);
+      }
+      return { ok: bg.ready, stage: bg.lastStage };
+    }
+    return initStandaloneBotguard();
+  };
+
+  const getBotguardToken = async (queryText, salt, conversationId, parentResponseId = '') => {
+    const qh = await sha256Hex(`${queryText || ''}${salt}`);
+    const nod = {
+      qh,
+      cid: conversationId || '',
+      prqid: '',
+      prsid: parentResponseId || '',
+    };
+    const mgr = findPageBotguardManager();
+    if (mgr) {
+      try {
+        const token = await Promise.race([
+          mgr.snapshot({ Nod: nod }),
+          sleep(15000).then(() => { throw new Error('bg_snapshot_timeout'); }),
+        ]);
+        const ok = typeof token === 'string' && token.startsWith('!');
+        return { ok, token: ok ? token : '', stage: ok ? 'ok' : 'invalid_token' };
+      } catch (err) {
+        return { ok: false, token: '', stage: String(err && err.message || err) };
+      }
+    }
+    const init = await initStandaloneBotguard();
+    if (!init.ok || !state.bg || typeof state.bg.asyncSnapshot !== 'function') {
+      return { ok: false, token: '', stage: init.stage || 'bg_not_ready' };
+    }
+    try {
+      const token = await Promise.race([
+        new Promise(resolve => state.bg.asyncSnapshot(resolve, [nod, undefined, undefined, undefined])),
+        sleep(15000).then(() => { throw new Error('bg_snapshot_timeout'); }),
+      ]);
+      const ok = typeof token === 'string' && token.startsWith('!');
+      return { ok, token: ok ? token : '', stage: ok ? 'ok' : 'invalid_token' };
+    } catch (err) {
+      return { ok: false, token: '', stage: String(err && err.message || err) };
+    }
+  };
+
+  const pushVarint = (arr, v) => {
+    let n = v >>> 0;
+    while (n >= 0x80) { arr.push((n & 0x7f) | 0x80); n >>>= 7; }
+    arr.push(n);
+  };
+
+  const pushBytesField = (arr, fieldNum, raw) => {
+    pushVarint(arr, (fieldNum << 3) | 2);
+    pushVarint(arr, raw.length);
+    for (const b of raw) arr.push(b);
+  };
+
+  const encodeModelHeaderBin = (hexId = '', mode = 0, think = 0, locale = 'en-GB') => {
+    const bytes = [0x08, 0x01];
+    if (hexId) {
+      pushBytesField(bytes, 5, new TextEncoder().encode(hexId));
+    }
+    if (locale) {
+      pushBytesField(bytes, 7, new TextEncoder().encode(locale));
+    }
+    pushVarint(bytes, 8 << 3);
+    pushVarint(bytes, 0);
+    const feats = [];
+    for (const f of [4, 33, 22, 5, 6, 8, 16, 19, 20, 38]) pushVarint(feats, f);
+    pushBytesField(bytes, 9, feats);
+    pushVarint(bytes, 12 << 3);
+    pushVarint(bytes, 2);
+    if (mode > 0) { bytes.push(0x78); pushVarint(bytes, mode); }
+    if (think > 0) { pushVarint(bytes, 16 << 3); pushVarint(bytes, think); }
+    state.clientUuid ||= crypto.randomUUID().toUpperCase();
+    pushBytesField(bytes, 17, new TextEncoder().encode(state.clientUuid));
+    if (tokens.cfb2h) {
+      const f18 = [];
+      pushBytesField(f18, 1, new TextEncoder().encode(tokens.cfb2h));
+      pushBytesField(bytes, 18, f18);
+    }
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (tz) pushBytesField(bytes, 28, new TextEncoder().encode(tz));
+    } catch {}
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin);
+  };
+
+  const extractWizKey = (html, key) => {
+    const needle = '"' + key + '":"';
+    const start = html.indexOf(needle);
+    if (start < 0) return null;
+    let i = start + needle.length, out = '';
+    while (i < html.length && out.length < 4096) {
+      const ch = html[i++];
+      if (ch === '"') {
+        try { return JSON.parse('"' + out + '"'); } catch { return null; }
+      }
+      if (ch === '\\' && i < html.length) out += ch + html[i++];
+      else out += ch;
+    }
+    return null;
+  };
+
+  const encodeSessionHeaderBin = turnUuid => {
+    const id = turnUuid || crypto.randomUUID().toUpperCase();
+    const bytes = [];
+    pushBytesField(bytes, 1, new TextEncoder().encode(id));
+    pushVarint(bytes, 2 << 3);
+    pushVarint(bytes, 1);
+    let bin = '';
+    for (const b of bytes) bin += String.fromCharCode(b);
+    return btoa(bin);
+  };
+
+  const buildHandshakeHeaders = async (modelHexId, mode, think, authUser, locale, turnUuid) => {
+    const lines = [
+      `X-Goog-Api-Key:${tokens.d2zJAe || ''}`,
+      `x-goog-ext-525001261-bin:${encodeModelHeaderBin(modelHexId, mode, think, locale)}`,
+      'x-goog-ext-73010989-bin:CAA=',
+      `x-goog-ext-525005358-bin:${encodeSessionHeaderBin(turnUuid)}`,
+      'x-goog-ext-73010990-bin:CAAQABgA',
+      'X-WebChannel-Content-Type:application/json+protobuf',
+    ];
+    const auth = await buildAuthorizationHeader();
+    if (auth) {
+      lines.push(`Authorization:${auth}`);
+      lines.push(`X-Goog-AuthUser:${Number.isInteger(authUser) ? authUser : 0}`);
+    }
+    if (tokens.PI9WOb) {
+      lines.push(`X-Server-Token:${tokens.PI9WOb}`);
+    }
+    return lines.join('\r\n') + '\r\n';
+  };
+
+  const postUplink = async (entry, ofs, payload) => {
+    const rid = entry.rid++;
+    const sess = `gsessionid=${encodeURIComponent(entry.gsid)}&SID=${encodeURIComponent(entry.sid)}`;
+    const url = `${ENDPOINT}?VER=8&${sess}&RID=${rid}&AID=${entry.aid}&zx=${zx()}&t=1`;
+    const body = `count=1&ofs=${ofs}&req0___data__=${encodeURIComponent(JSON.stringify(payload))}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    return { status: res.status };
+  };
+
+  const postUplinkBatch = async (entry, ofs, payloads) => {
+    const rid = entry.rid++;
+    const sess = `gsessionid=${encodeURIComponent(entry.gsid)}&SID=${encodeURIComponent(entry.sid)}`;
+    const url = `${ENDPOINT}?VER=8&${sess}&RID=${rid}&AID=${entry.aid}&zx=${zx()}&t=1`;
+    const parts = [`count=${payloads.length}`, `ofs=${ofs}`];
+    for (let i = 0; i < payloads.length; i++) {
+      parts.push(`req${i}___data__=${encodeURIComponent(JSON.stringify(payloads[i]))}`);
+    }
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: parts.join('&'),
+    });
+    return { status: res.status };
+  };
+
+  // Scan incoming WebChannel chunks to keep entry.aid current for ~60s long-poll
+  // reconnects and detect ack/terminal frames without exposing session IDs.
+  const observeChunk = (entry, chunk) => {
+    // Only advance entry.aid on complete length-prefixed WebChannel frames (<len>\n<body>),
+    // so a mid-frame network drop never resumes past a half-received frame.
+    entry.frameBuf = (entry.frameBuf || '') + chunk;
+    while (entry.frameBuf.length > 0) {
+      const trimmedStart = entry.frameBuf.replace(/^\s+/, '');
+      if (trimmedStart.length !== entry.frameBuf.length) entry.frameBuf = trimmedStart;
+      const nl = entry.frameBuf.indexOf('\n');
+      if (nl === -1) break;
+      const lenStr = entry.frameBuf.slice(0, nl).trim();
+      const len = Number(lenStr);
+      if (!Number.isInteger(len) || len <= 0) {
+        // Fallback: discard malformed header line.
+        entry.frameBuf = entry.frameBuf.slice(nl + 1);
+        continue;
+      }
+      if (entry.frameBuf.length < nl + 1 + len) break;
+      const frame = entry.frameBuf.slice(nl + 1, nl + 1 + len);
+      entry.frameBuf = entry.frameBuf.slice(nl + 1 + len);
+      entry.chunks.push(`${len}\n${frame}`);
+      const re = /\[\[(\d+),/g;
+      let m;
+      while ((m = re.exec(frame)) !== null) {
+        const id = Number(m[1]);
+        if (Number.isFinite(id) && id > entry.aid) entry.aid = id;
+      }
+      if (frame.includes('[[[]]]')) entry.acked = true;
+      if (frame.includes('["close"]') || frame.includes('[[null,null,null,[]]]')) {
+        entry.terminal = true;
+      }
+    }
+  };
+
+  const openStreamInternal = async opts => {
+    if (!tokens.d2zJAe) return { ok: false, stage: 'bootstrap_required', status: 0 };
+    const id = String(opts.id);
+    if (streams.has(id)) {
+      const prev = streams.get(id);
+      prev.closed = true;
+      try { prev.controller.abort(); } catch {}
+      streams.delete(id);
+    }
+    let rid = 10000 + Math.floor(Math.random() * 70000);
+    const turnUuid = opts.turnUuid || crypto.randomUUID().toUpperCase();
+    const headers = await buildHandshakeHeaders(
+      opts.modelHexId || '',
+      opts.mode || 0,
+      opts.think || 0,
+      opts.authUser || 0,
+      opts.locale || 'en-GB',
+      turnUuid
+    );
+    const hsUrl = `${ENDPOINT}?VER=8&RID=${rid++}&CVER=22&X-HTTP-Session-Id=gsessionid&$httpHeaders=${encodeURIComponent(headers)}&zx=${zx()}&t=1`;
+    const hsRes = await fetch(hsUrl, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'count=0',
+    });
+    const gsid = hsRes.headers.get('X-HTTP-Session-Id') || '';
+    const hsBody = await hsRes.text();
+    if (hsRes.status !== 200 || !gsid) {
+      return { ok: false, stage: 'handshake', status: hsRes.status };
+    }
+    const sidMatch = hsBody.match(/\["c","([^"]+)"/);
+    if (!sidMatch) {
+      return { ok: false, stage: 'sid', status: hsRes.status };
+    }
+    const sid = sidMatch[1];
+    const controller = new AbortController();
+    const entry = {
+      controller,
+      gsid,
+      sid,
+      rid,
+      aid: 0,
+      chunks: [],
+      acked: false,
+      terminal: false,
+      closed: false,
+      done: false,
+      error: null,
+      status: 0,
+    };
+    streams.set(id, entry);
+
+    // Start downlink long-poll reader in-page; reconnect on ~60s idle closes until terminal.
+    const sess = `gsessionid=${encodeURIComponent(gsid)}&SID=${encodeURIComponent(sid)}`;
+    (async () => {
+      let reconnects = 0;
+      let consecutiveErrors = 0;
+      try {
+        while (!entry.closed && !entry.terminal && !controller.signal.aborted && reconnects < 40) {
+          try {
+            const dlUrl = `${ENDPOINT}?${sess}&VER=8&RID=rpc&AID=${entry.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
+            const res = await fetch(dlUrl, {
+              method: 'GET',
+              credentials: 'include',
+              signal: controller.signal,
+            });
+            entry.status = res.status;
+            if (!res.ok || !res.body) {
+              entry.error = `HTTP ${res.status}`;
+              break;
+            }
+            const reader = res.body.getReader();
+            const dec = new TextDecoder();
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength) {
+                consecutiveErrors = 0;
+                const txt = dec.decode(value, { stream: true });
+                observeChunk(entry, txt);
+              }
+            }
+            const tail = dec.decode();
+            if (tail) {
+              consecutiveErrors = 0;
+              observeChunk(entry, tail);
+            }
+            if (entry.closed || entry.terminal || controller.signal.aborted) break;
+            reconnects++;
+            await sleep(100);
+          } catch (err) {
+            if (controller.signal.aborted || entry.closed || entry.terminal) break;
+            consecutiveErrors++;
+            if (consecutiveErrors >= 3) {
+              entry.error = String(err);
+              break;
+            }
+            entry.frameBuf = '';
+            reconnects++;
+            await sleep(300 * consecutiveErrors);
+          }
+        }
+      } finally {
+        entry.done = true;
+      }
+    })();
+    await sleep(40);
+    return { ok: true, id, entry };
+  };
+
+  const buildOfs0Payload = (opts, queryText, bgToken, salt, turnUuid) => {
+    const modelHexId = opts.modelHexId || '';
+    const locale = opts.locale || 'en-GB';
+    const uuid = turnUuid || crypto.randomUUID().toUpperCase();
+    const inner = new Array(99).fill(null);
+    let attSlot = null;
+    if (Array.isArray(opts.attachments) && opts.attachments.length > 0) {
+      attSlot = opts.attachments
+        .filter(att => att && typeof att.fileRef === 'string' && att.fileRef.startsWith('/contrib_service/'))
+        .map(att => [
+          [att.fileRef, 1, null, att.mime || 'application/octet-stream', att.uuid || crypto.randomUUID()],
+          att.filename || 'file',
+          null, null, null, null, null, null,
+          [0],
+        ]);
+      if (attSlot.length === 0) attSlot = null;
+    }
+    inner[0] = [queryText, 0, null, attSlot, null, null, 0];
+    inner[1] = [locale];
+    inner[3] = bgToken || ''; // Field 4 (.1.8.5.1.4): BotGuard attestation token (qh = SHA-256(queryText + salt))
+    inner[4] = salt;          // Field 5 (.1.8.5.1.5): 16-byte hex salt
+    inner[6] = [1];
+    inner[7] = 1;
+    if (Array.isArray(opts.toolMentions) && opts.toolMentions.length > 0) {
+      // Field 10 (0-based index 9): repeated assistant.lamda.ToolMention ([connectorId, displayName])
+      inner[9] = opts.toolMentions;
+    }
+    inner[11] = 0; // .1.8.5.1.12
+    inner[17] = [[Number.isInteger(opts.turnIndex) && opts.turnIndex > 0 ? opts.turnIndex : 0]];
+    inner[18] = 0; // .1.8.5.1.19
+    if (opts.temporary) {
+      // Field 46 (0-based index 45): temporary chat flag (stays out of Gemini history).
+      inner[45] = 1;
+    }
+    inner[49] = 0; // .1.8.5.1.50
+    inner[53] = 0; // .1.8.5.1.54
+    inner[59] = uuid;
+    inner[61] = []; // .1.8.5.1.62 (GeminiInChromeMetadata)
+    if (opts.conversationId) {
+      // Field 72 (0-based index 71): conversation continuation / follow-up / consent-card reference
+      const cont = [opts.conversationId];
+      if (opts.continuationToken) {
+        cont[7] = opts.continuationToken;
+      }
+      inner[71] = cont;
+    }
+    // Real-page session flags (0-based index = protobuf field - 1), observed verbatim in
+    // signed-in tool-turn captures (2026-12-06/07):
+    inner[10] = 1;                    // .1.8.5.1.11 int 1
+    inner[27] = 1;                    // .1.8.5.1.28 int 1
+    inner[30] = [4, 27, 28, 16, 19, 12]; // .1.8.5.1.31 client tool/feature capabilities
+    inner[41] = [2];                  // .1.8.5.1.42.1 int 2
+    inner[68] = 2;   // .1.8.5.1.69 int 2
+    inner[79] = 1;   // .1.8.5.1.80 int 1
+    inner[80] = 1;   // .1.8.5.1.81 int 1
+    inner[91] = 1;   // .1.8.5.1.92 int 1
+    inner[96] = 0;   // .1.8.5.1.97 int 0
+    inner[98] = 1;   // .1.8.5.1.99 int 1
+    return [[
+      [1, modelHexId, locale, uuid],
+      0,
+      null,
+      null,
+      null,
+      null,
+      null,
+      [null, null, null, null, [inner, null, null, 1]],
+    ]];
+  };
+
+  switch (step) {
+    case 'ping':
+      return {
+        ok: true,
+        origin: location.origin,
+        pathname: location.pathname,
+        streams: streams.size,
+        // A signed-out page has the API key but no SNlM0e, which every signed-in RPC needs.
+        bootstrapped: !!(tokens.d2zJAe && tokens.d2zJAe.startsWith('AIza') && tokens.SNlM0e),
+      };
+
+    case 'bootstrap': {
+      // Read WIZ_global_data directly from the already-loaded stripped /app document when present,
+      // falling back to fetch('/app') only if needed (e.g., offline tests or pre-hydration).
+      // Store tokens strictly in-page; return ONLY booleans and buildLabel to Rust.
+      let status = 200;
+      let redirectedToSignIn = false;
+      let htmlLen = 0;
+      // The document's own data is stale when it loaded signed out (no SNlM0e) and the user has
+      // signed in since: fetch a fresh /app then (fresh-user test 2026-12-13).
+      const wiz = window.WIZ_global_data;
+      if (wiz && typeof wiz === 'object' && typeof wiz.d2zJAe === 'string' && wiz.d2zJAe.startsWith('AIza')
+          && typeof wiz.SNlM0e === 'string' && wiz.SNlM0e) {
+        for (const k of ['d2zJAe', 'SNlM0e', 'qKIAYe', 'Ylro7b', 'PI9WOb', 'cfb2h', 'FdrFJe']) {
+          const v = wiz[k];
+          if (typeof v === 'string' && v.length > 0) tokens[k] = v; else delete tokens[k];
+        }
+      } else {
+        const res = await fetch('/app', { credentials: 'include', redirect: 'follow' });
+        status = res.status;
+        const finalUrl = res.url || '';
+        redirectedToSignIn = finalUrl.includes('accounts.google.com') || finalUrl.includes('/sorry');
+        const html = await res.text();
+        htmlLen = html.length;
+        for (const k of ['d2zJAe', 'SNlM0e', 'qKIAYe', 'Ylro7b', 'PI9WOb', 'cfb2h', 'FdrFJe']) {
+          const v = extractWizKey(html, k);
+          if (v) tokens[k] = v; else delete tokens[k];
+        }
+      }
+      const hasSapisid = !!(getCookie('SAPISID') || getCookie('__Secure-3PAPISID'));
+      let bgInit = { ok: false, stage: 'skipped' };
+      if (!redirectedToSignIn && hasSapisid && tokens.d2zJAe) {
+        bgInit = await ensureBotguard();
+      }
+      return {
+        status,
+        redirectedToSignIn,
+        htmlLen,
+        hasSapisid,
+        hasApiKey: !!(tokens.d2zJAe && tokens.d2zJAe.startsWith('AIza')),
+        hasSnlm0e: !!tokens.SNlM0e,
+        hasPushId: !!tokens.qKIAYe,
+        hasPctx: !!tokens.Ylro7b,
+        hasServerToken: !!tokens.PI9WOb,
+        bgReady: !!bgInit.ok,
+        bgStage: bgInit.stage || (state.bg && state.bg.lastStage) || 'unknown',
+        buildLabel: tokens.cfb2h && tokens.cfb2h.startsWith('boq_') ? tokens.cfb2h : null,
+      };
+    }
+
+    case 'open_stream': {
+      const opened = await openStreamInternal(a || {});
+      return opened.ok ? { ok: true, id: opened.id } : opened;
+    }
+
+    case 'start_turn': {
+      const opts = a || {};
+      if (!tokens.PI9WOb) {
+        return { ok: false, stage: 'server_token_missing', status: 0, ofs1Attempted: false };
+      }
+      const prompt = String(opts.prompt || '');
+      // Experiment switch #1: empty-query ofs=0 pre-request in its own session with its own BotGuard token.
+      if (opts.preRequest) {
+        const preSalt = hexNonce();
+        const preBg = await getBotguardToken('', preSalt, opts.conversationId || '', opts.parentResponseId || '');
+        if (!preBg.ok) {
+          return { ok: false, stage: `pre_botguard_${preBg.stage}`, status: 0, ofs1Attempted: false, bgOk: false, bgStage: preBg.stage };
+        }
+        const preOpts = Object.assign({}, opts, { id: `${opts.id}_pre`, attachments: [] });
+        const preOpened = await openStreamInternal(preOpts);
+        if (preOpened.ok) {
+          const preEntry = preOpened.entry;
+          try {
+            const preOfs0 = buildOfs0Payload(preOpts, '', preBg.token, preSalt);
+            await postUplink(preEntry, 0, preOfs0);
+            const preDeadline = Date.now() + 1500;
+            while (!preEntry.acked && !preEntry.done && Date.now() < preDeadline) {
+              await sleep(25);
+            }
+            await postUplink(preEntry, 1, [null, null, null, [1]]);
+          } catch {} finally {
+            preEntry.closed = true;
+            try { preEntry.controller.abort(); } catch {}
+            streams.delete(preOpened.id);
+          }
+        }
+      }
+      const salt = hexNonce();
+      const bgRes = await getBotguardToken(prompt, salt, opts.conversationId || '', opts.parentResponseId || '');
+      if (!bgRes.ok) {
+        return {
+          ok: false,
+          stage: `botguard_unavailable:${bgRes.stage}`,
+          status: 0,
+          ofs1Attempted: false,
+          bgOk: false,
+          bgStage: bgRes.stage,
+        };
+      }
+      const turnUuid = crypto.randomUUID().toUpperCase();
+      const opened = await openStreamInternal(Object.assign({}, opts, { turnUuid }));
+      if (!opened.ok) return opened;
+      const entry = opened.entry;
+      let started = false;
+      try {
+        const ofs0 = buildOfs0Payload(opts, prompt, bgRes.token, salt, turnUuid);
+        const ofs1 = [null, [1, null, null, null, null, null, null, null, [prompt]]];
+        if (!opts.batchOfs01) {
+          const r0 = await postUplink(entry, 0, ofs0);
+          if (r0.status !== 200) {
+            return { ok: false, stage: 'ofs0', status: r0.status, ofs1Attempted: false };
+          }
+          const deadline = Date.now() + 1500;
+          while (!entry.acked && !entry.done && Date.now() < deadline) {
+            await sleep(25);
+          }
+        }
+        try {
+          const res = opts.batchOfs01
+            ? await postUplinkBatch(entry, 0, [ofs0, ofs1])
+            : await postUplink(entry, 1, ofs1);
+          started = res.status === 200;
+          return {
+            ok: started,
+            id: opened.id,
+            ofs0Status: opts.batchOfs01 ? res.status : 200,
+            ofs1Status: res.status,
+            ofs1Attempted: true,
+            bgOk: bgRes.ok,
+            bgStage: bgRes.stage,
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            stage: opts.batchOfs01 ? 'ofs01_batch_network' : 'ofs1_network',
+            status: 0,
+            error: String(err),
+            ofs1Attempted: true,
+          };
+        }
+      } finally {
+        // Rust drains only successful starts. A rejected uplink must release its own reader.
+        if (!started) {
+          entry.closed = true;
+          entry.controller.abort();
+          if (streams.get(opened.id) === entry) streams.delete(opened.id);
+        }
+      }
+    }
+
+    case 'finish_turn': {
+      const entry = streams.get(String(a.id));
+      if (!entry) return { ok: false, missing: true };
+      const res = await postUplink(entry, 2, [null, null, null, [1]]);
+      return { ok: res.status === 200, status: res.status };
+    }
+
+    case 'send_uplink': {
+      const entry = streams.get(String(a.id));
+      if (!entry) return { ok: false, missing: true };
+      const res = await postUplink(entry, a.ofs, a.payload);
+      return { ok: res.status === 200, status: res.status };
+    }
+
+    case 'drain_stream': {
+      const entry = streams.get(String(a.id));
+      if (!entry) return { missing: true };
+      const data = entry.chunks.join('');
+      entry.chunks.length = 0;
+      const out = { data, done: entry.done, error: entry.error, status: entry.status };
+      if (entry.done) streams.delete(String(a.id));
+      return out;
+    }
+
+    case 'close_stream': {
+      const id = String(a.id);
+      const entry = streams.get(id);
+      if (entry) {
+        entry.closed = true;
+        try { entry.controller.abort(); } catch {}
+        streams.delete(id);
+      }
+      return { ok: true };
+    }
+
+    case 'batchexecute': {
+      // Execute an allowlisted same-origin batchexecute RPC strictly in-page (at/f.sid never leave JS).
+      // Only RPCs audited not to echo session/WIZ tokens are allowed to return raw bodies to Rust.
+      const ALLOWED_BATCH_RPCS = new Set(['otAQ7b', 'cYRIkd']);
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const rpcId = String((a && a.rpcId) || '');
+      if (!rpcId) return { ok: false, stage: 'missing_rpc_id', status: 0 };
+      if (!ALLOWED_BATCH_RPCS.has(rpcId)) return { ok: false, stage: 'rpc_not_allowed', status: 0 };
+      const payloadStr = typeof a.payload === 'string' ? a.payload : JSON.stringify(a.payload ?? []);
+      const reqId = (state.reqId += 100000);
+      const qs = new URLSearchParams({
+        rpcids: rpcId,
+        'source-path': (a && a.sourcePath) || '/app',
+        hl: (a && a.locale) || 'en-GB',
+        _reqid: String(reqId),
+        rt: 'c',
+      });
+      if (tokens.cfb2h) qs.set('bl', tokens.cfb2h);
+      if (tokens.FdrFJe) qs.set('f.sid', tokens.FdrFJe);
+      const freq = JSON.stringify([[[rpcId, payloadStr, null, 'generic']]]);
+      const body = `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.SNlM0e)}&`;
+      const res = await fetch(`${BATCH_ENDPOINT}?${qs.toString()}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body,
+      });
+      const text = await res.text();
+      return { ok: res.ok, status: res.status, body: text };
+    }
+
+    case 'upload_file': {
+      // Resumable upload to push.clients6.google.com/upload/ strictly in-page so Push-ID,
+      // X-Client-Pctx, upload_id, and Google cookies never leave the hollow page.
+      if (!tokens.qKIAYe || !tokens.Ylro7b) {
+        return { ok: false, stage: 'bootstrap_required', status: 0 };
+      }
+      const bytes = b64ToBytes(a && a.base64);
+      if (!bytes.byteLength) return { ok: false, stage: 'empty_file', status: 0 };
+      const filename = String((a && a.filename) || 'file').replace(/[\r\n]/g, '_');
+      const mime = String((a && a.mime) || 'application/octet-stream');
+      const uploadHeaders = {
+        'Push-ID': tokens.qKIAYe,
+        'X-Tenant-Id': UPLOAD_TENANT_ID,
+        'X-Client-Pctx': tokens.Ylro7b,
+      };
+      const startRes = await fetch(UPLOAD_ENDPOINT, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          ...uploadHeaders,
+          'X-Goog-Upload-Protocol': 'resumable',
+          'X-Goog-Upload-Command': 'start',
+          'X-Goog-Upload-Header-Content-Length': String(bytes.byteLength),
+          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+        },
+        body: `File name: ${filename}`,
+      });
+      const uploadUrl = startRes.headers.get('x-goog-upload-url') || '';
+      if (!startRes.ok || !uploadUrl.startsWith(UPLOAD_ENDPOINT)) {
+        return { ok: false, stage: 'upload_start', status: startRes.status };
+      }
+      const finRes = await fetch(uploadUrl, {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          ...uploadHeaders,
+          'X-Goog-Upload-Command': 'upload, finalize',
+          'X-Goog-Upload-Offset': '0',
+          'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+        },
+        body: bytes,
+      });
+      const fileRef = (await finRes.text()).trim();
+      if (!finRes.ok || !fileRef.startsWith('/contrib_service/')) {
+        return { ok: false, stage: 'upload_finalize', status: finRes.status };
+      }
+      return {
+        ok: true,
+        status: finRes.status,
+        fileRef,
+        filename,
+        mime,
+        bytes: bytes.byteLength,
+      };
+    }
+
+    case 'fetch_media': {
+      // Allowlisted cookie-bearing download for Gemini-generated images (gg-dl / gg) using ?alr=yes
+      // so every hop answers 200 text/plain with CORS for gemini.google.com instead of a 302 to *.
+      let url = String((a && a.url) || '');
+      if (!ALLOWED_MEDIA_STARTS.some(p => url.startsWith(p))) {
+        return { ok: false, stage: 'url_not_allowed', status: 0 };
+      }
+      // Request full-size PNG (=s0) if no size suffix is present on the path.
+      const qIdx = url.indexOf('?');
+      const pathPart = qIdx >= 0 ? url.slice(0, qIdx) : url;
+      const queryPart = qIdx >= 0 ? url.slice(qIdx) : '';
+      if (!pathPart.includes('=')) {
+        url = pathPart + '=s0' + queryPart;
+      }
+      for (let hop = 0; hop < 6; hop++) {
+        const hopUrl = withAlrYes(url);
+        const res = await fetch(hopUrl, { credentials: 'include', redirect: 'follow' });
+        const mime = (res.headers.get('content-type') || '').trim();
+        if (!res.ok) {
+          return { ok: false, stage: 'fetch_failed', status: res.status, mime, hop };
+        }
+        if (mime.toLowerCase().startsWith('text/plain')) {
+          const next = (await res.text()).trim();
+          if (!ALLOWED_MEDIA_HOP_HOSTS.some(p => next.startsWith(p))) {
+            return { ok: false, stage: 'hop_not_allowed', status: res.status, hop };
+          }
+          url = next;
+          continue;
+        }
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.byteLength > 25 * 1024 * 1024) {
+          return { ok: false, stage: 'too_large', status: res.status, mime, bytes: buf.byteLength };
+        }
+        return {
+          ok: true,
+          status: res.status,
+          mime,
+          bytes: buf.byteLength,
+          hops: hop + 1,
+          base64: bytesToB64(buf),
+        };
+      }
+      return { ok: false, stage: 'too_many_hops', status: 0 };
+    }
+
+    case 'delete_failed_chat': {
+      // Dedicated narrow allowlist for GzXR5e: ONLY deletes a single failed-attempt conversation ID
+      // (c_<hex>) created by Progravity in the active account (owner-approved 2026-12-06).
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const cid = String((a && a.conversationId) || '');
+      if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) {
+        return { ok: false, stage: 'invalid_conversation_id', status: 0 };
+      }
+      const reqId = (state.reqId += 100000);
+      const qs = new URLSearchParams({
+        rpcids: 'GzXR5e',
+        'source-path': '/app',
+        hl: 'en-GB',
+        _reqid: String(reqId),
+        rt: 'c',
+      });
+      if (tokens.cfb2h) qs.set('bl', tokens.cfb2h);
+      if (tokens.FdrFJe) qs.set('f.sid', tokens.FdrFJe);
+      const freq = JSON.stringify([[['GzXR5e', JSON.stringify([cid]), null, 'generic']]]);
+      const body = `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.SNlM0e)}&`;
+      const res = await fetch(`${BATCH_ENDPOINT}?${qs.toString()}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body,
+      });
+      // Check for the expected GzXR5e wrb.fr frame, then discard raw body.
+      let ok = false;
+      try {
+        const txt = await res.text();
+        ok = res.ok && txt.includes('["wrb.fr","GzXR5e","[]"');
+      } catch {}
+      return { ok, status: res.status };
+    }
+
+    case 'fetch_usage': {
+      // Dedicated narrow read-only allowlist for Gemini's GraphQL usage limits query
+      // (fixed endpoint + fixed query_signature + fixed variables; returns only parsed pools).
+      const qs = new URLSearchParams({
+        query_signature: USAGE_QUERY_SIGNATURE,
+        variables: USAGE_VARIABLES,
+      });
+      const res = await fetch(`${USAGE_GRAPHQL_ENDPOINT}?${qs.toString()}`, {
+        method: 'GET',
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) return { ok: false, status: res.status };
+      const raw = await res.json();
+      const first = Array.isArray(raw) ? raw[0] : raw;
+      const pools = first?.data?.viewer?.if_can_see_usage_limits?.rpcs?.getUsageInfo?.pools;
+      if (!Array.isArray(pools)) {
+        return { ok: false, status: res.status, stage: 'missing_pools' };
+      }
+      const fmtReset = (iso, withDate) => {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return '';
+        const hm = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: false });
+        if (!withDate) return hm;
+        const day = d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+        return `${day} at ${hm}`;
+      };
+      const toPart = (p, withDate) => ({
+        used: typeof p.percentageUsed === 'number' ? Math.round(p.percentageUsed * 100) : -1,
+        resets: fmtReset(p.gxu?.windowRefreshesAt, withDate),
+        reset_at: Date.parse(p.gxu?.windowRefreshesAt ?? '') || null,
+      });
+      const fiveH = pools.find(p => p && p.poolType === 'GXU_FIVE_HOURLY');
+      const weekly = pools.find(p => p && p.poolType === 'GXU_WEEKLY');
+      if (!fiveH) return { ok: false, status: res.status, stage: 'missing_five_hourly' };
+      return {
+        ok: true,
+        status: res.status,
+        current: toPart(fiveH, false),
+        weekly: weekly ? toPart(weekly, true) : null,
+      };
+    }
+
+    case 'botguard_status': {
+      const t0 = Date.now();
+      const salt = hexNonce();
+      const bgRes = await getBotguardToken('test', salt, '');
+      return {
+        ok: bgRes.ok,
+        ready: !!(state.bg && state.bg.ready),
+        tokenLen: bgRes.token ? bgRes.token.length : 0,
+        hasBangPrefix: !!(bgRes.token && bgRes.token.startsWith('!')),
+        hasServerToken: !!tokens.PI9WOb,
+        serverTokenLen: tokens.PI9WOb ? tokens.PI9WOb.length : 0,
+        bundleCount: Array.isArray(state.bgBundleUrls) ? state.bgBundleUrls.length : 0,
+        logCount: (state.bg && state.bg.logCount) || 0,
+        hookCount: (state.bg && state.bg.hookCount) || 0,
+        stage: bgRes.stage,
+        elapsedMs: Date.now() - t0,
+      };
+    }
+
+    default:
+      throw new Error('unknown hollow step: ' + step);
+  }
+}

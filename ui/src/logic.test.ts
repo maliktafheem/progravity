@@ -1,0 +1,770 @@
+import { describe, expect, it } from 'vitest';
+import { heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
+import type { ChatSummary, Modes } from './tauri';
+
+describe('modes and approvals', () => {
+  it('migrates the old Auto switch once and keeps a saved mode', () => {
+    expect(initialPerm('plan', true)).toBe('plan');
+    expect(initialPerm(null, true)).toBe('auto');
+    expect(initialPerm('bogus', false)).toBe('ask');
+    expect(initialPerm('toString', false)).toBe('ask');
+  });
+
+  it('shows every argument of a held call, so nothing that changes it is hidden', () => {
+    const v = askView({ id: 1, kind: 'call', tool: 'exec_command', args: { cmd: 'npm test', workdir: 'pkg', yield_ms: 5000, env: { CI: '1' } } });
+    expect(v.title).toBe('Allow Gemini to run a command?');
+    expect(v.preview).toEqual([{ kind: null, text: '> npm test' }]);
+    expect(v.workdir).toBe('pkg');
+    expect(v.rest).toEqual(['env: {"CI":"1"}']);
+    expect(v.held).toBe(true);
+  });
+
+  it("names the subagent whose question is shown in its parent's reply", () => {
+    expect(askView({ id: 4, kind: 'call', tool: 'write_file', args: { path: 'a', content: '' }, worker: 'agent-2' }).title).toBe('Allow subagent agent-2 to write a file?');
+    expect(askView({ id: 5, kind: 'card', tool: 'mystery', args: null, worker: 'agent-1', title: 'x' }).title).toBe('Allow subagent agent-1 to use a tool?');
+  });
+
+  it('previews an edit as removed and added lines and warns about replace_all', () => {
+    const v = askView({ id: 2, kind: 'card', tool: 'edit file', args: { path: 'a.ts', old_string: 'x\ny', new_string: 'z', replace_all: true } });
+    expect(v.path).toBe('a.ts');
+    expect(v.preview.map(l => l.text)).toEqual(['-x', '-y', '+z']);
+    expect(v.notes).toEqual(['Replaces every occurrence in the file, not just one.']);
+    expect(v.rest).toEqual([]);
+    expect(v.held).toBe(false);
+  });
+
+  it('treats a card\'s text "true" as stopping the command', () => {
+    const v = askView({ id: 3, kind: 'card', tool: 'write stdin', args: { session_id: '4', kill: 'true', chars: '' } });
+    expect(v.notes).toEqual(['Stops the command.']);
+    expect(v.rest).toEqual([]);
+  });
+
+  it('shows every replacement of a multi-edit, in order', () => {
+    const v = askView({ id: 6, kind: 'call', tool: 'edit_file', args: { path: 'a.ts', edits: [{ old_string: 'a', new_string: 'b' }, { old_string: 'c', new_string: 'd', replace_all: true }] } });
+    expect(v.preview.map(l => l.text)).toEqual(['Edit 1 of 2', '-a', '+b', 'Edit 2 of 2, every occurrence', '-c', '+d']);
+    expect(v.notes).toEqual(['Some edits replace every occurrence in the file, not just one.']);
+    expect(v.rest).toEqual([]);
+  });
+
+  it('asks for a web page by its URL and lists the paging fields', () => {
+    const v = askView({ id: 7, kind: 'call', tool: 'web_fetch', args: { url: 'https://example.com/a', offset: 24000 } });
+    expect(v.title).toBe('Allow Gemini to read a web page?');
+    expect(v.path).toBe('https://example.com/a');
+    expect(v.rest).toEqual(['offset: 24000']);
+  });
+
+  it('shows a project action as the program and arguments it starts, and offers to remember it', () => {
+    const action = { definition: { name: 'build', program: 'npm', args: ['run', 'build'], folder: '.', timeout_ms: 300_000 }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\npm\\npm-cli.js', 'run', 'build'] };
+    const v = askView({ id: 9, kind: 'call', tool: 'run_action', args: { action, changes: ['Project input changed: package.json'] } });
+    expect(v.title).toBe('Allow Gemini to run the action "build"?');
+    expect(v.preview).toEqual([{ kind: null, text: '> npm run build' }]);
+    expect(v.workdir).toBe('the project folder');
+    expect(v.starts).toBe('Starts "C:\\Program Files\\nodejs\\node.exe" C:\\npm\\npm-cli.js run build');
+    expect(v.limit).toBe('Stopped after 5 min if still running.');
+    expect(v.notes).toEqual(['Changed since you allowed it: Project input changed: package.json.']);
+    expect(v.rest).toEqual([]);
+    expect(v.remember).toBe(true);
+    expect(askView({ id: 10, kind: 'card', tool: 'run_action', args: { action, changes: [] } }).remember).toBe(false);
+    expect(askView({ id: 11, kind: 'call', tool: 'exec_command', args: { cmd: 'x' } }).remember).toBe(false);
+    // Without the resolved action (only a name) it is a plain tool call, never offered to remember.
+    const card = askView({ id: 12, kind: 'call', tool: 'run_action', args: { name: 'build' } });
+    expect([card.remember, card.rest]).toEqual([false, ['name: "build"']]);
+  });
+
+  it('says what a screenshot will show and keeps the question visible', () => {
+    const w = askView({ id: 8, kind: 'call', tool: 'screenshot', args: { window: 'Notepad', question: 'Is the save dialog open?' } });
+    expect(w.title).toBe('Allow Gemini to take a screenshot?');
+    expect(w.notes).toEqual(['Gemini asks: "Is the save dialog open?"',
+      'Shows the first open window whose title contains "Notepad" (any case), with everything in it.',
+      'Gemini looks at it in a temporary chat; the picture is not kept.']);
+    expect(w.rest).toEqual([]);
+    for (const window of [undefined, '  ']) {
+      expect(askView({ id: 9, kind: 'call', tool: 'screenshot', args: { question: 'q', window } }).notes[1]).toBe('Shows everything on every screen, including other apps and notifications.');
+    }
+  });
+
+  it('survives a card without readable arguments', () => {
+    expect(askView({ id: 4, kind: 'card', tool: 'mystery', args: null, title: 'Use mystery?' }).title).toBe('Use mystery?');
+  });
+});
+
+describe('connection', () => {
+  it('maps the core states to words and the one helpful action', () => {
+    expect(connView('connected')).toEqual({ state: 'ok', text: 'Connected to Gemini', action: null });
+    expect(connView('sign in to Gemini').action).toBe('Open Gemini');
+    expect(connView('failed: 403, trying again in 4 min').text).toContain('4 min');
+    expect(connView('the relay says: set up the stable address again').state).toBe('bad');
+    expect(connView('').state).toBe('busy');
+  });
+});
+
+describe('steps', () => {
+  it('names a failed call with the plain verb', () => {
+    expect(stepVerb({ name: 'write_file', ok: true })).toBe('Wrote');
+    expect(stepVerb({ name: 'write_file', ok: false })).toBe('Write');
+    expect(stepArg({ name: 'list_files', ok: true })).toBe('project root');
+    expect(stepArg({ name: 'write_stdin', ok: true, args: { kill: true, session_id: 3 } })).toBe('stop 3');
+  });
+
+  it('labels the search, batch, web and subagent tools', () => {
+    expect(stepVerb({ name: 'grep_search', ok: true })).toBe('Searched');
+    expect(stepArg({ name: 'grep_search', ok: true, args: { pattern: 'TODO', dir_path: 'src' } })).toBe('TODO in src');
+    expect(stepArg({ name: 'glob', ok: true, args: { pattern: '*.rs', dir_path: '.' } })).toBe('*.rs');
+    expect(stepArg({ name: 'read_many_files', ok: true, args: { files: [{ path: 'a' }, { path: 'b' }], include: ['c/*', 'd'] } })).toBe('a, b, c/* and 1 more');
+    expect(stepArg({ name: 'web_fetch', ok: true, args: { url: 'https://example.com/docs/' } })).toBe('example.com/docs');
+    expect(stepVerb({ name: 'start_agent', ok: false })).toBe('Start subagent');
+  });
+
+  it('marks diff lines but not the file headers', () => {
+    const lines = detailLines({ name: 'edit_file', ok: true, detail: '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' });
+    expect(lines.map(l => l.kind)).toEqual([null, null, 'hunk', 'del', 'add']);
+    expect(detailLines({ name: 'exec_command', ok: true, detail: '+ not a diff' })[0].kind).toBe(null);
+  });
+
+  it('finds the newest plan, the live turn last', () => {
+    const p = (s: string) => ({ name: 'update_plan', ok: true, args: { plan: [{ step: s, status: 'pending' as const }] } });
+    expect(latestPlan([{ role: 'gemini', tools: [p('old')] }], [p('live')])![0].step).toBe('live');
+    expect(latestPlan([{ role: 'gemini', tools: [p('old'), { ...p('failed'), ok: false }] }])![0].step).toBe('old');
+    expect(latestPlan([{ role: 'user', text: 'hi' }])).toBe(null);
+  });
+});
+
+describe('reply label', () => {
+  it('splits the saved label into model and mode', () => {
+    expect(replyMeta('4 Neon High · Ask first')).toEqual({ model: '4 Neon High', perm: 'ask' });
+    expect(replyMeta('Plan')).toEqual({ model: '', perm: 'plan' });
+    expect(replyMeta('Pro, extended thinking')).toEqual({ model: 'Pro, extended thinking', perm: null });
+  });
+});
+
+describe('model picker', () => {
+  const modes: Modes = { modes: [
+    { label: 'Fast', on: false, levels: [] },
+    { label: 'Pro', on: true, levels: [{ label: 'Standard', on: true }, { label: 'Extended', on: false }] },
+  ] };
+  it('uses Gemini\'s current choice until the user picks', () => {
+    expect(sendChoice(modes, {})).toEqual({ mode: 'Pro', level: 'Standard' });
+    expect(modeLabel(modes, { level: 'Extended' })).toBe('Pro Extended');
+  });
+  it('ignores a level the chosen model does not have', () => {
+    expect(selectedLevel(modes, { mode: 'Fast', level: 'Extended' })).toBe(null);
+  });
+  it('sends the saved choice as is before the list loads', () => {
+    expect(sendChoice(null, { mode: 'Pro' })).toEqual({ mode: 'Pro', level: null });
+    expect(modeLabel(null, {})).toBe('Model');
+  });
+});
+
+describe('composer', () => {
+  const k = (ctrl: boolean, shift: boolean, alt = false) => ({ ctrl, shift, alt });
+  it('sends with Enter when on, with Ctrl+Enter always, never with Shift or Alt', () => {
+    expect(enterSends(k(false, false), true)).toBe(true);
+    expect(enterSends(k(false, false), false)).toBe(false);
+    expect(enterSends(k(true, false), true)).toBe(true);
+    expect(enterSends(k(true, false), false)).toBe(true);
+    expect(enterSends(k(false, true), true)).toBe(false);
+    expect(enterSends(k(false, false, true), true)).toBe(false);
+  });
+});
+
+describe('sidebar', () => {
+  it('shows a short age', () => {
+    const now = Date.UTC(2026, 11, 1, 12);
+    expect(age(now - 20_000, now)).toBe('now');
+    expect(age(now - 5 * 60_000, now)).toBe('5m');
+    expect(age(now - 3 * 3_600_000, now)).toBe('3h');
+    expect(age(now - 2 * 86_400_000, now)).toBe('2d');
+    expect(age(now - 20 * 86_400_000, now)).toBe('2w');
+  });
+  it('matches every word of a search in the title', () => {
+    const c = { id: '1', project: 'p', title: 'Fix the Date parser', updated: 0 };
+    expect(matchesSearch(c, 'date fix')).toBe(true);
+    expect(matchesSearch(c, 'date bug')).toBe(false);
+  });
+});
+
+describe('attachments', () => {
+  it('shows sizes and kinds as people read them', () => {
+    expect(fileSize(820)).toBe('820 bytes');
+    expect(fileSize(182 * 1024)).toBe('182 KB');
+    expect(fileSize(3.4 * 1024 * 1024)).toBe('3.4 MB');
+    expect(fileSize(1.2 * 1024 ** 3)).toBe('1.2 GB');
+    expect(fileKind('invoice-2026-11.pdf')).toBe('PDF');
+    expect(fileKind('Makefile')).toBe('File');
+  });
+  it('attaches pasted files only when no text came with them', () => {
+    expect(pasteAttaches(['Files'], 1)).toBe(true);
+    expect(pasteAttaches(['text/plain', 'text/html', 'Files'], 1)).toBe(false);
+    expect(pasteAttaches(['text/plain'], 0)).toBe(false);
+  });
+});
+
+describe('work fold and panel', () => {
+  const t = (name: string, args: Record<string, unknown> = {}, ok = true, summary?: string) => ({ name, args, ok, summary });
+  it('says in the folded line what a turn changed, ran and failed', () => {
+    const reads = [t('read_file', { path: 'a.ts' }), t('read_file', { path: 'b.ts' })];
+    expect(workBrief([...reads, t('edit_file', { path: 'src\\s.ts' }), t('exec_command', { cmd: 'npm test' })], true)).toBe('Edited s.ts, ran 1 command');
+    expect(workBrief([t('write_file', { path: 'a' }), t('edit_file', { path: 'b' }), t('edit_file', { path: 'b' })], true)).toBe('Edited 2 files');
+    expect(workBrief([t('edit_file', { path: 'src/Benachrichtigungseinstellungen.migration.test.tsx' })], true)).toBe('Edited Benachrichtigun…ion.test.tsx');
+    expect(workBrief([t('exec_command', {}, false), t('start_agent')], false)).toBe('Started 1 subagent, 1 failed');
+    // Reads only: the count when the title gives the time, nothing when the title is the count.
+    expect(workBrief(reads, true)).toBe('2 steps');
+    expect(workBrief(reads, false)).toBe('');
+    expect(workBrief([], true)).toBe('');
+  });
+  it('names looks and screenshots by what happened', () => {
+    expect([stepVerb(t('view_media', { path: 'shot.png', attach: true })), stepArg(t('view_media', { path: 'shot.png' }))]).toEqual(['Asked to see', 'shot.png']);
+    // Without attach, Gemini looked during the reply.
+    expect([stepVerb(t('view_media', { path: 'a.png' }, true, 'answered')), stepVerb(t('view_media', { path: 'a.png' }, false))]).toEqual(['Looked at', 'Look at']);
+    // A step saved before looks existed queued its file.
+    expect(stepVerb(t('view_media', { path: 'a.png' }, true, 'done'))).toBe('Asked to see');
+    expect([stepArg(t('screenshot', { window: 'Notepad' })), stepArg(t('screenshot', {}))]).toEqual(['Notepad', 'the screen']);
+  });
+  it('titles with the time when known, else the steps', () => {
+    expect(workTitle([t('read_file')], 108_000)).toBe('Worked for 1m 48s');
+    expect(workTitle([t('read_file'), t('read_file')])).toBe('Worked through 2 steps');
+  });
+  it('adds up each changed file and skips failed or other calls', () => {
+    const msgs = [{ role: 'gemini' as const, tools: [t('edit_file', { path: 'a.ts' }, true, '+4 −2'), t('edit_file', { path: 'a.ts' }, true, '+1 −0'), t('edit_file', { path: 'b.ts' }, false, '+9 −9'), t('read_file', { path: 'c.ts' })] }];
+    expect(changedFiles(msgs, [t('write_file', { path: 'd.md' }, true, 'created')])).toEqual([{ path: 'a.ts', add: 5, del: 2 }, { path: 'd.md', add: 0, del: 0 }]);
+  });
+});
+
+describe('picker', () => {
+  it('finds the @ or / word at the caret', () => {
+    expect(pickerAt('look at @src/ma', 15)).toEqual({ kind: 'file', start: 8, query: 'src/ma' });
+    expect(pickerAt('@', 1)).toEqual({ kind: 'file', start: 0, query: '' });
+    expect(pickerAt('mail me@example.com', 19)).toBe(null);
+    expect(pickerAt('@a.ts done', 10)).toBe(null);
+    expect(pickerAt('/rev', 4)).toEqual({ kind: 'cmd', start: 0, query: 'rev' });
+    expect(pickerAt('/review the parser', 18)).toBe(null);
+    expect(pickerAt('see /rev', 8)).toBe(null);
+  });
+  it('replaces only the typed word with the pick', () => {
+    expect(applyPick('look at @ma and more', { kind: 'file', start: 8, query: 'ma' }, 'src/main.ts')).toEqual({ text: 'look at @src/main.ts and more', caret: 21 });
+    expect(applyPick('/re', { kind: 'cmd', start: 0, query: 're' }, 'review')).toEqual({ text: '/review ', caret: 8 });
+  });
+});
+
+describe('git', () => {
+  it('says how the branch stands against its upstream, in words', () => {
+    const g = { branch: 'fix/x', upstream: 'origin/fix/x', ahead: 2, behind: 1 };
+    expect(gitBranchLine(g)).toEqual({ name: 'fix/x', state: '2 ahead, 1 behind', title: 'fix/x: 2 ahead, 1 behind with origin/fix/x' });
+    expect(gitBranchLine({ ...g, ahead: 0, behind: 0 }).state).toBe('up to date');
+    expect(gitBranchLine({ branch: 'new', ahead: 0, behind: 0 }).state).toBe('not pushed yet');
+    expect(gitBranchLine({ branch: null, head: 'abc1234', ahead: 0, behind: 0 })).toEqual({ name: 'detached at abc1234', state: '', title: 'detached at abc1234' });
+  });
+});
+
+describe('requests', () => {
+  it('splits a numbered plan into steps, keeping a step that spans lines whole', () => {
+    expect(planSteps('1. Create `a.txt`.\n2. Reply "done".')).toEqual(['Create `a.txt`.', 'Reply "done".']);
+    expect(planSteps('1. Check the list:\n3. not a step\n2. Write')).toEqual(['Check the list:\n3. not a step', 'Write']);
+  });
+});
+
+describe('context ring', () => {
+  it('says token counts the way the ring shows them', () => {
+    expect([0, 940, 8_512, 412_345, 999_499, 999_500, 1_048_576, 1_234_567].map(tokenCount))
+      .toEqual(['0', '940', '8.5K', '412K', '999K', '1M', '1M', '1.2M']);
+  });
+});
+
+describe('file paths in replies', () => {
+  it('links relative paths with an extension and nothing else', () => {
+    expect(['src/commands/export.ts', 'README.md:12', './a.txt', 'docs\\x.md', 'package.json', '.env.local'].map(filePath))
+      .toEqual(['src/commands/export.ts', 'README.md', 'a.txt', 'docs/x.md', 'package.json', null]);
+    for (const no of ['--json', 'npm test', '1.5', 'v2.0', '../secret.txt', 'C:\\x\\y.txt', 'https://a.b/c.js', 'invoice-cli export --json'])
+      expect(filePath(no), no).toBeNull();
+  });
+});
+
+describe('check results', () => {
+  const base = { id: 'k', name: 'test', program: 'node', args: [] as string[], folder: '.', started_at: 0, ended_at: 1, output_bytes: 0 };
+  it('says how a check ended and keeps what an out-of-date one said', () => {
+    expect(checkView({ ...base, exit_code: 0, stop_reason: 'exited', state: 'passed' }).word).toBe('Passed');
+    expect(checkView({ ...base, exit_code: 2, stop_reason: 'exited', state: 'failed' })).toEqual({ word: 'Failed', tone: 'bad', detail: 'exit code 2' });
+    expect(checkView({ ...base, exit_code: null, stop_reason: 'failed_to_start', state: 'failed' }).word).toBe('Did not start');
+    expect(checkView({ ...base, exit_code: null, stop_reason: 'timeout', state: 'stopped' }).word).toBe('Timed out');
+    expect(checkView({ ...base, exit_code: 0, stop_reason: 'exited', state: 'stale' })).toEqual({ word: 'Out of date', tone: 'stale', detail: 'passed before files changed' });
+  });
+  it('links relative file locations in output to project paths, and nothing else', () => {
+    const links = (line: string, folder = '.') => outputParts(line, folder).filter(p => p.path).map(p => [p.path, p.line]);
+    expect(links("src/x.ts(48,19): error TS2345", 'packages/cli')).toEqual([['packages/cli/src/x.ts', 48]]);
+    expect(links('  --> src\\main.rs:12:5')).toEqual([['src/main.rs', 12]]);
+    expect(links(' FAIL  ./test/a.test.ts:3 and ../b.js:9', 'pkg')).toEqual([['pkg/test/a.test.ts', 3], ['b.js', 9]]);
+    expect(links('.github/workflows/ci.yml:12 at f (src/a.test.ts:3:5)')).toEqual([['.github/workflows/ci.yml', 12], ['src/a.test.ts', 3]]);
+    for (const none of ['C:\\Users\\dev\\x.ts:4','see https://a.dev/x.js:3', 'at 127.0.0.1:5173', '../../out.js:1', 'Tests  8 passed (8)',
+      'node:internal/x.js:10', 'invoice-cli@2.4.0', 'GET registry.npmjs.org:443/react', 'x.ts:0'])
+      expect(links(none), none).toEqual([]);
+    expect(outputParts('src/x.ts:2', null)).toEqual([{ text: 'src/x.ts:2' }]);
+    expect(outputParts('a src/x.ts:2 b', '.').map(p => p.text).join('')).toBe('a src/x.ts:2 b');
+  });
+  it('links absolute locations inside the project folder, in any case and slash, and nothing outside it', () => {
+    const root = 'C:\\Work\\My App';
+    const links = (line: string, folder: string | null = '.') => outputParts(line, folder, root).filter(p => p.path).map(p => [p.path, p.line, p.text]);
+    expect(links('error at C:\\Work\\My App\\src\\a.ts:12:5 here')).toEqual([['src/a.ts', 12, 'C:\\Work\\My App\\src\\a.ts:12:5']]);
+    expect(links('c:/work/my app/lib/b.rs(3,1): warning')).toEqual([['lib/b.rs', 3, 'c:/work/my app/lib/b.rs(3,1)']]);
+    expect(links('C:\\Work\\My App\\src\\a.ts:2 and src/c.ts:4', 'pkg')).toEqual([['src/a.ts', 2, 'C:\\Work\\My App\\src\\a.ts:2'], ['pkg/src/c.ts', 4, 'src/c.ts:4']]);
+    expect(links('C:\\Work\\My App\\x.ts:7', null), 'absolute paths link even when the folder is outside').toEqual([['x.ts', 7, 'C:\\Work\\My App\\x.ts:7']]);
+    for (const none of ['C:\\Work\\My Apple\\x.ts:4', 'D:\\Work\\My App\\x.ts:4', 'C:\\Work\\My App\\x.ts', 'X:\\C:\\Work\\My App\\x.ts:2'])
+      expect(links(none), none).toEqual([]);
+    const line = 'at C:\\Work\\My App\\src\\a.ts:12 ok';
+    expect(outputParts(line, '.', root).map(p => p.text).join('')).toBe(line);
+  });
+});
+
+describe('command time limits (ADR 0021)', () => {
+  const base = { id: 1, command: 'npm test', folder: 'C:\p', started_at: 0, ended_at: null, exit_code: null, stopped: false, output_bytes: 0, expires_at: null, stop_reason: null } as const;
+  it('names when a running command stops by itself, and nothing for one kept running', () => {
+    expect(commandLimit({ ...base, expires_at: new Date(2026, 11, 5, 14, 32).getTime() })).toMatch(/^Stops by itself at (14|0?2).32.* if it is still running.$/);
+    expect(commandLimit(base)).toBeNull();
+  });
+  it('says why a command stopped and calls a limit a time-out', () => {
+    const limited = { ...base, ended_at: 5, stopped: true, stop_reason: 'turn_end_limit' as const };
+    expect(commandLimit(limited)).toBe("It stopped by itself 10 minutes after Gemini's reply ended.");
+    expect(commandState(limited).word).toBe('Timed out');
+    expect(commandState({ ...limited, stop_reason: 'user' }).word).toBe('Stopped');
+  });
+});
+
+describe('find in chat', () => {
+  it('reads a fold as shown: styled pieces join, markup and data keys do not count', () => {
+    const work = [{ blocks: [{ t: 'p' as const, c: [{ s: 'Run the ' }, { s: 'build', b: true }, { s: ' first', code: true }] }] }, { tool: 0 }];
+    const text = foldText([{ name: 'read_file', args: { path: 'src/App.tsx' }, ok: true }], work);
+    expect(text).toContain('run the build first');
+    expect(text).toContain('src/app.tsx');
+    expect(text).toContain('done');
+    // The old JSON form matched these in every fold with text between steps.
+    for (const key of ['blocks', 'code', 'tool', 'true']) expect(text).not.toContain(key);
+    expect(findQuery('  Build ')).toBe('build');
+    expect(findQuery(null)).toBe('');
+  });
+
+  it('formats inline generated image blocks and distinguishes stale usage', () => {
+    expect(blocksMarkdown([
+      { t: 'p', c: [{ s: 'Here:' }] },
+      { t: 'img', id: 'chat1/abc', alt: 'Generated image' },
+    ])).toBe('Here:\n\n[Generated image]');
+    expect(blocksMarkdown([{ t: 'p', c: [{ s: 'Guard (', b: true }, { s: 'a.js:5', code: true, b: true }, { s: '):', b: true }, { s: ' text' }] }]))
+      .toBe('**Guard (`a.js:5`):** text');
+    expect(hasUsage({ stale: true })).toBe(false);
+    expect(hasUsage({ current: { used: 42 }, stale: true })).toBe(true);
+  });
+});
+
+describe('power navigation and command palette helpers', () => {
+  const list = [
+    { id: 'c1', project: 'p1', title: 'Oldest active', updated: 10 },
+    { id: 'c2', project: 'p1', title: 'Newest active', updated: 30 },
+    { id: 'c3', project: 'p2', title: 'Pinned chat', updated: 5, pinned: true },
+    { id: 'c4', project: 'p2', title: 'Archived chat', updated: 99, archived: true },
+  ];
+
+  it('orders active chats pinned-first then newest-first, omitting archived', () => {
+    expect(orderedChats(list).map(c => c.id)).toEqual(['c3', 'c2', 'c1']);
+  });
+
+  it('cycles chats forward and backward and handles empty or missing current', () => {
+    expect(stepChat(list, 'c3', 1)?.id).toBe('c2');
+    expect(stepChat(list, 'c1', 1)?.id).toBe('c3');
+    expect(stepChat(list, 'c3', -1)?.id).toBe('c1');
+    expect(stepChat(list, null, 1)?.id).toBe('c3');
+    expect(stepChat(list, null, -1)?.id).toBe('c1');
+    expect(stepChat([], 'c1', 1)).toBe(null);
+  });
+
+  it('resolves 1-based Ctrl+1..9 slots safely', () => {
+    expect(chatAtSlot(list, 1)?.id).toBe('c3');
+    expect(chatAtSlot(list, 3)?.id).toBe('c1');
+    expect(chatAtSlot(list, 0)).toBe(null);
+    expect(chatAtSlot(list, 4)).toBe(null);
+  });
+
+  it('cycles waiting chats and returns null when none wait', () => {
+    expect(nextWaitingChat([], null)).toBe(null);
+    expect(nextWaitingChat(['c2', 'c5'], null)).toBe('c2');
+    expect(nextWaitingChat(['c2', 'c5'], 'c2')).toBe('c5');
+    expect(nextWaitingChat(['c2', 'c5'], 'c5')).toBe('c2');
+    expect(nextWaitingChat(['c2'], 'c2')).toBe('c2');
+  });
+
+  it('filters and ranks command palette items by title prefix over metadata', () => {
+    const items = [
+      { title: 'Open app data folder', subtitle: 'storage', keywords: 'settings' },
+      { title: 'Settings: General', subtitle: 'preferences' },
+      { title: 'Fix dark mode', subtitle: 'portfolio' },
+    ];
+    expect(rankPalette(items, '').length).toBe(3);
+    expect(rankPalette(items, 'settings').map(i => i.title)).toEqual(['Settings: General', 'Open app data folder']);
+    expect(rankPalette(items, 'portfolio fix').map(i => i.title)).toEqual(['Fix dark mode']);
+    expect(rankPalette(items, 'nonexistent')).toEqual([]);
+  });
+});
+
+describe('git hunk staging patch extraction', () => {
+  const twoHunkDiff = [
+    'diff --git a/src/a.ts b/src/a.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/a.ts',
+    '+++ b/src/a.ts',
+    '@@ -1,3 +1,3 @@',
+    '-const a = 1;',
+    '+const a = 2;',
+    ' const b = 3;',
+    ' const c = 4;',
+    '@@ -20,2 +20,3 @@ export function run() {',
+    '   return true;',
+    '+  // extra',
+    ' }',
+    '\\ No newline at end of file',
+    '',
+  ].join('\n');
+
+  it('numbers hunks in diffLines and extracts a valid single-hunk patch for each hunk', () => {
+    const hunks = diffLines(twoHunkDiff).filter(l => l.hunk != null).map(l => l.hunk);
+    expect(hunks).toEqual([0, 1]);
+
+    expect(extractHunkPatch('src/a.ts', twoHunkDiff, 0)).toBe([
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,3 +1,3 @@',
+      '-const a = 1;',
+      '+const a = 2;',
+      ' const b = 3;',
+      ' const c = 4;',
+      '',
+    ].join('\n'));
+
+    expect(extractHunkPatch('src/a.ts', twoHunkDiff, 1)).toBe([
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -20,2 +20,3 @@ export function run() {',
+      '   return true;',
+      '+  // extra',
+      ' }',
+      '\\ No newline at end of file',
+      '',
+    ].join('\n'));
+
+    expect(extractHunkPatch('src/a.ts', twoHunkDiff, 2)).toBeNull();
+    expect(extractHunkPatch('src/a.ts', twoHunkDiff, -1)).toBeNull();
+  });
+
+  it('preserves quoted non-ASCII headers and rejects /dev/null additions and deletions', () => {
+    const quoted = '--- "a/caf\\303\\251.txt"\n+++ "b/caf\\303\\251.txt"\n@@ -1 +1 @@\n-old\n+new\n';
+    expect(extractHunkPatch('café.txt', quoted, 0)).toBe(quoted);
+
+    const added = '--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n';
+    expect(extractHunkPatch('new.txt', added, 0)).toBeNull();
+
+    const deleted = '--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n';
+    expect(extractHunkPatch('old.txt', deleted, 0)).toBeNull();
+  });
+});
+
+describe('context folder tool steps', () => {
+  it('labels list_context_folders and annotates read-only context_folder reads', () => {
+    expect(stepVerb({ name: 'list_context_folders', ok: true })).toBe('Listed context folders');
+    expect(stepVerb({ name: 'list_context_folders', ok: false })).toBe('List context folders');
+    expect(stepArg({ name: 'list_context_folders', ok: true, args: {} })).toBe('');
+    expect(stepArg({ name: 'list_files', ok: true, args: { context_folder: 'shared-ui' } })).toBe('[shared-ui]');
+    expect(stepArg({ name: 'read_file', ok: true, args: { context_folder: 'shared-ui', path: 'src/Button.tsx' } })).toBe('[shared-ui] src/Button.tsx');
+    expect(stepArg({ name: 'grep_search', ok: true, args: { context_folder: 'docs', pattern: 'OAuth', dir_path: 'guides' } })).toBe('[docs] OAuth in guides');
+  });
+
+  it('formats MCP proxy steps and approval suggestions cleanly', () => {
+    expect(stepVerb({ name: 'mcp_list_tools', ok: true })).toBe('Listed MCP tools');
+    expect(stepArg({ name: 'mcp_list_tools', ok: true, args: {} })).toBe('configured servers');
+    expect(stepVerb({ name: 'mcp_call', ok: true })).toBe('Called MCP tool');
+    expect(stepArg({ name: 'mcp_call', ok: true, args: { server: 'github', tool: 'list_issues' } })).toBe('github/list_issues');
+    const view = askView({
+      id: 42,
+      kind: 'call',
+      tool: 'mcp_call',
+      args: { server: 'github', tool: 'list_issues', arguments: { state: 'open' } },
+      suggest_rule: { kind: 'mcp', pattern: 'github/list_issues', label: "Always allow 'github/list_issues' in this project" },
+    });
+    expect(view.title).toContain('call an MCP tool');
+    expect(view.path).toBe('github/list_issues');
+    expect(view.suggestRule?.pattern).toBe('github/list_issues');
+  });
+
+  it('says exactly what an Always allow rule covers', () => {
+    const rule = (kind: 'command' | 'web_fetch' | 'tool' | 'mcp', pattern: string) => ruleCoverage({ kind, pattern, label: '' });
+    expect(rule('command', 'cargo test')).toContain('cargo test with any further arguments, run on its own');
+    expect(rule('command', 'cargo test')).toContain('Chains, shell wrappers and full program paths still ask');
+    expect(rule('web_fetch', 'docs.rs')).toContain('its subdomains and other sites still ask');
+    expect(rule('mcp', 'github/list_issues')).toContain('list_issues on the github server, with any arguments');
+    expect(rule('tool', 'write_file')).toContain('create and overwrite any file');
+    expect(rule('tool', 'edit_file')).toContain('change any file');
+    for (const k of ['command', 'web_fetch', 'tool', 'mcp'] as const) expect(rule(k, 'a/b')).toContain('Deny rules and Plan still apply');
+  });
+});
+
+describe('new chat suggestions', () => {
+  const base = { uncommitted: 0, failedCheck: null, noAgents: false, lastChat: null, now: 10_000_000 };
+  it('offers general work when the app knows nothing else', () => {
+    expect(newChatSuggestions(base).map(s => s.key)).toEqual(['explore', 'bugs']);
+  });
+  it('puts what the project needs first and keeps four at most', () => {
+    const all = newChatSuggestions({ ...base, uncommitted: 3, failedCheck: 'test', noAgents: true, lastChat: { id: 'c1', title: 'Fix the parser', updated: 10_000_000 - 7_200_000 } });
+    expect(all.map(s => s.key)).toEqual(['review', 'check', 'agents', 'continue']);
+    expect(all[0].meta).toBe('3 files');
+    expect(all[1].text).toContain('The test check fails');
+    expect(all[3]).toMatchObject({ chat: 'c1', label: 'Continue “Fix the parser”' });
+    expect(newChatSuggestions({ ...base, uncommitted: 1 })[0].meta).toBe('1 file');
+  });
+});
+
+describe('keyboard movement', () => {
+  it('F6 walks the regions in order and wraps round, both ways', () => {
+    expect(nextRegion(4, 0, false)).toBe(1);
+    expect(nextRegion(4, 3, false)).toBe(0);
+    expect(nextRegion(4, 0, true)).toBe(3);
+    expect(nextRegion(4, 2, true)).toBe(1);
+  });
+  it('F6 from outside every region starts at the first (Shift: the last); no regions, nowhere', () => {
+    expect(nextRegion(3, -1, false)).toBe(0);
+    expect(nextRegion(3, -1, true)).toBe(2);
+    expect(nextRegion(3, 7, false)).toBe(0);
+    expect(nextRegion(0, -1, false)).toBe(-1);
+  });
+  it('arrow keys move between tabs and wrap; Home and End go to the ends', () => {
+    expect(tabKey('ArrowRight', 0, 3)).toBe(1);
+    expect(tabKey('ArrowRight', 2, 3)).toBe(0);
+    expect(tabKey('ArrowLeft', 0, 3)).toBe(2);
+    expect(tabKey('Home', 2, 3)).toBe(0);
+    expect(tabKey('End', 0, 3)).toBe(2);
+  });
+  it('other keys, and an empty row, move nowhere', () => {
+    expect(tabKey('ArrowDown', 0, 3)).toBeNull();
+    expect(tabKey('Enter', 1, 3)).toBeNull();
+    expect(tabKey('ArrowRight', 0, 0)).toBeNull();
+  });
+});
+
+describe('nothing new from Gemini', () => {
+  const t0 = 1_000_000;
+  it('says nothing for the first 2 minutes of quiet', () => {
+    expect(quietFor({ started: t0, heard: t0 + 5_000 }, t0 + 5_000 + 119_999, false, false)).toBeNull();
+    expect(quietFor({ started: t0, heard: t0 + 5_000 }, t0 + 5_000 + 120_000, false, false)).toBe(120_000);
+  });
+  it('counts from the start when Gemini has not done anything yet', () => {
+    expect(quietFor({ started: t0, heard: 0 }, t0 + 150_000, false, false)).toBe(150_000);
+  });
+  it('is not silence while Gemini waits for the user or for a running command', () => {
+    expect(quietFor({ started: t0, heard: t0 }, t0 + 600_000, true, false)).toBeNull();
+    expect(quietFor({ started: t0, heard: t0 }, t0 + 600_000, false, true)).toBeNull();
+  });
+  it('says nothing for a reply that has no start time (a subagent shown in the panel)', () => {
+    expect(quietFor({ started: 0, heard: 0 }, t0, false, false)).toBeNull();
+  });
+  it('reads in whole minutes', () => {
+    expect(quietText(120_000)).toBe('Nothing new from Gemini for 2 minutes');
+    expect(quietText(179_000)).toBe('Nothing new from Gemini for 2 minutes');
+    expect(quietText(60_000)).toBe('Nothing new from Gemini for 1 minute');
+  });
+});
+
+describe('typing on a question or plan card', () => {
+  const k = (key: string, mods: Partial<{ ctrlKey: boolean; altKey: boolean; metaKey: boolean; isComposing: boolean }> = {}) =>
+    ({ key, ctrlKey: false, altKey: false, metaKey: false, ...mods });
+  it('starts an own answer with a typed letter, digit or sign', () => {
+    expect(typesText(k('a'))).toBe(true);
+    expect(typesText(k('7'))).toBe(true);
+    expect(typesText(k('é'))).toBe(true);
+  });
+  it('leaves Space (ticks a box), named keys and shortcuts alone', () => {
+    expect(typesText(k(' '))).toBe(false);
+    expect(typesText(k('Enter'))).toBe(false);
+    expect(typesText(k('ArrowDown'))).toBe(false);
+    expect(typesText(k('c', { ctrlKey: true }))).toBe(false);
+    expect(typesText(k('a', { altKey: true }))).toBe(false);
+    expect(typesText(k('a', { isComposing: true }))).toBe(false);
+  });
+  it('moves the typed answer to the composer after any draft, losing neither', () => {
+    expect(appendDraft('', '  use the fixture  ')).toBe('use the fixture');
+    expect(appendDraft('Also check the CSV\n', 'use the fixture')).toBe('Also check the CSV\n\nuse the fixture');
+    expect(appendDraft('keep me', '   ')).toBe('keep me');
+  });
+});
+
+describe("keeping the reader's place", () => {
+  const view = { viewHeight: 600, margin: 16, follow: false };
+  it('follows the end while there is no answer text yet (steps only)', () => {
+    expect(followScroll({ ...view, scrollHeight: 2000, answerTop: null })).toEqual({ top: 1400, anchor: false });
+  });
+  it('follows the end while the answer still fits under the top', () => {
+    expect(followScroll({ ...view, scrollHeight: 2000, answerTop: 1500 })).toEqual({ top: 1400, anchor: false });
+  });
+  it("stops with the answer's start in view once the answer is taller than the view", () => {
+    expect(followScroll({ ...view, scrollHeight: 2200, answerTop: 1500 })).toEqual({ top: 1484, anchor: true });
+  });
+  it('follows the end when the user chose to, however long the answer', () => {
+    expect(followScroll({ ...view, scrollHeight: 5000, answerTop: 1500, follow: true })).toEqual({ top: 4400, anchor: false });
+  });
+  it('keeps a short thread at the top and keeps the find bar clear', () => {
+    expect(followScroll({ ...view, scrollHeight: 400, answerTop: 100 })).toEqual({ top: 0, anchor: false });
+    expect(followScroll({ ...view, margin: 56, scrollHeight: 2200, answerTop: 1500 })).toEqual({ top: 1444, anchor: true });
+  });
+});
+
+describe('steer markers', () => {
+  it("lists each steer with the step whose result carried it, skipping empty ones", () => {
+    const tools = [
+      { name: 'read_file', ok: true },
+      { name: 'edit_file', ok: true, steered: [{ id: 'q1', text: 'Use two spaces' }, { id: 'q2', text: '  ' }] },
+      { name: 'exec_command', ok: true, steered: null },
+      { name: 'exec_command', ok: false, steered: [{ text: 'Skip the slow tests' }] },
+    ];
+    expect(steersOf(tools)).toEqual([{ after: 2, text: 'Use two spaces' }, { after: 4, text: 'Skip the slow tests' }]);
+    expect(steersOf([])).toEqual([]);
+  });
+  it('lets find in chat open a fold that holds a steer', () => {
+    expect(foldText([{ name: 'read_file', ok: true, steered: [{ text: 'Use Two Spaces' }] }])).toContain('use two spaces');
+  });
+});
+
+describe('Up recalls the last message', () => {
+  const msgs = [
+    { role: 'user' as const, text: 'First' },
+    { role: 'gemini' as const },
+    { role: 'user' as const, text: 'Add a --json flag' },
+    { role: 'bang' as const, text: 'git status' },
+    { role: 'gemini' as const },
+  ];
+  it('brings back the last message the user sent, in an empty box', () => {
+    expect(recallLast(msgs, '')).toBe('Add a --json flag');
+    expect(recallLast(msgs, '  \n')).toBe('Add a --json flag');
+  });
+  it('never replaces a draft, and does nothing in a chat with no message yet', () => {
+    expect(recallLast(msgs, 'half typed')).toBeNull();
+    expect(recallLast([], '')).toBeNull();
+    expect(recallLast([{ role: 'user', files: [{ name: 'a.png', size: 1 }] }], '')).toBeNull();
+  });
+});
+
+describe('Ctrl+Z for app actions', () => {
+  it('leaves Ctrl+Z to text fields and answers it everywhere else', () => {
+    expect(isTextEntry({ tagName: 'TEXTAREA' })).toBe(true);
+    expect(isTextEntry({ tagName: 'INPUT', type: 'text' })).toBe(true);
+    expect(isTextEntry({ tagName: 'INPUT', type: 'search' })).toBe(true);
+    expect(isTextEntry({ tagName: 'INPUT' })).toBe(true);
+    expect(isTextEntry({ tagName: 'DIV', isContentEditable: true })).toBe(true);
+    // Not text: the app's Undo runs.
+    expect(isTextEntry({ tagName: 'INPUT', type: 'checkbox' })).toBe(false);
+    expect(isTextEntry({ tagName: 'BUTTON' })).toBe(false);
+    expect(isTextEntry({ tagName: 'BODY' })).toBe(false);
+    expect(isTextEntry(null)).toBe(false);
+  });
+});
+
+describe('shortcut search', () => {
+  const rows: [string, string][] = [['Ctrl K', 'Command palette (chats and actions)'], ['Ctrl F', 'Find in this chat'], ['Ctrl Tab', 'Next chat (Shift for previous)']];
+  it('finds a row by what it does, every word', () => {
+    expect(keyRowsFor(rows, 'find').map(r => r[0])).toEqual(['Ctrl F']);
+    expect(keyRowsFor(rows, 'next chat').map(r => r[0])).toEqual(['Ctrl Tab']);
+    expect(keyRowsFor(rows, 'CHAT')).toHaveLength(3);
+  });
+  it('finds a row by its keys, with spaces or plus signs', () => {
+    expect(keyRowsFor(rows, 'ctrl+k').map(r => r[0])).toEqual(['Ctrl K']);
+    expect(keyRowsFor(rows, 'Ctrl  F').map(r => r[0])).toEqual(['Ctrl F']);
+  });
+  it('keeps every row for an empty search and none for a miss', () => {
+    expect(keyRowsFor(rows, '  ')).toHaveLength(3);
+    expect(keyRowsFor(rows, 'zzz')).toEqual([]);
+    expect(keyRowsFor(rows, '+')).toHaveLength(0);
+  });
+});
+
+describe('number keys in menus', () => {
+  const k = (key: string, mods: Partial<{ ctrlKey: boolean; altKey: boolean; metaKey: boolean; shiftKey: boolean }> = {}) =>
+    ({ key, ctrlKey: false, altKey: false, metaKey: false, shiftKey: false, ...mods });
+  it('picks rows 1 to 9 with a bare number key', () => {
+    expect(menuNumber(k('1'))).toBe(1);
+    expect(menuNumber(k('9'))).toBe(9);
+  });
+  it('ignores 0, letters and numbers with a modifier', () => {
+    expect(menuNumber(k('0'))).toBeNull();
+    expect(menuNumber(k('a'))).toBeNull();
+    expect(menuNumber(k('10'))).toBeNull();
+    expect(menuNumber(k('2', { ctrlKey: true }))).toBeNull();
+    expect(menuNumber(k('2', { shiftKey: true }))).toBeNull();
+  });
+});
+
+describe('several chats at once', () => {
+  const shown = ['a', 'b', 'c', 'd'];
+  it('Ctrl-click adds and removes, keeping the open chat with the first pick', () => {
+    expect(togglePick([], 'c', 'a', shown)).toEqual(['a', 'c']);
+    expect(togglePick(['a', 'c'], 'd', 'a', shown)).toEqual(['a', 'c', 'd']);
+    expect(togglePick(['a', 'c'], 'c', 'a', shown)).toEqual(['a']);
+    // The open chat itself, or one not in the sidebar (archived and folded), is not added by itself.
+    expect(togglePick([], 'a', 'a', shown)).toEqual(['a']);
+    expect(togglePick([], 'b', 'zz', shown)).toEqual(['b']);
+    expect(togglePick([], 'b', null, shown)).toEqual(['b']);
+  });
+  it('Shift-click picks the run from the last click, either way', () => {
+    expect(pickRange(shown, 'b', 'd')).toEqual(['b', 'c', 'd']);
+    expect(pickRange(shown, 'd', 'a')).toEqual(['a', 'b', 'c', 'd']);
+    expect(pickRange(shown, null, 'c')).toEqual(['c']);
+    expect(pickRange(shown, 'gone', 'c')).toEqual(['c']);
+    expect(pickRange(shown, 'a', 'gone')).toEqual([]);
+  });
+  const chat = (id: string, more: Record<string, unknown> = {}) => ({ id, project: 'p1', title: id, updated: 0, ...more });
+  it('Archive acts on the open ones, and restores when every pick is archived', () => {
+    const chats = [chat('a'), chat('b', { archived: true }), chat('c')];
+    expect(bulkPlan(chats, ['a', 'b', 'c'], null, 'archive')).toEqual({ restore: false, ids: ['a', 'c'], left: 0 });
+    expect(bulkPlan(chats, ['b'], null, 'archive')).toEqual({ restore: true, ids: ['b'], left: 0 });
+    expect(bulkPlan(chats, ['gone'], null, 'archive')).toEqual({ restore: false, ids: [], left: 0 });
+  });
+  it('Move leaves a working chat and a worktree chat, and skips one already there', () => {
+    const chats = [chat('a'), chat('b'), chat('c', { worktree: { branch: 'x', path: 'y' } }), chat('d', { project: 'p2' })];
+    expect(bulkPlan(chats as never, ['a', 'b', 'c', 'd'], 'b', 'move', 'p2')).toEqual({ restore: false, ids: ['a'], left: 2 });
+  });
+});
+
+describe('plan line in a narrow window', () => {
+  it('names the step Gemini is on, or the next one', () => {
+    expect(planLine([{ step: 'Read', status: 'completed' }, { step: 'Write tests\nfor export', status: 'in_progress' }, { step: 'Run', status: 'pending' }])).toBe('Step 2 of 3: Write tests');
+    expect(planLine([{ step: 'Read', status: 'completed' }, { step: 'Run', status: 'pending' }])).toBe('Step 2 of 2: Run');
+  });
+  it('shows nothing without a plan or once every step is done', () => {
+    expect(planLine(null)).toBeNull();
+    expect(planLine([])).toBeNull();
+    expect(planLine([{ step: 'Read', status: 'completed' }])).toBeNull();
+  });
+});
+
+describe('interrupted chats at start-up', () => {
+  const c = (id: string, updated: number, more: Partial<ChatSummary> = {}): ChatSummary => ({ id, project: 'p', title: id, updated, ...more });
+  it('lists only the chats the core found cut off, newest first, never archived ones', () => {
+    const list = interruptedChats([c('a', 1, { interrupted: true }), c('b', 3), c('c', 5, { interrupted: true }), c('d', 9, { interrupted: true, archived: true })]);
+    expect(list.map(x => x.id)).toEqual(['c', 'a']);
+    expect(interruptedChats([c('a', 1), c('b', 2, { interrupted: false })])).toEqual([]);
+  });
+  it('says how many in plain words', () => {
+    expect(interruptedHeading(1)).toBe('A chat stopped when the app closed');
+    expect(interruptedHeading(3)).toBe('3 chats stopped when the app closed');
+  });
+});
+
+describe('storage page', () => {
+  it('lists the parts that hold anything, largest first, with their share', () => {
+    const rows = storageRows({ total: 1000, partial: false, leftovers: 0, parts: [
+      { id: 'chats', bytes: 250, files: 3 }, { id: 'browser', bytes: 700, files: 9 }, { id: 'undo', bytes: 0, files: 0 }, { id: 'other', bytes: 50, files: 1 }] });
+    expect(rows.map(r => [r.id, r.share])).toEqual([['browser', 70], ['chats', 25], ['other', 5]]);
+    expect(rows[0].label).toBe('Google sign-in and browser data');
+    expect(storageRows({ total: 0, partial: false, leftovers: 0, parts: [{ id: 'chats', bytes: 0, files: 0 }] })).toEqual([]);
+  });
+});
+
+describe('messages held at the usage limit', () => {
+  it('says when they go, with the day when it is not today', () => {
+    const now = new Date(2026, 11, 11, 15, 5).getTime();
+    expect(heldText(new Date(2026, 11, 11, 18, 40).getTime(), now)).toBe('Sends at 18:40, when the usage limit resets');
+    expect(heldText(new Date(2026, 11, 12, 9, 3).getTime(), now)).toBe('Sends tomorrow at 09:03, when the usage limit resets');
+    expect(heldText(new Date(2026, 11, 15, 7, 0).getTime(), now)).toMatch(/^Sends \S+ at 07:00, when the usage limit resets$/);
+  });
+});

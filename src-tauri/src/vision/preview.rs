@@ -1,0 +1,206 @@
+//! Small copies of what a look showed Gemini, so the chat's trace can show them too (owner,
+//! 2026-12-04: "when looked at a screenshot/scan, it should also show that scan/screenshot or
+//! multiple of those"). An image or screenshot becomes one JPEG, a PDF its first pages. They are
+//! drawn with Windows' own decoders and PDF renderer, kept in `looks/<chat>/` beside chats.json and
+//! removed once their chat is gone (`sweep`).
+use crate::attach::Attachment;
+use std::path::PathBuf;
+
+/// The longest side of a preview of an image, in pixels.
+const MAX_SIDE: u32 = 1600;
+/// A PDF page's preview width, in pixels.
+const PAGE_WIDTH: u32 = 1000;
+/// Pages shown of a PDF: the trace is a glance, not a reader.
+const MAX_PAGES: u32 = 6;
+
+fn dir() -> Result<PathBuf, String> {
+    crate::store::data_dir().map(|d| d.join("looks"))
+}
+
+/// An id the store made: letters and digits only, so it can never leave the folder.
+fn plain_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Previews of `files` for `chat`, as "<chat>/<id>" in order. A file Windows cannot draw is left
+/// out (logged), since the look itself does not depend on it.
+pub fn make(chat: &str, files: &[Attachment]) -> Vec<String> {
+    if !plain_id(chat) { return vec![]; }
+    let mut out = vec![];
+    for f in files {
+        let pages = if f.name.to_lowercase().ends_with(".pdf") { render::pdf(&f.path, PAGE_WIDTH, MAX_PAGES) }
+            else if f.image { render::image(&f.path, MAX_SIDE).map(|p| vec![p]) }
+            else { continue };
+        let saved = pages.and_then(|pages| {
+            let folder = dir()?.join(chat);
+            std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+            pages.into_iter().map(|jpeg| {
+                let id = crate::store::new_id();
+                std::fs::write(folder.join(format!("{id}.jpg")), jpeg).map_err(|e| e.to_string())?;
+                Ok(format!("{chat}/{id}"))
+            }).collect::<Result<Vec<_>, String>>()
+        });
+        match saved {
+            Ok(ids) => out.extend(ids),
+            Err(e) => crate::log::add(format!("look: no preview of {} ({e})", f.name)),
+        }
+    }
+    out
+}
+
+/// Save a downloaded generated image for `chat`, returning `"<chat>/<id>"` for `look_image`.
+/// Rejects non-image payloads and images over 16 MB; cleaned up automatically by `sweep()`.
+pub fn save_generated(chat: &str, bytes: &[u8]) -> Option<String> {
+    const MAX_GEN_BYTES: usize = 16 * 1024 * 1024;
+    if !plain_id(chat) || bytes.is_empty() || bytes.len() > MAX_GEN_BYTES {
+        return None;
+    }
+    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let is_jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
+    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    if !(is_png || is_jpeg || is_webp) {
+        return None;
+    }
+    let folder = dir().ok()?.join(chat);
+    std::fs::create_dir_all(&folder).ok()?;
+    let id = crate::store::new_id();
+    std::fs::write(folder.join(format!("{id}.jpg")), bytes).ok()?;
+    Some(format!("{chat}/{id}"))
+}
+
+/// A preview's bytes, for the trace ("<chat>/<id>" as `make` returned it).
+#[tauri::command]
+pub async fn look_image(webview: tauri::Webview, image: String) -> Result<tauri::ipc::Response, String> {
+    crate::attach::main_only(&webview)?;
+    let (chat, id) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i)).ok_or("Not a preview.")?;
+    let path = dir()?.join(chat).join(format!("{id}.jpg"));
+    let bytes = tokio::fs::read(&path).await.map_err(|_| "This preview is no longer kept.")?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Remove previews `make` returned (a look that failed after all).
+pub fn remove(images: &[String]) {
+    let Ok(root) = dir() else { return };
+    for image in images {
+        if let Some((chat, id)) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i)) {
+            let _ = std::fs::remove_file(root.join(chat).join(format!("{id}.jpg")));
+        }
+    }
+}
+
+/// Remove the previews of chats that no longer exist (deleted, evicted at the history limit, or
+/// removed with their project).
+pub fn sweep() {
+    let Ok(root) = dir() else { return };
+    let Ok(entries) = std::fs::read_dir(&root) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if crate::store::chat_project(&name).is_none() {
+            if let Err(err) = std::fs::remove_dir_all(e.path()) { crate::log::add(format!("look: could not remove old previews ({err})")); }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod render {
+    use std::path::Path;
+    use windows::{
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapEncoder, BitmapInterpolationMode, BitmapPixelFormat,
+                            BitmapTransform, ColorManagementMode, ExifOrientationMode},
+        Storage::{FileAccessMode, StorageFile, Streams::{DataReader, IRandomAccessStream, InMemoryRandomAccessStream}},
+    };
+
+    fn err(e: windows::core::Error) -> String { e.message().to_string() }
+
+    fn file(path: &Path) -> Result<StorageFile, String> {
+        StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(path.as_os_str())).map_err(err)?.join().map_err(err)
+    }
+
+    fn bytes(stream: &InMemoryRandomAccessStream) -> Result<Vec<u8>, String> {
+        let size = u32::try_from(stream.Size().map_err(err)?).map_err(|_| "The preview is too large.")?;
+        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).map_err(err)?).map_err(err)?;
+        reader.LoadAsync(size).map_err(err)?.join().map_err(err)?;
+        let mut out = vec![0; size as usize];
+        reader.ReadBytes(&mut out).map_err(err)?;
+        Ok(out)
+    }
+
+    /// An image scaled to fit `max_side`, as a JPEG. EXIF rotation is ignored: screenshots and
+    /// scans have none (ponytail: respect it if phone photos come out sideways).
+    pub fn image(path: &Path, max_side: u32) -> Result<Vec<u8>, String> {
+        let stream: IRandomAccessStream = file(path)?.OpenAsync(FileAccessMode::Read).map_err(err)?.join().map_err(err)?;
+        let decoder = BitmapDecoder::CreateAsync(&stream).map_err(err)?.join().map_err(err)?;
+        let (w, h) = (decoder.PixelWidth().map_err(err)?, decoder.PixelHeight().map_err(err)?);
+        if w == 0 || h == 0 { return Err("The image has no size.".into()); }
+        let scale = (f64::from(max_side) / f64::from(w.max(h))).min(1.0);
+        let (sw, sh) = (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1));
+        let transform = BitmapTransform::new().map_err(err)?;
+        transform.SetScaledWidth(sw).map_err(err)?;
+        transform.SetScaledHeight(sh).map_err(err)?;
+        transform.SetInterpolationMode(BitmapInterpolationMode::Fant).map_err(err)?;
+        let pixels = decoder.GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, &transform,
+            ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage)
+            .map_err(err)?.join().map_err(err)?.DetachPixelData().map_err(err)?;
+        let out = InMemoryRandomAccessStream::new().map_err(err)?;
+        let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId().map_err(err)?, &out).map_err(err)?.join().map_err(err)?;
+        encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, sw, sh, 96.0, 96.0, &pixels).map_err(err)?;
+        encoder.FlushAsync().map_err(err)?.join().map_err(err)?;
+        bytes(&out)
+    }
+
+    /// The first `max_pages` pages of a PDF, each `width` pixels wide, as JPEGs.
+    pub fn pdf(path: &Path, width: u32, max_pages: u32) -> Result<Vec<Vec<u8>>, String> {
+        let doc = PdfDocument::LoadFromFileAsync(&file(path)?).map_err(err)?.join().map_err(err)?;
+        let options = PdfPageRenderOptions::new().map_err(err)?;
+        options.SetDestinationWidth(width).map_err(err)?;
+        options.SetBitmapEncoderId(BitmapEncoder::JpegEncoderId().map_err(err)?).map_err(err)?;
+        (0..doc.PageCount().map_err(err)?.min(max_pages)).map(|i| {
+            let out = InMemoryRandomAccessStream::new().map_err(err)?;
+            doc.GetPage(i).map_err(err)?.RenderWithOptionsToStreamAsync(&out, &options).map_err(err)?.join().map_err(err)?;
+            bytes(&out)
+        }).collect()
+    }
+}
+
+#[cfg(not(windows))]
+mod render {
+    use std::path::Path;
+    pub fn image(_: &Path, _: u32) -> Result<Vec<u8>, String> { Err("Previews work on Windows only.".into()) }
+    pub fn pdf(_: &Path, _: u32, _: u32) -> Result<Vec<Vec<u8>>, String> { Err("Previews work on Windows only.".into()) }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_a_png_scaled_down_as_a_jpeg_and_ids_stay_in_their_folder() {
+        let dir = std::env::temp_dir().join(format!("progravity-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("wide.png");
+        let mut data = vec![];
+        let mut enc = png::Encoder::new(&mut data, 3200, 400);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&vec![200u8; 3200 * 400 * 3]).unwrap();
+        w.finish().unwrap();
+        std::fs::write(&png, data).unwrap();
+        let jpeg = render::image(&png, MAX_SIDE).unwrap();
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]), "a JPEG");
+        let size = jpeg.len();
+        assert!(size < 200_000, "small: {size} bytes");
+        std::fs::remove_dir_all(&dir).unwrap();
+        for bad in ["", "..", "a/b", "a\\b", "x.y", "ab cd"] { assert!(!plain_id(bad), "{bad}"); }
+        assert!(plain_id("X8PhsoJv51XR"));
+    }
+
+    #[test]
+    fn save_generated_rejects_non_images_and_invalid_chat_ids() {
+        let png = b"\x89PNG\r\n\x1a\n0000";
+        assert!(save_generated("../escape", png).is_none());
+        assert!(save_generated("validChat1", b"<html>not an image</html>").is_none());
+        assert!(save_generated("validChat1", b"").is_none());
+    }
+}

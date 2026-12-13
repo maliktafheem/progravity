@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "assets/cloudflared.exe": "bin/cloudflared.exe"
+    }
+  }
+}

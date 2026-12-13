@@ -1,0 +1,299 @@
+@import "tailwindcss";
+
+/* Progravity design tokens. See docs/design.md for the rules behind them.
+   Theme: data-theme on <html> ("light" or "dark") is set from Settings; without it, Windows decides. */
+:root {
+  color-scheme: light;
+  --frame: #f2f3f6;
+  --panel: #ffffff;
+  --surface: #ffffff;
+  --raised: #f4f5f8;
+  --select: #ffffff;
+  /* The current item of a navigation list (chats, Settings sections, Browse places): a plain fill, never a card. */
+  --nav: rgb(18 20 26 / 0.075);
+  --fill: rgb(18 20 26 / 0.045);
+  --line: rgb(18 20 26 / 0.09);
+  --line-2: rgb(18 20 26 / 0.16);
+  --text: #14151a;
+  --text-2: #434652;
+  --muted: #5f6372;
+  --accent: #1a66d9;
+  --run: #2f66c8;
+  --plan: #0a7872;
+  --auto: #9a5b00;
+  --ok: #137347;
+  --bad: #bd2d26;
+  --code: #f6f7fa;
+  --hl-key: #8a3ab9; --hl-fn: #1a66d9; --hl-str: #137347; --hl-num: #9a5b00; --hl-com: #686d7a;
+  --primary: #14151a;
+  --on-primary: #ffffff;
+  --panel-highlight: inset 0 1px 0 rgb(255 255 255 / 0.9);
+  --shadow: 0 1px 2px rgb(16 18 24 / 0.05), 0 10px 28px -14px rgb(16 18 24 / 0.14);
+  --card-shadow: 0 1px 2px rgb(16 18 24 / 0.04), 0 4px 12px -6px rgb(16 18 24 / 0.08);
+  --pop-shadow: 0 14px 36px -8px rgb(16 18 24 / 0.22), 0 0 0 1px var(--line);
+}
+/* Dark: from Windows (media query) unless Settings forces light, or forced by Settings. */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --frame: #0b0c0f; --panel: #121317; --surface: #181a20; --raised: #20232b; --select: #232730; --nav: #232730;
+    --fill: rgb(255 255 255 / 0.045); --line: rgb(255 255 255 / 0.08); --line-2: rgb(255 255 255 / 0.145);
+    --text: #f0f1f5; --text-2: #b5b9c6; --muted: #8c91a0;
+    --accent: #8ab4f8;
+    --run: #8ab4f8; --plan: #5ad0c8; --auto: #f2b850; --ok: #5cd69e; --bad: #ff7b72;
+    --code: #0e1014; --primary: #f0f1f5; --on-primary: #111318;
+    --hl-key: #d2a8ff; --hl-fn: #8ab4f8; --hl-str: #7ee2a8; --hl-num: #f2b850; --hl-com: #858a99;
+    --panel-highlight: inset 0 1px 0 rgb(255 255 255 / 0.045);
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.45), 0 12px 32px -16px rgb(0 0 0 / 0.7);
+    --card-shadow: 0 1px 2px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.04);
+    --pop-shadow: 0 20px 48px -10px rgb(0 0 0 / 0.72), 0 0 0 1px var(--line-2), inset 0 1px 0 rgb(255 255 255 / 0.06);
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --frame: #0b0c0f; --panel: #121317; --surface: #181a20; --raised: #20232b; --select: #232730; --nav: #232730;
+  --fill: rgb(255 255 255 / 0.045); --line: rgb(255 255 255 / 0.08); --line-2: rgb(255 255 255 / 0.145);
+  --text: #f0f1f5; --text-2: #b5b9c6; --muted: #8c91a0;
+  --accent: #8ab4f8;
+  --run: #8ab4f8; --plan: #5ad0c8; --auto: #f2b850; --ok: #5cd69e; --bad: #ff7b72;
+  --code: #0e1014; --primary: #f0f1f5; --on-primary: #111318;
+  --hl-key: #d2a8ff; --hl-fn: #8ab4f8; --hl-str: #7ee2a8; --hl-num: #f2b850; --hl-com: #858a99;
+  --panel-highlight: inset 0 1px 0 rgb(255 255 255 / 0.045);
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.45), 0 12px 32px -16px rgb(0 0 0 / 0.7);
+  --card-shadow: 0 1px 2px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.04);
+  --pop-shadow: 0 20px 48px -10px rgb(0 0 0 / 0.72), 0 0 0 1px var(--line-2), inset 0 1px 0 rgb(255 255 255 / 0.06);
+}
+
+@theme inline {
+  --color-frame: var(--frame);
+  --color-panel: var(--panel);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-select: var(--select);
+  --color-nav: var(--nav);
+  --color-fill: var(--fill);
+  --color-line: var(--line);
+  --color-line-2: var(--line-2);
+  --color-text: var(--text);
+  --color-text-2: var(--text-2);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-run: var(--run);
+  --color-plan: var(--plan);
+  --color-auto: var(--auto);
+  --color-ok: var(--ok);
+  --color-bad: var(--bad);
+  --color-code: var(--code);
+  --color-primary: var(--primary);
+  --color-on-primary: var(--on-primary);
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 14px;
+  --text-md: 15px;
+  --text-lg: 22px;
+  --text-xl: 28px;
+}
+
+/* The one place Gemini's colours appear: where Gemini is working, and the brand mark. Text in the
+   gradient uses darker stops on light surfaces, so it keeps 4.5:1 like any other text. */
+:root {
+  --gem: linear-gradient(90deg, #ffb547, #ff8a3d, #ff6a3d, #ff8a3d, #ffb547);
+  --gem-ink: linear-gradient(90deg, #a85a0a, #c2410c, #b23a14, #c2410c, #a85a0a);
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --gem-ink: var(--gem); } }
+:root[data-theme="dark"] { --gem-ink: var(--gem); }
+
+@layer base {
+  html, body, #root { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--frame);
+    color: var(--text);
+    font: 14px/1.5 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+    overflow: hidden;
+    position: relative;
+  }
+  #root { isolation: isolate; }
+  html[data-view="tray"] body { background: var(--surface); }
+  html[data-view="tray"] #root { height: auto; }
+  h1, h2, h3 { text-wrap: balance; }
+  p { text-wrap: pretty; }
+  button { cursor: default; touch-action: manipulation; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 7px; }
+  ::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
+  * { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+  kbd {
+    font: 500 10.5px/1 var(--font-sans);
+    letter-spacing: 0.01em;
+    color: var(--muted);
+    background: var(--fill);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 3px 5px;
+    white-space: nowrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
+}
+
+/* Elevated work surfaces: crisp hairline edge + subtle luminous top highlight (software-render safe). */
+.panel-surface {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: var(--panel-highlight), var(--shadow);
+}
+.card-surface {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--card-shadow);
+}
+.composer-dock {
+  background: var(--surface);
+  box-shadow: var(--card-shadow), 0 10px 28px -16px rgb(0 0 0 / 0.35);
+}
+
+/* ---------- Gemini at work ---------- */
+@keyframes gem-flow { to { background-position: 200% 0; } }
+.gem-text { background: var(--gem-ink); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: gem-flow 3s linear infinite; }
+.gem-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--gem); background-size: 300% 100%; animation: gem-flow 1.6s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.spin { animation: spin 1s linear infinite; }
+
+/* ---------- Gemini's answer ---------- */
+.prose { font-size: 14.5px; line-height: 1.68; letter-spacing: 0.002em; overflow-wrap: anywhere; }
+/* What Gemini wrote between its steps: part of the work, quieter than the answer. */
+[data-between] .prose { font-size: 13.5px; line-height: 1.6; color: var(--text-2); }
+.prose > * + * { margin-top: 0.78em; }
+.prose h1, .prose h2, .prose h3, .prose h4 { font-family: var(--font-display); font-weight: 600; letter-spacing: -0.015em; line-height: 1.3; margin-top: 1.35em; }
+.prose h1 { font-size: 20px; } .prose h2 { font-size: 16.5px; } .prose h3, .prose h4 { font-size: 15px; }
+.prose ul, .prose ol { padding-left: 1.4em; }
+.prose ul { list-style: disc; } .prose ol { list-style: decimal; }
+.prose li + li { margin-top: 0.3em; }
+.prose li::marker { color: var(--muted); }
+.prose blockquote { border-left: 2px solid var(--line-2); padding-left: 12px; color: var(--text-2); }
+.prose hr { border: 0; border-top: 1px solid var(--line); margin: 1.4em 0; }
+.prose a { color: var(--accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 2.5px; cursor: pointer; }
+.prose a:hover { text-decoration-color: var(--accent); }
+.prose :not(pre) > code {
+  font: 0.85em/1 var(--font-mono);
+  background: var(--fill);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0.1em 0.36em;
+}
+.prose table { border-collapse: collapse; font-size: 13.5px; display: block; overflow-x: auto; max-width: 100%; border-radius: 8px; }
+.prose th, .prose td { border: 1px solid var(--line); padding: 7px 11px; text-align: left; vertical-align: top; }
+.prose th { background: var(--fill); font-weight: 600; }
+
+/* Diffs, command output and code */
+.mono-block { font: 12.25px/1.6 var(--font-mono); background: var(--code); border: 1px solid var(--line); border-radius: 10px; overflow: auto; white-space: pre; color: var(--text); }
+.mono-block > span { display: block; min-width: max-content; padding: 0 13px; }
+.mono-block.wrap { white-space: pre-wrap; overflow-wrap: anywhere; } .mono-block.wrap > span { min-width: 0; }
+.mono-block > span:first-child { padding-top: 9px; } .mono-block > span:last-child { padding-bottom: 9px; }
+.mono-block .add { color: var(--ok); background: color-mix(in srgb, var(--ok) 11%, transparent); }
+.mono-block .del { color: var(--bad); background: color-mix(in srgb, var(--bad) 11%, transparent); }
+.mono-block .hunk { color: var(--muted); }
+
+/* A scroll bar that shows only while the pointer is over the list. */
+.quiet-scroll { scrollbar-color: transparent transparent; overscroll-behavior: contain; }
+.quiet-scroll:hover, .quiet-scroll:focus-within { scrollbar-color: var(--line-2) transparent; }
+
+/* Base UI popups (menus, tooltips) */
+.pop {
+  background: var(--surface); color: var(--text); border-radius: 12px; box-shadow: var(--pop-shadow);
+  transform-origin: var(--transform-origin); transition: opacity 130ms cubic-bezier(0.16, 1, 0.3, 1), scale 130ms cubic-bezier(0.16, 1, 0.3, 1); outline: none;
+  overscroll-behavior: contain;
+}
+.pop[data-starting-style], .pop[data-ending-style] { opacity: 0; scale: 0.97; }
+/* A card that needs you (approval, question, plan, step, usage limit) rises in once when it arrives.
+   Answered cards stay in the history, so they never animate when a chat opens. The fold of a
+   finished turn stays instant: it happens on every reply, and height animation costs layout in software rendering. */
+[data-ask]:not([data-answered]) { transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1), translate 200ms cubic-bezier(0.16, 1, 0.3, 1); }
+@starting-style { [data-ask]:not([data-answered]) { opacity: 0; translate: 0 4px; } }
+.menu-item {
+  display: grid; grid-template-columns: 16px 1fr; column-gap: 10px; align-items: start; padding: 7px 10px; margin: 0 4px;
+  border-radius: 8px; outline: none; user-select: none; transition: background-color 90ms ease;
+}
+.menu-item[data-highlighted] { background: var(--raised); }
+.menu-item[data-disabled] { opacity: 0.5; cursor: default; }
+/* Our title bar (Chrome.tsx): Close turns Windows' red; an inactive window's bar goes quiet. */
+.caption-close:hover, .caption-close:active { background: #c42b1c; color: #fff; }
+.caption-close:active { background: #c4314b; }
+.titlebar[data-inactive] > :not([role="group"]), .titlebar[data-inactive] .caption:not(:hover, [data-hover]) svg { opacity: 0.55; }
+/* A project file named in a reply opens in the panel. */
+.file-link { display: inline; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.file-link code { color: var(--accent); transition: border-color 100ms ease; }
+.file-link:hover code { text-decoration: underline; text-underline-offset: 2px; border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+/* Edge's own reveal button in password fields: the app draws its own. */
+input::-ms-reveal, input::-ms-clear { display: none; }
+.tip { white-space: pre-line; overflow-wrap: anywhere; background: var(--primary); color: var(--on-primary); font-size: 12px; line-height: 1.4; padding: 5px 9px; border-radius: 7px; max-width: 280px; }
+
+/* The mark beside a turn (design.md): a grey dot once settled; while Gemini works its amber gradient turns. */
+@property --mark-a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
+@keyframes mark-turn { to { --mark-a: 360deg; } }
+.turn-mark { width: 16px; height: 16px; flex: none; background: var(--muted); clip-path: circle(38%); }
+.turn-mark.live { background: conic-gradient(from var(--mark-a), #ffb547, #ff6a3d, #ffd08a, #ffb547); animation: mark-turn 2.4s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .turn-mark.live { animation: none; } }
+
+/* Gemini's maths (MathML from its page, rendered natively) and code colours (its highlight.js tokens). */
+math { font-family: "Cambria Math", math; font-size: 1.07em; }
+.math-block { overflow-x: auto; overflow-y: hidden; padding: 4px 0; text-align: center; }
+.math-block math { font-size: 1.15em; }
+.prose li > ul, .prose li > ol { margin-top: 0.25em; }
+.tk-key { color: var(--hl-key); } .tk-str { color: var(--hl-str); } .tk-num { color: var(--hl-num); }
+.tk-com { color: var(--hl-com); font-style: italic; } .tk-fn { color: var(--hl-fn); }
+
+/* Find in chat (Ctrl+F): every match tinted, the current one solid; contrast themes use Windows' own
+   colours for marked text. */
+:root { --find: rgb(255 200 40 / 0.35); --find-now: #ffc828; --find-now-ink: #18181d; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --find: rgb(240 180 76 / 0.3); --find-now: #f0b44c; } }
+:root[data-theme="dark"] { --find: rgb(240 180 76 / 0.3); --find-now: #f0b44c; }
+/* Marked text takes the main text colour: on the tint, muted text (dark 2.5–3.1:1) and links or code
+   colours (light 4.2:1, dark 3.6:1) fall under 4.5:1; the main colour keeps 6.5:1 or more. */
+::highlight(find) { background-color: var(--find); color: var(--text); }
+::highlight(find-now) { background-color: var(--find-now); color: var(--find-now-ink); }
+@media (forced-colors: active) {
+  ::highlight(find) { background-color: Mark !important; color: MarkText !important; }
+  ::highlight(find-now) { background-color: Highlight !important; color: HighlightText !important; }
+  :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  /* Gradients and clip-path backgrounds vanish in Windows contrast themes: switch to system colours. */
+  .gem-text { background: none; -webkit-background-clip: border-box; background-clip: border-box; color: Highlight; animation: none; }
+  .gem-dot { forced-color-adjust: none; background: Highlight; border: 1px solid Highlight; animation: none; }
+  .turn-mark { forced-color-adjust: none; background: CanvasText; }
+  .turn-mark.live { forced-color-adjust: none; background: Highlight; animation: none; }
+  .spin { border-color: ButtonBorder; border-top-color: Highlight; }
+  /* Shadows disappear in contrast themes: give menus, tooltips and cards explicit borders. */
+  .pop, .tip, .panel-surface, .card-surface, .composer-dock { border: 1px solid CanvasText; box-shadow: none; }
+  .tip { background: Canvas; color: CanvasText; }
+  .menu-item[data-highlighted], [aria-current="page"], [aria-current="true"], [role="option"][aria-selected="true"] { forced-color-adjust: none; background-color: Highlight; color: HighlightText; outline: 1px solid Highlight; }
+  .menu-item[data-highlighted] *, [aria-current="page"] *, [aria-current="true"] *, [role="option"][aria-selected="true"] * { color: inherit; background-color: transparent; }
+  .menu-item[data-disabled], button:disabled { color: GrayText; border-color: GrayText; opacity: 1; }
+  /* Shared primitives (ui.tsx): explicit contrast boundaries for buttons, switches, segments and meters. */
+  [data-variant="primary"] { border: 1px solid ButtonBorder; background-color: ButtonFace; color: ButtonText; }
+  [data-variant="primary"]:hover:not(:disabled) { forced-color-adjust: none; border-color: Highlight; background-color: Highlight; color: HighlightText; }
+  [data-segmented] { border: 1px solid ButtonBorder; }
+  [data-segment][aria-checked="true"], [role="radio"][aria-checked="true"] { forced-color-adjust: none; background-color: Highlight; color: HighlightText; border: 1px solid Highlight; }
+  [data-segment][aria-checked="true"] *, [role="radio"][aria-checked="true"] * { color: inherit; background-color: transparent; }
+  [data-switch] { border: 1px solid ButtonBorder; background-color: Canvas; }
+  [data-switch][aria-checked="true"] { forced-color-adjust: none; background-color: Highlight; border-color: Highlight; }
+  [data-switch-thumb] { forced-color-adjust: none; background-color: CanvasText; }
+  [data-switch][aria-checked="true"] [data-switch-thumb] { background-color: HighlightText; }
+  [data-meter], [role="progressbar"] { border: 1px solid CanvasText; background-color: Canvas; }
+  [data-meter-fill], [role="progressbar"] > div { forced-color-adjust: none; background-color: Highlight; }
+  /* Chats picked for a group move or archive keep their tint as an outline; the open chat keeps its fill. */
+  [data-picked] { outline: 2px solid Highlight; outline-offset: -2px; }
+  /* Small status dots (waiting, a new reply) are fills, which contrast themes drop. */
+  [data-dot] { forced-color-adjust: none; background-color: CanvasText; }
+  /* Composer mode cue: distinguish active non-default modes with a 2 px Highlight border. */
+  form[data-perm="plan"], form[data-perm="auto"], form[data-perm="full_access"] { border-width: 2px; border-color: Highlight; }
+  /* Diffs: tinted backgrounds are stripped in forced colors, so add crisp edge markers. */
+  .mono-block .add { border-left: 3px solid CanvasText; }
+  .mono-block .del { border-left: 3px dashed GrayText; }
+}

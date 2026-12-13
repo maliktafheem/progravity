@@ -1,0 +1,112 @@
+import { describe, expect, it } from 'vitest';
+import { harnessEstimate, harnessFileDiff, harnessOffered, harnessShown, harnessStatus, harnessSteps, harnessTask } from './harness';
+import { diffLines } from './logic';
+import type { HarnessRecord, HarnessRun, HarnessStage } from './tauri';
+
+const empty: HarnessRecord = { attempts: {}, edits: {}, pool: [], selection: null, reflection: null, adopted: [], attempt: null };
+const run = (stage: HarnessStage, record: Partial<HarnessRecord> = {}, more: Partial<HarnessRun> = {}): HarnessRun => ({
+  id: 'r', project: 'p', task: 'Add a flag', stage, in_flight: false, chats: [], excluded_paths: [], created_at: 0,
+  record: { ...empty, ...record }, ...more,
+});
+const changed = { kind: 'changed' as const, changes: [{ path: 'AGENTS.md', status: 'changed' as const }] };
+const ok = { chat: 'c', same_as: null, delivered: true, error: null };
+const states = (r: HarnessRun) => harnessSteps(r).map(s => s.state);
+
+describe('harness run stages', () => {
+  it('marks the stage in progress and the ones before it done', () => {
+    const r = run({ kind: 'probe' }, { attempts: { base: ok }, edits: { inv: { chat: 'e', outcome: changed, notes: '' }, dom: { chat: 'f', outcome: { kind: 'keep_base' }, notes: '' } } });
+    expect(states(r)).toEqual(['done', 'done', 'current', 'todo', 'todo', 'todo', 'todo']);
+    expect(harnessSteps(r)[1].detail).toBe('How-it-works edit changed 1 file; Codebase-knowledge edit kept your harness');
+    expect(harnessStatus(r, String)).toBe('Working: try the edits.');
+  });
+
+  it('shows a paused run at the stage it left, with when it resumes', () => {
+    const r = run({ kind: 'paused', reason: 'Your 5-hour window is at 72 %', resume_at: 5 }, { attempts: { base: ok } }, { resume: { kind: 'propose' } });
+    expect(states(r).slice(0, 3)).toEqual(['done', 'current', 'todo']);
+    expect(harnessStatus(r, t => `T${t}`)).toBe('Your 5-hour window is at 72 %. Resumes at T5.');
+    expect(harnessStatus(run({ kind: 'paused', reason: 'Paused by the owner.', resume_at: null }), String)).toBe('Paused by the owner.');
+  });
+
+  it('says which stages a finished run skipped and why', () => {
+    const r = run({ kind: 'done' }, {
+      attempts: { base: ok, inv: { ...ok, same_as: 'base' }, dom: { ...ok, same_as: 'base' }, final: { ...ok, same_as: 'base' } },
+      edits: { inv: { chat: 'e', outcome: { kind: 'keep_base' }, notes: '' }, dom: { chat: 'f', outcome: { kind: 'keep_base' }, notes: '' }, final: { chat: null, outcome: { kind: 'keep_base' }, notes: '' } },
+      selection: { choice: 'base', why: '', harness: 'base', chat: null },
+      reflection: { edits: '', error: null, experience: { cue: 'c', lesson: 'Read the tests first.', evidence: 'e', confidence: 'low' } },
+    });
+    expect(states(r)).toEqual(['done', 'done', 'skipped', 'skipped', 'skipped', 'skipped', 'done']);
+    expect(harnessSteps(r)[2].detail).toBe('Not needed: neither edit changed the harness');
+    expect(harnessSteps(r).at(-1)?.detail).toBe('Read the tests first.');
+  });
+
+  it('puts a failure on the first stage the run had not finished', () => {
+    const r = run({ kind: 'failed', error: 'The sandbox could not start.' }, { attempts: { base: { ...ok, delivered: false, error: 'The sandbox could not start.' } } });
+    expect(states(r)[0]).toBe('failed');
+    expect(harnessSteps(r)[0].detail).toBe('The sandbox could not start.');
+    expect(harnessStatus(r, String)).toBe('Ended with an error: The sandbox could not start.');
+    expect(states(run({ kind: 'stopped' }, { attempts: { base: ok } }))).toEqual(['done', 'todo', 'todo', 'todo', 'todo', 'todo', 'todo']);
+  });
+});
+
+describe('when the panel shows a run', () => {
+  const day = 24 * 60 * 60 * 1000;
+  const finished = (record: Partial<HarnessRecord>) => run({ kind: 'done' }, {
+    edits: { final: { chat: 'x', outcome: { kind: 'changed', changes: [{ path: 'AGENTS.md', status: 'changed' }, { path: '.agents/rules/a.md', status: 'added' }] }, notes: '' } },
+    selection: { choice: 'final', why: '', harness: 'final', chat: 'y' }, ...record,
+  });
+  it('keeps a finished run until the attempt is decided and the offered files are adopted', () => {
+    expect(harnessOffered(finished({}))).toEqual(['AGENTS.md', '.agents/rules/a.md']);
+    expect(harnessShown(finished({}), 30 * day)).toBe(true);
+    expect(harnessShown(finished({ attempt: 'applied', adopted: ['AGENTS.md'] }), day)).toBe(true);
+    expect(harnessShown(finished({ attempt: 'applied', adopted: ['AGENTS.md', '.agents/rules/a.md'] }), day)).toBe(false);
+    expect(harnessShown(finished({ attempt: 'discarded' }), 8 * day)).toBe(false);
+  });
+  it('drops a stopped run at once and a failed one after a day', () => {
+    expect(harnessShown(run({ kind: 'stopped' }), 0)).toBe(false);
+    expect(harnessShown(run({ kind: 'failed', error: 'x' }), day - 1)).toBe(true);
+    expect(harnessShown(run({ kind: 'failed', error: 'x' }), day)).toBe(false);
+    expect(harnessShown(run({ kind: 'base' }), 99 * day)).toBe(true);
+  });
+  it('offers no files when the pick kept your harness', () => {
+    expect(harnessOffered(finished({ selection: { choice: 'base', why: '', harness: 'base', chat: null } }))).toEqual([]);
+  });
+});
+
+describe('starting a run', () => {
+  it('states the cost and the current usage, and warns when the run will wait', () => {
+    const calm = harnessEstimate({ current: { used: 22 }, weekly: { used: 40 } });
+    expect(calm.waits).toBe(false);
+    expect(calm.text).toContain('4 to 9 Neon High turns');
+    expect(calm.text).toContain('Your 5-hour window is at 22 % and this week at 40 %.');
+    // Defaults (owner, 2026-12-12): 90 % of the window, 95 % of the week.
+    expect(harnessEstimate({ current: { used: 89 } }).waits).toBe(false);
+    expect(harnessEstimate({ current: { used: 90 } }).waits).toBe(true);
+    expect(harnessEstimate({ current: { used: 10 }, weekly: { used: 95 } }).waits).toBe(true);
+    expect(harnessEstimate({ current: { used: 10 }, weekly: { used: 85 } }, 70, 80).waits).toBe(true);
+    expect(harnessEstimate({ current: { used: 75 } }, 90, 90).waits).toBe(false);
+    expect(harnessEstimate(null).text).toContain('Usage has not been read yet');
+  });
+  it("takes the chat's last message of yours as the task", () => {
+    expect(harnessTask([{ role: 'user', text: ' first ' }, { role: 'gemini', text: 'ok' }, { role: 'user', text: '  second  ' }, { role: 'gemini' }])).toBe('second');
+    expect(harnessTask([{ role: 'user', text: '   ' }, { role: 'user' }])).toBe('');
+    expect(harnessTask([])).toBe('');
+  });
+});
+
+describe('harness file diff', () => {
+  it('marks kept, removed and added lines in order', () => {
+    const d = harnessFileDiff('AGENTS.md', 'a\nb\nc\n', 'a\nx\nc\nd\n');
+    expect(d.split('\n')).toEqual(['--- a/AGENTS.md', '+++ b/AGENTS.md', '@@ -1,3 +1,4 @@', ' a', '-b', '+x', ' c', '+d']);
+    expect(diffLines(d).filter(l => l.kind === 'add').map(l => l.next)).toEqual([2, 4]);
+  });
+  it('shows a new file and a removed file whole', () => {
+    expect(harnessFileDiff('n.md', null, 'one\ntwo').split('\n').slice(2)).toEqual(['@@ -0,0 +1,2 @@', '+one', '+two']);
+    expect(harnessFileDiff('o.md', 'gone', null).split('\n')).toEqual(['--- a/o.md', '+++ /dev/null', '@@ -1,1 +0,0 @@', '-gone']);
+  });
+  it('falls back to old-then-new past the size limit', () => {
+    const big = Array.from({ length: 1500 }, (_, i) => `l${i}`).join('\n');
+    const d = harnessFileDiff('big.md', big, `${big}\nmore`).split('\n');
+    expect(d[3]).toBe('-l0');
+    expect(d.at(-1)).toBe('+more');
+  });
+});

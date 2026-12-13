@@ -1,0 +1,215 @@
+<div align="center">
+
+<img src=".github/assets/icon.png" width="88" alt="Progravity logo">
+
+# Progravity
+
+**Use Gemini as a coding agent on Windows.**
+
+Tell Gemini what you want in plain words. It reads your project, edits files and runs commands,<br>
+and you see each step in the app. You need your Google account, nothing else: no API key and no extra cost.
+
+[![Download for Windows](https://img.shields.io/badge/Download_for_Windows-ff8a3d?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/maliktafheem/progravity-releases/releases/latest)
+
+[![Version](https://img.shields.io/github/v/release/maliktafheem/progravity-releases?label=version&color=ff8a3d)](https://github.com/maliktafheem/progravity-releases/releases/latest)
+[![Licence: MIT](https://img.shields.io/badge/licence-MIT-ff8a3d)](LICENSE)
+[![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-ff8a3d)](#what-you-need)
+
+<br>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.png">
+  <img src=".github/assets/hero-dark.png" width="900" alt="A Progravity chat. Gemini added a --json option to a project. The plan and the changed file are in the panel on the right.">
+</picture>
+
+</div>
+
+## What you get
+
+- **Your own Gemini plan.** Progravity uses the Gemini website with your Google account. There is no API key and no bill per message.
+- **Real work on your code.** Gemini opens and searches files, makes changes, runs your tests and builds, and keeps going until the task is finished.
+- **Every step on screen.** Each file Gemini reads, each change and each command appears as it happens, next to a checklist of the plan.
+- **You decide how much it can do.** Gemini can only look, or ask you before each change, or work on its own. You choose.
+- **Easy to undo.** One click puts back all the file changes from a reply.
+- **Small and quiet.** Gemini runs in a hidden window inside the app. The whole app uses about 190 MB of memory when it is idle.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["You ask"] --> B["Gemini picks<br/>the next step"] --> C["Progravity checks<br/>your rules"] --> D["The step runs in<br/>your project folder"] --> E["You see<br/>the result"]
+    D -. "until the task is done" .-> B
+```
+
+Gemini decides what to do. Progravity does it on your computer, and only in the project folders you add. Every action goes through the app first, so you can see it, allow it or stop it.
+
+## Get started
+
+```mermaid
+flowchart LR
+    A["1 · Install"] --> B["2 · Sign in<br/>to Google"] --> C["3 · Turn on<br/>instant connect"] --> D["4 · Add a<br/>project folder"] --> E["5 · Ask"]
+```
+
+### 1. Install
+
+Download `Progravity_<version>_x64-setup.exe` from the [releases page](https://github.com/maliktafheem/progravity-releases/releases/latest) and run it. You don't need administrator rights.
+
+Windows may show **"Windows protected your PC"**. This happens because the app is new and does not have a paid code signing certificate yet. Click **More info**, then **Run anyway**.
+
+### 2. Sign in to Google
+
+Open Progravity and sign in to your Google account in the window that opens. Progravity then connects Gemini by itself. This takes a minute or two.
+
+### 3. Turn on instant connect
+
+Without this step, Progravity connects Gemini again each time you open it, which takes a minute or two. With it, the app is ready in about a second. It is free, you do it once, and it takes about 3 minutes. The same steps are in the app under **Settings › Connection**.
+
+1. Make a free Cloudflare account at [dash.cloudflare.com/sign-up](https://dash.cloudflare.com/sign-up), if you don't have one.
+2. In the Cloudflare dashboard, open **Workers & Pages** once. If it asks for a name, type any name.
+3. In Progravity, open **Settings › Connection** and click **Cloudflare's token form**. The form is already filled in.
+4. Leave the end date empty, so the token does not expire. Click **Continue to summary**, then **Create Token**. Copy the token.
+5. Paste the token into Progravity and click **Set up**.
+
+Progravity keeps the token encrypted on your PC. It uses the token only to update its own small relay on your Cloudflare account. You can delete the token in the same place.
+
+### 4. Add a project folder
+
+Choose a folder with your code, or an empty folder for a new project.
+
+### 5. Ask
+
+For example: *"Explain how this project is organised"* or *"Add a dark mode switch and test it"*.
+
+### What you need
+
+- Windows 10 or 11, 64-bit
+- A Google account with Gemini. We recommend Google AI Pro: Gemini can then keep much more of a big project in mind.
+
+## Features
+
+### Work on your code
+
+- Read, search, change and create files anywhere in the project
+- Run builds, tests and scripts, with live output and a time limit
+- Attach files and pictures to a message
+- Let Gemini take screenshots of your app to check its own work
+- Let Gemini read web pages, such as documentation or an error message
+- Split a big task: Gemini can start up to three helpers that work at the same time
+- **Goal mode:** set a goal, and Gemini keeps working until it is met
+
+<img src=".github/assets/working.png" width="900" alt="Gemini working: the files it read and changed appear one by one, and the plan updates on the right.">
+
+### Stay in control
+
+Choose a mode in the message box:
+
+| Mode | What Gemini can do without asking |
+| --- | --- |
+| **Plan** | Read files and make a plan. It cannot change anything. |
+| **Ask first** | Read files. It asks before each change and each command. This is the default. |
+| **Accept edits** | Read and change files. It asks before commands. |
+| **Auto** | Most things. It asks before risky commands and before touching sensitive files. |
+| **Full access** | Everything. It asks only before screenshots. |
+
+<table>
+<tr>
+<td width="50%"><img src=".github/assets/approval.png" alt="Progravity asks: Allow Gemini to run a command? The command is npm run build and npm test."></td>
+<td width="50%"><img src=".github/assets/modes.png" alt="The mode menu: Plan, Ask first, Accept edits, Auto and Full access."></td>
+</tr>
+<tr>
+<td align="center"><sub>Gemini asks before it runs a command</sub></td>
+<td align="center"><sub>The five modes</sub></td>
+</tr>
+</table>
+
+- **Rules:** always allow a command such as `npm test`, or always block something, for one project or for all of them.
+- **Undo:** put back every file change from a reply with one click.
+- **Protected files:** in every mode, Gemini cannot open `.env` files, SSH keys, cloud logins, certificates, your Git folder or Progravity's own folder. In Auto mode, a command that touches them asks you first.
+
+### Fit it into how you work
+
+- A live checklist of the plan: what is done and what is next
+- A list of changed files, with the exact lines, where you can leave comments for Gemini
+- Git in the app: see changes, stage only the parts you want, and give a chat its own copy of the project
+- A terminal in the app
+- **Actions:** one-click buttons for commands you run often, such as build or test
+- **Schedules:** run a task at a set time
+- Project instructions: Progravity reads `AGENTS.md`, skills, slash commands and memory files, so Gemini follows your project's rules
+- Add more tools through MCP servers on your PC
+
+### Long sessions
+
+- **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary. Gemini can still look up anything from earlier.
+- **Several Google accounts:** switch with one click, or let Progravity switch when one account reaches its limit.
+- **Usage meter:** see how much of your Gemini limit is used and when it resets.
+- **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task.
+- **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
+- Light and dark themes that follow Windows, text size, find in chat (Ctrl+F), and a list of keyboard shortcuts (Ctrl+/).
+- **Updates:** Progravity updates itself and checks each update's signature before it installs it.
+
+<img src=".github/assets/new-chat.png" width="900" alt="The new chat screen in the light theme, with suggestions and keyboard hints.">
+
+## Privacy
+
+- **Your code stays on your PC.** Gemini sees only what it reads during a chat, as if you had pasted it into Gemini yourself.
+- **Your Google sign-in stays in Progravity's Gemini window.** It is not written to logs and not sent anywhere else.
+- **No account, no analytics, no tracking.** Progravity sends nothing about you. Once a day it asks GitHub if there is an update. You can turn this off.
+- **Gemini works only in the folders you add.** Its commands run with your normal Windows rights, which is why *Ask first* is the default.
+- **One data folder.** Chats and settings are in `.progravity` in your user folder. To remove everything, uninstall from **Windows Settings › Apps** and tick **Delete the application data**.
+
+The full list is in the app under **Settings › Privacy**.
+
+## Questions
+
+<details>
+<summary><b>Is it free?</b></summary>
+<br>
+Yes. Progravity is free and open source. It uses your Google account and the normal usage limits of your Gemini plan. There is nothing else to pay.
+</details>
+
+<details>
+<summary><b>Why does Windows warn me when I install it?</b></summary>
+<br>
+Windows warns about new apps that do not have a paid code signing certificate. Progravity's own updates are signed, and the app checks them before it installs them. Click <b>More info</b>, then <b>Run anyway</b>.
+</details>
+
+<details>
+<summary><b>Does it use my Gemini limits?</b></summary>
+<br>
+Yes, the same way chats on the Gemini website do. The meter in the bottom-left corner shows how much is used and when it resets. If you add more than one Google account, Progravity can move to the next one when a limit is reached.
+</details>
+
+<details>
+<summary><b>Can Gemini break my project?</b></summary>
+<br>
+In <i>Ask first</i> mode it cannot change anything until you allow it. You can undo the file changes of any reply with one click. If you use Git, you can also review every change before you keep it.
+</details>
+
+<details>
+<summary><b>Do I need to keep a browser open?</b></summary>
+<br>
+No. Gemini runs in a hidden window inside Progravity.
+</details>
+
+<details>
+<summary><b>Where do I get help?</b></summary>
+<br>
+Open an <a href="https://github.com/maliktafheem/progravity/issues">issue</a>. In the app, <b>Settings › About › Report a problem</b> makes a report you can copy into the issue. The app does not send it by itself.
+</details>
+
+## Open source
+
+Progravity is open source under the [MIT licence](LICENSE). Bug reports and pull requests are welcome. [CHANGELOG.md](CHANGELOG.md) lists the changes in each version.
+
+To build it yourself, you need Windows, [Rust](https://rustup.rs/) and [Node.js](https://nodejs.org/) 24:
+
+```powershell
+npm ci
+npm --prefix ui ci
+npm run build
+```
+
+<br>
+
+<sub>Progravity is an independent project. It is not made by, connected to or approved by Google or Cloudflare. It works by using the Gemini website, which may go against Google's terms. Use it at your own risk. The token counter uses Google's Gemma 4 tokenizer under the Apache License 2.0.</sub>

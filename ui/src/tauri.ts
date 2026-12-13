@@ -1,0 +1,839 @@
+// The only module that talks to the Rust core. Tauri's API comes from the global
+// `window.__TAURI__` (withGlobalTauri), so no JavaScript package has to match the crate's version.
+
+/** What Gemini may do in a turn (the core enforces it). */
+export type Perm = 'plan' | 'ask' | 'accept_edits' | 'auto' | 'full_access';
+/** Core permission modes, including Accept edits for the new composer controls. */
+export type TurnPermission = Perm;
+export type Theme = 'system' | 'light' | 'dark';
+export type UndoFile = { path: string } & (
+  | { status: 'restored' | 'unchanged' | 'conflict' | 'error'; error?: string; kept?: never }
+  | { status: 'removed'; kept: string; error?: never }
+);
+export interface RemovedFile { id: string; chat: string; reply: string; path: string; size: number; sha256: string; removed_at: number }
+export interface SendAttempt {
+  at_ms: number;
+  mode: TurnPermission;
+  model: { mode: string; level: string | null } | null;
+  connector: 'unchecked' | 'missing' | 'verified';
+  prompt_sha256: string;
+  attachment_sha256: string[];
+  conversation_path: string | null;
+  evidence: 'not_sent' | 'pending' | 'clicked' | 'rejected' | 'dropped' | 'reply' | 'tool';
+  tools_before: number;
+}
+export type Delivery = 'not_sent' | 'pending' | 'delivered' | 'uncertain' | 'marked_delivered' | 'resent';
+export interface TurnReceipt {
+  mode: TurnPermission;
+  input_sha256: string;
+  attempts: SendAttempt[];
+  delivery: Delivery;
+  resend_of?: string;
+  resent_as?: string;
+}
+
+export interface ContextFolder { id: string; name: string; path: string }
+export type RuleEffect = 'allow' | 'deny';
+export type RuleKind = 'command' | 'web_fetch' | 'tool' | 'mcp';
+export interface PermissionRule { id: string; effect: RuleEffect; kind: RuleKind; pattern: string }
+export interface PermissionRulesSnapshot { global: PermissionRule[]; project: PermissionRule[] }
+export interface SuggestedRule { kind: RuleKind; pattern: string; label: string }
+export type RewindMode = 'code_only' | 'conversation_only' | 'both' | 'fork';
+export interface RewindTurn {
+  index: number;
+  user_preview: string;
+  reply_id: string;
+  time: number | null;
+  checkpoint_files: string[];
+  has_checkpoint: boolean;
+}
+export interface RewindPreview { turns: RewindTurn[]; running: boolean }
+export interface RewindResult {
+  ok: boolean;
+  applied: boolean;
+  files: UndoFile[];
+  rolled_back_replies: number;
+  new_chat: ChatSummary | null;
+  message: string | null;
+}
+export interface HookView { matcher: string | null; command_label: string; timeout_ms: number }
+export interface HooksConfigView { PreToolUse: HookView[]; PostToolUse: HookView[]; Stop: HookView[] }
+/** A project's own .agents/hooks.json or .agents/mcp.json: it runs only after the owner approves its exact text. */
+export interface ConfigReview { state: 'absent' | 'off' | 'approved' | 'new' | 'changed'; sha256?: string; text?: string }
+export type ProjectConfigName = 'hooks.json' | 'mcp.json';
+export interface HooksStatus {
+  global_path: string;
+  project_path: string | null;
+  project_enabled: boolean;
+  project_trust: ConfigReview;
+  global: HooksConfigView;
+  project: HooksConfigView;
+  errors: string[];
+}
+export interface HookRunEvent {
+  chat: string;
+  event: 'PreToolUse' | 'PostToolUse' | 'Stop';
+  tool: string | null;
+  command_label: string;
+  status: 'ok' | 'error' | 'blocked' | 'timeout';
+  duration_ms: number;
+  output_preview: string;
+}
+export interface BangEntry {
+  id: string;
+  command: string;
+  exit_code: number | null;
+  output: string;
+  truncated: boolean;
+  duration_ms: number;
+  time: number;
+  included: boolean;
+}
+export interface BangRunResult { chat: string; entry: BangEntry }
+export interface BangBlock {
+  id: string;
+  exit_code: number | null;
+  output: string;
+  truncated: boolean;
+  duration_ms: number;
+}
+export interface McpServerInfo {
+  name: string;
+  source: 'global' | 'project';
+  enabled: boolean;
+  running: boolean;
+  tools: string[];
+  error: string | null;
+}
+export interface McpServersStatus {
+  global_path: string;
+  project_path: string | null;
+  project_enabled: boolean;
+  project_trust: ConfigReview;
+  servers: McpServerInfo[];
+  errors: string[];
+}
+export type ScheduleCadence =
+  | { type: 'interval'; minutes: number }
+  | { type: 'daily'; hour: number; minute: number }
+  | { type: 'weekly'; weekday: number; hour: number; minute: number };
+export interface ScheduleRun { at: number; chat: string | null; harness_run?: string; status: string; error: string | null }
+/** turn: a message in the schedule's chat; harness: a Harness² run on the prompt as its task. */
+export type ScheduleKind = 'turn' | 'harness';
+export interface ScheduleInput {
+  id?: string;
+  project: string;
+  name: string;
+  prompt: string;
+  kind?: ScheduleKind;
+  permission: TurnPermission;
+  cadence: ScheduleCadence;
+  enabled: boolean;
+}
+export interface Schedule extends ScheduleInput {
+  id: string;
+  last_run_at: number | null;
+  next_run_at: number | null;
+  last_chat: string | null;
+  last_status: string | null;
+  history: ScheduleRun[];
+}
+export interface LocalBridgeStatus {
+  enabled: boolean;
+  allow_full_access: boolean;
+  running: boolean;
+  pipe_name: string;
+  connected_clients: number;
+}
+export interface Project { id: string; name: string; path: string; instructions_enabled?: boolean; context_folders?: ContextFolder[]; permission_rules?: PermissionRule[] }
+export interface ChatWorktree { root: string; path: string; branch: string; base: string }
+export interface WorktreeHandoff { mode: 'apply' | 'merge'; branch: string; removed: boolean; summary: string }
+/** `waiting`: a question, plan or step in it waits for the user. */
+export type StoragePartId = 'chats' | 'browser' | 'undo' | 'checks' | 'looks' | 'attachments' | 'worktrees' | 'harness' | 'other';
+/** Settings -> Storage (storage.rs): bytes by part of the data folder; `leftovers` is what Remove leftovers frees. */
+export interface StorageReport { total: number; parts: { id: StoragePartId; bytes: number; files: number }[]; leftovers: number; partial: boolean }
+export interface ChatSummary { id: string; project: string; title: string; updated: number; account_id?: string; pinned?: boolean; archived?: boolean; waiting?: boolean; unread?: boolean; worktree?: ChatWorktree | null; interrupted?: boolean }
+export type CommandStopReason = 'user' | 'tool' | 'turn' | 'timeout' | 'turn_end_limit' | 'total_limit';
+export interface CommandSummary {
+  id: number; command: string; folder: string; started_at: number; ended_at: number | null;
+  exit_code: number | null; stopped: boolean; output_bytes: number;
+  expires_at: number | null; stop_reason: CommandStopReason | null;
+}
+export interface CommandOutput { output: string; dropped_bytes: number }
+export interface TerminalSnapshot {
+  id: number;
+  project: string;
+  chat?: string | null;
+  running: boolean;
+  buffer: string;
+  dropped_bytes: number;
+  exit_code: number | null;
+}
+/** MathML as data: [tag, attributes, ...children]. The app rebuilds it from an allowlist, never as markup. */
+export type MathNode = [string, Record<string, string>, ...(MathNode | string)[]];
+/** `m`: the formula (then `s` is its LaTeX source). */
+export interface Inline { s: string; b?: boolean; i?: boolean; code?: boolean; href?: string; m?: MathNode }
+/** A highlight.js token of a code block: its text and kind ("keyword", "string", …). */
+export interface Token { s: string; k?: string }
+export type Block =
+  | { t: 'p' | 'quote'; c: Inline[] }
+  | { t: 'h'; l: number; c: Inline[] }
+  | { t: 'ul' | 'ol'; items: Inline[][]; subs?: (Block[] | null)[] }
+  | { t: 'math'; s: string; m: MathNode }
+  | { t: 'hr' }
+  | { t: 'table'; rows: string[][]; cells?: Inline[][][] }
+  | { t: 'code'; lang?: string; s: string; tok?: Token[] }
+  | { t: 'img'; id: string; alt?: string };
+export interface PlanStep { step: string; status: 'pending' | 'in_progress' | 'completed' }
+export interface ToolEvent {
+  name: string;
+  args?: Record<string, unknown> & { plan?: PlanStep[] };
+  ok: boolean;
+  denialReason?: string;
+  summary?: string;
+  detail?: string;
+  ms?: number;
+  /** A look's previews ("<chat>/<id>"): what Gemini saw, for the trace (look_image). */
+  images?: string[] | null;
+  /** Messages the user typed while Gemini worked, delivered with this step's result (chat/interaction.rs). */
+  steered?: { id?: string; text: string }[] | null;
+}
+/** A file the user attached: picked, dropped or pasted. The core keeps its path. */
+export interface Attachment { id: string; name: string; size: number; image: boolean }
+/** What a sent message keeps of its attachments. */
+export interface FileRecord { name: string; size: number; image?: boolean }
+export interface Added { files: Attachment[]; refused: string[] }
+export type DragDrop = { type: 'enter' | 'drop'; paths: string[] } | { type: 'over' } | { type: 'leave' };
+export interface Message {
+  id?: string;
+  time?: number;
+  /** On a reply: when its turn ended (`time` is when it was sent); none on older replies. */
+  done?: number;
+  role: 'user' | 'gemini' | 'bang';
+  text?: string;
+  files?: FileRecord[];
+  mentions?: string[];
+  instructions?: { name: string; bytes: number }[];
+  blocks?: Block[] | BangBlock;
+  tools?: ToolEvent[];
+  error?: string;
+  mode?: string;
+  receipt?: TurnReceipt;
+  /** On a user message that started a fresh Gemini conversation (chat/handoff.rs). */
+  handoff?: Handoff;
+  /** On a reply that continued on another Google account at a usage limit. */
+  account_note?: string;
+  /** A reply's text between its steps: the work fold in order, and the answer after the last step (reply_trace.rs). */
+  segments?: { work: ({ blocks: Block[] } | { tool: number })[]; answer: Block[] } | null;
+}
+/** `tokens`: the old conversation's upper estimate; `previous`: its Gemini path; `preamble`: what the new one got. */
+export interface Handoff { tokens: number; previous: string | null; preamble_tokens: number; reason: 'auto' | 'compact' | 'account' | 'fork' | 'rewind'; preamble: string; snapshot?: string }
+export interface HandoffPreview { tokens: number; preamble: string; preamble_tokens: number; has_snapshot: boolean }
+export type CompactSnapshotStatus = 'running' | 'saved' | 'timed_out' | 'stopped' | 'unavailable';
+/** A Google account Gemini runs on. Its name and email are read from Gemini's page and stay on this computer. */
+export interface Account {
+  id: string; label: string; googleName: string | null; googleEmail: string | null;
+  createdAt: number; lastUsedAt: number; usage: Usage | null; linked: boolean;
+}
+export interface Accounts { activeId: string; accounts: Account[] }
+/** Gemini's usage limit was reached: continue the turn on `to`. `automatic`: it already switches (Settings). */
+export interface LimitOffer { chat: string; turn: number; fromId: string; fromLabel: string; toId: string; toLabel: string; reset: string; automatic: boolean }
+/** How full a chat's Gemini conversation is: an upper estimate (tokens.rs). `unseen`: the part of
+ *  `tokens` reserved for what Gemini holds that the app cannot see. `estimated`: some turns were
+ *  saved before counting existed. */
+export interface Context { tokens: number; window: number; unseen: number; estimated: boolean }
+/** `compact_notes`: set by /compact until the next message starts the fresh conversation. */
+export interface Chat extends ChatSummary { messages: Message[]; input?: Input; compact_notes?: string | null; fork_preamble?: string | null; pending_bangs?: BangEntry[] }
+
+/** What a queued item runs with: the turn's model, level and mode when it was queued. */
+export interface RunConfig { mode?: string | null; level?: string | null; permission: TurnPermission | null }
+/** A message waiting for the turn to end ("message"), for the next tool result ("steer"), an answer given after its turn ended,
+ *  or project files Gemini asked to see ("media", `files` relative to the project), sent with the next message. */
+export interface Queued { id: string; text: string; kind: 'message' | 'steer' | 'answer' | 'media'; config: RunConfig; files?: string[]; attachment_names?: string[] }
+export interface QueueItem {
+  id: string; chat: string; title: string; project: string; kind: Queued['kind'];
+  preview: string; position: number; config: RunConfig; attachment_names: string[];
+}
+/** `held_until`: Gemini's usage limit holds the queue until this time (ms); the messages go then, in order. */
+export interface QueueSnapshot { items: QueueItem[]; paused: string | null; held_until?: number | null }
+export interface WaitingChat { chat: string; title: string }
+export type SendResult = { chat: string; turn: number; reply: string } | { chat: string; queued: string };
+export interface QuestionChoice { label: string; description?: string | null }
+export interface Question { header: string; question: string; options: QuestionChoice[]; multiSelect?: boolean }
+export interface ManualStep { command: string; workdir: string; expected_files: string[] }
+type RequestInfo = { id: string; reply: string; config: RunConfig; staged?: unknown | null };
+/** Gemini's question or plan, held at its card until the user decides (no time limit). `staged`: decided, not delivered yet. */
+export type InputRequest = RequestInfo & ({ kind: 'question'; questions: Question[] } | { kind: 'plan'; plan: string });
+export type StepRequest = RequestInfo & { kind: 'step'; step: ManualStep; folder: string };
+export interface Input {
+  queue: Queued[]; steering: Queued[]; paused: string | null; request: InputRequest | null;
+  step_request?: StepRequest | null;
+}
+/** The answer to one question: chosen option indices and an optional own answer ("Other"). */
+export interface QuestionAnswer { options: number[]; other?: string }
+/** Something Gemini waits for: a call our server holds ("call", with a deadline) or Gemini's own card. */
+export interface Ask {
+  id: number;
+  kind: 'call' | 'card';
+  tool: string;
+  args: (Record<string, unknown> & Partial<ActionApproval>) | null;
+  left_ms?: number;
+  title?: string;
+  /** A subagent's question, shown in its parent's reply: the subagent's handle ("agent-2"). */
+  worker?: string;
+  /** Safe project-scoped allow rule suggested for one-click "Always allow". */
+  suggest_rule?: SuggestedRule | null;
+}
+export interface ActionDefinition {
+  name: string;
+  program: string;
+  args: string[];
+  folder: string;
+  timeout_ms?: number | null;
+}
+export interface ResolvedAction {
+  definition: ActionDefinition;
+  program_path: string;
+  launch_args: string[];
+}
+export interface ProjectAction extends ResolvedAction {
+  grant_state: 'ungranted' | 'granted' | 'changed' | 'unavailable';
+  changes: string[];
+}
+/** The args of a held run_action call. Render these locally only. */
+export interface ActionApproval {
+  action: ResolvedAction;
+  changes: string[];
+}
+/** harness.rs: one Harness² run (Propose, Probe, Compose, a blind pick, a lesson). */
+export type HarnessLabel = 'base' | 'inv' | 'dom' | 'final';
+export type HarnessStage =
+  | { kind: 'base' | 'probe' | 'compose' | 'final' | 'select' | 'reflect' | 'done' | 'stopped' }
+  | { kind: 'propose'; reason?: string }
+  | { kind: 'paused'; reason: string; resume_at: number | null }
+  | { kind: 'failed'; error: string };
+export interface HarnessAttempt { chat: string | null; same_as: HarnessLabel | null; delivered: boolean; error: string | null }
+export interface HarnessFileChange { path: string; status: 'added' | 'changed' | 'removed' }
+export type HarnessEditOutcome =
+  | { kind: 'changed'; changes: HarnessFileChange[] }
+  | { kind: 'keep_base' }
+  | { kind: 'invalid'; problems: string[] }
+  | { kind: 'failed'; error: string };
+export interface HarnessEdit { chat: string | null; outcome: HarnessEditOutcome; notes: string }
+export interface HarnessExperience { cue: string; lesson: string; evidence: string; confidence: string }
+export interface HarnessRecord {
+  attempts: Partial<Record<HarnessLabel, HarnessAttempt>>;
+  edits: Partial<Record<HarnessLabel, HarnessEdit>>;
+  pool: { id: string; labels: string[] }[];
+  selection: { choice: HarnessLabel; why: string; harness: HarnessLabel; chat: string | null } | null;
+  reflection: { edits: string; experience: HarnessExperience | null; error: string | null } | null;
+  adopted: string[];
+  attempt: 'applied' | 'discarded' | null;
+}
+export interface HarnessRun {
+  id: string;
+  project: string;
+  task: string;
+  stage: HarnessStage;
+  in_flight: boolean;
+  chats: string[];
+  excluded_paths: string[];
+  created_at: number;
+  resume?: HarnessStage | null;
+  jobs?: Record<string, unknown>;
+  record?: HarnessRecord;
+}
+export interface HarnessFileView { path: string; status: 'added' | 'changed' | 'removed'; before: string | null; after: string | null; adopted: boolean }
+export interface HarnessResult { run: HarnessRun; attempt_diff: string; attempt_truncated: boolean; reply: string; files: HarnessFileView[]; notes: string }
+export interface HarnessLibrary { experience: string; index: string }
+export type CheckState = 'passed' | 'failed' | 'stopped' | 'stale';
+export type CheckStopReason = 'exited' | 'timeout' | 'stopped' | 'failed_to_start';
+export interface CheckSummary {
+  id: string;
+  name: string;
+  program: string;
+  args: string[];
+  folder: string;
+  chat?: string | null;
+  workspace?: string | null;
+  started_at: number;
+  ended_at: number | null;
+  exit_code: number | null;
+  stop_reason: CheckStopReason;
+  state: CheckState;
+  output_bytes: number;
+  /** Git vouched for the tested files; a listed pass still matches the files on disk. */
+  git?: boolean;
+}
+export interface CheckResult extends CheckSummary {
+  tested: {
+    action_fingerprint: string;
+    workspace: { kind: 'git'; head: string | null; fingerprint: string } | { kind: 'no_git' } | { kind: 'unavailable' };
+  };
+  output_tail: string;
+  error: string | null;
+}
+/** A subagent as the core describes it (agents.rs `describe`). */
+export type AgentStatus = 'queued' | 'running' | 'stopping' | 'done' | 'failed' | 'cancelled' | 'interrupted';
+export interface AgentInfo {
+  handle: string;
+  status: AgentStatus;
+  task: string;
+  steps: number;
+  model?: string;
+  recent_steps?: string[];
+  waiting?: string;
+  error?: string;
+  result?: string;
+  /** Its own chat, once it started. */
+  chat?: string | null;
+}
+export interface UsagePart { used: number; resets?: string | null }
+export interface Usage { current?: UsagePart; weekly?: UsagePart; stale?: boolean }
+export interface Choice { label: string; hint?: string; on?: boolean }
+/** `limited`: Gemini's "Limit resets …" text for a model at its usage limit (greyed out, name hidden). */
+export interface Modes { modes: (Choice & { levels: Choice[]; limited?: string })[] }
+/** A changed file as Git reports it: M, A, D, R (path "old -> new"), ? (untracked) and so on. */
+export interface GitFile { path: string; status: string; added: number; removed: number; binary: boolean }
+export type GitScope = 'uncommitted' | 'base';
+export type GitDiffScope = GitScope | 'staged' | 'unstaged';
+export interface ReviewBundle {
+  scope: GitScope;
+  branch: string | null;
+  base: string | null;
+  files: GitFile[];
+  diff: string;
+  truncated: boolean;
+  skipped_hidden: number;
+}
+export type GitStatus = { repo: false } | {
+  repo: true;
+  /** null when HEAD is detached; then `head` is its short commit. */
+  branch: string | null;
+  head?: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  /** The branch it is compared with (main or master), if there is one. */
+  base: string | null;
+  uncommitted: GitFile[];
+  staged: GitFile[];
+  unstaged: GitFile[];
+  vs_base?: { files: GitFile[]; added: number; removed: number };
+};
+/** One level of a project folder: folders first; `dimmed` when Git ignores it. */
+export interface DirEntry { name: string; dir: boolean; size: number; dimmed: boolean }
+/** A saved slash command ("builtin" ones ship with the app and have no file). */
+export interface PromptInfo { name: string; description?: string | null; 'argument-hint'?: string | null; scope: 'global' | 'project' | 'builtin'; path?: string | null }
+export type FileScope = 'global' | 'project';
+/** What the app sends Gemini from the agent files right now, and what it could not read. */
+export interface AgentFilesStatus {
+  project_enabled: boolean | null;
+  files: { scope: string; path: string; bytes: number; included: boolean }[];
+  counts: { skills: number; commands: number; agents: number; rules: number };
+  errors: { scope: string; name: string; reason: string }[];
+}
+export interface RelayInfo { relay: string | null; relayNotice: 'rename' | 'update' | null; tokenKept: boolean }
+/** `developer`: started with PROGRAVITY_DEVELOPER=1; only then Harness², the team's own tool, shows. */
+export interface AppState extends RelayInfo { projects: Project[]; chats: ChatSummary[]; connection: string; developer: boolean }
+export type StartupStepId = 'engine' | 'signin' | 'tools' | 'models';
+export type StartupReason =
+  | 'sign_in_required'
+  | 'robot_check'
+  | 'engine_open_failed'
+  | 'engine_wake_failed'
+  | 'engine_recovery_failed'
+  | 'gemini_page_stalled'
+  | 'network_unavailable'
+  | 'gemini_server_error'
+  | 'account_mismatch'
+  | 'custom_apps_unavailable'
+  | 'custom_app_refused'
+  | 'custom_app_link_failed'
+  | 'cloudflared_missing'
+  | 'cloudflared_start_failed'
+  | 'tunnel_unavailable'
+  | 'tunnel_closed'
+  | 'relay_unavailable'
+  | 'relay_refused'
+  | 'relay_outdated'
+  | 'relay_token_refused'
+  | 'relay_update_failed'
+  | 'local_server_failed'
+  | 'connection_stopped'
+  | 'models_unavailable'
+  | 'saved_state_locked'
+  | 'saved_state_corrupt'
+  | 'saved_state_restore_failed'
+  | 'saved_state_too_large'
+  | 'saved_state_unavailable'
+  | 'data_folder_unavailable'
+  | 'previous_browser_running'
+  | 'main_window_failed'
+  | 'main_window_recovery_failed';
+export type StartupAction = 'sign_in' | 'robot_check' | 'show_gemini' | 'setup' | 'retry' | 'restart';
+type StartupIssue<A extends StartupAction = StartupAction> = { reason: StartupReason; action: A; detail: string };
+export type StartupStep = { id: StartupStepId; detail?: string } & (
+  | { status: 'waiting' | 'running' | 'done'; action?: never; reason?: never }
+  | ({ status: 'failed' } & StartupIssue<'show_gemini' | 'retry' | 'restart'>)
+  | ({ status: 'needs_user' } & StartupIssue<'sign_in' | 'robot_check' | 'setup'>)
+);
+export interface StartupState {
+  steps: StartupStep[];
+  ready: boolean;
+  started_ms: number;
+  fatal?: { title: string } & StartupIssue<'restart'>;
+}
+
+/** Local plain text for the user to review before copying. */
+export type DiagnosticReport = string;
+
+export interface Commands {
+  state_get: [{}, AppState];
+  startup_get: [{}, StartupState];
+  startup_quit: [{}, void];
+  diagnostic_report: [{}, DiagnosticReport];
+  startup_restart: [{}, void];
+  startup_retry: [{ step: StartupStepId }, void];
+  chat_get: [{ id: string }, Chat];
+  chat_seen: [{ chat: string | null }, void];
+  chat_checkpoints: [{ chat: string }, string[]];
+  chat_undo_edits: [{ chat: string; reply: string; force?: boolean }, UndoFile[]];
+  chat_removed_list: [{ chat: string }, RemovedFile[]];
+  chat_restore_removed: [{ chat: string; id: string }, string];
+  checkpoints_clear: [{}, number];
+  chat_context: [{ id: string }, Context];
+  chat_delete: [{ id: string }, void];
+  chat_search: [{ query: string }, ChatSummary[]];
+  chat_rename: [{ id: string; title: string }, ChatSummary];
+  chat_pin: [{ id: string; pinned: boolean }, ChatSummary];
+  chat_keep_paused: [{ ids: string[] }, null];
+  storage_report: [{}, StorageReport];
+  storage_clean: [{}, number];
+  chat_archive: [{ id: string; archived: boolean }, ChatSummary];
+  chat_move: [{ id: string; project: string }, ChatSummary];
+  command_list: [{ chat: string }, CommandSummary[]];
+  actions_list: [{ project: string }, ProjectAction[]];
+  checks_list: [{ project: string; chat?: string }, CheckSummary[]];
+  checks_running: [{ project: string; chat?: string }, string[]];
+  check_get: [{ project: string; id: string }, CheckResult];
+  actions_suggest: [{ project: string }, ActionDefinition[]];
+  action_add: [{ project: string; definition: ActionDefinition }, void];
+  action_edit: [{ project: string; name: string; definition: ActionDefinition }, void];
+  action_delete: [{ project: string; name: string }, void];
+  action_revoke: [{ project: string; name: string }, void];
+  command_output: [{ chat: string; id: number }, CommandOutput];
+  command_stop: [{ chat: string; id: number }, void];
+  terminal_open: [{ project: string; chat?: string; cols: number; rows: number; restart?: boolean }, TerminalSnapshot];
+  terminal_write: [{ project: string; id: number; data: string }, void];
+  terminal_resize: [{ project: string; id: number; cols: number; rows: number }, void];
+  terminal_clear: [{ project: string; id: number }, void];
+  /** Whether the shell's job runs more than the shell; null when the core cannot tell. */
+  terminal_busy: [{ project: string; id: number }, boolean | null];
+  terminal_close: [{ project: string; id: number }, void];
+  /** A folder chosen in the app's own picker (Browse.tsx). */
+  project_add: [{ path: string }, Project | null];
+  project_context_folder_add: [{ project: string; path: string }, Project];
+  project_context_folder_remove: [{ project: string; id: string }, Project];
+  project_context_folder_open: [{ project: string; id: string }, void];
+  project_remove: [{ id: string }, void];
+  open_link: [{ url: string }, void];
+  chat_send: [{ chat: string | null; project: string; text: string; mode: string | null; level: string | null; permission: TurnPermission; files: string[]; mentions?: string[] }, SendResult];
+  chat_resend: [{ chat: string; reply: string; confirmed: boolean; files?: string[]; model?: { mode: string; level?: string | null } }, { chat: string; turn: number; reply: string }];
+  chat_mark_delivered: [{ chat: string; reply: string }, void];
+  /** Show the original profile's conversation, or its history when no path was seen. */
+  chat_check_delivery: [{ chat: string; reply: string }, boolean];
+  /** Files chosen in the app's own picker. */
+  attach_pick: [{ paths: string[] }, Added];
+  attach_add: [{ paths: string[] }, Added];
+  attach_read: [{ id: string }, ArrayBuffer];
+  look_image: [{ image: string }, ArrayBuffer];
+  attach_remove: [{ id: string }, void];
+  chat_stop: [{ turn: number }, void];
+  agents_list: [{ chat: string }, AgentInfo[]];
+  agents_cancel: [{ chat: string; handle: string | null }, void];
+  project_open: [{ id: string; chat?: string }, void];
+  data_folder_open: [{}, void];
+  chat_approve: [{ id: Ask['id']; allow: boolean; reason?: string; remember?: boolean }, void];
+  chat_set_permission: [{ turn: number; permission: TurnPermission }, void];
+  usage_get: [{}, Usage | null];
+  models_get: [{}, Modes];
+  relay_setup: [{ token: string }, void];
+  relay_forget_token: [{}, void];
+  update_status: [{}, UpdateStatus];
+  update_check: [{}, UpdateStatus];
+  /** Ends in a restart on success; rejects with a short reason (busy, offline, signature, ...). */
+  update_install: [{}, void];
+  settings_get: [{}, { settings: CoreSettings; gpuNow: boolean; subagentsAvailable?: boolean }];
+  settings_set: [{ settings: CoreSettings }, void];
+  app_restart: [{}, void];
+  gemini_open: [{ visible: boolean }, void];
+  gemini_set_visible: [{ visible: boolean }, void];
+  /** delivery: "card" (Gemini gets it in this turn) or "queued" (sent as the next message). */
+  chat_answer: [{ chat: string; requestId: string; answers: QuestionAnswer[] }, { delivery: string }];
+  chat_plan_decide: [{ chat: string; requestId: string; permission: TurnPermission | null; feedback: string | null }, { delivery: string }];
+  chat_step_decide: [{ chat: string; requestId: string; decision: 'done' | 'skip' }, { delivery: 'card' | 'queued' }];
+  chat_request_dismiss: [{ chat: string; requestId: string }, void];
+  chat_queue: [{ turn: number; text: string }, string];
+  chat_steer: [{ turn: number; text: string; queuedId?: never } | { turn: number; queuedId: string; text?: never }, string];
+  /** text null removes the item. */
+  chat_queue_edit: [{ chat: string; id: string; text: string | null }, void];
+  chat_queue_resume: [{ chat?: string }, void];
+  queue_list: [undefined, QueueSnapshot];
+  /** "Add to my message": a media item's files move to the composer. */
+  chat_media_take: [{ chat: string; id: string }, Added];
+  files_list: [{ project: string; chat?: string; dir?: string }, { entries: DirEntry[]; truncated: boolean }];
+  files_read: [{ project: string; chat?: string; path: string }, { text: string; truncated: boolean; size: number }];
+  files_find: [{ project: string; chat?: string; query: string; limit?: number }, { paths: string[]; truncated: boolean }];
+  prompts_list: [{ project?: string }, PromptInfo[]];
+  prompts_save: [{ scope: FileScope; project?: string; name: string; text: string; description?: string }, null];
+  prompts_delete: [{ scope: FileScope; project?: string; name: string }, null];
+  instructions_get_global: [{}, { text: string; path: string }];
+  instructions_set_global: [{ text: string }, null];
+  instructions_open_global: [{}, null];
+  instructions_get_local: [{ project: string }, { text: string; path: string }];
+  instructions_set_local: [{ project: string; text: string }, null];
+  agent_files_status: [{ project?: string }, AgentFilesStatus];
+  agent_files_set_project_enabled: [{ project: string; enabled: boolean }, null];
+  memory_get: [{ scope: FileScope; project?: string }, { text: string; path: string }];
+  memory_set: [{ scope: FileScope; project?: string; text: string }, null];
+  prompts_expand: [{ name: string; args: string; project?: string }, string];
+  git_status: [{ project: string; chat?: string }, GitStatus];
+  git_diff: [{ project: string; chat?: string; path: string; scope: GitDiffScope }, { text: string; truncated: boolean }];
+  git_stage_file: [{ project: string; chat?: string; path: string }, null];
+  git_unstage_file: [{ project: string; chat?: string; path: string }, null];
+  git_stage_hunk: [{ project: string; chat?: string; path: string; patch: string }, null];
+  git_unstage_hunk: [{ project: string; chat?: string; path: string; patch: string }, null];
+  git_review_bundle: [{ project: string; chat?: string; scope: GitScope }, ReviewBundle];
+  /** Commits staged changes when `stagedOnly` is true, else stages every change (git add -A) first. */
+  git_commit: [{ project: string; chat?: string; message: string; stagedOnly?: boolean }, { sha: string; summary: string }];
+  git_suggest_message: [{ project: string; chat?: string }, string];
+  git_push: [{ project: string; chat?: string }, { output: string }];
+  git_worktree_create: [{ project: string; branch?: string; title?: string }, ChatSummary];
+  git_worktree_handoff: [{ chat: string; mode: 'apply' | 'merge'; remove?: boolean }, WorktreeHandoff];
+  git_worktree_remove: [{ chat: string; force?: boolean }, void];
+  /** Where the Snap Layouts overlay sits: the maximize button, in CSS px of the window (null removes it). */
+  chrome_snap: [{ rect: Rect | null }, void];
+  /** The user's choice in our right-click menu (command null: nothing chosen). */
+  context_menu_pick: [{ id: number; command: number | null }, void];
+  spell_suggest: [{ word: string }, string[]];
+  spell_add: [{ word: string }, void];
+  browse_places: [{}, Place[]];
+  browse_list: [{ path: string; files: boolean }, Listing];
+  tray_action: [{ action: 'open' | 'quit' | 'close' } | { action: 'open-chat'; chat: string }, void];
+  tray_waiting: [undefined, WaitingChat[]];
+  tray_resize: [{ height: number }, void];
+  /** A chat a notification asked to open before the UI was listening. */
+  take_open_chat: [{}, string | null];
+  accounts_get: [{}, Accounts];
+  /** Opens a new profile and its Google sign-in; Gemini's tools link by themselves after that. */
+  account_add: [{}, Accounts];
+  account_switch: [{ id: string }, Accounts];
+  account_remove: [{ id: string }, Accounts];
+  /** The answer to an `account-limit` offer (the core waits 120 s). */
+  account_limit_reply: [{ turn: number; accept: boolean }, void];
+  /** /compact: the chat's next message starts a fresh Gemini conversation, with these notes. */
+  chat_compact: [{ chat: string; notes: string | null }, void];
+  chat_handoff_preview: [{ chat: string; notes?: string | null }, HandoffPreview];
+  chat_fork: [{ chat: string; preamble: string; title?: string | null }, ChatSummary];
+  permission_rules_list: [{ project?: string }, PermissionRulesSnapshot];
+  permission_rule_add: [{ scope: FileScope; project?: string; effect: RuleEffect; kind: RuleKind; pattern: string }, PermissionRulesSnapshot];
+  permission_rule_remove: [{ scope: FileScope; project?: string; id: string }, PermissionRulesSnapshot];
+  chat_rewind_preview: [{ chat: string }, RewindPreview];
+  chat_rewind: [{ chat: string; reply: string; inclusive: boolean; mode: RewindMode; force?: boolean }, RewindResult];
+  hooks_status: [{ project?: string }, HooksStatus];
+  project_config_trust: [{ project: string; name: ProjectConfigName; sha256: string | null }, null];
+  chat_bang_run: [{ chat?: string; project: string; command: string }, BangRunResult];
+  chat_bang_toggle: [{ chat: string; id: string; included: boolean }, BangEntry[]];
+  mcp_servers_list: [{ project?: string }, McpServersStatus];
+  mcp_server_refresh: [{ project?: string; name: string }, McpServerInfo];
+  schedules_list: [{ project?: string }, Schedule[]];
+  schedule_upsert: [{ input: ScheduleInput }, Schedule];
+  schedule_delete: [{ id: string }, null];
+  schedule_toggle: [{ id: string; enabled: boolean }, Schedule];
+  schedule_run_now: [{ id: string }, Schedule];
+  harness_run_start: [{ project: string; chat?: string | null; task?: string | null }, HarnessRun];
+  harness_run_get: [{ run: string }, HarnessRun];
+  harness_run_list: [{ project: string }, HarnessRun[]];
+  harness_run_pause: [{ run: string }, HarnessRun];
+  harness_run_resume: [{ run: string }, HarnessRun];
+  harness_run_stop: [{ run: string }, HarnessRun];
+  harness_run_result: [{ run: string }, HarnessResult];
+  harness_apply_attempt: [{ run: string }, string[]];
+  harness_discard_attempt: [{ run: string }, HarnessRun];
+  harness_adopt_file: [{ run: string; path: string }, HarnessRun];
+  harness_library_get: [{ project: string }, HarnessLibrary];
+  local_bridge_status: [{}, LocalBridgeStatus];
+  local_bridge_set: [{ enabled: boolean; allowFullAccess?: boolean }, LocalBridgeStatus];
+}
+
+export interface Rect { x: number; y: number; width: number; height: number }
+/** An item of WebView2's own right-click menu; `name` is its fixed identifier ("cut", "copy", …). */
+export interface MenuEntry { id: number; name: string; label: string; enabled: boolean; separator: boolean }
+export interface ContextMenu {
+  id: number; x: number; y: number; editable: boolean; link: string | null; selection: string | null;
+  kind: 'page' | 'image' | 'selectedText' | 'audio' | 'video'; items: MenuEntry[];
+}
+export interface Place { name: string; path: string; kind: 'drive' | 'home' | 'desktop' | 'documents' | 'downloads' | 'pictures' | 'project' }
+export interface BrowseEntry { name: string; dir: boolean; size: number | null; modified: number | null }
+export interface Listing { path: string; parent: string | null; entries: BrowseEntry[]; truncated?: boolean }
+
+/** Settings the core reads before any window opens; they apply on the next start. */
+export interface CoreSettings {
+  hardwareAcceleration: boolean;
+  /** Subagents at once (1 or 2, owner 2026-12-06); the core defaults it to 1. */
+  subagents?: number;
+  /** The model a look at an image, a PDF or a screenshot asks with; none: the chat's own. */
+  lookModel?: { mode: string; level?: string | null } | null;
+  notifications?: { replies: 'never' | 'background' | 'always'; approvals: boolean; questions: boolean };
+  keepAwake?: boolean;
+  /** Start a fresh Gemini conversation at this upper token estimate (50K to 900K); null: never by itself. */
+  compactAt?: number | null;
+  /** Ask Gemini for a state snapshot in the old conversation before handoff. Defaults to on. */
+  compactSnapshot?: boolean;
+  /** At a usage limit, continue on another account without asking. */
+  autoSwitchAccount?: boolean;
+  /** Check for updates at start and once a day (release builds). Defaults to on. */
+  updateCheck?: boolean;
+  /** Hide the main window in the tray on Close. Defaults to on. */
+  closeToTray?: boolean;
+  /** Whether the user acknowledged the first-run data & risk notice (R7). */
+  privacyAccepted?: boolean;
+  permissionRules?: PermissionRule[];
+  localBridgeEnabled?: boolean;
+  localBridgeAllowFullAccess?: boolean;
+  /** A harness run pauses at or above this share of the 5-hour window (percent, default 70). */
+  harnessWindow?: number;
+  /** A harness run pauses at or above this share of the weekly limit (percent, default 80). */
+  harnessWeekly?: number;
+}
+
+/** update.rs: where the app's own update stands. */
+export type UpdateStatus =
+  | { state: 'idle' | 'checking' | 'current' | 'ready' }
+  | { state: 'available'; version: string; notes: string | null; date: string | null }
+  | { state: 'downloading'; percent: number }
+  | { state: 'failed'; reason: string };
+
+export interface Events {
+  connection: string;
+  'relay-info': RelayInfo;
+  'update-status': UpdateStatus;
+  startup: StartupState;
+  chat: { chat: string; turn: number; done: boolean; blocks?: Block[]; status?: string; segments?: Message['segments'] | null };
+  'chat-approval': { chat: string; turn: number; ask: Ask | null };
+  'chat-tool': { chat: string; turn: number; tool: ToolEvent };
+  'chat-receipt': { chat: string; reply: string };
+  'chat-delivery': { chat: string; reply: string; delivery: Delivery };
+  usage: Usage;
+  agent: { parent: string; agent: AgentInfo };
+  'store-error': string;
+  'engine-recovery': { page: number; status: 'recovering' | 'ready' | 'failed' };
+  /** A chat's conversation grew (a prompt was sent, a tool ran). */
+  context: { chat: string };
+  'compact-snapshot': { chat: string; turn: number; status: CompactSnapshotStatus };
+  'chat-input': { chat: string; input: Input };
+  'chat-organized': ChatSummary;
+  'command-update': { chat: string; id: number; kind: 'started' | 'output' | 'updated' | 'ended';
+    expires_at: number | null; stop_reason: CommandStopReason | null };
+  'terminal-output': { project: string; id: number; data: string };
+  'terminal-exit': { project: string; id: number; exit_code: number | null };
+  'check-result': { project: string };
+  /** A queued message started its own turn. */
+  'chat-started': { chat: string; turn: number; reply: string; id: string; text: string; permission: TurnPermission; mode?: string | null; level?: string | null };
+  'queue-changed': null;
+  'tray-waiting-changed': null;
+  /** The mode changed inside a turn (an approved plan). */
+  'chat-permission': { chat: string; turn: number; permission: TurnPermission };
+  /** The pointer over the native Snap Layouts overlay on our maximize button. */
+  'chrome-snap': { hover: boolean; pressed: boolean };
+  'context-menu': ContextMenu;
+  /** A notification was clicked: show this chat. */
+  'open-chat': { chat: string };
+  accounts: Accounts;
+  'account-limit': LimitOffer;
+  'account-continued': { chat: string; turn: number; note: string };
+  'permission-rules-changed': { project: string | null };
+  'chat-rewound': { chat: string; mode: RewindMode };
+  'hook-run': HookRunEvent;
+  'schedules-changed': null;
+  'harness-run': HarnessRun;
+  'local-bridge-changed': LocalBridgeStatus;
+}
+
+export interface Bridge {
+  invoke<K extends keyof Commands>(cmd: K, args?: Commands[K][0]): Promise<Commands[K][1]>;
+  listen<K extends keyof Events>(event: K, handle: (payload: Events[K]) => void): Promise<unknown> | void;
+  setTheme(theme: 'light' | 'dark' | null): void;
+  /** Text size: WebView2's page zoom, so layout and media queries follow it. */
+  setZoom(scale: number): void;
+  version(): Promise<string>;
+  /** A pasted file: its bytes go to the core as they are (no JSON). */
+  paste(name: string, bytes: ArrayBuffer): Promise<Attachment>;
+  /** Files dragged over or dropped on the window, with their paths. */
+  onDragDrop(handle: (e: DragDrop) => void): void;
+  /** This window: our own title bar's buttons and drag. */
+  win: WindowControls;
+}
+
+export interface WindowControls {
+  minimize(): void;
+  toggleMaximize(): void;
+  close(): void;
+  startDragging(): void;
+  isMaximized(): Promise<boolean>;
+  onResized(handle: () => void): void;
+}
+
+interface TauriWindow {
+  setTheme(theme: 'light' | 'dark' | null): Promise<void>;
+  minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void>; startDragging(): Promise<void>;
+  isMaximized(): Promise<boolean>; onResized(handle: () => void): Promise<unknown>;
+}
+
+declare global {
+  interface Window {
+    __TAURI__?: {
+      core: { invoke(cmd: string, args?: object | ArrayBuffer, options?: { headers: Record<string, string> }): Promise<unknown> };
+      webview: { getCurrentWebview(): { onDragDropEvent(handle: (e: { payload: DragDrop }) => void): Promise<unknown>; setZoom(scale: number): Promise<void> } };
+      event: { listen(event: string, handle: (e: { payload: unknown }) => void): Promise<unknown> };
+      window: { getCurrentWindow(): TauriWindow };
+      app: { getVersion(): Promise<string> };
+    };
+  }
+}
+
+function tauriBridge(t: NonNullable<Window['__TAURI__']>): Bridge {
+  return {
+    invoke: (cmd, args) => t.core.invoke(cmd, args ?? {}) as never,
+    listen: (event, handle) => t.event.listen(event, e => handle(e.payload as never)),
+    // The title bar follows the app's theme; null hands it back to Windows.
+    setTheme: theme => { t.window.getCurrentWindow().setTheme(theme).catch(() => {}); },
+    setZoom: scale => { t.webview.getCurrentWebview().setZoom(scale).catch(() => {}); },
+    version: () => t.app.getVersion(),
+    paste: (name, bytes) => t.core.invoke('attach_paste', bytes, { headers: { 'x-name': encodeURIComponent(name) } }) as Promise<Attachment>,
+    onDragDrop: handle => { void t.webview.getCurrentWebview().onDragDropEvent(e => handle(e.payload)); },
+    win: windowControls(t.window.getCurrentWindow()),
+  };
+}
+
+function windowControls(w: TauriWindow): WindowControls {
+  const quiet = (p: Promise<unknown>) => { p.catch(() => {}); };
+  return {
+    minimize: () => quiet(w.minimize()),
+    toggleMaximize: () => quiet(w.toggleMaximize()),
+    close: () => quiet(w.close()),
+    startDragging: () => quiet(w.startDragging()),
+    isMaximized: () => w.isMaximized().catch(() => false),
+    onResized: handle => quiet(w.onResized(handle)),
+  };
+}
+
+/** Set before the app starts: the real core, or (in `npm run dev` without Tauri) the mock. */
+export let bridge: Bridge;
+
+export async function connect(): Promise<void> {
+  if (window.__TAURI__) bridge = tauriBridge(window.__TAURI__);
+  else if (import.meta.env.DEV) bridge = await (await import('./mock')).mockBridge();
+  else throw new Error('Progravity must run inside its app window.');
+}

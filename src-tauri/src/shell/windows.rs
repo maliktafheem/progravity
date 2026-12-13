@@ -1,0 +1,371 @@
+use std::{
+    ffi::{OsStr, OsString},
+    io::{self, PipeReader, PipeWriter},
+    os::windows::{ffi::{OsStrExt, OsStringExt}, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Mutex, OnceLock},
+};
+use windows::{core::{PCWSTR, PWSTR}, Win32::{
+    Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0},
+    System::{JobObjects::*, SystemInformation::GetSystemDirectoryW, Threading::*},
+}};
+
+pub(super) mod sandbox;
+
+pub(super) struct Job(OwnedHandle, Option<sandbox::Environment>);
+
+impl Job {
+    fn new() -> io::Result<Self> {
+        let handle = unsafe { CreateJobObjectW(None, PCWSTR::null()) }?;
+        let job = Self(unsafe { own(handle) }, None);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        unsafe {
+            SetInformationJobObject(raw(&job.0), JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(), size_of_val(&limits) as u32)?;
+        }
+        Ok(job)
+    }
+
+    pub(super) fn stop(&self) -> io::Result<()> {
+        unsafe { TerminateJobObject(raw(&self.0), 1) }?;
+        Ok(())
+    }
+
+    pub(super) fn active(&self) -> io::Result<bool> {
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        unsafe {
+            QueryInformationJobObject(Some(raw(&self.0)), JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(), size_of_val(&info) as u32, None)?;
+        }
+        Ok(info.ActiveProcesses != 0)
+    }
+}
+
+/// Ends a long-lived helper (cloudflared) whenever Progravity ends, also when it is killed or
+/// crashes: Windows closes the app's handle to this kill-on-close job, which ends its processes.
+pub(crate) fn end_with_app(process: std::os::windows::io::RawHandle) -> io::Result<()> {
+    let job = match APP_JOB.get() {
+        Some(job) => job,
+        None => { let Job(handle, _) = Job::new()?; APP_JOB.get_or_init(|| handle) }
+    };
+    unsafe { AssignProcessToJobObject(raw(job), HANDLE(process)) }?;
+    Ok(())
+}
+
+static APP_JOB: OnceLock<OwnedHandle> = OnceLock::new();
+
+#[test]
+fn a_helper_joins_the_app_job() {
+    let mut child = Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >NUL"]).spawn().unwrap();
+    end_with_app(child.as_raw_handle()).unwrap();
+    let mut inside = windows::core::BOOL(0);
+    let checked = unsafe { IsProcessInJob(raw(&child), Some(raw(APP_JOB.get().unwrap())), &mut inside) };
+    let _ = child.kill();
+    checked.unwrap();
+    assert!(inside.as_bool());
+}
+
+fn raw(handle: &impl AsRawHandle) -> HANDLE { HANDLE(handle.as_raw_handle()) }
+
+unsafe fn own(handle: HANDLE) -> OwnedHandle {
+    unsafe { OwnedHandle::from_raw_handle(handle.0) }
+}
+
+struct Attributes {
+    list: LPPROC_THREAD_ATTRIBUTE_LIST,
+    _storage: Vec<usize>,
+}
+
+impl Attributes {
+    fn new() -> io::Result<Self> {
+        let mut bytes = 0;
+        let _ = unsafe { InitializeProcThreadAttributeList(None, 2, None, &mut bytes) };
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+        unsafe { InitializeProcThreadAttributeList(Some(list), 2, None, &mut bytes) }?;
+        Ok(Self { list, _storage: storage })
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.list) };
+    }
+}
+
+pub(super) struct Process {
+    pub(super) job: Job,
+    pub(super) process: OwnedHandle,
+    pub(super) output: PipeReader,
+    pub(super) input: PipeWriter,
+    pub(super) stderr: Option<PipeReader>,
+}
+
+pub(super) fn shell() -> io::Result<&'static Path> {
+    static PWSH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if let Some(path) = PWSH.get_or_init(|| {
+        std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths)
+            .filter(|dir| dir.is_absolute() && !in_windows_apps(dir))
+            .filter_map(|dir| dir.join("pwsh.exe").canonicalize().ok())
+            .find(|path| !in_windows_apps(path) && path.is_file()))
+    }) {
+        return Ok(path);
+    }
+    static SYSTEM_SHELL: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = SYSTEM_SHELL.get() { return Ok(path); }
+    let mut directory = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut directory)) } as usize;
+    if len == 0 || len >= directory.len() { return Err(io::Error::last_os_error()); }
+    let path = PathBuf::from(OsString::from_wide(&directory[..len]))
+        .join(r"WindowsPowerShell\v1.0\powershell.exe");
+    Ok(SYSTEM_SHELL.get_or_init(|| path))
+}
+
+// Store aliases and the packaged executable fail to launch with PROC_THREAD_ATTRIBUTE_JOB_LIST.
+fn in_windows_apps(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str().eq_ignore_ascii_case(OsStr::new("WindowsApps")))
+}
+
+/// Quote one Windows argv argument, including backslashes before a quote or the closing quote.
+fn quote(arg: &OsStr, line: &mut Vec<u16>) {
+    const SLASH: u16 = b'\\' as u16;
+    const QUOTE: u16 = b'"' as u16;
+    line.push(QUOTE);
+    let mut slashes = 0;
+    for c in arg.encode_wide() {
+        if c == SLASH { slashes += 1; continue; }
+        line.extend(std::iter::repeat_n(SLASH, if c == QUOTE { 2 * slashes + 1 } else { slashes }));
+        slashes = 0;
+        line.push(c);
+    }
+    line.extend(std::iter::repeat_n(SLASH, 2 * slashes));
+    line.push(QUOTE);
+}
+
+fn environment(explicit: Option<&[(OsString, OsString)]>) -> Vec<u16> {
+    let overrides = [
+        ("NO_COLOR", Some("1")), ("GIT_PAGER", Some("cat")), ("PAGER", Some("cat")),
+        ("PROGRAVITY_DEV_BRIDGE_TOKEN", None), ("GOS_DEV_BRIDGE_TOKEN", None),
+    ];
+    let source = explicit.map_or_else(|| std::env::vars_os().collect(), <[_]>::to_vec);
+    let mut vars: Vec<_> = source.into_iter().filter(|(name, _)| {
+        !overrides.iter().any(|(key, _)| name.eq_ignore_ascii_case(OsStr::new(key)))
+    }).collect();
+    vars.extend(overrides.into_iter().filter_map(|(key, value)| Some((key.into(), value?.into()))));
+    vars.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(key.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+// Rust's Command inherits all inheritable handles on Windows. Its internal lock does not
+// cover our CreateProcessW call, so app-owned launches share this lock with the shell.
+static PROCESS_CREATION: Mutex<()> = Mutex::new(());
+
+pub(crate) fn create_process<T>(launch: impl FnOnce() -> T) -> T {
+    let _creation = PROCESS_CREATION.lock().unwrap();
+    launch()
+}
+
+pub(crate) fn capture_process(command: &mut Command) -> io::Result<Output> {
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    create_process(|| command.spawn())?.wait_with_output()
+}
+
+pub(super) fn spawn(cmd: &str, cwd: &Path) -> io::Result<Process> {
+    let shell = shell()?;
+    let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
+    spawn_program(shell, &["-NoLogo", "-NoProfile", "-Command", &script], cwd)
+}
+
+pub(super) fn spawn_program(program: &Path, args: &[impl AsRef<OsStr>], cwd: &Path) -> io::Result<Process> {
+    spawn_program_io(program, args, cwd, false, None)
+}
+
+pub(super) fn spawn_program_io(
+    program: &Path, args: &[impl AsRef<OsStr>], cwd: &Path, split_stderr: bool,
+    env: Option<&[(OsString, OsString)]>,
+) -> io::Result<Process> {
+    spawn_program_with_policy(program, args, cwd, split_stderr, env, None)
+}
+
+pub(super) fn spawn_program_with_policy(
+    program: &Path, args: &[impl AsRef<OsStr>], cwd: &Path, split_stderr: bool,
+    env: Option<&[(OsString, OsString)]>, policy: Option<sandbox::Policy>,
+) -> io::Result<Process> {
+    if let Some(policy) = &policy { policy.check_program(program)?; }
+    let mut job = Job::new().map_err(|e| io::Error::other(format!("Create job: {e}")))?;
+    job.1 = policy.as_ref().map(sandbox::Environment::create).transpose()?;
+    let (child_in, input) = io::pipe()?;
+    let (output, child_out) = io::pipe()?;
+    let (stderr, child_err) = if split_stderr {
+        let (reader, writer) = io::pipe()?;
+        (Some(reader), Some(writer))
+    } else { (None, None) };
+    let process = with_child_pipe_handles(child_in, child_out, child_err, |pipes| spawn_in_job(program, &job, pipes, args, cwd, env))?;
+    Ok(Process { job, process, output, input, stderr })
+}
+
+fn with_child_pipe_handles<T>(
+    child_in: PipeReader,
+    child_out: PipeWriter,
+    child_err: Option<PipeWriter>,
+    launch: impl FnOnce(&[HANDLE]) -> io::Result<T>,
+) -> io::Result<T> {
+    create_process(move || {
+        // Drop both inheritable handles before releasing the creation lock, including on error.
+        let (child_in, child_out, child_err) = (child_in, child_out, child_err);
+        let mut pipes = vec![raw(&child_in), raw(&child_out)];
+        pipes.extend(child_err.as_ref().map(raw));
+        for &pipe in &pipes {
+            unsafe { SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+                .map_err(|e| io::Error::other(format!("Mark pipe for inheritance: {e}")))?;
+        }
+        launch(&pipes)
+    })
+}
+
+fn spawn_in_job(
+    program: &Path, job: &Job, pipes: &[HANDLE], args: &[impl AsRef<OsStr>], cwd: &Path,
+    env: Option<&[(OsString, OsString)]>,
+) -> io::Result<OwnedHandle> {
+    let jobs = [raw(&job.0)];
+    let sandbox = job.1.as_ref();
+    let attributes = Attributes::new()?;
+    // The attribute arrays stay live through CreateProcessW and attribute-list destruction.
+    unsafe {
+        UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            Some(pipes.as_ptr().cast()), size_of_val(pipes), None, None)
+            .map_err(|e| io::Error::other(format!("Set pipe attributes: {e}")))?;
+        if let Some(sandbox) = sandbox {
+            sandbox.attach(attributes.list)?;
+        } else {
+            UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                Some(jobs.as_ptr().cast()), size_of_val(&jobs), None, None)
+                .map_err(|e| io::Error::other(format!("Set job attributes: {e}")))?;
+        }
+    }
+    let startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: size_of::<STARTUPINFOEXW>() as u32, dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: pipes[0], hStdOutput: pipes[1], hStdError: *pipes.last().expect("stdout handle"),
+            ..Default::default()
+        },
+        lpAttributeList: attributes.list,
+    };
+    let mut line = Vec::new();
+    let program = crate::browse::display_path(program);
+    let program = OsStr::new(&program);
+    quote(program, &mut line);
+    for arg in args {
+        line.push(b' ' as u16);
+        quote(arg.as_ref(), &mut line);
+    }
+    if line.len() >= 32_767 {
+        return Err(io::Error::other("The program and arguments exceed the Windows command line limit."));
+    }
+    line.push(0);
+    let wide = |s: &OsStr| s.encode_wide().chain([0]).collect::<Vec<_>>();
+    let exe = wide(program);
+    // Never the `\\?\` form canonicalize gives: cmd.exe (npm runs scripts with it) rejects it as a
+    // UNC path and starts in the Windows folder instead.
+    let cwd = wide(OsStr::new(&crate::browse::display_path(cwd)));
+    let env = environment(env);
+    let mut info = PROCESS_INFORMATION::default();
+    unsafe {
+        let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        let flags = if sandbox.is_some() { flags | CREATE_SUSPENDED } else { flags };
+        CreateProcessW(PCWSTR(exe.as_ptr()), Some(PWSTR(line.as_mut_ptr())), None, None, true,
+            flags,
+            Some(env.as_ptr().cast()), PCWSTR(cwd.as_ptr()), &startup.StartupInfo, &mut info)
+            .map_err(|e| io::Error::other(format!("Create process in job: {e}")))?;
+        let thread = own(info.hThread);
+        let process = own(info.hProcess);
+        if sandbox.is_some() {
+            let assigned = AssignProcessToJobObject(raw(&job.0), raw(&process));
+            let launched = assigned.map_err(io::Error::from).and_then(|()| {
+                match ResumeThread(raw(&thread)) {
+                    1 => Ok(()),
+                    u32::MAX => Err(io::Error::last_os_error()),
+                    _ => Err(io::Error::other("The sandbox process did not resume as expected.")),
+                }
+            });
+            if let Err(error) = launched {
+                if TerminateProcess(raw(&process), 1).is_ok() {
+                    let _ = WaitForSingleObject(raw(&process), 5_000);
+                }
+                return Err(error);
+            }
+        }
+        Ok(process)
+    }
+}
+
+pub(super) fn exit_code(process: &OwnedHandle) -> io::Result<i32> {
+    let mut code = 0;
+    unsafe { GetExitCodeProcess(raw(process), &mut code) }?;
+    Ok(code as i32)
+}
+
+pub(super) fn wait_exit(process: &OwnedHandle) -> io::Result<i32> {
+    if unsafe { WaitForSingleObject(raw(process), u32::MAX) } != WAIT_OBJECT_0 {
+        return Err(io::Error::last_os_error());
+    }
+    exit_code(process)
+}
+
+#[test]
+fn another_child_cannot_keep_a_shell_pipe_open() {
+    use std::{io::Read, os::windows::process::CommandExt, sync::{mpsc, TryLockError}, thread, time::Duration};
+
+    let (child_in, _input) = io::pipe().unwrap();
+    let (mut output, child_out) = io::pipe().unwrap();
+    let (checked, check) = mpsc::channel();
+    let (launch, blocked) = with_child_pipe_handles(child_in, child_out, None, |_| {
+        let launch = thread::spawn(move || {
+            let blocked = matches!(PROCESS_CREATION.try_lock(), Err(TryLockError::WouldBlock));
+            checked.send(blocked).unwrap();
+            let mut command = Command::new(shell().unwrap());
+            command.args(["-NoLogo", "-NoProfile", "-Command", "[Console]::ReadLine()"])
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW.0);
+            create_process(|| command.spawn()).unwrap()
+        });
+        Ok((launch, check.recv().unwrap()))
+    }).unwrap();
+
+    let mut child = launch.join().unwrap();
+    let (read, eof) = mpsc::channel();
+    let reader = thread::spawn(move || read.send(output.read(&mut [0])).unwrap());
+    let result = eof.recv_timeout(Duration::from_secs(2));
+    let was_running = child.try_wait().unwrap().is_none();
+    drop(child.stdin.take());
+    child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(blocked, "another process must wait while the pipes can be inherited");
+    assert!(was_running);
+    assert_eq!(result.unwrap().unwrap(), 0);
+}
+
+#[test]
+fn a_child_starts_in_the_plain_form_of_a_verbatim_folder() {
+    use std::io::Read;
+    let dir = std::env::temp_dir().canonicalize().unwrap();
+    assert!(dir.to_string_lossy().starts_with(r"\\?\"), "canonicalize gives the verbatim form");
+    // The child's own working directory, as Windows gave it (cmd.exe refuses the verbatim form).
+    let args = ["-NoLogo", "-NoProfile", "-Command", "[Environment]::CurrentDirectory"];
+    // The job stays open while reading: closing it ends the child.
+    let Process { output: mut out, process, job: _job, .. } = spawn_program(shell().unwrap(), &args, &dir).unwrap();
+    let mut text = String::new();
+    out.read_to_string(&mut text).unwrap();
+    drop(process);
+    assert_eq!(text.trim(), crate::browse::display_path(&dir), "{text}");
+}

@@ -1,0 +1,19 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+/src-tauri/assets/cloudflared.exe
+/src-tauri/assets/.cloudflared-*/
+/src-tauri/assets/THIRD-PARTY-NOTICES.txt
+*.log
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+
+# Test runner output written by tools that wrap vitest
+ui/.vitest/
+
+# TypeScript build cache
+*.tsbuildinfo

@@ -1,0 +1,121 @@
+// A new chat: the message box in the middle (as in Claude and Codex), under one question, with a few
+// suggestions taken from what the app knows about the project instead of generic examples.
+import { useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { BookOpen, Bug, CircleX, FileSearch2, FileText, GitBranch, History, Zap, type LucideIcon } from 'lucide-react';
+import { bridge } from './tauri';
+import { newChatSuggestions, type Suggestion } from './logic';
+import { openSettings, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
+import { Composer } from './Composer';
+import { Button, Mark } from './ui';
+
+const ICONS: Record<Suggestion['key'], LucideIcon> = {
+  review: FileSearch2, check: CircleX, agents: FileText, continue: History, explore: BookOpen, bugs: Bug,
+};
+
+const FASTER_STARTS_HIDDEN = 'progravity.fasterStartsHidden';
+
+/** Until a stable address is set up, every start re-links Gemini through a new quick tunnel (about a
+ *  minute). This invites the user to the one-time setup in Settings, Connection; Not now hides it. */
+function FasterStarts() {
+  const relay = useApp(s => s.relay);
+  const [hidden, setHidden] = useState(() => prefs.get(FASTER_STARTS_HIDDEN, false));
+  if (relay || hidden) return null;
+  return (
+    <section aria-label="Faster starts" className="mx-8 mt-5 flex items-start gap-3 rounded-xl border border-line-2 bg-surface p-3.5 shadow-[var(--card-shadow)] max-[559px]:mx-4">
+      <Zap size={16} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-medium text-text">Connect in a second, every time</p>
+        <p className="mt-0.5 text-xs text-muted">Right now each start links Gemini again, which takes a minute or two. Set up a free address on your own Cloudflare account once (about 3 minutes) and every start after that is instant.</p>
+        <div className="mt-2.5 flex gap-2">
+          <Button variant="primary" onClick={() => openSettings('connection')}>Set it up</Button>
+          <Button variant="ghost" onClick={() => { prefs.set(FASTER_STARTS_HIDDEN, true); setHidden(true); }}>Not now</Button>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function pick(s: Suggestion) {
+  if (s.key === 'review') return void reviewChanges('uncommitted');
+  if (s.chat) return void selectChat(s.chat);
+  if (!s.text) return;
+  setDraft(s.text);
+  const box = document.getElementById('prompt') as HTMLTextAreaElement | null;
+  box?.focus();
+  requestAnimationFrame(() => box?.setSelectionRange(box.value.length, box.value.length));
+}
+
+export function NewChat() {
+  // Every value here must be a primitive or a store reference: a fresh object would never compare equal
+  // and would re-render forever.
+  const { project, name, branch, uncommitted, failedCheck, lastChat, firstChat } = useApp(useShallow(s => ({
+    project: s.project,
+    firstChat: s.chats.length === 0,
+    name: s.projects.find(p => p.id === s.project)?.name ?? 'your project',
+    branch: s.git?.repo ? s.git.branch : null,
+    uncommitted: s.git?.repo ? s.git.uncommitted.length : 0,
+    failedCheck: s.checks?.find(c => c.state === 'failed')?.name ?? null,
+    lastChat: s.chats.filter(c => c.project === s.project && !c.archived)
+      .reduce<typeof s.chats[number] | null>((a, c) => (!a || c.updated > a.updated ? c : a), null),
+  })));
+  // A project without an instructions file (AGENTS.md, GEMINI.md or CLAUDE.md) is offered one.
+  const [noAgents, setNoAgents] = useState(false);
+  useEffect(() => {
+    setNoAgents(false);
+    if (!project) return;
+    let live = true;
+    bridge.invoke('agent_files_status', { project })
+      .then(st => { if (live) setNoAgents(!st.files.some(f => f.scope === 'project')); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [project]);
+  const suggestions = useMemo(() => newChatSuggestions({ uncommitted, failedCheck, noAgents, lastChat, now: Date.now() }),
+    [uncommitted, failedCheck, noAgents, lastChat]);
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="m-auto w-full max-w-[780px] py-8 max-[559px]:py-4">
+        <div className="flex flex-col items-center px-8 max-[559px]:px-4 text-center">
+          <div className="relative">
+            <div className="pointer-events-none absolute -inset-8 bg-[radial-gradient(closest-side,#ff8a3d2e,transparent)]" />
+            <Mark size={30} className="relative" />
+          </div>
+          <h1 className="mt-4 font-display text-[26px] font-semibold tracking-[-0.02em] text-text">What should Gemini work on?</h1>
+          <p className="mt-1.5 flex items-center gap-2 text-[13px] text-muted">
+            <span className="font-medium text-text-2">{name}</span>
+            {branch && <span className="inline-flex items-center gap-1 font-mono text-[12px]"><GitBranch size={12} aria-hidden="true" />{branch}</span>}
+          </p>
+        </div>
+        {/* Room above the box for its status lines (connecting, a queued message), which sit just over it. */}
+        <div className="mt-10 max-[559px]:mt-5"><Composer /></div>
+        <ul className="flex flex-col px-8 max-[559px]:px-4" aria-label="Suggestions">
+          {suggestions.map(s => {
+            const Icon = ICONS[s.key];
+            return (
+              <li key={s.key}>
+                <button type="button" onClick={() => pick(s)}
+                  className="group -mx-1 flex h-9 w-[calc(100%+8px)] min-w-0 items-center gap-3 rounded-lg px-2.5 text-left text-sm text-text-2 transition-colors hover:bg-fill hover:text-text">
+                  <Icon size={15} className="shrink-0 text-muted group-hover:text-accent" aria-hidden="true" />
+                  <span className="min-w-0 truncate">{s.label}</span>
+                  {s.meta && <span className="ml-auto shrink-0 pl-3 text-xs text-muted">{s.meta}</span>}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        <p className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 px-8 max-[559px]:px-4 text-xs text-muted">
+          <span><kbd>@</kbd> mention a file</span>
+          <span><kbd>!</kbd> run a shell command</span>
+          <span><kbd>/</kbd> commands</span>
+          <span><kbd>Ctrl K</kbd> find anything</span>
+        </p>
+        <FasterStarts />
+        {firstChat && (
+          <p className="mt-3 px-8 max-[559px]:px-4 text-xs text-muted">
+            Ask first is on: Gemini asks before it changes a file or runs a command. Undo file edits puts a reply&apos;s edits back.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
