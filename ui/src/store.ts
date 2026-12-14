@@ -81,6 +81,8 @@ export interface State {
   perm: Perm;
   usage: Usage | null;
   notice: string;
+  /** The notice is good news (an update installed, a change applied), not a problem. */
+  noticeOk: boolean;
   draft: string;
   /** Files for the next message, in order; `preview` is an object URL for an image's thumbnail. */
   attachments: (Attachment & { preview?: string })[];
@@ -263,7 +265,7 @@ export const useApp = create<State>(() => ({
   project: prefs.get<string | null>('progravity.project', null), chat: prefs.get<string | null>('progravity.chat', null),
   messages: [], context: null, running: null, turn: null, live: null, sending: false, switching: false,
   modes: null, choice: prefs.get<ModeChoice>('progravity.mode', {}), perm: savedPerm,
-  usage: null, notice: '', draft: '', attachments: [], attaching: 0, dragging: false, toBottom: 0, scrolledUp: false, comments: [], wrap: prefs.get('progravity.wrap', false),
+  usage: null, notice: '', noticeOk: false, draft: '', attachments: [], attaching: 0, dragging: false, toBottom: 0, scrolledUp: false, comments: [], wrap: prefs.get('progravity.wrap', false),
   view: 'chat', section: 'general',
   theme: ['system', 'light', 'dark'].includes(savedTheme) ? savedTheme : 'system',
   enterSends: prefs.get<boolean>('progravity.enterSends', true) !== false,
@@ -329,7 +331,7 @@ function clearDraftOf(chat: string | null, project: string | null, sent: (draft:
   saveDrafts();
   return true;
 }
-export const showNotice = (text: string) => set({ notice: text });
+export const showNotice = (text: string, ok = false) => set({ notice: text, noticeOk: ok });
 
 // ---------- projects and chats ----------
 // relay-info events seen so far. A state read started before one is older than it: the relay
@@ -1744,7 +1746,7 @@ export async function cleanStorage() {
 export async function clearUndoHistory() {
   try {
     const n = await bridge.invoke('checkpoints_clear', {});
-    showNotice(n ? `Cleared the undo history of ${n} ${n === 1 ? 'reply' : 'replies'}.` : 'The undo history was already empty.');
+    showNotice(n ? `Cleared the undo history of ${n} ${n === 1 ? 'reply' : 'replies'}.` : 'The undo history was already empty.', true);
   } catch (e) { showNotice(err(e)); }
   await loadStorage();
 }
@@ -1779,7 +1781,7 @@ async function noteUpdated() {
   prefs.set('progravity.pendingNotes', null);
   prefs.set('progravity.whatsNew', pending);
   set({ whatsNew: pending });
-  showNotice(`Progravity updated to ${version}.${pending.notes ? " What's new is in Settings, About." : ''}`);
+  showNotice(`Progravity updated to ${version}.${pending.notes ? " What's new is in Settings, About." : ''}`, true);
 }
 export async function checkUpdate() {
   set({ updateNote: '' });
@@ -1903,7 +1905,7 @@ export async function removeWorktree(chat: string, force = false): Promise<{ ok:
   try {
     await bridge.invoke('git_worktree_remove', { chat, force });
     set({ worktreeDialog: null });
-    showNotice(force ? 'Removed the worktree and its branch.' : 'Removed the worktree.');
+    showNotice(force ? 'Removed the worktree and its branch.' : 'Removed the worktree.', true);
     await refresh();
     void loadGit();
     return { ok: true };
@@ -2760,7 +2762,7 @@ export async function decideHarnessAttempt(run: string, apply: boolean): Promise
   try {
     if (apply) {
       const files = await bridge.invoke('harness_apply_attempt', { run });
-      showNotice(`Applied the attempt to ${files.length} ${files.length === 1 ? 'file' : 'files'}.`);
+      showNotice(`Applied the attempt to ${files.length} ${files.length === 1 ? 'file' : 'files'}.`, true);
       void loadGit();
     } else {
       await bridge.invoke('harness_discard_attempt', { run });

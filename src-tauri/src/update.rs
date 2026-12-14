@@ -116,8 +116,14 @@ async fn check(app: &AppHandle) -> Result<Option<Update>, &'static str> {
     Ok(candidate)
 }
 
+/// GitHub sends the download to a host with four addresses, and some networks cannot reach one of them
+/// (seen 2026-12-15: 185.199.109.133 dropped every packet). Without a connect timeout the request waits on
+/// that address until the whole check times out; with one, each address gets its share (8 s over four
+/// addresses is 2 s each) and the next is tried.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
 fn builder(app: &AppHandle, timeout: Duration) -> UpdaterBuilder {
-    app.updater_builder().timeout(timeout).configure_client(|client| client.https_only(true))
+    app.updater_builder().timeout(timeout).configure_client(|client| client.https_only(true).connect_timeout(CONNECT_TIMEOUT))
 }
 
 #[tauri::command]

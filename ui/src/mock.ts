@@ -195,8 +195,12 @@ export async function mockBridge(): Promise<Bridge> {
   // ?stopped: you stopped the last reply partway (its note and Continue); &notes: Gemini writes its handoff notes.
 if (params.has('stopped')) {
   const last = messages.c1[messages.c1.length - 1];
-  messages.c1 = [...messages.c1.slice(0, -1), { ...last, blocks: Array.isArray(last.blocks) ? last.blocks.slice(0, 1) : last.blocks, error: 'The user stopped this reply, so this call was not run.' }];
+  messages.c1 = [...messages.c1.slice(0, -1), { ...last, blocks: Array.isArray(last.blocks) ? last.blocks.slice(0, 1) : last.blocks, error: 'The user stopped this reply, so this call was not run.',
+    // The call the Stop kept from running: plain, not counted as failed.
+    tools: [...(last.tools ?? []), { name: 'exec_command', args: { cmd: 'npm test' }, ok: false, summary: 'The user stopped this reply, so this call was not run' }] }];
 }
+// ?updated: the good-news notice after an update installed.
+if (params.has('updated')) setTimeout(() => store.showNotice("Progravity updated to 1.0.3. What's new is in Settings, About.", true), 400);
 if (params.has('notes')) setTimeout(() => store.useApp.setState({ snapshots: { c1: 7 } }), 400);
   // ?s=uncertain: the last message may not have reached Gemini (Delivery uncertain card).
 if (scene === 'uncertain') {
@@ -788,7 +792,7 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
     // The browser has no page zoom to set from script; CSS zoom stands in for the design mock.
     setZoom: scale => { document.documentElement.style.zoom = String(scale); },
     setTheme: () => {},
-    version: async () => '1.0.2',
+    version: async () => '1.0.3',
     paste: async (name: string, bytes: ArrayBuffer) => ({ id: `p${Date.now()}`, name, size: bytes.byteLength, image: /\.(png|jpe?g|gif|webp)$/i.test(name) }),
     onDragDrop: () => {},
   };

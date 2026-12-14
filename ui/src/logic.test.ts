@@ -22,6 +22,8 @@ describe('modes and approvals', () => {
   it("names the subagent whose question is shown in its parent's reply", () => {
     expect(askView({ id: 4, kind: 'call', tool: 'write_file', args: { path: 'a', content: '' }, worker: 'agent-2' }).title).toBe('Allow subagent agent-2 to write a file?');
     expect(askView({ id: 5, kind: 'card', tool: 'mystery', args: null, worker: 'agent-1', title: 'x' }).title).toBe('Allow subagent agent-1 to use a tool?');
+    // Listing MCP tools may start the servers, programs on this computer: the card says so.
+    expect(askView({ id: 6, kind: 'call', tool: 'mcp_list_tools', args: {} }).title).toBe('Allow Gemini to start your local MCP servers and list their tools?');
   });
 
   it('previews an edit as removed and added lines and warns about replace_all', () => {
@@ -244,6 +246,9 @@ describe('work fold and panel', () => {
     expect(workBrief(reads, true)).toBe('2 steps');
     expect(workBrief(reads, false)).toBe('');
     expect(workBrief([], true)).toBe('');
+    // A call the user's Stop kept from running is not counted as failed (the title says Stopped).
+    expect(workBrief([t('exec_command', { cmd: 'ping' }, false, 'The user stopped this reply, so this call was not run')], true)).toBe('1 step');
+    expect(workBrief([t('exec_command', {}, false, 'The user stopped this reply, so this call was not run.'), t('read_file', {}, false, 'No such file')], true)).toBe('1 failed');
   });
   it('names looks and screenshots by what happened', () => {
     expect([stepVerb(t('view_media', { path: 'shot.png', attach: true })), stepArg(t('view_media', { path: 'shot.png' }))]).toEqual(['Asked to see', 'shot.png']);

@@ -2,6 +2,19 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.3
+
+- When Progravity closes while Gemini is working, for example while a command of Gemini's runs, the chat comes back listed under "A chat stopped when the app closed" with Resume and Keep paused. Before, it came back as "Delivery uncertain", although Gemini had clearly received the message, and every queued message waited until you settled it.
+- Turning the local bridge off, or taking away its Full access, removes its waiting messages instead of pausing the whole queue, and the waiting `progravity-cli` command ends at once with "The queued turn was removed before it started." The same happens when you remove a waiting `progravity-cli` message from the queue yourself; before, the command waited until it timed out.
+- Pausing or deleting a schedule removes its run that was still waiting in the queue. Before, that run stayed, was refused when its turn came, and paused every other queued message with a hard-to-read note.
+- The card for listing MCP tools says it may start your local MCP servers ("Allow Gemini to start your local MCP servers and list their tools?") instead of "use a tool".
+- Settings, Instructions shows a project's hooks.json and mcp.json paths without the `\\?\` prefix Windows adds to some paths.
+- A chat's title no longer starts with an internal code such as "HR2mVKMUcDhm-1" when Gemini names the chat after one.
+- While Progravity starts without a connection, the model button says "Model High" instead of "High High" until Gemini's model list arrives.
+- Checking for updates works on networks that cannot reach one of GitHub's download addresses. Progravity used to wait on that address until the check gave up with "Could not reach the update server"; now it moves on to the next address after two seconds.
+- Good news, such as "Progravity updated to 1.0.2", shows in plain text with a check instead of in the red used for problems.
+- A step that did not run because you pressed Stop is shown in plain grey and no longer counted as failed.
+
 ## 1.0.2
 
 - First-time setup now goes in three steps: the privacy notice, then the stable address on your Cloudflare account (or Skip), then Google sign-in. Progravity opens only once Gemini is fully ready, and nothing reaches Gemini or the internet before you have read the notice. Gemini's custom app is linked once, at the address it keeps.

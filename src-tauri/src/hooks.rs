@@ -138,7 +138,8 @@ pub async fn hooks_status(webview: Webview, project: Option<String>) -> Result<H
         let (project_path, project_enabled, config) = if let Some(project) = project {
             let saved = store::project(&project).ok_or("That project no longer exists.")?;
             let root = files::project_root(&project)?;
-            (Some(agent_files::owner_config_path(&root, "hooks.json")), saved.instructions_enabled,
+            // Shown in Settings: without the `\\?\` prefix of a canonical Windows path.
+            (Some(crate::browse::display_path(&agent_files::owner_config_path(&root, "hooks.json")).into()), saved.instructions_enabled,
                 agent_files::project_config(&saved, &root, "hooks.json"))
         } else { (None, false, Ok(ProjectConfig::Absent)) };
         let project_trust = config.as_ref().map_or_else(|_| ProjectConfig::Absent.review(), ProjectConfig::review);

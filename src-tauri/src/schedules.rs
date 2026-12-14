@@ -84,6 +84,11 @@ pub struct ScheduleRun {
 }
 
 impl ScheduleRun {
+    /// A run still waiting in a chat's queue: its chat and queued message.
+    fn waiting(&self) -> Option<(String, String)> {
+        (self.status == "queued").then(|| Some((self.chat.clone()?, self.queued.clone()?))).flatten()
+    }
+
     fn tracks(&self, chat: &str, queued: &str) -> bool {
         self.chat.as_deref() == Some(chat) && self.queued.as_deref() == Some(queued)
             && matches!(self.status.as_str(), "queued" | "running")
@@ -111,6 +116,11 @@ pub struct Schedule {
     last_status: Option<String>,
     #[serde(default)]
     history: Vec<ScheduleRun>,
+}
+
+impl Schedule {
+    /// Its runs still waiting in a chat's queue.
+    fn waiting(&self) -> Vec<(String, String)> { self.history.iter().filter_map(ScheduleRun::waiting).collect() }
 }
 
 #[derive(Deserialize)]
@@ -216,7 +226,7 @@ pub(crate) fn check_dispatch(id: &str, chat: &str, queued: &str, permission: Per
             && schedule.history.iter().any(|run| run.status == "queued" && run.tracks(chat, queued))
     }));
     if allowed { Ok(()) }
-    else { Err("The scheduled run is no longer committed or its permission changed. Check Settings → Schedules.".into()) }
+    else { Err("A scheduled message was not sent because its schedule was paused, deleted or changed. Remove it from the queue, or check Settings → Schedules.".into()) }
 }
 
 fn validate_input(input: &ScheduleInput) -> Result<(), String> {
@@ -425,7 +435,12 @@ pub fn schedule_upsert(app: AppHandle, webview: Webview, input: ScheduleInput) -
 pub fn schedule_delete(app: AppHandle, webview: Webview, id: String) -> Result<(), String> {
     attach::main_only(&webview)?;
     let _operation = MUTATIONS.lock().unwrap();
-    update(|rows| { rows.retain(|schedule| schedule.id != id); Ok(()) })?;
+    let waiting = update(|rows| {
+        let waiting = rows.iter().find(|s| s.id == id).map(Schedule::waiting).unwrap_or_default();
+        rows.retain(|schedule| schedule.id != id);
+        Ok(waiting)
+    })?;
+    withdraw(waiting);
     changed(&app);
     Ok(())
 }
@@ -443,8 +458,20 @@ pub fn schedule_toggle(app: AppHandle, webview: Webview, id: String, enabled: bo
         }
         Ok(schedule.clone())
     })?;
+    // A paused schedule's run that is still waiting goes too: left in the queue, it would be refused when
+    // its turn came and hold every other message behind it (seen live 2026-12-15).
+    if !enabled { withdraw(saved.waiting()); }
     changed(&app);
     Ok(saved)
+}
+
+/// Take a schedule's waiting runs out of their chats' queues; each is then recorded as cancelled.
+fn withdraw(waiting: Vec<(String, String)>) {
+    for (chat, queued) in waiting {
+        if let Err(error) = chat::interaction::remove_queued(&chat, &queued) {
+            crate::log::add(format!("schedules: a waiting run was not removed ({error})"));
+        }
+    }
 }
 
 #[tauri::command]
@@ -466,6 +493,17 @@ mod tests {
         assert!(run.tracks("chat", "scheduled"));
         run.status = "finished".into();
         assert!(!run.tracks("chat", "scheduled"));
+    }
+
+    #[test]
+    fn pausing_withdraws_only_runs_still_waiting_in_a_queue() {
+        let run = |status: &str, chat: Option<&str>| ScheduleRun { at: 0, chat: chat.map(Into::into),
+            queued: Some("q".into()), harness_run: None, status: status.into(), error: None };
+        assert_eq!(run("queued", Some("chat")).waiting(), Some(("chat".into(), "q".into())));
+        // One already sending stays (Stop is the way to end it), and so do finished and harness runs.
+        assert_eq!(run("running", Some("chat")).waiting(), None);
+        assert_eq!(run("finished", Some("chat")).waiting(), None);
+        assert_eq!(run("queued", None).waiting(), None);
     }
 
     #[test]

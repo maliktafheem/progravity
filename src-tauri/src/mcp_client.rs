@@ -491,7 +491,7 @@ pub async fn mcp_servers_list(webview: Webview, project: Option<String>) -> Resu
         let project_enabled = project.as_deref().and_then(store::project).is_some_and(|saved| saved.instructions_enabled);
         let (root, config) = settings_config(project.as_deref())?;
         let servers = config.servers.into_iter().map(|(name, (server, source))| McpServerInfo::get(&root, name, &server, source)).collect();
-        Ok(McpServersStatus { global_path: config.global_path, project_path: config.project_path,
+        Ok(McpServersStatus { global_path: config.global_path, project_path: config.project_path.map(|p| crate::browse::display_path(&p).into()),
             project_enabled, project_trust: config.project_trust, errors: config.errors, servers })
     }).await.map_err(|_| "Could not check MCP configuration.")?
 }

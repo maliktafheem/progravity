@@ -131,6 +131,28 @@ pub(super) fn finish(chat: &mut store::Chat, reply: &str) -> Result<Option<Deliv
     Ok(Some(delivery))
 }
 
+/// A tool call for this reply proves Gemini has the message. Steps are saved only when they finish,
+/// so without this an app closed while Gemini's command ran came back as "Delivery uncertain".
+fn note_call(chat: &mut store::Chat, reply: &str) -> bool {
+    let Some(last) = chat.reply(reply).ok().and_then(|m| m.receipt.as_mut())
+        .and_then(|r| r.attempts.iter_mut().rev().find(|a| a.evidence != Evidence::NotSent))
+        .filter(|a| a.evidence.unproven()) else { return false };
+    last.evidence = Evidence::Tool;
+    true
+}
+
+pub(crate) fn call_arrived(chat: &str, reply: &str) {
+    let unproven = store::inspect_chats(|chats, _| chats.iter().find(|c| c.id == chat)
+        .and_then(|c| c.messages.iter().find(|m| m.id == reply)).and_then(|m| m.receipt.as_ref())
+        .and_then(|r| r.attempts.iter().rev().find(|a| a.evidence != Evidence::NotSent))
+        .is_some_and(|a| a.evidence.unproven()));
+    if unproven {
+        if let Err(error) = store::update_chat_atomic(chat, |c| Ok(note_call(c, reply))) {
+            crate::log::add(format!("receipt: a tool call's delivery proof was not saved ({error})"));
+        }
+    }
+}
+
 pub(super) fn finish_page_failure(chat: &mut store::Chat, reply: &str) -> Result<Option<Delivery>, String> {
     chat.reply(reply)?.error = Some(crate::gemini::PAGE_FAILED.into());
     finish(chat, reply)
@@ -531,6 +553,21 @@ mod tests {
                 chat.messages[1].receipt.as_ref().unwrap().delivery,
                 delivery
             );
+        }
+    }
+
+    #[test]
+    fn a_tool_call_proves_delivery_before_its_step_is_saved() {
+        // tools_before 1 and one saved step: no finished step since this Send.
+        let mut chat = interrupted("pending", 1);
+        assert!(note_call(&mut chat, "reply"));
+        assert!(!note_call(&mut chat, "reply"));
+        restore_after_restart(&mut chat);
+        assert_eq!(unresolved(&chat), None);
+        assert_eq!(chat.messages[1].receipt.as_ref().unwrap().delivery, Delivery::Delivered);
+        assert!(chat.messages[1].error.is_none());
+        for evidence in ["rejected", "dropped", "reply"] {
+            assert!(!note_call(&mut interrupted(evidence, 1), "reply"));
         }
     }
 

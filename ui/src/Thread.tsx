@@ -14,7 +14,7 @@ import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
 import { GeneratedImage, LookStrip } from './Looks';
 import { FindingCards } from './Findings';
 import { extractFindings } from './review';
-import { ago, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, forYou, stepSummary, type Line } from './logic';
+import { ago, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, type Line } from './logic';
 import { addProject, approve, openCheck, openFile, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
@@ -271,10 +271,11 @@ function Step({ t }: { t: ToolEvent }) {
   const Icon = TOOL_ICONS[t.name] ?? Wrench;
   const plan = t.name === 'update_plan' && Array.isArray(t.args?.plan) ? t.args.plan : null;
   const openable = !!t.detail || !!plan;
+  const bad = !t.ok && !stoppedStep(t);
   const head = (
     <span className="flex h-7 min-w-0 items-center gap-2.5 text-sm">
-      <span className="flex w-4 shrink-0 justify-center"><Icon size={14} className={t.ok ? 'text-muted' : 'text-bad'} /></span>
-      <span className={cx('shrink-0 font-medium', t.ok ? 'text-text' : 'text-bad')}>{stepVerb(t)}</span>
+      <span className="flex w-4 shrink-0 justify-center"><Icon size={14} className={bad ? 'text-bad' : 'text-muted'} /></span>
+      <span className={cx('shrink-0 font-medium', bad ? 'text-bad' : t.ok ? 'text-text' : 'text-muted')}>{stepVerb(t)}</span>
       <span className={cx('min-w-0 truncate text-xs text-muted', t.name !== 'update_plan' && 'translate-y-px font-mono')}>{stepArg(t)}</span>
       <span className="ml-auto shrink-0 pl-3 text-xs text-muted tabular-nums">{stepSummary(t)}</span>
       {openable && <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" />}

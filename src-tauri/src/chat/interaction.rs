@@ -61,7 +61,7 @@ impl Queued {
         if matches!(self.background, Some(BackgroundOrigin::Bridge))
             && (!enabled || (self.config.permission == Some(Permission::FullAccess) && !full_access))
         {
-            return Err("The local bridge is disabled or no longer permits this queued mode.".into());
+            return Err("A message from the local bridge was not sent because the bridge was turned off or no longer allows its mode. Remove it from the queue, or check Settings.".into());
         }
         Ok(())
     }
@@ -920,35 +920,60 @@ pub fn chat_steer(webview: tauri::Webview, turn: u64, text: Option<String>, queu
 #[tauri::command]
 pub fn chat_queue_edit(webview: tauri::Webview, chat: String, id: String, text: Option<String>) -> Result<(), String> {
     attach::main_only(&webview)?;
+    let Some(text) = text else { return remove_queued(&chat, &id) };
     let _runs = RUN.lock().unwrap();
-    let files = update(&chat, |c| {
+    update(&chat, |c| {
         let queue = &mut c.input.queue;
         let i = queue.iter().position(|q| q.id == id).ok_or("That queued message is no longer waiting.")?;
-        if let Some(text) = text.as_deref() {
-            let text = text.trim();
-            if !bounded(text, TEXT_LIMIT) {
-                return Err("Write a message of up to 32 KiB.".into());
-            }
-            check_queued_text(text)?;
-            match queue[i].kind {
-                Kind::Answer => return Err("An answer can only be removed from the queue.".into()),
-                Kind::Media => return Err("Files Gemini asked to see can be removed or added to your message.".into()),
-                Kind::Message | Kind::Steer => {}
-            }
-            queue[i].text = text.into();
-            Ok(vec![])
-        } else {
-            let files = queue.remove(i).attachments;
-            if c.input.ready_answer.as_deref() == Some(id.as_str()) {
-                c.input.ready_answer = None;
-            }
-            c.input.clear_empty_pause();
-            Ok(files)
+        let text = text.trim();
+        if !bounded(text, TEXT_LIMIT) {
+            return Err("Write a message of up to 32 KiB.".into());
         }
+        check_queued_text(text)?;
+        match queue[i].kind {
+            Kind::Answer => return Err("An answer can only be removed from the queue.".into()),
+            Kind::Media => return Err("Files Gemini asked to see can be removed or added to your message.".into()),
+            Kind::Message | Kind::Steer => {}
+        }
+        queue[i].text = text.into();
+        Ok(())
+    })?;
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(())
+}
+
+/// Take the local bridge's waiting turns out of the queue once the bridge no longer permits them (turned
+/// off, or Full access withdrawn): left there, each is refused when its turn comes and holds every other
+/// message behind it (seen live 2026-12-15). The bridge client was already told its connection closed.
+#[cfg(windows)]
+pub(crate) fn withdraw_bridge_turns(settings: (bool, bool)) -> usize {
+    let waiting: Vec<(String, String)> = store::inspect_chats(|chats, _| chats.iter().flat_map(|c| c.input.queue.iter()
+        .filter(|q| q.check_bridge_permission(settings).is_err()).map(|q| (c.id.clone(), q.id.clone()))).collect());
+    waiting.iter().filter(|(chat, id)| remove_queued(chat, id)
+        .inspect_err(|error| crate::log::add(format!("local bridge: a waiting turn was not removed ({error})"))).is_ok()).count()
+}
+
+/// Remove one waiting message from a chat's queue, as its Remove button does (also a paused or deleted
+/// schedule's run that has not gone yet).
+pub(crate) fn remove_queued(chat: &str, id: &str) -> Result<(), String> {
+    let _runs = RUN.lock().unwrap();
+    let files = update(chat, |c| {
+        let queue = &mut c.input.queue;
+        let i = queue.iter().position(|q| q.id == id).ok_or("That queued message is no longer waiting.")?;
+        let files = queue.remove(i).attachments;
+        if c.input.ready_answer.as_deref() == Some(id) {
+            c.input.ready_answer = None;
+        }
+        c.input.clear_empty_pause();
+        Ok(files)
     })?;
     for file in files { file.discard(); }
-    if text.is_none() { crate::schedules::turn_status(&chat, Some(&id), "cancelled"); }
-    if let Some(app) = app() { queue_changed(&app); }
+    crate::schedules::turn_status(chat, Some(id), "cancelled");
+    if let Some(app) = app() {
+        // A local bridge client waiting on this message hears that it will not run.
+        let _ = app.emit_to("main", "chat-withdrawn", json!({ "chat": chat, "id": id }));
+        queue_changed(&app);
+    }
     Ok(())
 }
 

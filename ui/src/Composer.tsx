@@ -6,7 +6,7 @@ import { Menu } from '@base-ui/react/menu';
 import { Popover } from '@base-ui/react/popover';
 import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, ListPlus, ListTodo, MessageSquareText, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
 import type { Perm } from './tauri';
-import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, modeLabel, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount } from './logic';
+import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount } from './logic';
 import { cancelMediaGen, confirmMediaGen, dismissUndoToast, goToRunning, loadModes, MAX_FILES, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
 import { GoalProgressBar, GoalSetupCard } from './GoalBar';
 import { QueueList } from './Input';
@@ -45,10 +45,10 @@ function ModelMenu() {
   return (
     <Menu.Root onOpenChange={open => { if (open && !modes) void loadModes(); }}>
       {/* The tooltip names the model where a narrow composer shows only the icon. */}
-      <Tip label={`${mode ?? modeLabel(modes, choice)}${level ? ` ${level}` : ''}`}>
+      <Tip label={`${mode ?? 'Model'}${level ? ` ${level}` : ''}`}>
         <Menu.Trigger data-model-menu aria-keyshortcuts="Control+Shift+I" className={cx(trigger, 'min-w-0')} disabled={sending}>
           <Sparkles size={14} className="shrink-0" />
-          <span className="max-w-[200px] min-w-0 truncate @max-md:sr-only">{mode ?? modeLabel(modes, choice)}{level && <span className="text-muted"> {level}</span>}</span>
+          <span className="max-w-[200px] min-w-0 truncate @max-md:sr-only">{mode ?? 'Model'}{level && <span className="text-muted"> {level}</span>}</span>
           <ChevronDown size={13} className="text-muted" />
         </Menu.Trigger>
       </Tip>
@@ -254,9 +254,12 @@ function CompactLine() {
 
 function Notice() {
   const notice = useApp(s => s.notice);
+  const ok = useApp(s => s.noticeOk);
   if (!notice) return null;
+  // Good news reads as plain text with a check, not in the error colour, and is not announced as an alert.
   return (
-    <div role="alert" className="pointer-events-auto flex items-start gap-2 rounded-xl border border-bad/30 bg-surface py-2 pr-1.5 pl-3.5 text-sm text-bad shadow-[var(--pop-shadow)]">
+    <div role={ok ? 'status' : 'alert'} className={cx('pointer-events-auto flex items-start gap-2 rounded-xl border bg-surface py-2 pr-1.5 pl-3.5 text-sm shadow-[var(--pop-shadow)]', ok ? 'border-line text-text' : 'border-bad/30 text-bad')}>
+      {ok && <Check size={14} aria-hidden="true" className="mt-[3px] shrink-0 text-ok" />}
       <span className="min-w-0 flex-1 py-0.5">{notice}</span>
       <IconButton label="Dismiss" onClick={() => showNotice('')}><X size={14} /></IconButton>
     </div>

@@ -1301,7 +1301,12 @@ impl Chat {
     }
 
     pub fn save_gemini_title(&mut self, title: &str) {
-        let title: String = title.trim().chars().take(160).collect();
+        // Gemini may name the chat after the card key the prompt gives it ("HR2mVKMUcDhm-1 Manual Step",
+        // seen 2026-12-15): a key is one of this chat's message ids, a dash and a number.
+        let is_key = |word: &str| self.messages.iter().any(|m| !m.id.is_empty() && word.strip_prefix(m.id.as_str())
+            .and_then(|r| r.strip_prefix('-'))
+            .is_some_and(|n| { let n = n.trim_end_matches([':', ',', '.']); !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) }));
+        let title: String = title.split_whitespace().filter(|w| !is_key(w)).collect::<Vec<_>>().join(" ").chars().take(160).collect();
         if self.wants_gemini_title() && !title.is_empty() {
             self.title = title;
             self.title_source = TitleSource::Gemini;
@@ -1677,6 +1682,24 @@ mod tests {
         let mut chat: super::Chat = serde_json::from_value(serde_json::to_value(chat).unwrap()).unwrap();
         chat.save_gemini_title("Another suggestion");
         assert_eq!(chat.title, "Gemini title");
+    }
+
+    #[test]
+    fn a_card_key_gemini_puts_in_the_title_is_left_out() {
+        let chat = |title: &str| {
+            let mut c: super::Chat = serde_json::from_value(serde_json::json!({
+                "id": "chat", "project": "project", "title": "First prompt", "updated": 0,
+                "messages": [{"role": "user", "id": "HR2mVKMUcDhm"}, {"role": "gemini"}]
+            })).unwrap();
+            c.save_gemini_title(title);
+            c.title
+        };
+        assert_eq!(chat("HR2mVKMUcDhm-1 Manual Step"), "Manual Step");
+        assert_eq!(chat("Manual Step HR2mVKMUcDhm-12:"), "Manual Step");
+        // Only this chat's own ids: a real word with a number stays, and so does a negative number.
+        assert_eq!(chat("Construction-1 Plan"), "Construction-1 Plan");
+        assert_eq!(chat("Temperature -5 Check"), "Temperature -5 Check");
+        assert_eq!(chat("HR2mVKMUcDhm-1"), "First prompt");
     }
 
     #[test]

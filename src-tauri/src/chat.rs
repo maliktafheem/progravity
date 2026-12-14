@@ -369,6 +369,7 @@ pub async fn authorize_in(page: Page, dest: &mut Option<Dest>, denial_reason: &m
                 });
             }
             let dest = dest.get_or_insert_with(|| Dest { turn: r.turn, chat: r.chat.clone(), msg: r.msg.clone(), worker: r.worker.clone() });
+            receipt::call_arrived(&dest.chat, &dest.msg);
             if page.failed() { return Err(gemini::PAGE_FAILED.into()); }
             if r.stop { return Err(STOPPED.into()); }
             if r.worker.as_ref().and_then(|worker| worker.tools.as_ref())
@@ -3750,10 +3751,15 @@ async fn turn_hollow(
             Some((capture, started)),
             |progress| {
                 if let Some(ref cid) = progress.conversation_id {
-                    if harness && best_conv_id.is_none() {
+                    // Gemini answered this attempt: saved now, so an app closed mid-reply comes back as a
+                    // cut-off reply with its conversation, not as "Delivery uncertain".
+                    if best_conv_id.is_none() {
                         if let Some(hex) = cid.strip_prefix("c_").filter(|id| crate::binding::channel::is_hex_id(id)) {
+                            let path = format!("/app/{hex}");
+                            journal.attempt.conversation_path = Some(path.clone());
+                            journal.evidence(Evidence::Reply);
                             if let Err(error) = store::update_chat_atomic(chat, |c| {
-                                c.url = Some(format!("/app/{hex}"));
+                                if harness || c.url.is_none() { c.url = Some(path.clone()); }
                                 Ok(())
                             }) {
                                 store_failed(app, &error);

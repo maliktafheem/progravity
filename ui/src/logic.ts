@@ -140,7 +140,9 @@ export function detailLines(t: ToolEvent): Line[] {
   });
 }
 
-const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool' };
+const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool',
+  // Listing may start the local MCP servers (programs on this computer), so the card says so.
+  mcp_list_tools: 'start your local MCP servers and list their tools' };
 
 export interface AskView {
   title: string;
@@ -565,7 +567,8 @@ export function workBrief(tools: ToolEvent[], timed: boolean): string {
   // A file made in this turn counts as created, even if it was edited after.
   const created = [...new Set(ok.filter(t => t.created).map(name))];
   const edited = [...new Set(ok.filter(t => t.name === 'edit_file' || t.name === 'write_file').map(name))].filter(f => !created.includes(f));
-  const failed = tools.length - ok.length;
+  // A call the user's Stop kept from running is not a failure: the title already says Stopped.
+  const failed = tools.filter(t => !t.ok && !stoppedStep(t)).length;
   // A long name is cut in the middle, so the line still reaches "1 failed" and keeps the extension.
   const files = (verb: string, list: string[]) => list.length && (list.length === 1 ? `${verb} ${middle(list[0], 28)}` : `${verb} ${list.length} files`);
   const parts = [
@@ -589,6 +592,9 @@ export function workTitle(tools: ToolEvent[], ms?: number, stopped = false): str
 /** The core's error for a reply the user stopped (chat.rs STOPPED). Gemini reads it for each call it
  *  refuses; on the reply itself it only means the user pressed Stop, so it is not shown as a failure. */
 export const STOPPED_BY_USER = 'The user stopped this reply, so this call was not run.';
+
+/** A call that did not run because the user pressed Stop (its summary may lack the full stop). */
+export const stoppedStep = (t: ToolEvent) => !t.ok && !!t.summary && STOPPED_BY_USER.startsWith(t.summary.replace(/\.$/, ''));
 
 export interface Changed { path: string; add: number; del: number }
 /** Files this chat changed, in the order first changed, with their +/− from each edit's summary ("+9 −2"). */

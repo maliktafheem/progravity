@@ -58,7 +58,15 @@ pub async fn local_bridge_set(app: AppHandle, webview: Webview, enabled: bool, a
         start(app.clone(), || api::save_bridge_settings(enabled, allowed))?;
     } else {
         api::save_bridge_settings(enabled, allowed)?;
-        if !enabled { stop().await; }
+    }
+    let withdrawn = chat::interaction::withdraw_bridge_turns(api::bridge_settings());
+    if !enabled {
+        // Clients whose waiting turn was withdrawn read why and hang up before the pipe closes.
+        for _ in 0..20 {
+            if withdrawn == 0 || status().map_or(true, |s| s.connected_clients == 0) { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        stop().await;
     }
     let status = status()?;
     let _ = app.emit_to("main", "local-bridge-changed", &status);
@@ -320,7 +328,7 @@ async fn handle(app: AppHandle, request: Request, mut writer: Writer) -> io::Res
     Ok(writer)
 }
 
-const EVENTS: [&str; 5] = ["chat-started", "chat", "chat-tool", "chat-approval", "chat-input"];
+const EVENTS: [&str; 6] = ["chat-started", "chat", "chat-tool", "chat-approval", "chat-input", "chat-withdrawn"];
 
 struct Stream {
     app: AppHandle,
@@ -394,6 +402,12 @@ async fn stream_turn(stream: &mut Stream, writer: &mut Writer, id: &str, chat: &
             reply = payload["reply"].as_str().unwrap_or_default().to_owned();
             send_event(writer, id, "started", json!({"chat":chat, "turn":turn, "reply":reply,
                 "mode":payload["permission"], "model":payload["mode"], "level":payload["level"]})).await?;
+            continue;
+        }
+        if event == "chat-withdrawn" {
+            if active.is_none() && payload["id"].as_str() == Some(queued) {
+                return Err(busy("The queued turn was removed before it started."));
+            }
             continue;
         }
         if event == "chat-input" {

@@ -196,8 +196,9 @@ if (turnCmd) {
       const pending = await ev(`!!document.querySelector('article[data-live] [data-ask]')`);
       if (!pending) askSeenAt = 0; else if (!askSeenAt) askSeenAt = Date.now();
       const title = pending && Date.now() - askSeenAt >= askDelay && await ev(`(() => { const ask = document.querySelector('article[data-live] [data-ask]');
-        // The button also shows its key ("AllowEnter", "DenyEsc"); "Deny and tell Gemini why" is another button.
-        const btn = ask && [...ask.querySelectorAll('button')].find(x => x.firstChild?.textContent?.trim() === '${label}' && !x.disabled);
+        // The button also shows its key ("AllowCtrl+Enter"); it reads "Allow once" when the card also offers
+        // "Allow and remember". "Deny and tell Gemini why" is another button.
+        const btn = ask && [...ask.querySelectorAll('button')].find(x => ['${label}', '${label} once'].includes(x.firstChild?.textContent?.trim()) && !x.disabled);
         if (!btn) return null; btn.click(); return ask.querySelector('h3')?.textContent; })()`);
       if (title) asks.push(`${title} -> ${label}`);
     }
