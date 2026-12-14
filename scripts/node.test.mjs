@@ -752,6 +752,208 @@ test('failed hollow starts release the downlink, successful starts keep it for d
   await step('close_stream', { id: 'test' });
 });
 
+test('hollow.js errors leave the page only as allowlisted codes, never the text they failed on', async () => {
+  // Every failure below carries a fake token or upload URL in its message; none may come back.
+  const SECRET = 'SAPISID=secret https://push.clients6.google.com/upload/?upload_id=leak';
+  const CODES = new Set(['ok', 'invalid_token', 'unexpected', 'bad_json', 'fetch_failed', 'aborted', 'timeout', 'http_500', 'ofs01_batch_network', 'botguard_unavailable:unexpected']);
+  const clean = (what, value) => {
+    const text = JSON.stringify(value) ?? '';
+    for (const bit of ['SAPISID', 'secret', 'upload_id', 'push.clients6', 'leak', 'Unexpected token']) {
+      assert.ok(!text.includes(bit), `${what} leaked ${bit}: ${text}`);
+    }
+  };
+  const codeOf = (what, code) => {
+    assert.ok(CODES.has(code), `${what}: ${code} is not an allowlisted code`);
+  };
+  const base = { location: { origin: 'https://gemini.google.com', pathname: '/app' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, clearTimeout };
+  const page = (extra, fetch) => vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    ...base,
+    setTimeout: (fn, ms) => ms < 1000 ? setTimeout(fn, ms) : setTimeout(fn, ms).unref(),
+    document: { cookie: 'SAPISID=secret', querySelector: () => null, createElement: () => ({ remove() {} }), head: { appendChild() {} } },
+    fetch,
+    ...extra,
+  });
+  const wiz = { WIZ_global_data: { d2zJAe: 'AIzaSyTestKey1234567890123456789012345', SNlM0e: 'xsrf', PI9WOb: 'server' } };
+
+  // Standalone BotGuard: Waa/Create throws, then answers text that is not JSON.
+  for (const [thrown, want] of [[new Error(SECRET), 'unexpected'], [new SyntaxError(`Unexpected token 'S', "${SECRET}" is not valid JSON`), 'bad_json'], [new TypeError(SECRET), 'unexpected']]) {
+    const step = page({ window: { ...wiz } }, async () => ({ ok: true, status: 200, json: async () => { throw thrown; } }));
+    const boot = await step('bootstrap', {});
+    clean('bootstrap', boot);
+    codeOf('bootstrap bgStage', boot.bgStage);
+    assert.equal(boot.bgStage, want);
+    const status = await step('botguard_status', {});
+    clean('botguard_status', status);
+    codeOf('botguard_status stage', status.stage);
+  }
+
+  // The page's own BotGuard manager throws while making a token.
+  const mgrState = { tokens: { ...wiz.WIZ_global_data }, streams: new Map(), bgMgrKey: 'stub' };
+  const mgrPage = page({ window: { __pgHollow: mgrState, default_BardChatUi: { stub: () => ({ snapshot: async () => { throw new Error(SECRET); } }) } } }, async () => { throw new TypeError(SECRET); });
+  const mgrStatus = await mgrPage('botguard_status', {});
+  clean('botguard_status (page manager)', mgrStatus);
+  assert.equal(mgrStatus.stage, 'unexpected');
+  const refused = await mgrPage('start_turn', { id: 'mgr', prompt: 'test' });
+  clean('start_turn (no token)', refused);
+  codeOf('start_turn stage', refused.stage);
+  codeOf('start_turn bgStage', refused.bgStage);
+
+  // A start whose uplink fails on the network, and downlinks that fail on the network or with a status.
+  for (const downlink of ['throw', 500]) {
+    const streams = new Map();
+    const state = { streams, tokens: { d2zJAe: 'test', PI9WOb: 'test' }, bgMgrKey: 'stub' };
+    let uplinkThrows = true;
+    const step = page({ window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async () => '!mock' }) } } }, async (_, opts) => {
+      if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+      if (opts.method === 'GET') {
+        if (downlink === 'throw') throw new TypeError(SECRET);
+        return { ok: false, status: downlink, body: null };
+      }
+      if (uplinkThrows) throw new TypeError(SECRET);
+      return { status: 200 };
+    });
+    const failed = await step('start_turn', { id: 't', prompt: 'test', batchOfs01: true });
+    clean('start_turn (uplink)', failed);
+    assert.equal(failed.stage, 'ofs01_batch_network');
+    assert.equal(failed.error, 'fetch_failed');
+    uplinkThrows = false;
+    assert.equal((await step('start_turn', { id: 't', prompt: 'test', batchOfs01: true })).ok, true);
+    let drained;
+    for (let i = 0; i < 60; i++) {
+      drained = await step('drain_stream', { id: 't' });
+      if (drained.error) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    clean('drain_stream', drained);
+    assert.equal(drained.error, downlink === 'throw' ? 'fetch_failed' : 'http_500');
+    await step('close_stream', { id: 't' });
+  }
+
+  // An unknown step throws a fixed code, not the name it was given.
+  const any = page({ window: { ...wiz } }, async () => ({}));
+  await assert.rejects(any(SECRET, {}), err => err.message === 'unknown_step');
+});
+
+test('hollow.js sends an upload to Google part by part, in order, keeps no part, and returns only the file reference', async () => {
+  const tokens = { qKIAYe: 'PUSHID-secret', Ylro7b: 'PCTX-secret', SNlM0e: 'xsrf' };
+  const state = { tokens, streams: new Map() };
+  const posted = [];
+  let partStatus = 200;
+  let finalize = 200;
+  let granularity = '262144';
+  const run = (fetch, st = state) => vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: st }, document: { cookie: 'SAPISID=secret' }, location: { origin: 'https://gemini.google.com' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, Blob, setTimeout, clearTimeout,
+    fetch,
+  });
+  const step = run(async (url, opts) => {
+    posted.push({ url, headers: opts.headers, body: opts.body });
+    const command = opts.headers['X-Goog-Upload-Command'];
+    if (command === 'start') {
+      const headers = { 'x-goog-upload-url': `https://push.clients6.google.com/upload/?upload_id=SECRET_UPLOAD_ID${posted.length}`, 'x-goog-upload-chunk-granularity': granularity };
+      return { ok: true, status: 200, headers: { get: name => headers[name] ?? null } };
+    }
+    if (command === 'upload') return { ok: partStatus === 200, status: partStatus, text: async () => '' };
+    return { ok: finalize === 200, status: finalize, text: async () => '/contrib_service/ttl_1d/abc' };
+  });
+  const b64 = bytes => Buffer.from(bytes).toString('base64');
+  const MiB = 1024 * 1024;
+  const parts = [new Uint8Array(4 * MiB).fill(1), new Uint8Array(4 * MiB).fill(2), new Uint8Array(10).fill(3)];
+  const sizeOf = list => list.reduce((n, p) => n + p.length, 0);
+  const send = async (uploadId, list, total = list.length, size = sizeOf(list), from = 0) => {
+    for (const [i, bytes] of list.entries()) {
+      const index = from + i;
+      const r = await step('upload_part', { uploadId, index, total, size, base64: b64(bytes), ...(index === 0 ? { filename: 'clip.mp4' } : {}) });
+      if (!r.ok || index === total - 1) return r;
+    }
+    return { ok: true };
+  };
+  const secretFree = value => {
+    const text = JSON.stringify(value);
+    for (const bit of ['secret', 'SECRET', 'PUSHID', 'PCTX', 'upload_id']) assert.ok(!text.includes(bit), `${bit} in ${text}`);
+  };
+
+  // Part 0 opens the upload with the whole size; each part goes on at its offset as it arrives,
+  // the last one finalizes, and only the file reference comes back.
+  const done = await send('upload-one', parts);
+  secretFree(done);
+  assert.deepEqual({ ...done }, { ok: true, status: 200, fileRef: '/contrib_service/ttl_1d/abc', bytes: 8 * MiB + 10 });
+  assert.deepEqual(posted.map(p => [p.headers['X-Goog-Upload-Command'], p.headers['X-Goog-Upload-Offset'] ?? null]),
+    [['start', null], ['upload', '0'], ['upload', String(4 * MiB)], ['upload, finalize', String(8 * MiB)]]);
+  assert.equal(posted[0].headers['X-Goog-Upload-Header-Content-Length'], String(8 * MiB + 10));
+  assert.equal(posted[0].body, 'File name: clip.mp4');
+  assert.deepEqual(posted.slice(1).map(p => [p.body.length, p.body[0]]), [[4 * MiB, 1], [4 * MiB, 2], [10, 3]], 'each part is one request body');
+  assert.ok(posted.slice(1).every(p => p.url === posted.slice(1)[0].url && p.url.startsWith('https://push.clients6.google.com/upload/')));
+  assert.equal(state.uploads.size, 0, 'a finished upload is forgotten');
+
+  // While an upload runs, the page keeps its address and offset, never a part.
+  await send('upload-mid', parts.slice(0, 1), 3, sizeOf(parts));
+  assert.deepEqual(Object.keys(state.uploads.get('upload-mid')).sort(), ['next', 'size', 'total', 'touched', 'url']);
+  assert.deepEqual({ ...await step('upload_abort', { uploadId: 'upload-mid' }) }, { ok: true });
+  assert.equal(state.uploads.has('upload-mid'), false, 'abort forgets it');
+
+  // Out of order, a short middle part, a wrong last part, a size the parts cannot add up to,
+  // a bad ID, or an index past the total are refused before any request.
+  posted.length = 0;
+  for (const [what, args] of [
+    ['starts at 1', { uploadId: 'upload-two', index: 1, total: 2, size: 4 * MiB + 10, base64: b64(parts[2]) }],
+    ['short middle part', { uploadId: 'upload-shm', index: 0, total: 2, size: 4 * MiB + 10, base64: b64(parts[2]) }],
+    ['last part not the rest', { uploadId: 'upload-big', index: 0, total: 1, size: 10, base64: b64(new Uint8Array(11)) }],
+    ['size too large for total', { uploadId: 'upload-sz1', index: 0, total: 1, size: 4 * MiB + 1, base64: b64(parts[2]) }],
+    ['size too small for total', { uploadId: 'upload-sz2', index: 0, total: 2, size: 4 * MiB, base64: b64(parts[0]) }],
+    ['empty', { uploadId: 'upload-nil', index: 0, total: 1, size: 0, base64: '' }],
+    ['bad ID', { uploadId: 'x', index: 0, total: 1, size: 10, base64: b64(parts[2]) }],
+    ['index past total', { uploadId: 'upload-pst', index: 3, total: 2, size: 4 * MiB + 10, base64: b64(parts[2]) }],
+  ]) {
+    const r = await step('upload_part', args);
+    assert.equal(r.ok, false, what);
+    secretFree(r);
+  }
+  assert.equal(posted.length, 0, 'nothing refused reaches Google');
+  await send('upload-skip', parts.slice(0, 1), 3, sizeOf(parts));
+  assert.equal((await step('upload_part', { uploadId: 'upload-skip', index: 2, total: 3, size: sizeOf(parts), base64: b64(parts[2]) })).stage, 'part_out_of_order');
+  assert.equal(state.uploads.has('upload-skip'), false, 'a refused part drops the upload');
+
+  // Two uploads at once never mix: each keeps its own address and offset.
+  posted.length = 0;
+  await send('upload-aaa', parts.slice(0, 1), 2, 4 * MiB + 5);
+  await send('upload-bbb', parts.slice(0, 1), 2, 4 * MiB + 6);
+  const a = await send('upload-aaa', [new Uint8Array(5)], 2, 4 * MiB + 5, 1);
+  const b = await send('upload-bbb', [new Uint8Array(6)], 2, 4 * MiB + 6, 1);
+  assert.deepEqual([a.bytes, b.bytes], [4 * MiB + 5, 4 * MiB + 6]);
+  const urls = posted.filter(p => p.headers['X-Goog-Upload-Command'] !== 'start').map(p => p.url);
+  assert.deepEqual([urls[0] === urls[2], urls[1] === urls[3], urls[0] === urls[1]], [true, true, false]);
+
+  // A failed middle part or a failed finalize ends the upload, and the URL stays in the page.
+  partStatus = 503;
+  const mid = await send('upload-f1', parts);
+  assert.deepEqual({ ...mid }, { ok: false, stage: 'upload_part', status: 503 });
+  partStatus = 200;
+  finalize = 500;
+  const fin = await send('upload-f2', parts.slice(2));
+  assert.deepEqual({ ...fin }, { ok: false, stage: 'upload_finalize', status: 500 });
+  assert.equal(state.uploads.size, 0);
+  finalize = 200;
+
+  // A server chunk size that 4 MiB is not a multiple of is refused at the start.
+  granularity = String(3 * MiB);
+  const gran = await send('upload-gr', parts);
+  assert.deepEqual({ ...gran }, { ok: false, stage: 'upload_granularity', status: 200, granularity: 3 * MiB });
+  assert.equal(state.uploads.size, 0);
+  granularity = '262144';
+
+  // Without the upload tokens (a bootstrap is due) nothing is sent and Rust starts again.
+  const noTokens = { tokens: {}, streams: new Map() };
+  const boot = await run(async () => { throw new Error('no request without tokens'); }, noTokens)(
+    'upload_part', { uploadId: 'upload-boot', index: 0, total: 1, size: 10, base64: b64(parts[2]) });
+  assert.equal(boot.stage, 'bootstrap_required');
+  assert.equal(noTokens.uploads.size, 0);
+
+  // At most a few unfinished uploads are kept; the oldest goes first.
+  for (const id of ['upload-p1', 'upload-p2', 'upload-p3', 'upload-p4', 'upload-p5']) await send(id, parts.slice(0, 1), 2, 4 * MiB + 1);
+  assert.deepEqual([...state.uploads.keys()], ['upload-p2', 'upload-p3', 'upload-p4', 'upload-p5']);
+});
+
 test('smoke rejects invalid approval choices before connecting to the app', async () => {
   const script = smoke();
   for (const [answer, mode] of [['typo', 'ask'], ['allow', 'missing']]) {
@@ -930,4 +1132,12 @@ test('publish-public keeps notes, docs and agent files private', async () => {
   const { isPrivate } = await import('./publish-public.mjs');
   for (const p of ['docs/status.md', 'docs', '.claude/skills/x/SKILL.md', 'AGENTS.md', 'CLAUDE.md', '.agents/rules/a.md']) assert.equal(isPrivate(p), true, p);
   for (const p of ['README.md', 'CHANGELOG.md', 'LICENSE', '.github/assets/icon.png', 'src-tauri/src/main.rs', 'docsy/a.md', 'ui/src/docs.ts']) assert.equal(isPrivate(p), false, p);
+});
+
+test('publish-public looks for this PC\'s user and home folder in every written form', async () => {
+  const { personalNames } = await import('./publish-public.mjs');
+  const os = await import('node:os');
+  const names = personalNames();
+  const pcUser = `${os.hostname()}\\${os.userInfo().username}`;
+  for (const n of [pcUser, pcUser.replaceAll('\\', '\\\\'), os.homedir(), os.homedir().replaceAll('\\', '/')]) assert.ok(names.includes(n), n);
 });

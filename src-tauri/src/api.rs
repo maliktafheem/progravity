@@ -270,8 +270,6 @@ pub struct Settings {
     /// How many subagents may run at once (1 to `MAX_SUBAGENTS`). Each runs on its own Gemini page with its own
     /// custom-app entry (ADR 0006), linked on first use.
     pub subagents: u8,
-    /// The model a look (vision.rs) asks with; None: the chat's own model (owner, 2026-12-04).
-    pub look_model: Option<LookModel>,
     #[serde(deserialize_with = "notification_settings")]
     pub notifications: Notifications,
     pub keep_awake: bool,
@@ -284,6 +282,11 @@ pub struct Settings {
     pub tray_note_shown: bool,
     /// Whether the user acknowledged the first-run data & risk notice (R7).
     pub privacy_accepted: bool,
+    /// The first-run choice between the stable address and the quick tunnel is made (owner,
+    /// 2026-12-14: privacy, then Cloudflare, then sign-in). Settings saved before 1.0.2 had no
+    /// such step, so a missing value counts as made.
+    #[serde(default = "made")]
+    pub connection_chosen: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permission_rules: Vec<crate::permissions::PermissionRule>,
     #[serde(default)]
@@ -296,6 +299,7 @@ pub struct Settings {
     pub harness_weekly: u8,
 }
 
+fn made() -> bool { true }
 fn harness_window_default() -> u8 { 90 }
 fn harness_weekly_default() -> u8 { 95 }
 
@@ -335,16 +339,8 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
     })
 }
 
-/// A Gemini model and thinking level by their menu labels.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-pub struct LookModel {
-    pub mode: String,
-    #[serde(default)]
-    pub level: Option<String>,
-}
-
 impl Default for Settings {
-    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, look_model: None, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default() } }
+    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default() } }
 }
 
 /// The most subagents at once: one per extra relay entry (`gemini::PAGES` is the main page and three
@@ -363,6 +359,25 @@ fn settings_path() -> Result<std::path::PathBuf, String> {
 }
 
 static SETTINGS: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
+/// Signalled after every saved settings change.
+static SAVED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Until the first run's steps are done: the privacy notice accepted, and the stable address set up
+/// (`relay_ready`) or the quick tunnel chosen. Nothing reaches Gemini or a tunnel before that.
+pub async fn first_run_done(relay_ready: impl Fn() -> bool, relay_changes: &mut tokio::sync::watch::Receiver<()>) {
+    loop {
+        // Enabled before reading, so a save between the read and the wait still wakes it.
+        let saved = SAVED.notified();
+        tokio::pin!(saved);
+        saved.as_mut().enable();
+        let s = settings();
+        if s.privacy_accepted && (s.connection_chosen || relay_ready()) { return; }
+        tokio::select! {
+            () = saved => {}
+            _ = relay_changes.changed() => {}
+        }
+    }
+}
 
 pub fn load_settings() -> Result<(), String> {
     *SETTINGS.lock().unwrap() = Some(
@@ -449,6 +464,15 @@ fn tray_note_is_claimed_only_after_saving() {
 }
 
 #[test]
+fn the_connection_choice_is_made_for_older_settings_and_pending_on_a_first_run() {
+    let legacy: Settings = serde_json::from_str(r#"{"privacyAccepted":true}"#).unwrap();
+    assert!(legacy.connection_chosen);
+    assert!(!Settings::default().connection_chosen);
+    let fresh: Settings = serde_json::from_value(serde_json::to_value(Settings::default()).unwrap()).unwrap();
+    assert!(!fresh.connection_chosen);
+}
+
+#[test]
 fn privacy_accepted_defaults_false_and_round_trips() {
     let legacy: Settings = serde_json::from_str(r#"{"closeToTray":true}"#).unwrap();
     assert!(!legacy.privacy_accepted);
@@ -475,7 +499,6 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     if !(1..=100).contains(&settings.harness_window) || !(1..=100).contains(&settings.harness_weekly) {
         return Err("Harness usage limits must be between 1 and 100 percent.".into());
     }
-    if settings.look_model.as_ref().is_some_and(|m| m.mode.trim().is_empty()) { return Err("Choose a model for looks.".into()); }
     if settings.compact_at.is_some_and(|n| !(50_000..=900_000).contains(&n)) {
         return Err("Context handoff must be off or between 50,000 and 900,000 tokens.".into());
     }
@@ -488,6 +511,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
         store::save_critical(&settings_path()?, &settings, |_| true)?;
         *current = Some(settings);
     }
+    SAVED.notify_waiters();
     crate::awake::refresh(&app);
     Ok(())
 }

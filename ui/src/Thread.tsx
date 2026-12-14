@@ -14,7 +14,7 @@ import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
 import { GeneratedImage, LookStrip } from './Looks';
 import { FindingCards } from './Findings';
 import { extractFindings } from './review';
-import { ago, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, type Line } from './logic';
+import { ago, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, forYou, stepSummary, type Line } from './logic';
 import { addProject, approve, openCheck, openFile, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
@@ -276,7 +276,7 @@ function Step({ t }: { t: ToolEvent }) {
       <span className="flex w-4 shrink-0 justify-center"><Icon size={14} className={t.ok ? 'text-muted' : 'text-bad'} /></span>
       <span className={cx('shrink-0 font-medium', t.ok ? 'text-text' : 'text-bad')}>{stepVerb(t)}</span>
       <span className={cx('min-w-0 truncate text-xs text-muted', t.name !== 'update_plan' && 'translate-y-px font-mono')}>{stepArg(t)}</span>
-      <span className="ml-auto shrink-0 pl-3 text-xs text-muted tabular-nums">{t.summary || (t.ok ? 'done' : 'failed')}</span>
+      <span className="ml-auto shrink-0 pl-3 text-xs text-muted tabular-nums">{stepSummary(t)}</span>
       {openable && <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" />}
     </span>
   );
@@ -346,7 +346,7 @@ function Work({ work, tools }: { work: NonNullable<Message['segments']>['work'];
 }
 
 const HANDOFF_WHY: Record<Handoff['reason'], string> = {
-  auto: 'This chat filled its Gemini conversation',
+  auto: 'This chat passed your Long chats setting',
   compact: 'You asked for a fresh conversation with /compact',
   account: 'This chat moved to another Google account',
   fork: 'You forked this chat with a reviewed summary',
@@ -364,7 +364,7 @@ function HandoffDivider({ h }: { h: Handoff }) {
       </div>
       <details className="group mx-auto mt-1.5 w-fit max-w-full text-xs text-muted">
         <summary className="flex list-none items-center justify-center gap-1 rounded-md px-1.5 hover:text-text [&::-webkit-details-marker]:hidden">
-          {HANDOFF_WHY[h.reason]} at about {tokenCount(h.tokens)} tokens. Gemini got a {tokenCount(h.preamble_tokens)}-token summary{h.snapshot ? ', with its own notes' : ''}.
+          {HANDOFF_WHY[h.reason]} at about {tokenCount(h.tokens)} tokens. Gemini got a summary of about {tokenCount(h.preamble_tokens)} tokens{h.snapshot ? ', with its own notes' : ''}.
           <ChevronRight size={13} className="shrink-0 transition-transform group-open:rotate-90" />
         </summary>
         <pre className="mono-block mt-2 max-h-80 text-left whitespace-pre-wrap">{h.preamble}</pre>
@@ -419,7 +419,17 @@ function useNow(on: boolean) {
 function QuietLine({ started, heard, waits, onStop }: { started: number; heard: number; waits: boolean; onStop: () => void }) {
   const commandRuns = useApp(s => s.commands.some(c => c.ended_at == null));
   const now = useNow(!waits && !commandRuns);
-  const quiet = quietFor({ started, heard }, now, waits, commandRuns);
+  // Time spent on a card waiting for the user, or on a running command, is not Gemini being quiet:
+  // the count starts again when that ends (2026-12-14: an 8-minute plan decision showed "Nothing new
+  // from Gemini for 8 minutes" the moment it was sent).
+  const paused = waits || commandRuns;
+  const was = useRef(paused);
+  const [resumed, setResumed] = useState(0);
+  useEffect(() => {
+    if (was.current && !paused) setResumed(Date.now());
+    was.current = paused;
+  }, [paused]);
+  const quiet = quietFor({ started, heard: Math.max(heard, resumed) }, now, waits, commandRuns);
   if (quiet == null) return null;
   return <Quiet quiet={quiet} onStop={onStop} />;
 }
@@ -631,7 +641,9 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
   // Its text is read only while something is looked for, and the turn renders again only when the answer flips.
   const fold = useMemo(() => { let text: string | undefined; return () => (text ??= foldText(tools, seg?.work)); }, [tools, seg]);
   const found = useApp(s => { const q = findQuery(s.find); return q.length > 1 && fold().includes(q); });
-  const open = found || (override ?? (live || !answer.length || !!m.error || expandedWork));
+  // A reply you stopped is your own doing, not a failure: it folds shut like a finished one.
+  const stopped = !live && m.error === STOPPED_BY_USER;
+  const open = found || (override ?? (live || !answer.length || (!!m.error && !stopped) || expandedWork));
   // Shut: how long it took and what it changed. The model and mode show once the fold is open; while
   // Gemini works the steps are open below, so the line holds only the clock.
   const took = !live && m.time && m.done && m.done >= m.time ? m.done - m.time : undefined;
@@ -653,7 +665,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
             <TurnMark live={live} />
             {waiting ? <span className="shrink-0 font-semibold text-auto">Waiting for you</span>
               : live ? <span className="gem-text shrink-0 font-semibold tabular-nums">Working{m.started ? <> for <LiveClock started={m.started} /></> : null}</span>
-              : <span className="shrink-0 font-semibold tabular-nums">{workTitle(tools, took)}</span>}
+              : <span className="shrink-0 font-semibold tabular-nums">{workTitle(tools, took, stopped)}</span>}
             {what && <span className="min-w-0 truncate text-muted">{what}</span>}
           </button>
           {open && m.mode && <span className="relative z-[1] flex min-w-0 shrink pl-1"><ReplyMeta label={m.mode} receipt={live ? undefined : m.receipt} /></span>}
@@ -679,9 +691,14 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
           This reply was interrupted: the app closed before Gemini finished.
         </AppNote>
       )}
-      {m.error && !(uncertain && m.error === UNCERTAIN) && (
+      {stopped && (
+        <AppNote className="mt-1 pl-[26px]" action={last && <Button variant="ghost" className="h-7 px-2 text-xs" onClick={continueReply}><Play size={12} />Continue</Button>}>
+          You stopped this reply.
+        </AppNote>
+      )}
+      {m.error && !stopped && !(uncertain && m.error === UNCERTAIN) && (
         <div data-error data-app-note className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-bad/30 bg-bad/8 py-2 pr-2 pl-3.5 text-sm text-bad">
-          <p className="flex min-w-0 flex-1 items-start gap-2 py-0.5"><Info size={14} className="mt-[3px] shrink-0" aria-hidden="true" /><span className="sr-only">Progravity: </span><span className="min-w-0">{m.error}</span></p>
+          <p className="flex min-w-0 flex-1 items-start gap-2 py-0.5"><Info size={14} className="mt-[3px] shrink-0" aria-hidden="true" /><span className="sr-only">Progravity: </span><span className="min-w-0">{forYou(m.error)}</span></p>
           {/* One way on from a failed last reply: pick up its work, or ask the same again. */}
           {last && (blocks.length || tools.length
             ? <Button variant="ghost" className="h-7 px-2 text-xs text-text" onClick={continueReply}><Play size={12} />Continue</Button>

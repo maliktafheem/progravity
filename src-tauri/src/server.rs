@@ -483,6 +483,17 @@ impl Inner {
         }
         Ok(t)
     }
+    /// Tests only: an access token of entry `i`'s current grant that has expired, the kind whose
+    /// 401 starts the re-link (`mcp_request`). Used by the fake relay tests (Unix only).
+    #[cfg(all(test, not(windows)))]
+    pub(crate) fn expired_current_token(&mut self, i: usize) -> String {
+        let grant = random_token();
+        self.saved.entry_mut(i).refresh_hashes.push(sha256_b64(&grant));
+        let token = self.issue_access(i, &grant, false).unwrap();
+        self.saved.entry_mut(i).access_hashes.clear();
+        token
+    }
+
     fn can_relink(&self, i: usize, token: &str) -> bool {
         self.saved.entry(i).recovery_hash.as_ref().is_some_and(|h| *h == sha256_b64(token))
     }

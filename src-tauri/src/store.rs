@@ -1157,6 +1157,24 @@ pub fn fork_chat(
     Ok(summary)
 }
 
+/// Change the queued input of several chats in one write (a queue move across chats). `f` may change
+/// only `input`; when it fails or the write fails, every chat's input is put back as it was.
+pub fn update_inputs_atomic<T>(f: impl FnOnce(&mut [Chat]) -> Result<T, String>) -> Result<T, String> {
+    let mut g = DATA.lock().unwrap();
+    let (path, data) = g.as_mut().expect("store not loaded");
+    let before: Vec<_> = data.chats.iter().map(|c| c.input.clone()).collect();
+    let restore = |data: &mut Data| for (c, input) in data.chats.iter_mut().zip(before) { c.input = input; };
+    let result = match f(&mut data.chats) {
+        Ok(result) => result,
+        Err(e) => { restore(data); return Err(e); }
+    };
+    if let Err(e) = save_data(path, data) {
+        restore(data);
+        return Err(e);
+    }
+    Ok(result)
+}
+
 /// Commit UI input and any associated reply change together before notifying the waiter or UI.
 pub fn update_chat_atomic<T>(id: &str, f: impl FnOnce(&mut Chat) -> Result<T, String>) -> Result<T, String> {
     let mut g = DATA.lock().unwrap();

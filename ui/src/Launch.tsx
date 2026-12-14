@@ -1,11 +1,12 @@
-// The launch screen: the four startup steps live, until all are done or 2.5 s have passed (the rest
+// The launch screen: the four startup steps live, until all are done or 2.5 s have passed (a first
+// run waits for all of them, owner 2026-12-14; otherwise the rest
 // then shows in the composer). A step that needs the user takes the whole window with one action.
 import { useShallow } from 'zustand/react/shallow';
 import { useState } from 'react';
 import { Check, ChevronRight, CircleAlert, Copy, LogIn, ShieldAlert, Wrench } from 'lucide-react';
 import { bridge, type StartupState, type StartupStep, type StartupStepId } from './tauri';
 import { cancelPendingSend, openSettings, showGemini, showNotice, useApp } from './store';
-import { Button, cx, Mark } from './ui';
+import { Button, cx, Mark, SetupSteps } from './ui';
 
 export const STEP_LABEL: Record<StartupStep['id'], { doing: string; done: string }> = {
   engine: { doing: 'Starting the browser engine', done: 'Browser engine started' },
@@ -140,6 +141,8 @@ function Fatal({ f }: { f: NonNullable<StartupState['fatal']> }) {
 
 export function Launch() {
   const startup = useApp(s => s.startup);
+  const firstRun = useApp(s => s.firstRun);
+  const relinking = useApp(s => s.relinking && !s.firstRun);
   const steps = startup?.steps ?? [];
   if (startup?.fatal) return <Fatal f={startup.fatal} />;
   const need = steps.find(s => s.status === 'needs_user');
@@ -148,6 +151,7 @@ export function Launch() {
     return (
       <main className="flex h-full items-center justify-center bg-frame px-6">
         <div className="flex max-w-[420px] flex-col items-center text-center">
+          {firstRun && <div className="mb-8"><SetupSteps at={2} /></div>}
           <span className="mb-5 flex size-12 items-center justify-center rounded-full bg-auto/12 text-auto" aria-hidden="true"><n.icon size={22} /></span>
           <h1 className="font-display text-lg font-semibold tracking-tight">{n.title}</h1>
           <p className="mt-2 text-sm leading-relaxed text-text-2">{need.detail && need.detail !== n.title ? `${/[.!?]$/.test(need.detail) ? need.detail : `${need.detail}.`} ` : ''}{n.text}</p>
@@ -158,11 +162,13 @@ export function Launch() {
   }
   return (
     <main className="flex h-full items-center justify-center bg-frame px-6" aria-busy={!steps.some(s => s.status === 'failed')}>
-      <div className="flex w-[300px] flex-col">
+      <div className={cx('flex flex-col', firstRun || relinking ? 'w-[340px]' : 'w-[300px]')}>
+        {firstRun && <div className="mb-8"><SetupSteps at={2} /></div>}
         <div className="mb-7 flex items-center gap-2.5">
           <Mark size={22} />
-          <h1 className="font-display text-md font-semibold tracking-tight">Progravity</h1>
+          <h1 className="font-display text-md font-semibold tracking-tight">{firstRun ? 'Getting Gemini ready' : relinking ? 'Linking Gemini at the stable address' : 'Progravity'}</h1>
         </div>
+        {(firstRun || relinking) && <p className="-mt-4 mb-6 text-sm leading-relaxed text-text-2">{firstRun ? 'The first time takes a minute or two.' : 'This takes about a minute, once.'} Progravity opens by itself once everything works.</p>}
         <ol className="flex flex-col gap-2.5" aria-label="Starting">
           {steps.map(s => (
             <li key={s.id} className="flex items-start gap-3 text-sm">

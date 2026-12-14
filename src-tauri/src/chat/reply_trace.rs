@@ -6,6 +6,11 @@ pub(super) struct Trace {
     pub final_index: Option<u64>,
     pub earlier: Vec<(u64, Value)>,
     anchors: Vec<Option<Anchor>>,
+    /// The hollow engine's reply as it stands while it streams: a tool call recorded without an
+    /// anchor of its own is anchored here, so the lines Gemini writes between steps fold into the
+    /// work trace and the answer stands alone (live 2026-12-14: no anchor ever reached the trace
+    /// after the move to the hollow engine, so every reply kept its step-by-step lines).
+    live: Option<Value>,
 }
 
 pub(super) struct Anchor {
@@ -15,6 +20,16 @@ pub(super) struct Anchor {
 }
 
 impl Anchor {
+    /// The reply's blocks as they stand now, as one response.
+    fn of(blocks: &Value) -> Option<Self> {
+        let blocks = blocks.as_array()?;
+        Some(Self {
+            reply_index: 0,
+            paragraph: blocks.last().is_some_and(|block| block["t"] == "p"),
+            blocks: blocks.iter().map(plain).collect(),
+        })
+    }
+
     #[cfg(test)]
     pub fn read(view: &Value) -> Option<Self> {
         let blocks = view["blocks"].as_array()?;
@@ -49,9 +64,17 @@ impl Trace {
         self.final_index = None;
         self.earlier.clear();
         self.anchors.iter_mut().for_each(|anchor| *anchor = None);
+        self.live = None;
+    }
+
+    /// The hollow reply's blocks so far (one response, index 0).
+    pub fn set_live(&mut self, blocks: &Value) {
+        self.live = Some(blocks.clone());
+        self.final_index = Some(0);
     }
 
     pub fn record(&mut self, event: &mut Value, anchor: Option<Anchor>) {
+        let anchor = anchor.or_else(|| self.live.as_ref().and_then(Anchor::of));
         if let Some(anchor) = &anchor {
             let (block, chars) = match anchor.blocks.last().filter(|_| anchor.paragraph) {
                 Some(last) => (anchor.blocks.len() - 1, last.chars().count()),

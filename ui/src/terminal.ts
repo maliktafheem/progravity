@@ -55,29 +55,30 @@ function applySgr(style: Style, params: string): Style {
 const sameStyle = (a: Style, b: Style) =>
   a.tone === b.tone && !!a.bold === !!b.bold && !!a.dim === !!b.dim && !!a.underline === !!b.underline;
 
-/** Parses raw ConPTY output (with ANSI/VT escapes, CR overwrites, BS erases, and 2J clears) into styled lines. */
-export function parseTerminalOutput(raw: string): TermSpan[][] {
-  // Strip OSC sequences (\x1b]...\x07 or \x1b]...\x1b\\) and single-char ESC sequences cleanly.
+type Cell = { ch: string; style: Style; pad?: true };
+
+/** Parses raw ConPTY output into styled lines, with a cursor: PowerShell redraws the typed line on every
+ *  key by moving the cursor back (CUB, CHA or CUP) and writing it again, so moves, erases (K, J, X),
+ *  deletes (P) and inserts (@) must land where the cursor is (2026-12-14: "whoami" showed as
+ *  "whwhowhoawhoamwhoami"). `rows` is the terminal's height, for absolute rows (CUP, VPA). */
+export function parseTerminalOutput(raw: string, rows = 24): TermSpan[][] {
+  // Strip OSC sequences (\x1b]...\x07 or \x1b]...\x1b\\) and character-set selections.
   const cleaned = raw
     .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b[()][0-9A-Za-z]/g, '');
 
-  let lines: TermSpan[][] = [[]];
+  let grid: Cell[][] = [[]];
   let style: Style = {};
-
-  const pushChar = (ch: string) => {
-    const row = lines[lines.length - 1];
-    const last = row[row.length - 1];
-    if (last && sameStyle(last, style)) last.text += ch;
-    else row.push({ text: ch, ...style });
+  let r = 0, c = 0, top = 0;
+  const blank = (): Cell => ({ ch: ' ', style: {}, pad: true });
+  const row = () => {
+    while (grid.length <= r) grid.push([]);
+    return grid[r];
   };
-
-  const backspace = () => {
-    const row = lines[lines.length - 1];
-    const last = row[row.length - 1];
-    if (!last) return;
-    if (last.text.length > 1) last.text = last.text.slice(0, -1);
-    else row.pop();
+  const pad = (line: Cell[], to: number) => { while (line.length < to) line.push(blank()); };
+  const down = (n: number) => {
+    r += n;
+    if (r - top >= rows) top = r - rows + 1;
   };
 
   let i = 0;
@@ -86,51 +87,66 @@ export function parseTerminalOutput(raw: string): TermSpan[][] {
     if (ch === '\x1b' && cleaned[i + 1] === '[') {
       let j = i + 2;
       while (j < cleaned.length && !/[@-~]/.test(cleaned[j])) j++;
-      if (j < cleaned.length) {
-        const params = cleaned.slice(i + 2, j);
-        const cmd = cleaned[j];
-        if (cmd === 'm') {
-          style = applySgr(style, params);
-        } else if (cmd === 'J' && (params === '2' || params === '3')) {
-          lines = [[]];
-        } else if (cmd === 'K') {
-          // Erase to end of line: keep current prefix as-is.
-        }
-        i = j + 1;
-        continue;
+      if (j >= cleaned.length) break;
+      const params = cleaned.slice(i + 2, j);
+      const cmd = cleaned[j];
+      i = j + 1;
+      if (cmd === 'm') { style = applySgr(style, params); continue; }
+      if (/^[?>=]/.test(params)) continue; // private modes: cursor shown or hidden, and the like
+      const nums = params.split(';').map(n => Number.parseInt(n, 10));
+      const n = Number.isNaN(nums[0]) || nums[0] === 0 ? 1 : nums[0];
+      const at = nums[0] || 0; // erase modes default to 0
+      const line = row();
+      switch (cmd) {
+        case 'A': r = Math.max(top, r - n); break;
+        case 'B': down(n); break;
+        case 'C': c += n; break;
+        case 'D': c = Math.max(0, c - n); break;
+        case 'E': down(n); c = 0; break;
+        case 'F': r = Math.max(top, r - n); c = 0; break;
+        case 'G': c = n - 1; break;
+        case 'd': r = top + n - 1; break;
+        case 'H': case 'f': r = top + n - 1; c = (Number.isNaN(nums[1]) || !nums[1] ? 1 : nums[1]) - 1; break;
+        case 'K':
+          if (at === 0) line.length = Math.min(line.length, c);
+          else if (at === 1) { pad(line, c + 1); for (let k = 0; k <= c; k++) line[k] = blank(); }
+          else line.length = 0;
+          break;
+        case 'J':
+          if (at === 2 || at === 3) { grid = [[]]; r = c = top = 0; }
+          else if (at === 0) { line.length = Math.min(line.length, c); grid.length = Math.min(grid.length, r + 1); }
+          break;
+        case 'X': for (let k = c; k < Math.min(line.length, c + n); k++) line[k] = blank(); break;
+        case 'P': line.splice(c, n); break;
+        case '@': if (c < line.length) line.splice(c, 0, ...Array.from({ length: n }, blank)); break;
       }
-      break;
-    }
-    if (ch === '\r') {
-      if (cleaned[i + 1] === '\n') {
-        lines.push([]);
-        i += 2;
-      } else {
-        // Carriage return rewrites the current line (progress bars, prompts).
-        lines[lines.length - 1] = [];
-        i += 1;
-      }
       continue;
     }
-    if (ch === '\n') {
-      lines.push([]);
-      i += 1;
-      continue;
-    }
-    if (ch === '\x08') {
-      backspace();
-      i += 1;
-      continue;
-    }
-    if (ch === '\x07') {
-      i += 1;
-      continue;
-    }
-    pushChar(ch);
     i += 1;
+    if (ch === '\r') { c = 0; continue; }
+    if (ch === '\n') { down(1); continue; }
+    if (ch === '\x08') { c = Math.max(0, c - 1); continue; }
+    if (ch === '\x07' || ch === '\x1b') continue;
+    if (ch === '\t') { c = (Math.floor(c / 8) + 1) * 8; continue; }
+    const line = row();
+    pad(line, c);
+    line[c] = { ch, style };
+    c += 1;
   }
+  row(); // the cursor's line exists, even when empty
 
-  return lines;
+  return grid.map(line => {
+    // Blanks the parser padded in or erased to are not output at the end of a line.
+    let end = line.length;
+    while (end > 0 && line[end - 1].pad) end--;
+    const spans: TermSpan[] = [];
+    for (const cell of line.slice(0, end)) {
+      const last = spans[spans.length - 1];
+      if (last && sameStyle(last, cell.style)) last.text += cell.ch;
+      else spans.push({ text: cell.ch, ...cell.style });
+    }
+    return spans;
+  });
 }
 
 export interface KeyEventLike {

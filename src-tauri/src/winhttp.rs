@@ -607,12 +607,17 @@ mod unix_imp {
         pub relay_version: Option<String>,
         tx: mpsc::UnboundedSender<String>,
         rx: Arc<Mutex<mpsc::UnboundedReceiver<String>>>,
-        closed: Arc<std::sync::atomic::AtomicBool>,
+        /// Wakes the connection's thread to close it, also while it waits for the peer (as
+        /// WinHTTP's shutdown cancels a pending receive): `relay::serve` joins its reader on it.
+        closed: Arc<tokio::sync::Notify>,
     }
 
     impl WebSocket {
         pub fn connect(host: &str, path: &str, headers: &str) -> Result<WebSocket, String> {
             let url = format!("wss://{host}{path}");
+            // Tests only: the fake relay in `relay.rs` listens on loopback without TLS.
+            #[cfg(test)]
+            let url = if host.starts_with("127.0.0.1:") { format!("ws://{host}{path}") } else { url };
             let mut req = url.into_client_request().map_err(|e| e.to_string())?;
             for (k, v) in parse_headers(headers)? {
                 if let Some(name) = k {
@@ -621,7 +626,7 @@ mod unix_imp {
             }
             let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
             let (in_tx, in_rx) = mpsc::unbounded_channel::<String>();
-            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let closed = Arc::new(tokio::sync::Notify::new());
             let closed_bg = closed.clone();
 
             let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<Option<String>, String>>();
@@ -641,6 +646,11 @@ mod unix_imp {
                             let _ = ready_tx.send(Ok(ver));
                             (ws, resp)
                         }
+                        // The same words as WinHTTP's refusal, which `relay::connect_error` reads.
+                        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                            let _ = ready_tx.send(Err(format!("the relay answered {}", resp.status().as_u16())));
+                            return;
+                        }
                         Err(e) => {
                             let _ = ready_tx.send(Err(e.to_string()));
                             return;
@@ -648,11 +658,11 @@ mod unix_imp {
                     };
                     let (mut write, mut read) = ws.split();
                     loop {
-                        if closed_bg.load(std::sync::atomic::Ordering::SeqCst) {
-                            let _ = write.close().await;
-                            break;
-                        }
                         tokio::select! {
+                            _ = closed_bg.notified() => {
+                                let _ = write.close().await;
+                                break;
+                            }
                             Some(text) = out_rx.recv() => {
                                 if write.send(Message::Text(text.into())).await.is_err() {
                                     break;
@@ -694,7 +704,8 @@ mod unix_imp {
         }
 
         pub fn shutdown(&self) {
-            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            // `notify_one` keeps the wake-up if the thread is not waiting yet.
+            self.closed.notify_one();
         }
     }
 }

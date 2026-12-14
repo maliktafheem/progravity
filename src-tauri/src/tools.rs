@@ -554,6 +554,63 @@ fn resolve_path(root: &Path, rel: &Path, allow_missing: bool) -> Result<Option<P
     Err("Path not allowed.".into())
 }
 
+/// Makes the missing folders of a new file (`dir`, as `resolve_new` gave it: a canonical existing
+/// folder and the missing names) one level at a time. Each new folder must be a plain directory,
+/// not a link or junction, whose real path is still inside the project, before the next one is made
+/// in it; so a process that swaps a junction in partway stops the write instead of leading it out
+/// of the project (security review 2026-12-13, "Folders before the second check"). Folders made
+/// before a refusal stay: they are empty and inside the project.
+fn make_parents(root: &Path, dir: &Path) -> Result<(), String> {
+    let real_root = root.canonicalize().map_err(|e| e.to_string())?;
+    let mut missing = Vec::new();
+    let mut base = dir;
+    loop {
+        match std::fs::symlink_metadata(base) {
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(base.file_name().ok_or("Path not allowed.")?.to_owned());
+                base = base.parent().ok_or("Path not allowed.")?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let mut current = base.to_owned();
+    plain_folder_inside(&real_root, &current)?;
+    for name in missing.into_iter().rev() {
+        let next = current.join(name);
+        match std::fs::create_dir(&next) {
+            Ok(()) => {}
+            // Made by someone else meanwhile: the checks below decide whether it can be used.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        #[cfg(test)]
+        BETWEEN_LEVELS.with(|hook| if let Some(hook) = hook.borrow_mut().as_mut() { hook(&next) });
+        plain_folder_inside(&real_root, &next)?;
+        current = next;
+    }
+    Ok(())
+}
+
+fn plain_folder_inside(real_root: &Path, dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    check_link(dir, &meta).map_err(|e| e.to_string())?;
+    if !meta.is_dir() {
+        return Err("A part of the path is a file, not a folder.".into());
+    }
+    let canon = dir.canonicalize().map_err(|e| e.to_string())?;
+    check_canonical(real_root, &canon)
+}
+
+#[cfg(test)]
+type LevelHook = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after each folder `make_parents` makes, so a test can swap a link in between levels.
+    static BETWEEN_LEVELS: std::cell::RefCell<Option<LevelHook>> = const { std::cell::RefCell::new(None) };
+}
+
 /// A unified diff for the app's trace (not sent to Gemini).
 fn diff(path: &str, old: &str, new: &str) -> String {
     similar::TextDiff::from_lines(old, new)
@@ -935,7 +992,7 @@ pub fn list() -> Value {
         {
             "name": "update_plan",
             "title": "Update plan",
-            "description": "Show the user your plan for this task and its progress. Each step has a status: pending, in_progress or completed. Send the whole plan each time.",
+            "description": "Show the user your plan for this task and its progress. Each step has a status: pending, in_progress or completed. Send the whole plan each time, and once more with your last tool call so finished steps show completed.",
             "inputSchema": { "type": "object", "required": ["plan"], "properties": {
                 "explanation": { "type": "string" },
                 "plan": { "type": "array", "items": { "type": "object", "required": ["step", "status"], "properties": {
@@ -1254,7 +1311,7 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
                 text
             } else {
                 if let Some(p) = f.parent() {
-                    tokio::fs::create_dir_all(p).await.map_err(|e| e.to_string())?;
+                    make_parents(&project_root()?, p)?;
                 }
                 let f = resolve_new(&s("path"))?;
                 checkpoints::before_write(&f, None, content)?;
@@ -1399,6 +1456,92 @@ mod tests {
         assert_eq!(small, json!({ "path": "src", "entries": ["a.rs"] }), "a whole listing carries no note");
         let gaps = tree_result(String::new(), Tree { entries: vec![], truncated: false, unreadable: 2 });
         assert_eq!(gaps["unreadable_folders"], 2);
+    }
+
+    /// Calls `make_parents` for `rel`'s folder the way `write_file` does, with `hook` between levels.
+    fn make_parents_for(root: &Path, rel: &str, hook: Option<LevelHook>) -> Result<(), String> {
+        let file = resolve_at(root, Path::new(rel), true)?;
+        BETWEEN_LEVELS.with(|h| *h.borrow_mut() = hook);
+        let made = make_parents(root, file.parent().unwrap());
+        BETWEEN_LEVELS.with(|h| *h.borrow_mut() = None);
+        made
+    }
+
+    #[test]
+    fn missing_folders_are_made_one_level_at_a_time_and_stop_at_a_swapped_link() {
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("kept/old")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // A normal nested write makes each level; an existing chain is reused.
+        make_parents_for(&root, "new/deeper/deepest/a.txt", None).unwrap();
+        assert!(root.join("new/deeper/deepest").is_dir());
+        let made = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = made.clone();
+        let levels = move || -> LevelHook {
+            let log = log.clone();
+            Box::new(move |p: &Path| log.borrow_mut().push(p.file_name().unwrap().to_string_lossy().into_owned()))
+        };
+        make_parents_for(&root, "kept/old/a.txt", Some(levels())).unwrap();
+        assert!(made.borrow().is_empty(), "an existing chain is reused, nothing is made");
+        make_parents_for(&root, "kept/old/more/most/a.txt", Some(levels())).unwrap();
+        assert_eq!(*made.borrow(), ["more", "most"], "one level at a time, from the deepest existing folder");
+        assert!(root.join("kept/old/more/most").is_dir());
+
+        // A link swapped in for a folder just made: the write stops, nothing appears outside.
+        #[cfg(unix)]
+        {
+            let swap_to = outside.clone();
+            let mut done = false;
+            let swap: LevelHook = Box::new(move |p: &Path| {
+                if !done && p.file_name().unwrap() == "a" {
+                    done = true;
+                    std::fs::remove_dir(p).unwrap();
+                    std::os::unix::fs::symlink(&swap_to, p).unwrap();
+                }
+            });
+            let err = make_parents_for(&root, "a/b/c/file.txt", Some(swap)).unwrap_err();
+            assert!(err.contains("linked entry"), "{err}");
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "no folder outside the project");
+
+            // A link already in place before the write is refused too.
+            std::fs::remove_file(root.join("a")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+            assert!(make_parents_for(&root, "link/b/file.txt", None).is_err());
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        }
+
+        // A file where a folder should be.
+        std::fs::write(root.join("plain.txt"), "x").unwrap();
+        assert!(make_parents(&root, &root.canonicalize().unwrap().join("plain.txt").join("sub")).is_err());
+    }
+
+    /// Windows (Claude runs it): a junction swapped in between levels stops the write.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_swapped_in_between_levels_stops_the_write() {
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let swap_to = outside.clone();
+        let mut done = false;
+        let swap: LevelHook = Box::new(move |p: &Path| {
+            if !done && p.file_name().unwrap() == "a" {
+                done = true;
+                std::fs::remove_dir(p).unwrap();
+                let made = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"]).arg(p).arg(&swap_to)
+                    .output().unwrap();
+                assert!(made.status.success(), "mklink /J failed");
+            }
+        });
+        let err = make_parents_for(&root, "a/b/c/file.txt", Some(swap)).unwrap_err();
+        assert!(err.contains("linked entry"), "{err}");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "no folder outside the project");
     }
 
     #[test]

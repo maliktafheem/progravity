@@ -9,13 +9,14 @@ import {
   GitCommitHorizontal, ListOrdered, ListTodo, MessageSquareText, Minus, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload, X,
 } from 'lucide-react';
 import type { AgentInfo, AgentStatus, CheckResult, CheckState, CheckSummary, CommandSummary, ContextFolder, DirEntry, GitDiffScope, GitFile, GitScope, GitStatus, Message } from './tauri';
-import { ago, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, latestPlan, ownComment } from './logic';
+import { ago, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
 import { diffChecks } from './review';
 import {
   addComment, addContextFolder, editQueued, gitCommit, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand, openContextFolder, openDiff, openFile, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, removeContextFolder, resumeQueue,
   removeComment, restoreRemoved, reviewChanges, selectChat, selectProject, showNotice, stopAgents, stopCommand, useApp,
 } from './store';
 import { GeminiTurn, PlanList, WrapToggle } from './Thread';
+import { MoveButtons, useQueueMove } from './Input';
 import { Button, IconButton, cx, onTabKeys, Safe, Tip } from './ui';
 import { HarnessSection, HarnessView, IfDeveloper } from './HarnessViews';
 
@@ -39,7 +40,7 @@ function StateIcon({ s }: { s: AgentStatus }) {
 /** One line under a subagent: why it waits, what it did last, or how it ended. */
 function agentLine(a: AgentInfo): string {
   if (a.status === 'queued') return a.waiting ? `Waiting: ${a.waiting}` : 'Waiting for a free Gemini page';
-  if (a.error && !ACTIVE.includes(a.status)) return a.error;
+  if (a.error && !ACTIVE.includes(a.status)) return forYou(a.error);
   const steps = `${a.steps} ${a.steps === 1 ? 'step' : 'steps'}`;
   const last = a.recent_steps?.at(-1);
   return last && ACTIVE.includes(a.status) ? `${steps}, now: ${last}` : steps;
@@ -98,7 +99,10 @@ function Agents() {
 function UpNext() {
   const { queue, chat, projects } = useApp(useShallow(s => ({ queue: s.queue, chat: s.chat, projects: s.projects })));
   const here = useApp(s => s.project);
-  if (!queue?.items.length) return null;
+  const mover = useQueueMove(false);
+  // Only this chat's messages wait: the list above the message box already shows them (and why the
+  // queue is paused or held), so the panel stays quiet (2026-12-14).
+  if (!queue?.items.length || queue.items.every(q => q.chat === chat)) return null;
   const n = queue.items.length;
   return (
     <Section icon={ListOrdered} title="Up next" count={`${n} ${n === 1 ? 'message' : 'messages'}`}>
@@ -124,8 +128,8 @@ function UpNext() {
           // A first message titles its new chat: say "New chat" rather than repeat it.
           const title = !q.title || q.preview.startsWith(q.title.replace(/…$/, '')) ? 'New chat' : q.title;
           return (
-            <li key={q.id} className="group flex items-center">
-              <button type="button" aria-current={q.chat === chat ? 'true' : undefined} onClick={() => { selectProject(q.project); void selectChat(q.chat); }}
+            <li key={q.id} data-queue-id={q.id} onKeyDown={mover.onKeyDown(q)} className="group flex items-center">
+              <button type="button" data-qf="row" aria-current={q.chat === chat ? 'true' : undefined} onClick={() => { selectProject(q.project); void selectChat(q.chat); }}
                 className="flex min-w-0 flex-1 items-start gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-raised">
                 <span className="w-4 shrink-0 pt-px text-center text-xs text-muted tabular-nums">{q.position}</span>
                 <span className="min-w-0 flex-1">
@@ -135,12 +139,16 @@ function UpNext() {
                   </span>
                 </span>
               </button>
-              <IconButton label="Remove from the queue" tipSide="left" className="size-7 shrink-0 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100"
-                onClick={() => void editQueued(q.id, null, q.chat)}><X size={13} /></IconButton>
+              <span className="hidden shrink-0 group-focus-within:flex group-hover:flex">
+                <MoveButtons k={q} mover={mover} className="inline-flex size-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-40 disabled:hover:bg-transparent" />
+                <IconButton label="Remove from the queue" tipSide="left" data-qf="remove" className="size-7"
+                  onClick={() => void editQueued(q.id, null, q.chat)}><X size={13} /></IconButton>
+              </span>
             </li>
           );
         })}
       </ol>
+      {mover.status}
     </Section>
   );
 }
@@ -170,11 +178,17 @@ const CHECK_TONE: Record<CheckTone, string> = { ok: 'text-ok bg-ok/10', bad: 'te
 
 function Plan() {
   const { messages, live, mine } = useApp(useShallow(s => ({ messages: s.messages, live: s.live, mine: s.running === s.chat })));
-  const plan = latestPlan(messages, mine && live ? live.tools : []);
+  const state = planState(messages, mine && live ? live.tools : [], mine && !!live);
+  const plan = state?.plan ?? null;
   const done = plan?.filter(p => p.status === 'completed').length ?? 0;
   return (
     <Section icon={ListTodo} title="Plan" count={plan ? `${done} of ${plan.length}` : undefined} empty={!plan && 'For a longer task Gemini writes its plan here and ticks off each step.'}>
-      {plan && <PlanList plan={plan} live={mine && !!live} />}
+      {state?.earlier && <p className="mb-1.5 text-xs text-muted">From an earlier reply</p>}
+      {/* The reply that wrote this plan has finished: nothing is running, so say where it stopped. */}
+      {state?.ended && plan && <p className="mb-1.5 text-xs text-muted">{done === plan.length ? 'Done'
+        : messages.findLast(m => m.role === 'gemini')?.error === STOPPED_BY_USER ? 'You stopped the reply before every step was done'
+        : 'The reply finished before Gemini ticked off every step'}</p>}
+      {plan && <div className={cx(state?.earlier && 'opacity-70')}><PlanList plan={plan} live={mine && !!live && !state?.earlier} /></div>}
     </Section>
   );
 }
@@ -205,10 +219,10 @@ function Changed() {
             {removed.map(r => (
               <li key={r.id} className="flex h-7 items-center gap-2.5 text-sm">
                 <Trash2 size={14} className="shrink-0 text-muted" aria-hidden="true" />
-                <Tip label={`${r.path}, deleted ${ago(r.removed_at, Date.now())}`}>
-                  <span className="min-w-0 flex-1 truncate text-left font-mono text-[12.5px] text-text-2" dir="rtl"><bdi>{r.path}</bdi></span>
+                <Tip label={`${slashes(r.path)}, deleted ${ago(r.removed_at, Date.now())}`}>
+                  <span className="min-w-0 flex-1 truncate text-left font-mono text-[12.5px] text-text-2" dir="rtl"><bdi>{slashes(r.path)}</bdi></span>
                 </Tip>
-                <Button variant="ghost" className="h-6 shrink-0 px-2 text-xs" disabled={busy || restoring !== null} aria-label={`Put back ${r.path}`}
+                <Button variant="ghost" className="h-6 shrink-0 px-2 text-xs" disabled={busy || restoring !== null} aria-label={`Put back ${slashes(r.path)}`}
                   onClick={() => void putBack(r.id)}>{restoring === r.id ? 'Putting back…' : 'Put back'}</Button>
               </li>
             ))}
@@ -934,7 +948,7 @@ function AgentView({ a }: { a: AgentInfo }) {
         {a.status === 'queued' && <Quiet>{agentLine(a)}</Quiet>}
         {turns.map((t, i) => <GeminiTurn key={`${agentChat?.id}:${i}`} m={t.m} live={t.live} />)}
         {!turns.length && a.result && <p className="text-sm whitespace-pre-wrap">{a.result}</p>}
-        {a.error && !ACTIVE.includes(a.status) && <p className="mt-2 rounded-xl border border-bad/30 bg-bad/8 px-3.5 py-2.5 text-sm text-bad">{a.error}</p>}
+        {a.error && !ACTIVE.includes(a.status) && <p className="mt-2 rounded-xl border border-bad/30 bg-bad/8 px-3.5 py-2.5 text-sm text-bad">{forYou(a.error)}</p>}
       </div>
     </div>
   );

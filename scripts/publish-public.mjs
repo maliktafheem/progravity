@@ -8,6 +8,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { homedir, hostname, userInfo } from 'node:os';
 
 /** Paths that never leave the private repository. */
 export const PRIVATE = ['docs', '.claude', '.agents', 'AGENTS.md', 'CLAUDE.md', 'GEMINI.md'];
@@ -15,6 +16,13 @@ export const PRIVATE = ['docs', '.claude', '.agents', 'AGENTS.md', 'CLAUDE.md', 
 /** True for a path (with `/` separators) that must not be published. */
 export function isPrivate(path) {
   return PRIVATE.some(p => path === p || path.startsWith(`${p}/`));
+}
+
+/** This PC's names as they show in command output and paths (`pc\user`, the home folder): never published. */
+export function personalNames() {
+  // Each as written in output, with `/`, and escaped in source (`\\`).
+  return [`${hostname()}\\${userInfo().username}`, homedir()]
+    .flatMap(name => [name, name.replaceAll('\\', '/'), name.replaceAll('\\', '\\\\')]);
 }
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
@@ -37,6 +45,10 @@ function main() {
   git(out, 'add', '-A');
   const leaked = git(out, 'ls-files', '-z').split('\0').filter(Boolean).filter(isPrivate);
   if (leaked.length) throw new Error(`Private paths in the public checkout, nothing committed: ${leaked.join(', ')}`);
+  const found = personalNames().flatMap(name => {
+    try { return git(out, 'grep', '-I', '-i', '-F', '-l', '-e', name).split('\n').filter(Boolean); } catch { return []; } // exit 1: no match
+  });
+  if (found.length) throw new Error(`This PC's user or folder names are in the snapshot, nothing committed: ${[...new Set(found)].join(', ')}`);
   const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
   if (!git(out, 'status', '--porcelain').trim()) { console.log('The public checkout already matches HEAD.'); return; }
   git(out, 'commit', '-q', '-m', `Progravity ${version}`);

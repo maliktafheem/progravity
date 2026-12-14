@@ -104,9 +104,36 @@ export type LineKind = 'add' | 'del' | 'hunk' | null;
 export interface Line { kind: LineKind; text: string }
 
 /** A diff (edit_file, write_file) or command output, line by line. */
+// Sentences that only instruct Gemini; the app's own text for it, never shown to the person.
+const FOR_GEMINI = /^(Ask the user|Do not retry|Proceed with implementation|Stay in Plan mode|Treat this output)/;
+
+/** The core's text for Gemini (a refused call, an approval, a stopped command), worded for the person
+ *  who uses the app: "the user" becomes "you", and sentences that only instruct Gemini are left out
+ *  (owner, 2026-12-14). Gemini itself still gets the original. */
+export function forYou(text: string): string {
+  if (!/\buser\b/i.test(text) && !/(^|\s)(Ask the user|Do not retry)/.test(text)) return text;
+  const sentences = text.split(/(?<=[.!?])\s+/);
+  const kept = sentences.filter(s => !FOR_GEMINI.test(s));
+  return (kept.length ? kept : sentences).join(' ')
+    .replace(/\bThe user decision\b/g, 'Your decision')
+    .replace(/\bThe user's\b/g, 'Your').replace(/\bthe user's\b/g, 'your')
+    .replace(/\bThe user\b/g, 'You').replace(/\bthe user\b/g, 'you')
+    .replace(/ in Progravity\./g, '.');
+}
+
+/** Whether a step's text is the app's own message rather than a tool's output: refusals and errors,
+ *  and the plan approval's answer. */
+const appWorded = (t: ToolEvent) => !t.ok || t.name === 'exit_plan_mode';
+
+/** A step's short result beside it, in the app's words where they are the app's. */
+export function stepSummary(t: ToolEvent): string {
+  const s = t.summary || (t.ok ? 'done' : 'failed');
+  return appWorded(t) ? forYou(s) : s;
+}
+
 export function detailLines(t: ToolEvent): Line[] {
   const diff = t.name === 'edit_file' || t.name === 'write_file';
-  return String(t.detail ?? '').replace(/\n$/, '').split('\n').map(text => {
+  return String(appWorded(t) ? forYou(String(t.detail ?? '')) : t.detail ?? '').replace(/\n$/, '').split('\n').map(text => {
     let kind: LineKind = null;
     if (diff && !/^(\+\+\+|---) /.test(text)) kind = text[0] === '+' ? 'add' : text[0] === '-' ? 'del' : text.startsWith('@@') ? 'hunk' : null;
     return { kind, text };
@@ -391,6 +418,21 @@ export function latestPlan(messages: Message[], liveTools: ToolEvent[] = []): Pl
   return null;
 }
 
+/** The latest plan and whether it is from an earlier reply than the running one (or, with nothing
+ *  running, than the last): Gemini often finishes without ticking its plan off, or works on without
+ *  writing a new one, and that plan must not look active (2026-12-14). */
+export function planState(messages: Message[], liveTools: ToolEvent[], running: boolean): { plan: PlanStep[]; earlier: boolean; ended: boolean } | null {
+  const isPlan = (t: ToolEvent) => t.name === 'update_plan' && t.ok && Array.isArray(t.args?.plan) && t.args.plan.length > 0;
+  const live = [...liveTools].reverse().find(isPlan);
+  if (live) return { plan: live.args!.plan!, earlier: false, ended: false };
+  const lastReply = messages.map(m => m.role).lastIndexOf('gemini');
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const t = [...(messages[i].tools ?? [])].reverse().find(isPlan);
+    if (t) { const earlier = running || i !== lastReply; return { plan: t.args!.plan!, earlier, ended: !earlier }; }
+  }
+  return null;
+}
+
 /** The one-line plan above the message box when the panel is folded away: the step Gemini is on (or the
  *  next one), as "Step 3 of 7: Write tests". Null with no plan, or once every step is done. */
 export function planLine(plan: PlanStep[] | null): string | null {
@@ -399,6 +441,25 @@ export function planLine(plan: PlanStep[] | null): string | null {
   if (at < 0) at = plan.findIndex(p => p.status !== 'completed');
   if (at < 0) return null;
   return `Step ${at + 1} of ${plan.length}: ${plan[at].step.split('\n')[0].trim()}`;
+}
+
+// ---------- queue ----------
+export type QueueKey = { chat: string; id: string };
+const sameKey = (a: QueueKey, b: QueueKey) => a.chat === b.chat && a.id === b.id;
+
+/** Where a queued message goes when it moves one place up (-1) or down (1) in the send order across
+ *  chats (`items`, as `queue_list` gives it): just before that message, or to the end (null). With
+ *  `own`, it passes the next message of its own chat only, as the chat's list above the message box
+ *  shows it. Undefined: it cannot move that way. */
+export function queueMove(items: QueueKey[], key: QueueKey, dir: -1 | 1, own = false): QueueKey | null | undefined {
+  const peers = own ? items.filter(q => q.chat === key.chat) : items;
+  const i = peers.findIndex(q => sameKey(q, key));
+  if (i < 0) return undefined;
+  const pick = (q: QueueKey) => ({ chat: q.chat, id: q.id });
+  if (dir < 0) return i === 0 ? undefined : pick(peers[i - 1]);
+  if (i === peers.length - 1) return undefined;
+  const after = items[items.findIndex(q => sameKey(q, peers[i + 1])) + 1];
+  return after ? pick(after) : null;
 }
 
 // ---------- usage ----------
@@ -520,9 +581,14 @@ export function workBrief(tools: ToolEvent[], timed: boolean): string {
 }
 
 /** "Worked for 1m 48s" when the time is known, else the step count (older replies kept no time). */
-export function workTitle(tools: ToolEvent[], ms?: number): string {
+export function workTitle(tools: ToolEvent[], ms?: number, stopped = false): string {
+  if (stopped) return ms != null ? `Stopped after ${elapsed(ms)}` : `Stopped after ${plural(tools.length, 'step')}`;
   return ms != null ? `Worked for ${elapsed(ms)}` : `Worked through ${plural(tools.length, 'step')}`;
 }
+
+/** The core's error for a reply the user stopped (chat.rs STOPPED). Gemini reads it for each call it
+ *  refuses; on the reply itself it only means the user pressed Stop, so it is not shown as a failure. */
+export const STOPPED_BY_USER = 'The user stopped this reply, so this call was not run.';
 
 export interface Changed { path: string; add: number; del: number }
 /** Files this chat changed, in the order first changed, with their +/− from each edit's summary ("+9 −2"). */
@@ -730,6 +796,9 @@ export function checkView(c: CheckSummary): { word: string; tone: CheckTone; det
 
 /** "just now", "5m ago", "2h ago": how old a result is. */
 export const ago = (at: number, now: number) => { const a = age(at, now); return a === 'now' ? 'just now' : /\d$/.test(a) || a.includes(' ') ? `on ${a}` : `${a} ago`; };
+
+/** A project path as the rest of the app shows it: Undo's records carry Windows' `\`, Gemini's tool calls `/`. */
+export const slashes = (path: string) => path.replaceAll('\\', '/');
 
 export interface OutputPart { text: string; path?: string; line?: number }
 

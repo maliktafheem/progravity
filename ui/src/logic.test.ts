@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
+import { heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
 import type { ChatSummary, Modes } from './tauri';
 
 describe('modes and approvals', () => {
@@ -128,6 +128,32 @@ describe('steps', () => {
     expect(latestPlan([{ role: 'gemini', tools: [p('old')] }], [p('live')])![0].step).toBe('live');
     expect(latestPlan([{ role: 'gemini', tools: [p('old'), { ...p('failed'), ok: false }] }])![0].step).toBe('old');
     expect(latestPlan([{ role: 'user', text: 'hi' }])).toBe(null);
+  });
+
+  it('words the app\'s own messages for the person, not for Gemini', () => {
+    expect(forYou('The user did not answer in time, so this call was not run. Ask the user before trying it again.')).toBe('You did not answer in time, so this call was not run.');
+    expect(forYou('The user denied this call in Progravity. Do not retry it; ask the user what to do instead.')).toBe('You denied this call.');
+    expect(forYou('The user denied this call and said: use the fixture.')).toBe('You denied this call and said: use the fixture.');
+    expect(forYou('The user stopped this command in Progravity.')).toBe('You stopped this command.');
+    expect(forYou("The user's message queue is full, so the file cannot be added. Ask the user to attach it.")).toBe('Your message queue is full, so the file cannot be added.');
+    expect(forYou('No visible window matches the requested title. Ask the user for its title.')).toBe('No visible window matches the requested title.');
+    expect(forYou('The tool arguments differ from the confirmation card. The user decision was not used.')).toBe('The tool arguments differ from the confirmation card. Your decision was not used.');
+    expect(forYou('exit 1')).toBe('exit 1');
+    // A tool's own output is never rewritten.
+    expect(stepSummary({ name: 'read_file', ok: true, summary: 'the user guide' })).toBe('the user guide');
+    expect(detailLines({ name: 'exec_command', ok: false, detail: 'The user stopped this command in Progravity.' })[0].text).toBe('You stopped this command.');
+  });
+
+  it('a stopped reply says so, not that it failed', () => {
+    const p = (s: string) => ({ name: 'update_plan', ok: true, args: { plan: [{ step: s, status: 'pending' as const }] } });
+    expect(workTitle([], 31_000, true)).toBe('Stopped after 31s');
+    expect(workTitle([], 31_000)).toBe('Worked for 31s');
+    // The plan of an earlier reply is shown as such, never as the running one's.
+    const reply = (step: string) => ({ role: 'gemini' as const, tools: [p(step)] });
+    expect(planState([reply('a')], [], false)).toEqual({ plan: [expect.objectContaining({ step: 'a' })], earlier: false, ended: true });
+    expect(planState([reply('a'), { role: 'user', text: 'go on' }, { role: 'gemini', tools: [] }], [], false)!.earlier).toBe(true);
+    expect(planState([reply('a')], [], true)!.earlier).toBe(true);
+    expect(planState([reply('a')], [p('b')], true)).toEqual({ plan: [expect.objectContaining({ step: 'b' })], earlier: false, ended: false });
   });
 });
 
@@ -773,5 +799,25 @@ describe('messages held at the usage limit', () => {
     expect(heldText(new Date(2026, 11, 11, 18, 40).getTime(), now)).toBe('Sends at 18:40, when the usage limit resets');
     expect(heldText(new Date(2026, 11, 12, 9, 3).getTime(), now)).toBe('Sends tomorrow at 09:03, when the usage limit resets');
     expect(heldText(new Date(2026, 11, 15, 7, 0).getTime(), now)).toMatch(/^Sends \S+ at 07:00, when the usage limit resets$/);
+  });
+});
+
+describe('queueMove', () => {
+  const q = (chat: string, id: string) => ({ chat, id });
+  // Send order across chats: A1, B1, A2, C1.
+  const items = [q('a', 'A1'), q('b', 'B1'), q('a', 'A2'), q('c', 'C1')];
+  it('moves one place in the send order across chats (Up next)', () => {
+    expect(queueMove(items, q('a', 'A2'), -1)).toEqual(q('b', 'B1'));
+    expect(queueMove(items, q('a', 'A1'), 1)).toEqual(q('a', 'A2')); // down: before the one after next
+    expect(queueMove(items, q('a', 'A2'), 1)).toBeNull();
+    expect(queueMove(items, q('a', 'A1'), -1)).toBeUndefined();
+    expect(queueMove(items, q('c', 'C1'), 1)).toBeUndefined();
+    expect(queueMove(items, q('a', 'gone'), 1)).toBeUndefined();
+  });
+  it('in the chat\'s own list, passes its own messages only', () => {
+    expect(queueMove(items, q('a', 'A2'), -1, true)).toEqual(q('a', 'A1'));
+    expect(queueMove(items, q('a', 'A1'), 1, true)).toEqual(q('c', 'C1')); // just after A2, so still before C1
+    expect(queueMove(items, q('a', 'A2'), 1, true)).toBeUndefined();
+    expect(queueMove(items, q('b', 'B1'), -1, true)).toBeUndefined();
   });
 });

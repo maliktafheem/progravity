@@ -157,6 +157,8 @@ messages.a1 = [
 
 // Design review of what Gemini waits for (?s=question|plan) and of the queue (?s=queue).
 const config = { mode: '4 Neon', level: 'High', permission: 'ask' as const };
+// ?upnext[=paused|held]: messages waiting across chats (Gemini works in c2), in the panel's Up next. Move reorders it.
+let upnext: { id: string; chat: string; title: string; project: string; kind: 'message'; preview: string; position: number; config: typeof config; attachment_names: string[] }[] | null = null;
 const inputs: Record<string, Input> = {
   question: { queue: [], steering: [], paused: null, request: { id: 'q1', reply: 'r1', config, kind: 'question', questions: [
     { header: 'Test file', question: 'Where should the test for the --json flag go?', options: [
@@ -184,12 +186,18 @@ export async function mockBridge(): Promise<Bridge> {
     projects: scene === 'welcome' ? [] : projects,
     chats: scene === 'welcome' ? [] : chats,
     connection: params.get('conn') ?? 'connected',
-    relay: params.has('norelay') ? null : 'https://progravity-relay.example.workers.dev',
+    relay: params.has('norelay') || params.has('cloudflare') ? null : 'https://progravity-relay.example.workers.dev',
     relayNotice: null,
     tokenKept: true,
     // UI scenes show Harness²; ?dev=0 shows the app as users see it.
     developer: params.get('dev') !== '0',
   };
+  // ?stopped: you stopped the last reply partway (its note and Continue); &notes: Gemini writes its handoff notes.
+if (params.has('stopped')) {
+  const last = messages.c1[messages.c1.length - 1];
+  messages.c1 = [...messages.c1.slice(0, -1), { ...last, blocks: Array.isArray(last.blocks) ? last.blocks.slice(0, 1) : last.blocks, error: 'The user stopped this reply, so this call was not run.' }];
+}
+if (params.has('notes')) setTimeout(() => store.useApp.setState({ snapshots: { c1: 7 } }), 400);
   // ?s=uncertain: the last message may not have reached Gemini (Delivery uncertain card).
 if (scene === 'uncertain') {
   messages.c1 = [{ role: 'user', text: messages.c1[0].text, files: [{ name: 'invoice-2026-11.pdf', size: 248_000 }] },
@@ -241,7 +249,7 @@ let coreSettings: CoreSettings = {
   hardwareAcceleration: params.get('gpu') === 'on', subagents: 1,
   notifications: { replies: 'background', approvals: true, questions: true },
   keepAwake: true, compactAt: 400_000, compactSnapshot: true,
-  autoSwitchAccount: params.has('auto'), closeToTray: true, privacyAccepted: !params.has('privacy'),
+  autoSwitchAccount: params.has('auto'), closeToTray: true, privacyAccepted: !params.has('privacy'), connectionChosen: !params.has('cloudflare'),
 };
 
 // ?harness=…: one run of project p1 at the stage the scene names.
@@ -409,17 +417,39 @@ const handlers: Record<string, (args: never) => unknown> = {
     chat_steer: ({ queuedId }: { queuedId?: string }) => { const i = store.useApp.getState().input; if (i && queuedId) store.useApp.setState({ input: { ...i, queue: i.queue.filter(q => q.id !== queuedId) } }); },
     chat_handoff_preview: () => ({ tokens: 412_300, preamble: 'Context handoff from the previous Gemini conversation.\n\nOriginal goal:\nAdd a --json flag to the export command.', preamble_tokens: 48, has_snapshot: false }),
     chat_fork: ({ title }: { title?: string | null }) => ({ id: `fork-${Date.now()}`, project: 'p1', title: title || 'Forked chat', updated: Date.now() }),
-    // ?upnext[=paused|held]: messages waiting across chats (Gemini works in c2), in the panel's Up next;
-    // held: Gemini's usage limit holds them until 18:40 today.
-    queue_list: () => (params.has('upnext') ? {
-      paused: params.get('upnext') === 'paused' ? 'The app restarted. Resume the queue when ready.' : null,
-      held_until: params.get('upnext') === 'held' ? new Date(new Date().setHours(18, 40, 0, 0)).getTime() : null,
-      items: [
+    // ?upnext=held: Gemini's usage limit holds them until 18:40 today; ?upnext=paused: the queue is paused.
+    queue_list: () => {
+      if (params.has('upnext')) upnext ??= [
         { id: 'g1', chat: 'c1', title: chats[0].title, project: 'p1', kind: 'message', preview: 'Then update the README section on exports', position: 1, config, attachment_names: [] },
         { id: 'g2', chat: 'c4', title: chats[3].title, project: 'p2', kind: 'message', preview: 'Check the gallery on a slow 3G profile and list what still loads eagerly', position: 2, config, attachment_names: ['network-profile.json'] },
         { id: 'g3', chat: 'c3', title: chats[2].title, project: 'p1', kind: 'message', preview: 'Add a worked example for half-cent rounding', position: 3, config, attachment_names: [] },
-      ],
-    } : { items: [], paused: null }),
+        { id: 'g4', chat: 'c1', title: chats[0].title, project: 'p1', kind: 'message', preview: 'And add the flag to the --help text', position: 4, config, attachment_names: [] },
+      ];
+      // Without ?upnext the open chat's own queue is the whole queue (the ?s=queue scene), so its move
+      // buttons work too.
+      const open = store.useApp.getState();
+      const items = upnext ?? (open.input?.queue ?? []).map(q => ({ id: q.id, chat: open.chat ?? 'c1', title: 'Export command', project: 'p1', kind: q.kind,
+        preview: q.text, position: 0, config, attachment_names: q.files ?? [] }));
+      return {
+        paused: params.get('upnext') === 'paused' ? 'The app restarted. Resume the queue when ready.' : null,
+        held_until: params.get('upnext') === 'held' ? new Date(new Date().setHours(18, 40, 0, 0)).getTime() : null,
+        items: items.map((q, i) => ({ ...q, position: i + 1 })),
+      };
+    },
+    // As the core does: the message goes just before `before` (any chat) or to the end, and the queue is read again.
+    chat_queue_move: ({ chat, id, before }: { chat: string; id: string; before: { chat: string; id: string } | null }) => {
+      const move = <T extends { id: string; chat?: string }>(list: T[]) => {
+        const from = list.findIndex(q => q.id === id && (q.chat ?? chat) === chat);
+        if (from < 0) throw 'That message is no longer waiting: it is being sent or was removed.';
+        const [item] = list.splice(from, 1);
+        const to = before ? list.findIndex(q => q.id === before.id && (q.chat ?? before.chat) === before.chat) : list.length;
+        list.splice(to < 0 ? list.length : to, 0, item);
+        return list;
+      };
+      if (upnext) move(upnext);
+      else { const i = store.useApp.getState().input; if (i) store.useApp.setState({ input: { ...i, queue: move([...i.queue]) } }); }
+      emit('queue-changed', null);
+    },
     tray_waiting: () => chats.filter(chat => chat.waiting).map(chat => ({ chat: chat.id, title: chat.title })),
   // ?update: a newer version waits; ?update=failed: the last check failed; ?update=busy: Restart is refused.
   update_status: () => params.get('update') === 'failed' ? { state: 'failed', reason: 'offline' }
@@ -699,7 +729,8 @@ const handlers: Record<string, (args: never) => unknown> = {
   if (params.has('nav')) setTimeout(() => store.useApp.setState({ navOpen: true }), 600);
 if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!); document.getElementById('prompt')?.focus(); }, 700);
   if (scene === 'settings') setTimeout(() => store.openSettings((params.get('section') as never) ?? 'general'), 300);
-  if (inputs[scene]) setTimeout(() => store.useApp.setState({ input: inputs[scene] }), 300);
+  // The core says the queue changed when a chat's input does; Up next and the move buttons read it then.
+  if (inputs[scene]) setTimeout(() => { store.useApp.setState({ input: inputs[scene] }); emit('queue-changed', null); }, 300);
   if (params.has('upnext')) setTimeout(() => store.useApp.setState({ running: 'c2', turn: 3, live: { blocks: [], status: 'Reading the parser', tools: [], segments: null, started: Date.now() - 40_000, heard: Date.now() - 40_000 } }), 300);
   if (scene === 'live' || scene === 'ask' || scene === 'shot' || scene === 'queue' || scene === 'limit') {
     setTimeout(() => {
@@ -757,7 +788,7 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
     // The browser has no page zoom to set from script; CSS zoom stands in for the design mock.
     setZoom: scale => { document.documentElement.style.zoom = String(scale); },
     setTheme: () => {},
-    version: async () => '1.0.1',
+    version: async () => '1.0.2',
     paste: async (name: string, bytes: ArrayBuffer) => ({ id: `p${Date.now()}`, name, size: bytes.byteLength, image: /\.(png|jpe?g|gif|webp)$/i.test(name) }),
     onDragDrop: () => {},
   };

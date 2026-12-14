@@ -584,6 +584,8 @@ export interface Commands {
   chat_steer: [{ turn: number; text: string; queuedId?: never } | { turn: number; queuedId: string; text?: never }, string];
   /** text null removes the item. */
   chat_queue_edit: [{ chat: string; id: string; text: string | null }, void];
+  /** Moves a queued message to just before another queued message, in any chat, or to the end (null). */
+  chat_queue_move: [{ chat: string; id: string; before: { chat: string; id: string } | null }, void];
   chat_queue_resume: [{ chat?: string }, void];
   queue_list: [undefined, QueueSnapshot];
   /** "Add to my message": a media item's files move to the composer. */
@@ -693,7 +695,6 @@ export interface CoreSettings {
   /** Subagents at once (1 or 2, owner 2026-12-06); the core defaults it to 1. */
   subagents?: number;
   /** The model a look at an image, a PDF or a screenshot asks with; none: the chat's own. */
-  lookModel?: { mode: string; level?: string | null } | null;
   notifications?: { replies: 'never' | 'background' | 'always'; approvals: boolean; questions: boolean };
   keepAwake?: boolean;
   /** Start a fresh Gemini conversation at this upper token estimate (50K to 900K); null: never by itself. */
@@ -708,6 +709,8 @@ export interface CoreSettings {
   closeToTray?: boolean;
   /** Whether the user acknowledged the first-run data & risk notice (R7). */
   privacyAccepted?: boolean;
+  /** False only on a first run until the user sets up Cloudflare or skips it (owner, 2026-12-14). */
+  connectionChosen?: boolean;
   permissionRules?: PermissionRule[];
   localBridgeEnabled?: boolean;
   localBridgeAllowFullAccess?: boolean;

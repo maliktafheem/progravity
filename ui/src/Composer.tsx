@@ -243,7 +243,7 @@ function CompactLine() {
         : fork != null ? <GitFork size={13} className="shrink-0 text-muted" aria-hidden="true" />
         : <Shrink size={13} className="shrink-0 text-muted" aria-hidden="true" />}
       {snapshot != null
-        ? <span className="truncate">Gemini is writing notes for its next conversation<span className="text-muted">. You can still send</span></span>
+        ? <span className="truncate">Gemini is writing notes for its next conversation<span className="text-muted">. A message you send waits for them</span></span>
         : fork != null
         ? <span className="truncate">Forked chat ready: your first message carries the reviewed handoff summary</span>
         : <span className="truncate">Your next message starts a fresh Gemini conversation with a summary of this chat{notes && <span className="text-muted">, with your notes</span>}</span>}
@@ -269,7 +269,7 @@ const NARROW = window.matchMedia('(max-width: 999px)');
 const onNarrow = (on: () => void) => { NARROW.addEventListener('change', on); return () => NARROW.removeEventListener('change', on); };
 function PlanLine() {
   const narrow = useSyncExternalStore(onNarrow, () => NARROW.matches);
-  const line = useApp(s => (!narrow || s.panelOpen || !s.live || s.running !== s.chat ? null : planLine(latestPlan(s.messages, s.live.tools))));
+  const line = useApp(s => (!narrow || s.panelOpen || !s.live || s.running !== s.chat ? null : planLine(latestPlan([], s.live.tools))));
   if (!narrow || !line) return null;
   return (
     <button type="button" data-plan-line onClick={() => setPanelOpen(true)} aria-label={`Plan, ${line}. Open the panel`}

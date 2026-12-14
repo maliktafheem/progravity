@@ -67,6 +67,37 @@ fn capture_on_thread(slot: &'static tokio::sync::Semaphore, window: Option<Strin
     Ok(receive)
 }
 
+/// A look whose tool call had to answer before Gemini finished. It keeps its page and runs on; the
+/// next call with the same chat, tool, file or window and question takes its answer, so a slow look
+/// never fails on the 55 s a tool call gets (owner, 2026-12-14). Dropped with its turn.
+struct Pending {
+    key: String,
+    turn: u64,
+    look: tokio::task::JoinHandle<Result<String, String>>,
+    cancel: Cancel,
+    previews: tokio::task::JoinHandle<Vec<String>>,
+    result: Value,
+    page: Page,
+    t0: Instant,
+}
+
+static PENDING: std::sync::Mutex<Vec<Pending>> = std::sync::Mutex::new(Vec::new());
+
+/// The look waiting under `key` for this turn, after dropping those of finished turns.
+fn take_pending(key: &str, turn: u64) -> Option<Pending> {
+    let mut pending = PENDING.lock().unwrap();
+    for stale in pending.extract_if(.., |p| !chat::turn_active(p.turn)).collect::<Vec<_>>() {
+        // Its cancel flag drops here; the previews nobody will show are removed once drawn.
+        tokio::spawn(async move { if let Ok(images) = stale.previews.await { preview::remove(&images); } });
+    }
+    let i = pending.iter().position(|p| p.key == key && p.turn == turn)?;
+    Some(pending.swap_remove(i))
+}
+
+fn look_key(chat: &str, tool: &str, args: &Value, question: &str) -> String {
+    json!([chat, tool, args.get("path"), args.get("window"), question]).to_string()
+}
+
 /// view_media with a question, and screenshot.
 pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> {
     let question = args["question"].as_str().map(str::trim).filter(|q| !q.is_empty())
@@ -74,12 +105,48 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
                else { "question is missing. Say what you need to know about the file, or set attach to true to get the file with the next message." })?
         .to_string();
     let end = a.deadline.checked_sub(MARGIN).unwrap_or(a.deadline);
-    // The model chosen in Settings, else the chat's own as Gemini showed it.
-    let (model, chat_model) = match crate::api::settings().look_model {
-        Some(m) => (json!({ "mode": m.mode, "level": m.level.unwrap_or_default() }), false),
-        None => (chat::turn_model(a.dest.turn).ok_or("Gemini's model for this turn could not be verified.")?, true),
+    let key = look_key(&a.dest.chat, tool, args, &question);
+    let mut p = match take_pending(&key, a.dest.turn) {
+        Some(p) => p,
+        None => start(a, tool, args, question, end, key).await?,
     };
-    let (files, mut result) = tokio::select! {
+    let answer = tokio::select! {
+        biased;
+        _ = chat::wait_for_stop(a.dest.turn) => Err(chat::STOPPED.to_string()),
+        r = tokio::time::timeout_at(end.into(), &mut p.look) => match r {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(e)) => Err(format!("The look failed ({e}).")),
+            Err(_) => {
+                let secs = p.t0.elapsed().as_secs();
+                let mut result = p.result.clone();
+                result["running"] = json!(true);
+                result["note"] = json!(format!("Gemini has been looking for {secs} s and is not done yet. Call {tool} again with exactly the same arguments to get the answer."));
+                log::add(format!("look: {} still looking after {secs} s", p.page.label()));
+                PENDING.lock().unwrap().push(p);
+                return Ok(result);
+            }
+        },
+    };
+    let Pending { cancel, previews, mut result, page, t0, .. } = p;
+    drop(cancel);
+    log::add(format!("look: {} {} in {} ms", page.label(), if answer.is_ok() { "answered" } else { "failed" }, t0.elapsed().as_millis()));
+    // Usually done long before the answer; a failed look keeps none.
+    let images = tokio::time::timeout(Duration::from_secs(3), previews).await.ok().and_then(Result::ok).unwrap_or_default();
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(e) => {
+            preview::remove(&images);
+            return Err(e);
+        }
+    };
+    result["answer"] = json!(answer);
+    if !images.is_empty() { result["images"] = json!(images); }
+    Ok(result)
+}
+
+/// Stage the file or screenshot and start the look on a lent page.
+async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Instant, key: String) -> Result<Pending, String> {
+    let (files, result) = tokio::select! {
         biased;
         _ = chat::wait_for_stop(a.dest.turn) => return Err(chat::STOPPED.into()),
         _ = tokio::time::sleep_until(end.into()) => return Err("Preparing the file for Gemini took too long.".into()),
@@ -100,53 +167,26 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
     let look = tokio::spawn(async move {
         let app = chat::app().ok_or("The Gemini engine is not initialized.")?;
         let live = || {
-            if cancelled.load(Ordering::SeqCst) || Instant::now() >= end || !chat::turn_active(turn) {
+            if cancelled.load(Ordering::SeqCst) || !chat::turn_active(turn) {
                 Err("The look was cancelled.".to_string())
             } else { Ok(()) }
         };
         live()?;
         let _keep_lent = lent;
-        ask(&app, page, model, chat_model, &files, &question, t0, live).await
+        ask(&app, page, &files, &question, t0, live).await
     });
-    let answer = tokio::select! {
-        biased;
-        _ = chat::wait_for_stop(a.dest.turn) => Err(chat::STOPPED.to_string()),
-        r = tokio::time::timeout_at(end.into(), look) => match r {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(e)) => Err(format!("The look failed ({e}).")),
-            Err(_) => Err("Gemini did not finish looking before this tool call's time ran out. Ask a narrower question.".into()),
-        },
-    };
-    drop(cancel);
-    log::add(format!("look: {} {} in {} ms", page.label(), if answer.is_ok() { "answered" } else { "failed" }, t0.elapsed().as_millis()));
-    // Usually done long before the answer; a failed look keeps none.
-    let images = tokio::time::timeout(Duration::from_secs(3), previews).await.ok().and_then(Result::ok).unwrap_or_default();
-    let answer = match answer {
-        Ok(answer) => answer,
-        Err(e) => {
-            preview::remove(&images);
-            return Err(e);
-        }
-    };
-    result["answer"] = json!(answer);
-    if !images.is_empty() { result["images"] = json!(images); }
-    Ok(result)
+    Ok(Pending { key, turn, look, cancel, previews, result, page, t0 })
 }
 
 /// Ask Gemini `question` about `files` in a temporary chat on `page`; its answer as Markdown.
 /// Every step checks `cancelled` first.
-#[expect(clippy::too_many_arguments, reason = "one look's inputs, passed once")]
-async fn ask(app: &tauri::AppHandle, page: Page, model: Value, _chat_model: bool, files: &MediaUploads,
+async fn ask(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
              question: &str, t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<String, String> {
     use crate::gemini::hollow::{self, HollowAttachment, HollowTurnRequest};
 
     live()?;
     let catalog = hollow::models(app).await?;
-    let (model_hex_id, mode, think) = crate::gemini::protocol::resolve_model_choice(
-        &catalog,
-        model["mode"].as_str(),
-        model["level"].as_str(),
-    )?;
+    let (model_hex_id, mode, think) = crate::gemini::protocol::look_model_choice(&catalog)?;
     let mut attachments: Vec<HollowAttachment> = Vec::new();
     for f in &files.files {
         live()?;
@@ -169,7 +209,8 @@ async fn ask(app: &tauri::AppHandle, page: Page, model: Value, _chat_model: bool
         think,
         temporary: true,
         attachments,
-        timeout_secs: Some(90),
+        // Only a guard against a stream that never ends: a slow look carries over between calls.
+        timeout_secs: Some(600),
         ..Default::default()
     };
     let res = hollow::run_turn_streaming(app, req, None, |_| {}, || live().is_err()).await?;

@@ -29,6 +29,7 @@ describe('names, roles and states (axe)', () => {
     ['?s=chat&harness=running'], ['?s=chat&harness=paused'], ['?s=chat&harness=failed'], ['?s=chat&harness=done'],
     ['?s=chat&harness=result'], ['?s=chat&harness=result', 540], ['?s=chat&harness=start'],
     ['?s=settings&section=instructions&harness=done'], ['?s=settings&section=usage'], ['?s=settings&section=storage'],
+    ['?s=chat&privacy&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps', 400],
     ['?s=live&quiet'], ['?s=live&steer'], ['?s=live', 900], ['?interrupted'], ['?upnext=held'], ['?s=chat&organize&picked'],
   ];
   it.each(scenes)('%s has no violations', async (scene, width) => {
@@ -388,4 +389,24 @@ describe('startup screens', () => {
     expect(text).toMatch(/^[^.]+\. \S/);
     expect(text).not.toContain('..');
   });
+});
+
+describe('first run (owner, 2026-12-14)', () => {
+  it('goes privacy, stable address or Skip, then Gemini, and never opens the workspace early', async () => {
+    await open('?s=chat&privacy&cloudflare&launch=steps');
+    await settle(200);
+    const current = () => document.querySelector('[aria-current="step"] span:not([aria-hidden])')?.textContent;
+    expect(current()).toBe('Privacy');
+    expect(document.querySelector('textarea')).toBeNull();
+    click(button('Continue'));
+    await settle(200);
+    expect(current()).toBe('Connection');
+    expect(document.querySelector('#relay-token')).not.toBeNull();
+    click(button('Skip for now'));
+    await settle(3000);
+    // The mock's start never becomes ready, and a first run ignores the 2.5 s timer.
+    expect(current()).toBe('Gemini');
+    expect(document.querySelector('h1')?.textContent).toBe('Getting Gemini ready');
+    expect(document.querySelector('textarea')).toBeNull();
+  }, 20_000);
 });

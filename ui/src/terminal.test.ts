@@ -16,6 +16,24 @@ describe('terminal VT parser and key encoder', () => {
     expect(parseTerminalOutput('old line\r\n\x1b[2Jfresh')).toEqual([[{ text: 'fresh' }]]);
   });
 
+  it('writes where the cursor is: PowerShell redraws the typed line on every key (2026-12-14)', () => {
+    const text = (raw: string, rows?: number) => parseTerminalOutput(raw, rows).map(l => l.map(s => s.text).join(''));
+    // Absolute position, back by one, and column, each before the redrawn word.
+    expect(text('PS> \x1b[93mw\x1b[?25l\x1b[1;5H\x1b[93mwh\x1b[?25h\x1b[1;5Hwho\x1b[1;5Hwhoami\x1b[0m\r\ndesktop-pc\\user\r\nPS> '))
+      .toEqual(['PS> whoami', 'desktop-pc\\user', 'PS> ']);
+    expect(text('PS> w\x1b[1Dwh\x1b[2Dwho')).toEqual(['PS> who']);
+    expect(text('PS> wh\x1b[5Gwho')).toEqual(['PS> who']);
+    // A shorter redraw erases the rest; delete, insert and erase characters.
+    expect(text('PS> whoami\x1b[5Gls\x1b[K')).toEqual(['PS> ls']);
+    expect(text('abcd\x1b[2G\x1b[2P')).toEqual(['ad']);
+    expect(text('ad\x1b[2G\x1b[2@bc')).toEqual(['abcd']);
+    expect(text('abcd\x1b[1G\x1b[2X')).toEqual(['  cd']);
+    // Absolute rows count from the top of the visible screen once output scrolls.
+    expect(text('a\r\nb\r\nc\x1b[1;1Hz', 2)).toEqual(['a', 'z', 'c']);
+    // Styles survive an overwrite in the middle of a line.
+    expect(parseTerminalOutput('\x1b[32mok\x1b[0m!\x1b[1G\x1b[31mX')).toEqual([[{ text: 'X', tone: 'bad' }, { text: 'k', tone: 'ok' }, { text: '!' }]]);
+  });
+
   it('encodes control, navigation, and printable keys while preserving selection copy', () => {
     expect(encodeTerminalKey({ key: 'Enter', ctrlKey: false, altKey: false, shiftKey: false })).toBe('\r');
     expect(encodeTerminalKey({ key: 'ArrowUp', ctrlKey: false, altKey: false, shiftKey: false })).toBe('\x1b[A');

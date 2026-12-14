@@ -41,7 +41,8 @@ pub(crate) enum Ev {
     Hang,
     /// Gemini takes this long before the next event (the page answers "no data yet").
     Wait(Duration),
-    /// `drain_stream` fails (the page dropped the stream).
+    /// `drain_stream` throws an exception of this class (for example `TypeError` when the network
+    /// drops); Rust sees only the class, as [`super::hollow::StepThrew`] says.
     Fail(String),
     /// Nothing more arrives until the scenario calls [`Sim::open`] with this name, so it can act
     /// at an exact point of the reply (steer, crash the page).
@@ -56,6 +57,16 @@ pub(crate) enum Reply {
     Refuse(Value),
 }
 
+/// Where a network cut stops `hollow.js`'s uplink POSTs (task 31), as the page meets it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cut {
+    /// The `ofs=0` POST fails: `start_turn` throws (`TypeError`) before the prompt leaves.
+    BeforePrompt,
+    /// The prompt's `ofs=1` POST fails: `start_turn` answers `ofs1_network`, so whether Gemini got
+    /// the prompt is unknown. The attempt counts in [`Sim::sends`].
+    OnPrompt,
+}
+
 /// What one scripted `start_turn` received.
 #[derive(Clone, Debug)]
 pub(crate) struct Send {
@@ -65,15 +76,18 @@ pub(crate) struct Send {
     pub tool_mentions: usize,
     /// The `fileRef`s the request carried (see [`Sim::uploads`]).
     pub attachments: Vec<String>,
+    /// Their MIME types, in the same order.
+    pub mimes: Vec<String>,
 }
 
-/// One file `hollow.js` `upload_file` received.
+/// One file `hollow.js` uploaded, part by part.
 #[derive(Clone, Debug)]
 pub(crate) struct Upload {
     pub filename: String,
-    pub mime: String,
     pub bytes: Vec<u8>,
     pub file_ref: String,
+    /// How many `upload_part` steps carried it.
+    pub parts: usize,
 }
 
 #[derive(Default)]
@@ -87,7 +101,12 @@ struct State {
     closed: Vec<String>,
     usage: Option<Value>,
     uploads: Vec<Upload>,
+    /// Uploads under way, by upload ID: the file name and the bytes so far, until the last part
+    /// or `upload_abort`.
+    parts: HashMap<String, (String, Vec<u8>)>,
     open: Vec<&'static str>,
+    /// While set, uplink POSTs fail as this cut says, and `finish_turn` (`ofs=2`) throws.
+    cut: Option<Cut>,
 }
 
 static SIM: Mutex<Option<State>> = Mutex::new(None);
@@ -131,7 +150,7 @@ impl Sim {
     pub(crate) fn closed(&self) -> Vec<String> {
         with(|s| s.closed.clone())
     }
-    /// Files uploaded with `upload_file`, oldest first.
+    /// Files uploaded, oldest first.
     pub(crate) fn uploads(&self) -> Vec<Upload> {
         with(|s| s.uploads.clone())
     }
@@ -142,6 +161,14 @@ impl Sim {
     /// Whether some stream reached [`Ev::Gate`] `name` and waits there.
     pub(crate) fn waiting_at(&self, name: &'static str) -> bool {
         with(|s| !s.open.contains(&name) && s.streams.values().any(|e| matches!(e.front(), Some(Ev::Gate(g)) if *g == name)))
+    }
+    /// Cut the network for uplink POSTs (`None`: it is back).
+    pub(crate) fn cut_uplinks(&self, cut: Option<Cut>) {
+        with(|s| s.cut = cut);
+    }
+    /// Streams the page holds open now (`hollow.js` `streams`, which `ping` reports).
+    pub(crate) fn open_streams(&self) -> usize {
+        with(|s| s.streams.len())
     }
     /// Replies not yet asked for (a scenario that ends with some left sent fewer requests).
     pub(crate) fn unused(&self) -> usize {
@@ -168,7 +195,7 @@ pub(crate) fn active() -> bool {
 pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Value, String> {
     with(|s| s.steps.push(step.to_string()));
     match step {
-        "ping" => Ok(json!({ "bootstrapped": true })),
+        "ping" => Ok(json!({ "bootstrapped": true, "streams": with(|s| s.streams.len()) })),
         "bootstrap" => Ok(json!({ "bgReady": false, "hasApiKey": true, "hasServerToken": true })),
         "batchexecute" => Ok(match args["rpcId"].as_str() {
             Some("otAQ7b") => json!({ "ok": true, "body": models_body() }),
@@ -178,6 +205,9 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
         "fetch_usage" => Ok(with(|s| s.usage.clone()).unwrap_or_else(|| usage(10, None))),
         "start_turn" => {
             let id = args["id"].as_str().unwrap_or_default().to_string();
+            if with(|s| s.cut) == Some(Cut::BeforePrompt) {
+                return Err(super::hollow::StepThrew::new("start_turn", "TypeError").to_string());
+            }
             with(|s| {
                 s.sends.push(Send {
                     prompt: args["prompt"].as_str().unwrap_or_default().into(),
@@ -186,7 +216,13 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
                     tool_mentions: args["toolMentions"].as_array().map_or(0, Vec::len),
                     attachments: args["attachments"].as_array().into_iter().flatten()
                         .filter_map(|a| a["fileRef"].as_str().or_else(|| a["file_ref"].as_str()).map(str::to_owned)).collect(),
+                    mimes: args["attachments"].as_array().into_iter().flatten()
+                        .filter_map(|a| a["mime"].as_str().map(str::to_owned)).collect(),
                 });
+                if s.cut == Some(Cut::OnPrompt) {
+                    // The page's `finally` releases the stream it opened; no reply is used.
+                    return Ok(json!({ "ok": false, "stage": "ofs1_network", "status": 0, "error": "fetch_failed", "ofs1Attempted": true }));
+                }
                 match s.replies.pop_front() {
                     Some(Reply::Stream(events)) => {
                         s.streams.insert(id, events.into());
@@ -198,7 +234,10 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             })
         }
         "drain_stream" => drain(app, args["id"].as_str().unwrap_or_default()).await,
-        "finish_turn" => Ok(json!({ "ok": true })),
+        "finish_turn" => match with(|s| s.cut) {
+            Some(_) => Err(super::hollow::StepThrew::new("finish_turn", "TypeError").to_string()),
+            None => Ok(json!({ "ok": true })),
+        },
         "close_stream" => {
             with(|s| {
                 let id = args["id"].as_str().unwrap_or_default().to_string();
@@ -207,20 +246,38 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             });
             Ok(json!({ "ok": true }))
         }
-        "upload_file" => {
+        "upload_part" => {
+            // Checks the parts as `hollow.js` does: in order, every part but the last full-size,
+            // the sizes adding up to the file's size.
             use base64::Engine as _;
-            let bytes = base64::engine::general_purpose::STANDARD.decode(args["base64"].as_str().unwrap_or_default())
+            let part = base64::engine::general_purpose::STANDARD.decode(args["base64"].as_str().unwrap_or_default())
                 .map_err(|e| e.to_string())?;
+            let id = args["uploadId"].as_str().unwrap_or_default().to_string();
+            let index = args["index"].as_u64().unwrap_or(u64::MAX) as usize;
+            let total = args["total"].as_u64().unwrap_or(0) as usize;
+            let size = args["size"].as_u64().unwrap_or(0) as usize;
+            let full = super::hollow::UPLOAD_PART_BYTES;
+            let last = index + 1 == total;
+            assert_eq!(part.len(), if last { size - index * full } else { full }, "part {index} of {total}");
             with(|s| {
+                if index == 0 {
+                    s.parts.insert(id.clone(), (args["filename"].as_str().unwrap_or_default().into(), Vec::new()));
+                }
+                let entry = s.parts.get_mut(&id).expect("part 0 opens the upload");
+                assert_eq!(entry.1.len(), index * full, "parts arrive in order");
+                entry.1.extend(part);
+                if !last {
+                    return Ok(json!({ "ok": true, "received": index + 1 }));
+                }
+                let (filename, bytes) = s.parts.remove(&id).unwrap();
                 let file_ref = format!("/contrib_service/ttl_1d/sim{}", s.uploads.len() + 1);
-                s.uploads.push(Upload {
-                    filename: args["filename"].as_str().unwrap_or_default().into(),
-                    mime: args["mime"].as_str().unwrap_or_default().into(),
-                    bytes,
-                    file_ref: file_ref.clone(),
-                });
-                Ok(json!({ "ok": true, "fileRef": file_ref, "mime": args["mime"], "filename": args["filename"] }))
+                s.uploads.push(Upload { filename, bytes, file_ref: file_ref.clone(), parts: total });
+                Ok(json!({ "ok": true, "fileRef": file_ref, "bytes": size }))
             })
+        }
+        "upload_abort" => {
+            with(|s| s.parts.remove(args["uploadId"].as_str().unwrap_or_default()));
+            Ok(json!({ "ok": true }))
         }
         "delete_failed_chat" => {
             with(|s| s.deleted.push(args["conversationId"].as_str().unwrap_or_default().into()));
@@ -244,9 +301,13 @@ async fn drain(app: &AppHandle, id: &str) -> Result<Value, String> {
         match next {
             // The stream was closed (Stop): the page reports it missing.
             Some(None) if !with(|s| s.streams.contains_key(id)) => return Ok(json!({ "missing": true })),
-            Some(None) => return Ok(json!({ "done": true })),
+            Some(None) => {
+                // As `hollow.js`: a stream that is done is dropped from the page's streams.
+                with(|s| s.streams.remove(id));
+                return Ok(json!({ "done": true }));
+            }
             Some(Some(Ev::Chunk(data))) => return Ok(json!({ "data": data })),
-            Some(Some(Ev::Fail(error))) => return Err(error),
+            Some(Some(Ev::Fail(class))) => return Err(super::hollow::StepThrew::new("drain_stream", &class).to_string()),
             Some(Some(Ev::Call { entry, tool, args })) => {
                 let result = call(app, entry, &tool, args.clone()).await;
                 with(|s| s.calls.push((tool, result)));
@@ -362,6 +423,8 @@ impl Frame {
         let reply = self.reply.as_ref().map(|r| format!("r_{r}"));
         detail[1] = json!([self.conversation.as_ref().map(|c| format!("c_{c}")), reply]);
         let mut cand: Vec<Value> = vec![Value::Null; 38];
+        // Gemini's candidate id (`rc_…`, hex); protocol.rs uses it to tell a moved candidate.
+        cand[0] = json!(format!("rc_{:016x}", counter));
         if let Some(t) = &self.text { cand[1] = json!([t]); }
         if let Some(t) = &self.thoughts { cand[37] = json!([[t]]); }
         if let Some(card) = &self.card {

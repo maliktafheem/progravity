@@ -12,6 +12,7 @@ import { NewChat } from './NewChat';
 import { Panel } from './Panel';
 import { Launch } from './Launch';
 import { PrivacyGate, SettingsLoadError } from './Privacy';
+import { ConnectionStep } from './FirstRun';
 import { Sidebar } from './Sidebar';
 import { useCompact } from './Chrome';
 import { SettingsNav, SettingsPage, ShortcutSheet } from './Settings';
@@ -332,19 +333,24 @@ export function App() {
   // it marks it read while the window has focus, and when the window gets focus back.
   const shown = useApp(shownChat);
   useEffect(() => { bridge.invoke('chat_seen', { chat: shown }).catch(() => {}); }, [shown]);
-  const { launched, needsUser, fatal, coreLoaded, coreError, needsPrivacy } = useApp(useShallow(s => ({
+  const { launched, firstRun, relinking, needsUser, fatal, coreLoaded, coreError, needsPrivacy, needsConnection } = useApp(useShallow(s => ({
     launched: s.launched,
+    firstRun: s.firstRun,
+    relinking: s.relinking,
     needsUser: !!s.startup?.steps.some(x => x.status === 'needs_user'),
     fatal: !!s.startup?.fatal,
     coreLoaded: s.core != null,
     coreError: s.coreError,
     needsPrivacy: s.core != null && s.core.settings.privacyAccepted !== true,
+    needsConnection: s.core != null && s.core.settings.connectionChosen === false && !s.relay,
   })));
   // A step that needs the user covers the workspace; Settings stays reachable for first-time setup.
   // A failed start covers everything: nothing else of the app is ready to use.
   // Wait for core settings before unlocking the workspace so the R7 privacy gate is never skipped.
-  const launching = fatal || !launched || (needsUser && view !== 'settings') || (!coreLoaded && !coreError);
-  const gating = launching || !!coreError || needsPrivacy;
+  // A first run goes privacy, stable address (or Skip), then Gemini, and opens the workspace only
+  // when everything is ready (owner, 2026-12-14); the core starts nothing before the first two.
+  const launching = fatal || !launched || firstRun || relinking || (needsUser && view !== 'settings') || (!coreLoaded && !coreError);
+  const gating = launching || !!coreError || needsPrivacy || needsConnection;
   const sidebar = useApp(s => s.sidebar);
   const narrow = useNarrow();
   const panelOpen = useApp(s => s.panelOpen);
@@ -358,9 +364,11 @@ export function App() {
     <Tooltip.Provider delay={450}>
       <div className="flex h-full flex-col">
         <TitleBar>{!gating && <Title />}</TitleBar>
-        {launching ? <div className="min-h-0 flex-1"><Launch /></div>
+        {fatal || (!coreLoaded && !coreError) ? <div className="min-h-0 flex-1"><Launch /></div>
           : coreError ? <div className="min-h-0 flex-1"><SettingsLoadError message={coreError} /></div>
-          : needsPrivacy ? <div className="min-h-0 flex-1"><PrivacyGate /></div> : (
+          : needsPrivacy ? <div className="min-h-0 flex-1"><PrivacyGate /></div>
+          : needsConnection ? <div className="min-h-0 flex-1"><ConnectionStep /></div>
+          : launching ? <div className="min-h-0 flex-1"><Launch /></div> : (
           <div className="relative flex min-h-0 flex-1">
             {view === 'settings' ? <SettingsNav /> : sidebar && !compact ? <Safe what="sidebar"><Sidebar /></Safe> : <div className="w-2 shrink-0" />}
             <main className="panel-surface mr-2 mb-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px]">

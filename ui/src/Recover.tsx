@@ -5,6 +5,7 @@ import { Check, CircleHelp, Copy, Minus, RotateCcw, Send, Trash2, TriangleAlert,
 import type { Message, UndoFile } from './tauri';
 import { checkDelivery, markDelivered, resendMessage, restoreRemoved, undoEdits, useApp } from './store';
 import { Button, cx } from './ui';
+import { slashes } from './logic';
 
 /** The core's own text for an uncertain delivery (receipt.rs); the card says it, so the error line does not. */
 export const UNCERTAIN = 'Delivery uncertain. Gemini may have received this message. Check the conversation before sending it again.';
@@ -21,17 +22,21 @@ export function editedFiles(m: Message): string[] {
   return out;
 }
 
-const STATUS: Record<UndoFile['status'], { icon: typeof Check; tone: string; text: string }> = {
-  restored: { icon: Check, tone: 'text-ok', text: 'Put back' },
+/** A row of the Undo result. `returned`: a file the reply created, deleted by Undo, then put back with Put back. */
+type Row = UndoFile | { path: string; status: 'returned'; error?: never; kept?: never };
+
+const STATUS: Record<Row['status'], { icon: typeof Check; tone: string; text: string }> = {
+  restored: { icon: Check, tone: 'text-ok', text: 'Restored to how it was before this reply' },
+  returned: { icon: Check, tone: 'text-ok', text: 'Put back as this reply made it' },
   unchanged: { icon: Minus, tone: 'text-muted', text: 'Already as before' },
   conflict: { icon: TriangleAlert, tone: 'text-auto', text: 'Changed since this reply, so it was kept' },
   error: { icon: X, tone: 'text-bad', text: 'Could not be put back' },
   removed: { icon: Trash2, tone: 'text-muted', text: 'Deleted, since this reply created it. A copy is kept for 30 days.' },
 };
 
-export function undoSummary(files: UndoFile[]): string {
-  const n = (s: UndoFile['status']) => files.filter(f => f.status === s).length;
-  const parts = [n('restored') && `${n('restored')} put back`, n('removed') && `${n('removed')} deleted`, n('conflict') && `${n('conflict')} kept`, n('error') && `${n('error')} failed`].filter(Boolean);
+export function undoSummary(files: Row[]): string {
+  const n = (s: Row['status']) => files.filter(f => f.status === s).length;
+  const parts = [n('restored') && `${n('restored')} restored`, n('removed') && `${n('removed')} deleted`, n('returned') && `${n('returned')} put back`, n('conflict') && `${n('conflict')} kept`, n('error') && `${n('error')} failed`].filter(Boolean);
   return parts.length ? `Undo: ${parts.join(', ')}.` : 'Every file was already as it was before this reply.';
 }
 
@@ -46,7 +51,7 @@ const panel = 'mt-2 flex flex-col gap-2.5 rounded-xl border border-line-2 px-3.5
 export function UndoEdits({ m }: { m: Message }) {
   const [phase, setPhase] = useState<'idle' | 'confirm' | 'force'>('idle');
   const [busy, setBusy] = useState(false);
-  const [files, setFiles] = useState<UndoFile[] | null>(null);
+  const [files, setFiles] = useState<Row[] | null>(null);
   // The core refuses to undo while a reply runs (it could be editing the same files).
   const blocked = useApp(s => !!s.running || s.sending);
   const opener = useRef<HTMLButtonElement>(null);
@@ -65,7 +70,7 @@ export function UndoEdits({ m }: { m: Message }) {
   const putBack = async (path: string, kept: string) => {
     setBusy(true);
     try {
-      if (await restoreRemoved(kept)) setFiles(fs => fs && fs.map(f => (f.path === path ? { path, status: 'restored' } : f)));
+      if (await restoreRemoved(kept)) setFiles(fs => fs && fs.map(f => (f.path === path ? { path, status: 'returned' } : f)));
     } finally { setBusy(false); }
   };
   const conflicts = files?.filter(f => f.status === 'conflict') ?? [];
@@ -99,7 +104,7 @@ export function UndoEdits({ m }: { m: Message }) {
               <li key={f.path} className="grid grid-cols-[16px_1fr_auto] items-start gap-x-2">
                 <Icon size={13} className={cx('mt-[3px]', s.tone)} />
                 <span className="min-w-0">
-                  <span className="font-mono text-xs break-all">{f.path}</span>
+                  <span className="font-mono text-xs break-all">{slashes(f.path)}</span>
                   <span className="block text-xs text-muted">{f.error ?? s.text}</span>
                 </span>
                 {f.status === 'removed' && <Button variant="ghost" className="h-7 px-2 text-xs" disabled={busy || blocked} onClick={() => void putBack(f.path, f.kept)}>Put back</Button>}

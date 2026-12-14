@@ -15,11 +15,13 @@ describe('undo', () => {
     expect(editedFiles(m)).toEqual(['src/a.ts', 'src/c.ts']);
   });
   it('sums up what the undo did', () => {
-    expect(undoSummary([{ path: 'a', status: 'restored' }, { path: 'b', status: 'conflict' }, { path: 'c', status: 'unchanged' }])).toBe('Undo: 1 put back, 1 kept.');
+    expect(undoSummary([{ path: 'a', status: 'restored' }, { path: 'b', status: 'conflict' }, { path: 'c', status: 'unchanged' }])).toBe('Undo: 1 restored, 1 kept.');
     expect(undoSummary([{ path: 'a', status: 'unchanged' }])).toBe('Every file was already as it was before this reply.');
     expect(undoSummary([{ path: 'a', status: 'error', error: 'denied' }])).toBe('Undo: 1 failed.');
     // A file the reply created is deleted, with a copy kept.
-    expect(undoSummary([{ path: 'a', status: 'restored' }, { path: 'n', status: 'removed', kept: 'k1' }])).toBe('Undo: 1 put back, 1 deleted.');
+    expect(undoSummary([{ path: 'a', status: 'restored' }, { path: 'n', status: 'removed', kept: 'k1' }])).toBe('Undo: 1 restored, 1 deleted.');
+    // ...and Put back brings it back as the reply made it.
+    expect(undoSummary([{ path: 'a', status: 'restored' }, { path: 'n', status: 'returned' }])).toBe('Undo: 1 restored, 1 put back.');
   });
 });
 

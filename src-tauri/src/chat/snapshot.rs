@@ -1,15 +1,11 @@
 //! Optional background note from the old Gemini conversation, over the hollow engine.
 use super::*;
 
-const LIMIT: Duration = Duration::from_secs(90);
-// A snapshot is a paid Gemini prompt on the chat's longest context. Once sent, a queued message
-// waits for it a little: notes take 12-14 s (ADR 0018 probe), and a cut-off snapshot spends the
-// usage, saves nothing and is never tried again for that conversation.
-#[cfg(not(test))]
-const QUEUED_GRACE: Duration = Duration::from_secs(20);
-/// Tests only: the turn scenarios wait out the grace (chat/scenarios.rs).
-#[cfg(test)]
-const QUEUED_GRACE: Duration = Duration::from_millis(300);
+// Notes took 56 s on 4 Neon High at 148K tokens (live 2026-12-14); the 12-14 s probe (ADR 0018)
+// was a small chat. A message queued meanwhile waits for them: cutting them off spends the paid
+// prompt, saves nothing and is never tried again for that conversation (it was cut at 48 s on a
+// 298K chat, live 2026-12-14). Skip in the composer sends at once.
+const LIMIT: Duration = Duration::from_secs(150);
 const MAX_BYTES: usize = 12_000;
 const PROMPT: &str = "Prepare a short state snapshot for continuing this chat. Do not use tools. Return one fenced plain-text block with <state_snapshot> on its first line and </state_snapshot> on its last. Include sections for Goal, Constraints, Key knowledge, Artifact trail (paths and why they matter), Decisions and rejected approaches, Open questions, and Task state (completed, in progress, next). Keep exact identifiers and project-relative paths. Mark uncertainty. Omit credentials, account details and absolute paths. Keep the answer under 2,000 words.";
 
@@ -171,7 +167,7 @@ pub(super) async fn drive(app: &AppHandle, page: Page, pending: Pending) {
     let result = tokio::select! {
         biased;
         _ = wait_for_stop(pending.turn) => Err("stopped"),
-        _ = expires(deadline, QUEUED_GRACE, interaction::has_queue) => Err("timed_out"),
+        _ = tokio::time::sleep_until(deadline) => Err("timed_out"),
         result = capture(app, page, &pending, &stream_id, &mut sent_stream, &mut visible) => result,
     };
     if sent_stream && result.is_err() {
@@ -222,22 +218,6 @@ pub(super) async fn drive(app: &AppHandle, page: Page, pending: Pending) {
         Err(status) => status,
     };
     finish(app, page, pending, status);
-}
-
-async fn expires(deadline: tokio::time::Instant, grace: Duration, queued: impl Fn() -> bool) {
-    loop {
-        if queued() {
-            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + grace)).await;
-            break;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
-        }
-        tokio::time::sleep_until(
-            deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
-        )
-        .await;
-    }
 }
 
 fn emit(app: &AppHandle, chat: &str, turn: u64, status: &str) {
@@ -379,19 +359,8 @@ mod tests {
         assert_eq!(manual_choice(&chat(None, None)), Ok(None));
     }
 
-    #[tokio::test]
-    async fn queued_message_shortens_snapshot_deadline() {
-        let now = tokio::time::Instant::now();
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            expires(now + LIMIT, Duration::from_millis(20), || true),
-        )
-        .await
-        .expect("queued work need not wait for the snapshot deadline");
-        assert!(now.elapsed() >= Duration::from_millis(20));
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
-        expires(deadline, QUEUED_GRACE, || false).await;
-        assert!(tokio::time::Instant::now() >= deadline);
+    #[test]
+    fn a_note_needs_its_closing_tag_and_stays_bounded() {
         assert!(note("<state_snapshot>Incomplete").is_none());
         let text = format!(
             "<state_snapshot>{}</state_snapshot>",

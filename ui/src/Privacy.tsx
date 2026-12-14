@@ -4,7 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { ChevronRight, FolderOpen, ShieldCheck } from 'lucide-react';
 import { PERMS } from './logic';
 import { acceptPrivacy, loadCoreSettings, openDataFolder, useApp } from './store';
-import { Button, Link, Mark } from './ui';
+import { Button, Link, Mark, SetupSteps } from './ui';
 import { Group, Row } from './Settings';
 
 export const GEMINI_PRIVACY_URL = 'https://support.google.com/gemini/answer/13594961';
@@ -68,7 +68,7 @@ function PrivacyItem({ item }: { item: { title: string; text: string } }) {
 
 /** Shown once before the first chat (R7) until acknowledged. */
 export function PrivacyGate() {
-  const { newChatMode, perm } = useApp(useShallow(s => ({ newChatMode: s.newChatMode, perm: s.perm })));
+  const { newChatMode, perm, firstRun } = useApp(useShallow(s => ({ newChatMode: s.newChatMode, perm: s.perm, firstRun: s.firstRun })));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const effectivePerm = newChatMode === 'last' ? perm : newChatMode;
@@ -82,6 +82,7 @@ export function PrivacyGate() {
   return (
     <main className="flex h-full items-center justify-center overflow-y-auto bg-frame px-6 py-8" aria-labelledby="privacy-gate-title">
       <div className="my-auto flex w-full max-w-[600px] flex-col rounded-2xl border border-line bg-panel p-6 shadow-[var(--shadow)]">
+        {firstRun && <div className="mb-5"><SetupSteps at={0} /></div>}
         <div className="flex items-center gap-2.5">
           <Mark size={22} />
           <h1 id="privacy-gate-title" className="font-display text-lg font-semibold tracking-tight">Before you start with Progravity</h1>

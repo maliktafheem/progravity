@@ -48,7 +48,7 @@ The Gemini website gives your plan every model it includes, and Progravity works
 
 - **All of your Gemini plan.** Progravity uses the Gemini website with your Google account, so you get every model your plan includes, also on Jio, student and trial plans. There is no API key and no bill per message.
 - **Real work on your code.** Gemini opens and searches files, makes changes, runs your tests and builds, and keeps going until the task is finished.
-- **Every step on screen.** Each file Gemini reads, each change and each command appears as it happens, next to a checklist of the plan.
+- **Every step on screen.** Each file Gemini reads, each change and each command appears as it happens, next to a checklist of the plan. When Gemini is done, the steps fold into a list above its answer, so the answer is what you read first.
 - **You decide how much it can do.** Gemini can only look, or ask you before each change, or work on its own. You choose.
 - **Easy to undo.** One click puts back all the file changes from a reply.
 - **Small and quiet.** Gemini runs in a hidden window inside the app. The whole app uses about 190 MB of memory when it is idle.
@@ -67,7 +67,7 @@ Gemini decides what to do. Progravity does it on your computer, and only in the 
 
 ```mermaid
 flowchart LR
-    A["Install"] --> B["Sign in<br/>to Google"] --> C["Turn on<br/>instant connect"] --> D["Add a<br/>project folder"] --> E["Ask"]
+    A["Install"] --> B["Privacy<br/>notice"] --> C["Instant connect<br/>(or Skip)"] --> D["Sign in<br/>to Google"] --> E["Add a<br/>project folder"] --> F["Ask"]
 ```
 
 ### 1. Install
@@ -76,29 +76,33 @@ Download `Progravity_<version>_x64-setup.exe` from the [releases page](https://g
 
 Windows may show **"Windows protected your PC"**. This happens because the app is new and does not have a paid code signing certificate yet. Click **More info**, then **Run anyway**.
 
-### 2. Sign in to Google
+### 2. Read the privacy notice
 
-Open Progravity and read the short privacy notice. Then sign in to your Google account in the window that opens. Progravity connects Gemini by itself, which takes a minute or two.
+The first screen says what goes to Google, what stays on your PC and where your data lives. Nothing reaches Gemini or the internet before you continue.
 
-If the account has never used Gemini, Gemini's welcome steps appear in the same window. Finish them, and Progravity continues by itself.
+### 3. Turn on instant connect, or skip it
 
-### 3. Turn on instant connect
-
-Without this step, Progravity connects Gemini again each time you open it, which takes a minute or two. With it, the app is ready in about a second. It is free, you do it once, and it takes about 3 minutes. The same steps are in the app under **Settings › Connection**.
+Without this step, Progravity connects Gemini again each time you open it, which takes a minute or two. With it, the app is ready in about a second. It is free, you do it once, and it takes about 3 minutes. Progravity shows these steps right after the privacy notice. You can also click **Skip for now** and do them later under **Settings › Connection**. Progravity then restarts by itself once to link Gemini at the new address.
 
 1. Make a free Cloudflare account at [dash.cloudflare.com/sign-up](https://dash.cloudflare.com/sign-up), if you don't have one.
 2. In the Cloudflare dashboard, open **Workers & Pages** once. If it asks for a name, type any name.
-3. In Progravity, open **Settings › Connection** and click **Cloudflare's token form**. The form is already filled in.
+3. In Progravity, click **Cloudflare's token form**. The form is already filled in.
 4. Leave the end date under **TTL** empty, so the token does not expire. Click **Continue to summary**, then **Create Token**. Copy the token.
 5. Paste the token into Progravity and click **Set up**.
 
-Progravity keeps the token encrypted on your PC. It uses the token only to update its own small relay on your Cloudflare account. You can delete the token in the same place.
+Progravity keeps the token encrypted on your PC. It uses the token only to update its own small relay on your Cloudflare account. You can delete the token under **Settings › Connection**.
 
-### 4. Add a project folder
+### 4. Sign in to Google
+
+Sign in to your Google account in the window that opens. Progravity then connects Gemini by itself, which takes a minute or two the first time, and opens once everything works.
+
+If the account has never used Gemini, Gemini's welcome steps appear in the same window. Finish them, and Progravity continues by itself.
+
+### 5. Add a project folder
 
 Choose a folder with your code. For a new project, click **New folder** in the folder picker.
 
-### 5. Ask
+### 6. Ask
 
 For example: *"Explain how this project is organised"* or *"Add a dark mode switch and test it"*.
 
@@ -113,7 +117,7 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 
 - Read, search, change and create files anywhere in the project
 - Run builds, tests and scripts, with live output and a time limit
-- Attach files and pictures to a message
+- Attach files to a message: pictures, PDFs, Word and Excel files, code, audio and video. Large files, such as a long video, upload in small pieces with a progress line, so the app stays light
 - Let Gemini take screenshots of your app to check its own work
 - Let Gemini read web pages, such as documentation or an error message
 - Split a big task: Gemini hands parts to helpers, and up to three work at the same time (you choose how many in Settings)
@@ -165,10 +169,10 @@ Choose a mode in the message box:
 ### Long sessions
 
 - **Models:** choose Gemini's model and how hard it thinks in the message box. Progravity starts with the best model your account has.
-- **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary. Gemini can still look up anything from earlier.
+- **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary and Gemini's own notes. Gemini can still look up anything from earlier. Type `/compact` to do it yourself, with notes of your own.
 - **Several Google accounts:** switch with one click, or let Progravity switch when one account reaches its limit.
 - **Usage meter:** see how much of your Gemini limit is used and when it resets.
-- **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task.
+- **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task. Move waiting messages up or down, also ahead of another chat's.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
 - Light and dark themes that follow Windows, text size, find in chat (Ctrl+F), and a list of keyboard shortcuts (Ctrl+/).
 - Every part of the app works from the keyboard, and it follows Windows contrast themes.
@@ -228,6 +232,12 @@ No. Gemini runs in a hidden window inside Progravity.
 </details>
 
 <details>
+<summary><b>How do I update Progravity?</b></summary>
+<br>
+Inside the app. You don't need to uninstall anything. When a new version is out, an <b>Update</b> button appears at the top of the window (Progravity checks when it starts and once a day). Click it to open <b>Settings › About</b>, then choose <b>Restart to update</b>. Progravity checks the update's signature, installs it and restarts. Your chats, settings and Google sign-in stay. If Gemini is still working or messages are waiting in the queue, the update waits until they are done.
+</details>
+
+<details>
 <summary><b>What happens when Google changes the Gemini website?</b></summary>
 <br>
 Parts of Progravity may stop working until an update fixes them. Progravity checks for updates when it starts and once a day, so a fix reaches you soon after it is released.
@@ -250,6 +260,8 @@ npm ci
 npm --prefix ui ci
 npm run build
 ```
+
+`npm run build` makes the small, fully optimised build that releases use; it takes a few minutes. While you work on a change, `npm run build:fast` rebuilds in seconds (the app is in `src-tauri\target\fast-release`).
 
 <br>
 

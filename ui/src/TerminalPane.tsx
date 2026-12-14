@@ -75,7 +75,7 @@ export function TerminalPane() {
     return () => { ro.disconnect(); if (timer) clearTimeout(timer); };
   }, [open, project, workspaceMatched, session?.id, session?.running, tall]);
 
-  const lines = useMemo(() => parseTerminalOutput(workspaceMatched ? (session?.buffer ?? '') : ''), [workspaceMatched, session?.buffer]);
+  const lines = useMemo(() => parseTerminalOutput(workspaceMatched ? (session?.buffer ?? '') : '', lastSize.current.rows), [workspaceMatched, session?.buffer]);
   const mention = useMemo(() => (workspaceMatched ? mentionOutput(session?.buffer ?? '') : null), [workspaceMatched, session?.buffer]);
 
   useEffect(() => {

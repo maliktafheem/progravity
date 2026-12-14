@@ -2,9 +2,34 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
-## Unreleased
+## 1.0.2
 
+- First-time setup now goes in three steps: the privacy notice, then the stable address on your Cloudflare account (or Skip), then Google sign-in. Progravity opens only once Gemini is fully ready, and nothing reaches Gemini or the internet before you have read the notice. Gemini's custom app is linked once, at the address it keeps.
+- The stable address step says plainly what it gives (ready in about a second, several chats at once) next to what you get without it, with shorter steps.
+- Setting up the stable address later, in Settings, restarts Progravity by itself and keeps it on its start screen until Gemini is linked at the new address.
+- Large attachments, such as a long video or a big PDF, go to Gemini in 4 MB pieces read from your disk one at a time, so even a large video takes little memory while it uploads. A line shows how far the upload has come, and Stop works during it.
+- Sending a large attachment no longer freezes Progravity. The upload was held up inside Progravity, and every other part of the app waited behind it.
+- Videos, audio, Word and Excel files, spreadsheets and code files reach Gemini with their file type, so Gemini can open them. An attached video used to reach Gemini as a file it could not open.
+- When your internet connection drops during a reply, the reply says so in plain words ("The connection to Gemini dropped…") instead of showing a code such as `fetch_failed`.
+- Undo's results show paths with `/` like the rest of the app, a restored file says "Restored to how it was before this reply" instead of the button's words "Put back", and a file brought back with Put back says so.
+- A finished reply shows its answer on its own. The short lines Gemini writes between its steps ("Starting both subagents…", "Waiting for…") move into the folded work list, next to the steps they describe, instead of standing above the answer.
+- Gemini's replies say what was done in everyday words instead of naming tools or internal names such as `agent-2` (system prompt v10).
+- A reply no longer ends with Gemini's raw suggestion tag (`<FollowUp label="…"/>`); suggested follow-up questions are left out.
+- A line that starts with a number after a step ("…under `assignment/`.6 Python files") is no longer glued to the line before it.
+- When Gemini answers a reply on a lighter model than the one you picked (it does this now and then, for example for a one-word answer), your next messages no longer fail with "Model … is not available on this account" until a restart. Which models you can use comes only from Gemini's own model list.
+- If Gemini changes its page and Progravity can no longer read a reply, the reply says so and that an update may be needed, instead of ending empty. A reply that stops partway says it stopped partway, and keeps the part that came.
+- You can move a queued message up or down the queue, also ahead of messages queued in other chats, and while messages wait for Gemini's usage limit to reset.
+- When Gemini writes a file into folders that do not exist yet, each new folder is checked to be inside your project before the next one is made.
 - The sign-in screen no longer shows two full stops after its first sentence.
+- Looking at an image, a PDF or a screenshot always uses Gemini's quickest model. A look that takes longer than one tool call allows keeps going, and Gemini picks up the answer on its next call instead of the look failing. The "Model for looks" setting is gone.
+- The terminal shows what you type once. PowerShell redraws the line on every key, and each redraw used to be added after the last.
+- A reply you stopped says "Stopped after", with a plain note instead of a red error that said the call was not run.
+- The plan in the side panel no longer looks active when it belongs to an earlier reply. Once a reply ends its plan says Done, or that the reply finished before every step was ticked off, and Gemini is asked to tick off its last steps.
+- When a long chat moves to a fresh Gemini conversation, a message you send while Gemini writes its notes now waits for them instead of cutting them off and wasting the prompt. Skip still sends at once. The divider says the chat passed your Long chats setting, instead of saying it filled the conversation.
+- "Nothing new from Gemini" no longer counts the time Gemini waited for your answer or for a command to finish.
+- Plan cards show quotation marks instead of `\"`, Keep planning brings its feedback box into view, and code in a reply keeps its frame when it wraps onto a second line.
+- Messages from the app speak to you directly: "You denied this call" instead of "The user denied this call", without the instructions meant for Gemini.
+- When Gemini wrongly says it cannot use your folder or Progravity's tools, Progravity recognises more of the ways it says so, and asks again.
 
 ## 1.0.1
 

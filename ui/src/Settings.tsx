@@ -1,9 +1,8 @@
 // Settings: its own page with a section list on the left, so the sidebar keeps only projects and chats.
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { Menu } from '@base-ui/react/menu';
 import { Dialog } from '@base-ui/react/dialog';
-import { ArrowLeft, BookOpen, Search, Clock, Play, ChevronDown, ChevronRight, Eye, EyeOff, Gauge, Globe, Info, Monitor, Moon, HardDrive, ScanEye, Shield, ShieldCheck, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, Search, Clock, Play, ChevronRight, Eye, EyeOff, Gauge, Globe, Info, Monitor, Moon, HardDrive, Shield, ShieldCheck, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
 import { AccountsSettings } from './Accounts';
 import { Instructions } from './AgentFiles';
 import { HarnessLimits, IfDeveloper } from './HarnessViews';
@@ -15,8 +14,7 @@ import { StorageSettings } from './Storage';
 import type { Perm, Theme } from './tauri';
 import { connView, hasUsage, keyRowsFor, PERM_ICON, PERM_TONE, PERMS, resetText, tokenCount } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, loadLocalBridge, loadModes, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setLocalBridge, forgetRelayToken, setLookModel, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
-import { Choice, groupLabel, MenuPopup } from './Composer';
+import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
 import { Button, cx, IconButton, Link, Mark, Safe, Segmented, Toggle, type Segment } from './ui';
 import { REPORT_NOTE, ReportProblem } from './Launch';
 
@@ -117,59 +115,9 @@ function General() {
       </Group>
       <Notifications />
       <LongChats />
-      <Looks />
       <Subagents />
       <Performance />
     </>
-  );
-}
-
-/** The model a look at an image, a PDF or a screenshot asks with (vision.rs). */
-function Looks() {
-  const { core, modes, conn, note } = useApp(useShallow(s => ({ core: s.core, modes: s.modes, conn: s.conn, note: s.lookNote })));
-  if (!core) return null;
-  const chosen = core.settings.lookModel ?? null;
-  // Not a model label: Gemini's labels are words like "4 Neon".
-  const SAME = 'same-as-chat';
-  const levels = chosen ? modes?.modes.find(m => m.label === chosen.mode)?.levels ?? [] : [];
-  // A model chosen earlier keeps its level if it still has it, else Gemini's default level.
-  const pickMode = (v: string) => {
-    if (v === SAME) return void setLookModel(null);
-    const next = modes?.modes.find(m => m.label === v);
-    const level = next?.levels.find(l => l.label === chosen?.level)?.label ?? next?.levels.find(l => l.on)?.label ?? null;
-    void setLookModel({ mode: v, level });
-  };
-  return (
-    <Group title="Looks" note="A look is one question to Gemini in a temporary chat, so each one counts against that model's usage limit. A slow thinking model can run past the 55 seconds a tool call gets.">
-      <Row label="Model for looks" text="When Gemini looks at an image, a PDF or a screenshot during a reply.">
-        <Menu.Root onOpenChange={open => { if (open && !modes) void loadModes(); }}>
-          <Menu.Trigger className="inline-flex h-8 max-w-[240px] items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 text-sm text-text-2 transition-colors hover:bg-fill hover:text-text data-popup-open:bg-fill">
-            <ScanEye size={14} className="shrink-0" />
-            <span className="min-w-0 truncate">{chosen ? <>{chosen.mode}{chosen.level && <span className="text-muted"> {chosen.level}</span>}</> : 'Same as the chat'}</span>
-            <ChevronDown size={13} className="shrink-0 text-muted" />
-          </Menu.Trigger>
-          <MenuPopup label="Model for looks" side="bottom" align="end">
-            <Menu.Group>
-              <Menu.GroupLabel className={groupLabel}>Model</Menu.GroupLabel>
-              <Menu.RadioGroup value={chosen?.mode ?? SAME} onValueChange={v => pickMode(v as string)}>
-                <Choice value={SAME} label="Same as the chat" hint="The chat's model and thinking level." />
-                {modes?.modes.map(m => <Choice key={m.label} value={m.label} label={m.label} hint={m.limited || m.hint} disabled={!!m.limited} />)}
-              </Menu.RadioGroup>
-              {!modes && <p className="px-3.5 py-2 text-sm text-muted">{conn === 'connected' ? 'Loading models' : 'Models appear once Gemini is connected'}</p>}
-            </Menu.Group>
-            {chosen && levels.length > 0 && (
-              <Menu.Group className="mt-1 border-t border-line pt-1">
-                <Menu.GroupLabel className={groupLabel}>Thinking</Menu.GroupLabel>
-                <Menu.RadioGroup value={chosen.level ?? null} onValueChange={v => void setLookModel({ mode: chosen.mode, level: v as string })}>
-                  {levels.map(l => <Choice key={l.label} value={l.label} label={l.label} hint={l.hint} />)}
-                </Menu.RadioGroup>
-              </Menu.Group>
-            )}
-          </MenuPopup>
-        </Menu.Root>
-      </Row>
-      {note && <p role="status" className="px-4 py-3 text-xs leading-relaxed text-text-2">{note}</p>}
-    </Group>
   );
 }
 
@@ -209,7 +157,7 @@ function LongChats() {
         <Segmented label="Start a fresh Gemini conversation at" value={at == null ? 'off' : String(at)} items={items}
           onChange={v => void setCompactAt(v === 'off' ? null : Number(v))} />
       </Row>
-      <Row label="Gemini's own notes" text="Before the switch, Gemini writes down in the old conversation what it knows: the goal, decisions, files and next steps. It runs while you read, takes up to 90 seconds and counts toward your Gemini usage. The summary and Gemini's search of the chat history work without it.">
+      <Row label="Gemini's own notes" text="Before the switch, Gemini writes down in the old conversation what it knows: the goal, decisions, files and next steps. It runs while you read, takes a minute or two and counts toward your Gemini usage. A message you send meanwhile waits for it, or press Skip. The summary and Gemini's search of the chat history work without it.">
         <Toggle label="Gemini's own notes" checked={core.settings.compactSnapshot ?? true} onChange={v => void setCompactSnapshot(v)} />
       </Row>
     </Group>
@@ -266,13 +214,11 @@ function Performance() {
   );
 }
 
-function RelayForm() {
-  const { relay, relayNotice, relayBusy: busy, relayStatus: status, tokenKept } = useApp(useShallow(s => ({
-    relay: s.relay, relayNotice: s.relayNotice, relayBusy: s.relayBusy, relayStatus: s.relayStatus, tokenKept: s.tokenKept,
-  })));
+/** How to get a Cloudflare token, and the field to paste it: Settings, Connection and the first run's step 2. */
+export function RelaySteps({ again }: { again?: boolean }) {
+  const busy = useApp(s => s.relayBusy);
   const [token, setToken] = useState('');
   const [shown, setShown] = useState(false);
-  const host = relay ? relay.replace(/^https:\/\//, '') : null;
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const t = token.trim();
@@ -280,12 +226,19 @@ function RelayForm() {
     setToken(''); // the page forgets it at once; the core keeps it encrypted (ADR 0019)
     void setupRelay(t);
   };
-  const steps = (
+  return (
     <>
-      <ol className="mt-3 list-decimal space-y-1 pl-5">
-        <li>No Cloudflare account yet? <Link href="https://dash.cloudflare.com/sign-up" className="text-accent underline underline-offset-2">Make a free one</Link>. Then open Workers &amp; Pages in its dashboard once, and pick a name if it asks for one.</li>
-        <li>Open <Link href={TOKEN_FORM} className="text-accent underline underline-offset-2">Cloudflare's token form</Link>. It is already filled in with the two permissions Progravity needs: Workers Scripts, Edit, and Account Settings, Read. Leave the end date under TTL empty, so the token does not expire. Choose Continue to summary, then Create Token.</li>
-        <li>Copy the token, paste it here and choose Set up. Progravity keeps it encrypted on this computer and uses it only to update its own relays, so this is a one-time step.</li>
+      <ol className="mt-3 flex flex-col gap-2.5">
+        {[
+          <>No Cloudflare account yet? <Link href="https://dash.cloudflare.com/sign-up" className="text-accent underline underline-offset-2">Make a free one</Link>. Then open <b className="font-medium text-text">Workers &amp; Pages</b> in its dashboard once; any name works if it asks for one.</>,
+          <>Open <Link href={TOKEN_FORM} className="text-accent underline underline-offset-2">Cloudflare's token form</Link>. It is filled in with the only two permissions Progravity needs (Workers Scripts, Edit; Account Settings, Read). Leave <b className="font-medium text-text">TTL</b> empty so the token never expires, then choose <b className="font-medium text-text">Continue to summary</b> and <b className="font-medium text-text">Create Token</b>.</>,
+          <>Paste the token here and choose <b className="font-medium text-text">{again ? 'Set up again' : 'Set up'}</b>. It stays encrypted on this computer and is used only to update Progravity's own relays.</>,
+        ].map((step, i) => (
+          <li key={i} className="flex gap-2.5">
+            <span aria-hidden="true" className="mt-px flex size-5 shrink-0 items-center justify-center rounded-full bg-fill text-[11px] font-semibold text-text-2 tabular-nums">{i + 1}</span>
+            <span className="min-w-0">{step}</span>
+          </li>
+        ))}
       </ol>
       <form onSubmit={submit} className="mt-3.5 flex gap-2">
         <label htmlFor="relay-token" className="sr-only">Cloudflare API token</label>
@@ -295,10 +248,18 @@ function RelayForm() {
             className="h-8 min-w-0 flex-1 rounded-lg border border-line-2 bg-panel pr-9 pl-2.5 font-mono text-xs text-text outline-none placeholder:font-sans placeholder:text-muted focus:border-accent" />
           {token && <IconButton label={shown ? 'Hide the token' : 'Show the token'} className="absolute top-0.5 right-0.5" onClick={() => setShown(!shown)}>{shown ? <EyeOff size={14} /> : <Eye size={14} />}</IconButton>}
         </span>
-        <Button type="submit" variant="primary" disabled={busy}>{host ? 'Set up again' : 'Set up'}</Button>
+        <Button type="submit" variant="primary" disabled={busy}>{again ? 'Set up again' : 'Set up'}</Button>
       </form>
     </>
   );
+}
+
+function RelayForm() {
+  const { relay, relayNotice, relayBusy: busy, relayStatus: status, tokenKept } = useApp(useShallow(s => ({
+    relay: s.relay, relayNotice: s.relayNotice, relayBusy: s.relayBusy, relayStatus: s.relayStatus, tokenKept: s.tokenKept,
+  })));
+  const host = relay ? relay.replace(/^https:\/\//, '') : null;
+  const steps = <RelaySteps again={!!host} />;
   return (
     <Group title="Stable address" note="A free relay on your own Cloudflare account. Its token stays encrypted on this computer.">
       <div className="px-4 py-3.5 text-sm leading-relaxed text-text-2">

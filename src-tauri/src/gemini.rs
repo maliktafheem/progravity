@@ -10,6 +10,8 @@ pub(crate) mod protocol;
 pub(crate) mod sim;
 mod recovery;
 pub(crate) use recovery::{browser_exit, recovery_changes, watch_process, PAGE_FAILED};
+#[cfg(test)]
+pub(crate) use recovery::recovery_listeners;
 
 /// A Gemini page: the main page (user chats) and up to three extra pages (a second chat or
 /// subagents). Page `i` uses custom-app entry `i` (ADR 0006): its tool calls are admitted only for

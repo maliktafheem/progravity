@@ -79,9 +79,6 @@ impl Drop for StepGuard {
         }
     }
 }
-static DOWNGRADED_MODELS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 type CachedList<T> = std::sync::Mutex<Option<(String, Instant, Vec<T>)>>;
 const CACHE_TTL: Duration = Duration::from_secs(300);
 static MODELS_CACHE: std::sync::LazyLock<CachedList<ModelOption>> =
@@ -95,15 +92,6 @@ pub fn clear_caches() {
     *CONNECTORS_CACHE.lock().unwrap() = None;
 }
 
-/// Record a model name that Gemini silently downgraded on the active account so it is marked
-/// unavailable in subsequent `models()` / `models_menu()` calls.
-pub fn record_model_downgrade(app: &AppHandle, model_name: &str) {
-    let account = crate::accounts::active_id(app);
-    DOWNGRADED_MODELS
-        .lock()
-        .unwrap()
-        .insert((account, model_name.to_lowercase()));
-}
 
 pub fn next_stream_id() -> u64 {
     NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)
@@ -127,11 +115,13 @@ fn with_step_breaks(raw: &str, breaks: &[String]) -> String {
     let mut at = 0;
     for before in breaks {
         let rest = raw.strip_prefix(before.as_str()).unwrap_or_default();
-        let ends_sentence = before
-            .trim_end_matches(['"', '\'', ')', '*', '_', '`', '”', '’'])
-            .ends_with(['.', '!', '?', ':', '…']);
-        // A lowercase letter or digit straight after the dot is a name or number (`AGENTS.md`, `1.5`).
-        let continues_word = rest.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+        let closed = before.trim_end_matches(['"', '\'', ')', '*', '_', '`', '”', '’']);
+        let ends_sentence = closed.ends_with(['.', '!', '?', ':', '…']);
+        // A lowercase letter straight after the dot is a name (`AGENTS.md`), and a digit is a
+        // number only after a digit (`1.5`): "under `assignment/`.6 Python files" is two sentences
+        // (live 2026-12-14, a subagent reply).
+        let digit_before = closed.chars().rev().nth(1).is_some_and(|c| c.is_ascii_digit());
+        let continues_word = rest.starts_with(|c: char| c.is_ascii_lowercase() || (c.is_ascii_digit() && digit_before));
         if before.len() <= at || !ends_sentence || continues_word || rest.is_empty() || rest.starts_with(char::is_whitespace) {
             continue;
         }
@@ -179,10 +169,17 @@ fn lines_between_tool_calls_get_a_paragraph_break() {
         assert_eq!(with_step_breaks(raw, &b(&[before])), raw);
     }
     assert_eq!(with_step_breaks("Saw **a.txt**.Then b.", &b(&["Saw **a.txt**."])), "Saw **a.txt**.\n\nThen b.");
+    // A number that starts the next sentence is not a decimal.
+    assert_eq!(with_step_breaks("Counting under `assignment/`.6 Python files.", &b(&["Counting under `assignment/`."])),
+        "Counting under `assignment/`.\n\n6 Python files.");
+    assert_eq!(with_step_breaks("Waiting.2 done.", &b(&["Waiting."])), "Waiting.\n\n2 done.");
 }
 
 /// Append one non-secret diagnostic line to `~/.progravity/hollow.log` (rotated at 256 KiB).
 fn append_hollow_log(line: &str) {
+    // The simulator's turns must not land in the user's own log: `cargo test` wrote 694 of them
+    // into ~/.progravity/hollow.log, among the real turns a problem report is read from (2026-12-14).
+    if cfg!(test) { return; }
     let Ok(dir) = crate::store::data_dir() else { return; };
     let path = dir.join("hollow.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
@@ -636,12 +633,12 @@ pub async fn look(
     mode_label: Option<&str>,
     level_label: Option<&str>,
 ) -> Result<HollowLookResult, String> {
-    let saved_look = crate::api::settings().look_model;
-    let wanted_mode = mode_label.or_else(|| saved_look.as_ref().map(|m| m.mode.as_str()));
-    let wanted_level = level_label.or_else(|| saved_look.as_ref().and_then(|m| m.level.as_deref()));
     let catalog = models(app).await?;
-    let (model_hex_id, mode, think) =
-        super::protocol::resolve_model_choice(&catalog, wanted_mode, wanted_level)?;
+    let (model_hex_id, mode, think) = if mode_label.is_some() {
+        super::protocol::resolve_model_choice(&catalog, mode_label, level_label)?
+    } else {
+        super::protocol::look_model_choice(&catalog)?
+    };
     let attachment = upload_bytes(app, filename, mime, bytes).await?;
     let req = HollowTurnRequest {
         prompt: prompt.to_string(),
@@ -699,16 +696,90 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
         ) => res?,
     };
     if let Some(ex) = v.get("exceptionDetails") {
-        let msg = ex
-            .pointer("/exception/description")
-            .or_else(|| ex.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or("hollow.js threw");
-        return Err(msg.to_string());
+        return Err(StepThrew::from_exception(step, ex).to_string());
     }
     let mut value = v.pointer("/result/value").cloned().unwrap_or(Value::Null);
     integral_numbers(&mut value);
     Ok(value)
+}
+
+/// A `hollow.js` step that threw, as Rust may see it: the step and the exception's class, never
+/// the exception's text or `exceptionDetails.text`. That text can quote what the page failed on (a
+/// `JSON.parse` error quotes the page's text, a fetch error its URL), so it could one day hold a
+/// token (security review 2026-12-13, "Free-text errors from the page").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StepThrew {
+    step: String,
+    kind: &'static str,
+}
+
+impl StepThrew {
+    /// The exception classes the message may name; any other class reads as `exception`.
+    const KINDS: [&'static str; 7] =
+        ["Error", "TypeError", "SyntaxError", "RangeError", "ReferenceError", "DOMException", "AbortError"];
+
+    pub(crate) fn new(step: &str, class: &str) -> Self {
+        // Step names are Rust's own literals; the filter keeps the message short and plain anyway.
+        let step = if !step.is_empty() && step.len() <= 32 && step.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            step.to_owned()
+        } else {
+            "step".to_owned()
+        };
+        let kind = Self::KINDS.iter().find(|k| **k == class).copied().unwrap_or("exception");
+        Self { step, kind }
+    }
+
+    /// From a CDP `exceptionDetails`, reading only `exception.className`.
+    pub(crate) fn from_exception(step: &str, details: &Value) -> Self {
+        Self::new(step, details.pointer("/exception/className").and_then(Value::as_str).unwrap_or(""))
+    }
+}
+
+impl std::fmt::Display for StepThrew {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "hollow.js {} threw ({})", self.step, self.kind)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_turn_of_changed_frames_gets_a_typed_reason_and_a_gemini_error_stays() {
+    use super::protocol::{CHANGED_SHAPE_REASON, CUT_FRAME_REASON};
+    let timeout = no_content_reason(Duration::from_secs(60));
+    // Nothing usable and frames in a shape the parser does not know: the shape is the reason,
+    // also in place of "no content in time" (the frames did come, in another shape).
+    assert_eq!(changed_shape_reason(None, true, 3, false), Some(CHANGED_SHAPE_REASON));
+    assert_eq!(changed_shape_reason(Some(&timeout), true, 1, false), Some(CHANGED_SHAPE_REASON));
+    // Gemini's own error is more specific and stays.
+    assert_eq!(changed_shape_reason(Some("8: RESOURCE_EXHAUSTED"), true, 3, true), None);
+    // Something usable came: unknown frames alone are no reason (the log counts them).
+    assert_eq!(changed_shape_reason(None, false, 3, false), None);
+    // A stream that stopped inside a frame before Gemini marked the reply done.
+    assert_eq!(changed_shape_reason(None, false, 0, true), Some(CUT_FRAME_REASON));
+    assert_eq!(changed_shape_reason(Some(&timeout), true, 0, true), None, "the timeout says more");
+    assert_eq!(changed_shape_reason(None, true, 0, false), None);
+}
+
+#[cfg(test)]
+#[test]
+fn a_thrown_step_keeps_its_name_and_class_and_drops_the_page_text() {
+    let details = json!({
+        "text": "Uncaught (in promise) SAPISID=secret",
+        "exception": {
+            "className": "SyntaxError",
+            "description": "SyntaxError: Unexpected token 'S', \"SAPISID=secret; __Secure-3PSID=x\" is not valid JSON\n    at https://push.clients6.google.com/upload/?upload_id=abc",
+        },
+    });
+    let e = StepThrew::from_exception("drain_stream", &details).to_string();
+    assert_eq!(e, "hollow.js drain_stream threw (SyntaxError)");
+    for secret in ["SAPISID", "secret", "__Secure", "upload_id", "push.clients6"] {
+        assert!(!e.contains(secret), "{secret} leaked into {e}");
+    }
+    // An unknown or page-chosen class and a missing exception both read as `exception`.
+    let odd = json!({ "exception": { "className": "SAPISID=secret" }, "text": "SAPISID=secret" });
+    assert_eq!(StepThrew::from_exception("start_turn", &odd).to_string(), "hollow.js start_turn threw (exception)");
+    assert_eq!(StepThrew::from_exception("bootstrap", &json!({ "text": "x" })).to_string(), "hollow.js bootstrap threw (exception)");
+    assert_eq!(StepThrew::new("a b\nSAPISID", "TypeError").to_string(), "hollow.js step threw (TypeError)");
 }
 
 /// JavaScript has one number type, and DevTools hands numbers beyond 32 bits to Rust as doubles,
@@ -830,38 +901,33 @@ pub async fn batchexecute(
     .await
 }
 
-/// Fetch the signed-in account's available models and thinking levels via `otAQ7b`.
-fn apply_downgrades(account: &str, parsed: &mut [ModelOption]) {
-    let downgraded = DOWNGRADED_MODELS.lock().unwrap();
-    for m in parsed.iter_mut() {
-        if downgraded.contains(&(account.to_string(), m.name.to_lowercase())) {
-            m.available = false;
-        }
-    }
-}
-
-pub async fn models_fresh(app: &AppHandle) -> Result<Vec<ModelOption>, String> {
+/// The signed-in account's models and thinking levels via `otAQ7b`, with Google's own
+/// per-model access flag. A reply answered on another model changes nothing here: live
+/// 2026-12-14, Gemini answered a one-word reply with 4 Hydrogen High on an account that has
+/// 4 Neon, and marking 4 Neon unavailable then stopped every later message.
+async fn fetch_catalog(app: &AppHandle, account: &str) -> Result<Vec<ModelOption>, String> {
     let res = batchexecute(app, "otAQ7b", json!([]), None, None).await?;
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("otAQ7b failed: {res}"));
     }
     let body = res.get("body").and_then(Value::as_str).unwrap_or("");
-    let account = crate::accounts::active_id(app);
-    let mut parsed = parse_ot_aq7b_models(body);
-    apply_downgrades(&account, &mut parsed);
-    *MODELS_CACHE.lock().unwrap() = Some((account, Instant::now(), parsed.clone()));
+    let parsed = parse_ot_aq7b_models(body);
+    *MODELS_CACHE.lock().unwrap() = Some((account.to_string(), Instant::now(), parsed.clone()));
     Ok(parsed)
+}
+
+pub async fn models_fresh(app: &AppHandle) -> Result<Vec<ModelOption>, String> {
+    fetch_catalog(app, &crate::accounts::active_id(app)).await
 }
 
 pub async fn models(app: &AppHandle) -> Result<Vec<ModelOption>, String> {
     let account = crate::accounts::active_id(app);
-    if let Some((acc, at, mut cached)) = MODELS_CACHE.lock().unwrap().clone() {
+    if let Some((acc, at, cached)) = MODELS_CACHE.lock().unwrap().clone() {
         if acc == account && at.elapsed() < CACHE_TTL {
-            apply_downgrades(&account, &mut cached);
             return Ok(cached);
         }
     }
-    models_fresh(app).await
+    fetch_catalog(app, &account).await
 }
 
 /// Fetch the signed-in account's model menu formatted for the UI model picker (`{ "modes": [...] }`),
@@ -954,70 +1020,151 @@ async fn ensure_bootstrapped(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Upload raw file bytes to `push.clients6.google.com/upload/` strictly inside `hollow.js`
-/// so `Push-ID`, `X-Client-Pctx`, upload URLs, and cookies never leave the page.
+/// The bytes of every `upload_part` step but a file's last: a file goes to Google in parts this
+/// size, read from disk one at a time, and the page sends each part on as it arrives. So neither
+/// Rust nor the page holds more than one part, however large the file (a project video can be
+/// 2 GB). Live 2026-12-14: holding a 269 MB video whole and sending it in one request took the
+/// app to 2.8 GB. `hollow.js` refuses any other part size.
+pub(crate) const UPLOAD_PART_BYTES: usize = 4 * 1024 * 1024;
+
+/// How many parts a file of `size` bytes takes: all full-size but the last. Zero for an empty file.
+pub(crate) fn upload_part_count(size: u64) -> u64 {
+    size.div_ceil(UPLOAD_PART_BYTES as u64)
+}
+
+/// A new upload ID, made in Rust so that two uploads never share parts in the page.
+fn new_upload_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut random = [0u8; 8];
+    let _ = getrandom::fill(&mut random);
+    format!("up{:016x}{:x}", u64::from_le_bytes(random), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Parts between garbage collections in the page during an upload (16 MiB).
+const UPLOAD_GC_EVERY: u64 = 4;
+
+/// Why an upload stopped before its last part: `should_stop` said so.
+pub(crate) const UPLOAD_STOPPED: &str = "The upload was stopped.";
+
+/// Sends the file to Google part by part through the page, from the start of `src`. A part the
+/// page refuses, a stop, or any error on the way drops the page's record of the upload.
+async fn upload_once<R: std::io::Read + std::io::Seek>(
+    app: &AppHandle,
+    filename: &str,
+    size: u64,
+    src: &mut R,
+    on_progress: &mut impl FnMut(u64),
+    should_stop: &impl Fn() -> bool,
+) -> Result<Value, String> {
+    use base64::Engine as _;
+    let upload_id = new_upload_id();
+    let total = upload_part_count(size);
+    let sent: Result<Value, String> = async {
+        src.seek(std::io::SeekFrom::Start(0)).map_err(|e| format!("Could not read the file: {e}"))?;
+        let mut part = vec![0u8; UPLOAD_PART_BYTES];
+        for index in 0..total {
+            if should_stop() {
+                return Err(UPLOAD_STOPPED.into());
+            }
+            let len = (size - index * UPLOAD_PART_BYTES as u64).min(UPLOAD_PART_BYTES as u64) as usize;
+            src.read_exact(&mut part[..len]).map_err(|e| format!("Could not read the file: {e}"))?;
+            let mut args = json!({
+                "uploadId": upload_id,
+                "index": index,
+                "total": total,
+                "size": size,
+                "base64": base64::engine::general_purpose::STANDARD.encode(&part[..len]),
+            });
+            if index == 0 {
+                args["filename"] = json!(filename);
+            }
+            let res = run_step(app, "upload_part", args).await?;
+            if res.get("ok").and_then(Value::as_bool) != Some(true) || index + 1 == total {
+                return Ok(res);
+            }
+            on_progress((index + 1) * UPLOAD_PART_BYTES as u64);
+            // Each step leaves about 10 MB of strings in the page (the base64 text and its
+            // decoding) that V8 frees only near its 1 GB limit: 630 MB after 50 parts of a 269 MB
+            // video (live 2026-12-14). A collection every few parts keeps the page near its size.
+            if (index + 1) % UPLOAD_GC_EVERY == 0 {
+                let _ = super::cdp_in(app, HOLLOW_LABEL, "HeapProfiler.collectGarbage".into(), json!({})).await;
+            }
+        }
+        unreachable!("an upload has at least one part")
+    }
+    .await;
+    if !matches!(sent, Ok(ref v) if v.get("ok").and_then(Value::as_bool) == Some(true)) {
+        let _ = run_step(app, "upload_abort", json!({ "uploadId": upload_id })).await;
+    }
+    sent
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_goes_in_full_parts_and_one_short_last_part() {
+    let p = UPLOAD_PART_BYTES as u64;
+    assert_eq!(upload_part_count(0), 0, "an empty file has no parts (upload_from refuses it first)");
+    assert_eq!(upload_part_count(1), 1);
+    assert_eq!(upload_part_count(p), 1, "an exact multiple has no empty last part");
+    assert_eq!(upload_part_count(3 * p), 3);
+    assert_eq!(upload_part_count(2 * p + 5), 3, "the last part is short");
+    let (a, b) = (new_upload_id(), new_upload_id());
+    assert_ne!(a, b);
+    assert!(a.len() <= 64 && a.bytes().all(|c| c.is_ascii_alphanumeric()), "the page accepts the ID: {a}");
+}
+
+/// Upload bytes already in memory (images, screenshots, small inline attachments).
 pub async fn upload_bytes(
     app: &AppHandle,
     filename: &str,
     mime: &str,
     bytes: &[u8],
 ) -> Result<HollowAttachment, String> {
-    use base64::Engine as _;
-    if bytes.is_empty() {
+    upload_from(app, filename, mime, bytes.len() as u64, &mut std::io::Cursor::new(bytes), |_| {}, || false).await
+}
+
+/// Upload `size` bytes read from `src` (a file attached to a message), reporting the bytes sent
+/// after each part and checking `should_stop` before each one ([`UPLOAD_STOPPED`]).
+pub async fn upload_from<R: std::io::Read + std::io::Seek>(
+    app: &AppHandle,
+    filename: &str,
+    mime: &str,
+    size: u64,
+    src: &mut R,
+    mut on_progress: impl FnMut(u64),
+    should_stop: impl Fn() -> bool,
+) -> Result<HollowAttachment, String> {
+    if size == 0 {
         return Err("Cannot upload an empty file.".into());
     }
+    if upload_part_count(size) > UPLOAD_MAX_PARTS {
+        return Err("The file is too large to upload.".into());
+    }
+    let filename = filename.replace(['\r', '\n'], "_");
     ensure_bootstrapped(app).await?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    let mut res = run_step(
-        app,
-        "upload_file",
-        json!({
-            "filename": filename,
-            "mime": mime,
-            "base64": b64,
-        }),
-    )
-    .await?;
+    let mut res = upload_once(app, &filename, size, src, &mut on_progress, &should_stop).await?;
     let upload_status = res.get("status").and_then(Value::as_u64).unwrap_or(0);
     let needs_reboot = res.get("stage").and_then(Value::as_str) == Some("bootstrap_required")
         || matches!(upload_status, 401 | 403);
     if res.get("ok").and_then(Value::as_bool) != Some(true) && needs_reboot {
         bootstrap(app).await?;
-        res = run_step(
-            app,
-            "upload_file",
-            json!({
-                "filename": filename,
-                "mime": mime,
-                "base64": b64,
-            }),
-        )
-        .await?;
+        // The page dropped the upload when the first try ended, so it starts again under a new ID.
+        res = upload_once(app, &filename, size, src, &mut on_progress, &should_stop).await?;
     }
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("hollow upload_file failed: {res}"));
+        return Err(format!("hollow upload failed: {res}"));
     }
     let file_ref = res
         .get("fileRef")
         .and_then(Value::as_str)
         .filter(|r| r.starts_with("/contrib_service/"))
-        .ok_or_else(|| format!("hollow upload_file returned invalid fileRef: {res}"))?
+        .ok_or_else(|| format!("hollow upload returned invalid fileRef: {res}"))?
         .to_string();
-    Ok(HollowAttachment {
-        file_ref,
-        mime: res
-            .get("mime")
-            .and_then(Value::as_str)
-            .unwrap_or(mime)
-            .to_string(),
-        filename: res
-            .get("filename")
-            .and_then(Value::as_str)
-            .unwrap_or(filename)
-            .to_string(),
-        uuid: None,
-    })
+    Ok(HollowAttachment { file_ref, mime: mime.to_string(), filename, uuid: None })
 }
+
+/// `hollow.js` `UPLOAD_MAX_PARTS`: 4 GiB, above the 2 GB video limit.
+const UPLOAD_MAX_PARTS: u64 = 1024;
 
 /// Fetch an allowlisted Gemini-generated image (`https://lh3.googleusercontent.com/gg-dl/...`)
 /// strictly inside `hollow.js` so Google cookies never leave the page.
@@ -1176,14 +1323,29 @@ pub(crate) async fn run_turn_streaming_with_id(
                 linked_connectors: Vec::new(),
                 tool_calls: Vec::new(),
                 announced_entries: Vec::new(),
-                status_error: Some(format!("hollow start_turn uncertain after ofs=1: {v}")),
+                status_error: Some(UNCERTAIN_SEND.into()),
                 usage_limit: None,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             });
         }
-        Ok(v) => return Err(format!("hollow start_turn failed: {v}")),
+        Ok(v) => return Err(format!(
+            "Gemini did not take the message ({}). Press Try again.",
+            v.get("stage").and_then(Value::as_str).filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).unwrap_or("unknown")
+        )),
         Err(e) => return Err(e),
     }
+
+    // A turn whose future is dropped (Stop, or a snapshot cut off) never reaches the end line below,
+    // which left hollow.log with a start and no end (live 2026-12-14). Say so when that happens.
+    struct EndLine<'a> { id: &'a str, started: Instant, written: bool }
+    impl Drop for EndLine<'_> {
+        fn drop(&mut self) {
+            if !self.written {
+                append_hollow_log(&format!("end {} cancelled elapsed={}ms", self.id, self.started.elapsed().as_millis()));
+            }
+        }
+    }
+    let mut end_line = EndLine { id: stream_id, started, written: false };
 
     let mut parser = WebChannelParser::new();
     let mut text = String::new();
@@ -1199,6 +1361,9 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut tool_calls = Vec::new();
     let mut announced_entries = Vec::new();
     let mut status_error = None;
+    // The page's own error code (`hollow.js` `errCode`, `http_<status>`), kept for hollow.log; the
+    // person reads `page_error_text` instead.
+    let mut page_error: Option<String> = None;
     let mut finished_sent = false;
     let mut done_at: Option<Instant> = None;
     let mut ended = false;
@@ -1217,6 +1382,18 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut saw_content = false;
     let mut first_content_ms: Option<u64> = None;
     let mut total_bytes: usize = 0;
+    // Frames whose shape this parser does not recognise (task 30): the count, and how many each
+    // check caught (`protocol::unrecognised_why`, fixed codes only).
+    let mut unrecognised: u32 = 0;
+    let mut unrecognised_why: Vec<(&'static str, u32)> = Vec::new();
+    let note_why = |why: &mut Vec<(&'static str, u32)>| {
+        let code = super::protocol::unrecognised_why();
+        match why.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, n)) => *n += 1,
+            None => why.push((code, 1)),
+        }
+    };
+    let mut stream_done = false;
 
     while !saw_content || last_activity.elapsed() < idle_limit {
         if should_stop() {
@@ -1229,10 +1406,7 @@ pub(crate) async fn run_turn_streaming_with_id(
         } else {
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(first_content_deadline) => Err(format!(
-                    "Gemini sent no reply content within {} s.",
-                    first_content_limit.as_secs()
-                )),
+                _ = tokio::time::sleep_until(first_content_deadline) => Err(no_content_reason(first_content_limit)),
                 result = drain => result,
             }
         };
@@ -1250,6 +1424,10 @@ pub(crate) async fn run_turn_streaming_with_id(
                 last_activity = Instant::now();
                 if let Err(e) = parser.feed(chunk.as_bytes(), |ev| match ev {
                     WebChannelEvent::Ack => {}
+                    WebChannelEvent::Unrecognised => {
+                        unrecognised += 1;
+                        note_why(&mut unrecognised_why);
+                    }
                     WebChannelEvent::End => {
                         ended = true;
                     }
@@ -1258,6 +1436,10 @@ pub(crate) async fn run_turn_streaming_with_id(
                         ended = true;
                     }
                     WebChannelEvent::Content(frame) => {
+                        if frame.unrecognised {
+                            unrecognised += 1;
+                            note_why(&mut unrecognised_why);
+                        }
                         if frame.has_turn_content() {
                             if !saw_content {
                                 first_content_ms = Some(started.elapsed().as_millis() as u64);
@@ -1375,13 +1557,15 @@ pub(crate) async fn run_turn_streaming_with_id(
         }
         if let Some(err) = drained.get("error").and_then(Value::as_str) {
             if status_error.is_none() {
-                status_error = Some(err.to_string());
+                status_error = Some(page_error_text(err));
+                page_error = Some(err.to_string());
             }
             ended = true;
         }
         if drained.get("done").and_then(Value::as_bool) == Some(true)
             || drained.get("missing").and_then(Value::as_bool) == Some(true)
         {
+            stream_done = true;
             ended = true;
         }
         if ended {
@@ -1395,11 +1579,28 @@ pub(crate) async fn run_turn_streaming_with_id(
 
     close_stream(app, stream_id).await;
     touch_activity();
+    if !stopped {
+        let nothing_usable = text.trim().is_empty()
+            && thoughts.trim().is_empty()
+            && generated_images.is_empty()
+            && consent_card.is_none()
+            && tool_calls.is_empty();
+        if let Some(reason) = changed_shape_reason(
+            status_error.as_deref(),
+            nothing_usable,
+            unrecognised,
+            stream_done && done_at.is_none() && parser.is_incomplete(),
+        ) {
+            status_error = Some(reason.to_string());
+        }
+    }
+    let why = unrecognised_why.iter().map(|(c, n)| format!("{c}:{n}")).collect::<Vec<_>>().join(",");
     let summary = format!(
-        "end {stream_id} stopped={stopped} done={} ended={ended} card={} err={:?} bytes={total_bytes} first_content_ms={:?} first_text_ms={:?} text_updates={text_updates} chars={} conv={:?} elapsed={}ms",
+        "end {stream_id} stopped={stopped} done={} ended={ended} card={} err={:?} page_err={} unrecognised={unrecognised} why={why} bytes={total_bytes} first_content_ms={:?} first_text_ms={:?} text_updates={text_updates} chars={} conv={:?} elapsed={}ms",
         done_at.is_some(),
         consent_card.is_some(),
         status_error,
+        page_error.as_deref().unwrap_or("-"),
         first_content_ms,
         first_text_ms,
         text.len(),
@@ -1407,6 +1608,7 @@ pub(crate) async fn run_turn_streaming_with_id(
         started.elapsed().as_millis()
     );
     append_hollow_log(&summary);
+    end_line.written = true;
     crate::log::add(format!("hollow: {summary}"));
     let usage_limit = super::protocol::detect_usage_limit(status_error.as_deref(), &text);
 
@@ -1433,6 +1635,140 @@ pub(crate) async fn run_turn_streaming_with_id(
     })
 }
 
+fn no_content_reason(limit: Duration) -> String {
+    format!("Gemini sent no reply content within {} s.", limit.as_secs())
+}
+
+/// What a turn that ended on one of the page's error codes tells the person. The code itself
+/// goes to hollow.log (`page_err=`); live 2026-12-14, Wi-Fi off mid-reply showed "fetch_failed".
+pub(crate) fn page_error_text(code: &str) -> String {
+    match code {
+        "fetch_failed" => "The connection to Gemini dropped. Check your internet connection, then press Try again.".into(),
+        "timeout" | "aborted" => "Gemini stopped answering partway. Press Try again.".into(),
+        _ => match code.strip_prefix("http_").and_then(|n| n.parse::<u16>().ok()) {
+            Some(429) => "Gemini is getting too many requests right now. Wait a minute, then press Try again.".into(),
+            Some(n @ 500..=599) => format!("Gemini's server had a problem (error {n}). Press Try again in a moment."),
+            Some(n) => format!("Gemini refused the reply (error {n}). Press Try again."),
+            None => "Gemini's page hit an unexpected error. Press Try again.".into(),
+        },
+    }
+}
+
+/// A turn whose message may or may not have reached Gemini: the connection dropped while it was
+/// sent. Shown instead of the page's raw result.
+pub(crate) const UNCERTAIN_SEND: &str =
+    "The connection dropped while your message was being sent, so Gemini may not have it. Press Try again.";
+
+#[cfg(test)]
+#[test]
+fn page_error_codes_read_as_plain_words() {
+    assert!(page_error_text("fetch_failed").starts_with("The connection to Gemini dropped"));
+    assert!(page_error_text("http_503").contains("error 503"));
+    assert!(page_error_text("http_429").contains("too many requests"));
+    assert!(page_error_text("http_403").contains("error 403"));
+    assert_eq!(page_error_text("timeout"), page_error_text("aborted"));
+    for code in ["fetch_failed", "http_500", "timeout", "unexpected", "something_new"] {
+        let text = page_error_text(code);
+        assert!(!text.contains('_') && text.ends_with('.'), "{code}: {text}");
+    }
+}
+
+/// The typed reason for a turn whose reply came in changed shapes (task 30), if it needs one:
+/// - the stream stopped partway through a frame before Gemini marked the reply done, or
+/// - nothing usable was read, frames were seen in a shape the parser does not recognise, and the
+///   turn has no more specific reason than "no content in time" (a Gemini status error stays).
+fn changed_shape_reason(
+    current: Option<&str>,
+    nothing_usable: bool,
+    unrecognised: u32,
+    cut_mid_frame: bool,
+) -> Option<&'static str> {
+    let replaceable = current.is_none_or(|e| e.starts_with("Gemini sent no reply content within "));
+    if !replaceable {
+        return None;
+    }
+    if nothing_usable && unrecognised > 0 {
+        return Some(super::protocol::CHANGED_SHAPE_REASON);
+    }
+    if cut_mid_frame && current.is_none() {
+        return Some(super::protocol::CUT_FRAME_REASON);
+    }
+    None
+}
+
+/// The hollow page's requests the app answers with an empty 204 (besides images and media):
+/// all Angular/Wiz UI JS bundles (20+ MB), OneBar, islands, feedback, WASM and telemetry. Kept:
+/// the real `/app` HTML, CSS, fonts, the 66 KB `www.google.com/js/bg/*.js` BotGuard VM, and every
+/// fetch (`processSession`, `batchexecute`, uploads, `Waa/Create`).
+fn strips(uri: &str) -> bool {
+    uri.contains("/boq-gemini-web-uiserver/_/js/")
+        || uri.starts_with("https://ogs.google.com/")
+        || uri.starts_with("https://play.google.com/log")
+        || uri.starts_with("https://www.googletagmanager.com/")
+        || uri.starts_with("https://www.gstatic.com/feedback/")
+        || uri.starts_with("https://www.gstatic.com/bg3/boq-bard-web/islands/")
+        || uri.starts_with("https://www.gstatic.com/og/")
+        || uri.starts_with("https://apis.google.com/")
+        || uri.contains(".wasm")
+}
+
+/// WebView2 request filters for exactly the URLs [`strips`] answers. Only matching requests are
+/// handed to the app: a filter for every request made WebView2 hold each request body for the
+/// app, and a 269 MB upload stalled there and froze every other request of the app, its own
+/// commands included (live 2026-12-14).
+const STRIP_FILTERS: [&str; 9] = [
+    "*/boq-gemini-web-uiserver/_/js/*",
+    "https://ogs.google.com/*",
+    "https://play.google.com/log*",
+    "https://www.googletagmanager.com/*",
+    "https://www.gstatic.com/feedback/*",
+    "https://www.gstatic.com/bg3/boq-bard-web/islands/*",
+    "https://www.gstatic.com/og/*",
+    "https://apis.google.com/*",
+    "*.wasm*",
+];
+
+#[cfg(test)]
+#[test]
+fn the_filters_hand_the_app_exactly_the_requests_it_strips() {
+    // WebView2's filter syntax: `*` matches any run of characters, `?` one character.
+    fn glob(p: &[u8], s: &[u8]) -> bool {
+        match (p.first(), s.first()) {
+            (None, _) => s.is_empty(),
+            (Some(b'*'), _) => glob(&p[1..], s) || (!s.is_empty() && glob(p, &s[1..])),
+            (Some(c), Some(d)) if *c == b'?' || c == d => glob(&p[1..], &s[1..]),
+            _ => false,
+        }
+    }
+    let filtered = |u: &str| STRIP_FILTERS.iter().any(|f| glob(f.as_bytes(), u.as_bytes()));
+    for u in [
+        "https://www.gstatic.com/_/mss/boq-gemini-web-uiserver/_/js/k=x/m=_b,_tp/rt=j",
+        "https://gemini.google.com/_/mss/boq-gemini-web-uiserver/_/js/k=a",
+        "https://ogs.google.com/u/0/widget/app",
+        "https://play.google.com/log?format=json&hasfast=true",
+        "https://www.googletagmanager.com/gtag/js?id=G",
+        "https://www.gstatic.com/feedback/js/help/prod/service/lazy.min.js",
+        "https://www.gstatic.com/bg3/boq-bard-web/islands/x.js",
+        "https://www.gstatic.com/og/_/js/k=og.qtm.en_US",
+        "https://apis.google.com/js/api.js",
+        "https://www.gstatic.com/x/y.wasm",
+        "https://www.gstatic.com/x/y.wasm?v=2",
+    ] {
+        assert!(strips(u) && filtered(u), "{u} is stripped and filtered");
+    }
+    for u in [
+        "https://push.clients6.google.com/upload/",
+        "https://push.clients6.google.com/upload/?upload_id=abc&upload_protocol=resumable",
+        "https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=cYRIkd",
+        "https://gemini.google.com/app",
+        "https://www.google.com/js/bg/abc.js",
+        "https://www.gstatic.com/_/mss/boq-bard-web/_/ss/k=x.css",
+        "https://fonts.gstatic.com/s/googlesans/v58/a.woff2",
+    ] {
+        assert!(!strips(u) && !filtered(u), "{u} is neither stripped nor filtered");
+    }
+}
+
 #[cfg(windows)]
 fn install_asset_stripper(wv: tauri::webview::PlatformWebview) {
     use webview2_com::{
@@ -1447,13 +1783,17 @@ fn install_asset_stripper(wv: tauri::webview::PlatformWebview) {
     let run = || -> windows::core::Result<()> {
         unsafe {
             let core = wv.controller().CoreWebView2()?;
-            core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE)?;
+            core.AddWebResourceRequestedFilter(w!("*"), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA)?;
+            for filter in STRIP_FILTERS {
+                core.AddWebResourceRequestedFilter(&windows::core::HSTRING::from(filter), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+            }
             let handler = WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
                 let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                 args.ResourceContext(&mut ctx)?;
                 // Drop images & media (matches gemini.rs drop_images; preserves CSS/fonts for BotGuard
-                // layout/canvas checks and leaves FETCH untouched for hollow.js fetch_media/uploads).
+                // layout/canvas checks). hollow.js fetches never reach here (`STRIP_FILTERS`).
                 if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
                     || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA
                 {
@@ -1464,21 +1804,7 @@ fn install_asset_stripper(wv: tauri::webview::PlatformWebview) {
                 let mut uri = PWSTR::null();
                 req.Uri(&mut uri)?;
                 let uri_str = webview2_com::take_pwstr(uri);
-                // Strip ALL Angular/Wiz UI JS bundles (20+ MB), OneBar, islands, feedback,
-                // WASM, and telemetry — keeping only the real `/app` HTML, CSS, fonts, and the
-                // 66 KB `www.google.com/js/bg/*.js` BotGuard VM (leaving FETCH untouched for
-                // hollow.js `processSession`, `batchexecute`, uploads, and `Waa/Create`).
-                let is_ui_js = uri_str.contains("/boq-gemini-web-uiserver/_/js/");
-                if is_ui_js
-                    || uri_str.starts_with("https://ogs.google.com/")
-                    || uri_str.starts_with("https://play.google.com/log")
-                    || uri_str.starts_with("https://www.googletagmanager.com/")
-                    || uri_str.starts_with("https://www.gstatic.com/feedback/")
-                    || uri_str.starts_with("https://www.gstatic.com/bg3/boq-bard-web/islands/")
-                    || uri_str.starts_with("https://www.gstatic.com/og/")
-                    || uri_str.starts_with("https://apis.google.com/")
-                    || uri_str.contains(".wasm")
-                {
+                if strips(&uri_str) {
                     let response = env.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?;
                     return args.SetResponse(&response);
                 }

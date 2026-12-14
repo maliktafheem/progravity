@@ -109,8 +109,6 @@ export interface State {
   restartNote: string;
   /** Why the last subagent setting was not saved. */
   subagentNote: string;
-  /** Why the last model-for-looks setting was not saved. */
-  lookNote: string;
   /** The stable-address setup in progress or its last result (never the token). */
   relayBusy: boolean;
   relayStatus: string;
@@ -156,6 +154,10 @@ export interface State {
   /** The core's startup steps; the workspace opens when they are done or 2.5 s after start. */
   startup: StartupState | null;
   launched: boolean;
+  /** This start began before the first-run steps were done: the workspace waits until Gemini is fully ready. */
+  firstRun: boolean;
+  /** Restarted after a stable-address setup in Settings: the workspace waits until Gemini is linked there (owner, 2026-12-14). */
+  relinking: boolean;
   /** A message sent before Gemini was ready: it goes out by itself once connected. */
   pendingSend: boolean;
   /** The Google accounts Gemini can run on (null until read). */
@@ -266,11 +268,11 @@ export const useApp = create<State>(() => ({
   theme: ['system', 'light', 'dark'].includes(savedTheme) ? savedTheme : 'system',
   enterSends: prefs.get<boolean>('progravity.enterSends', true) !== false,
   newChatMode: ['last', 'plan', 'ask', 'accept_edits'].includes(savedNew) ? savedNew : 'last',
-  relayBusy: false, relayStatus: '', core: null, coreError: '', restartNote: '', subagentNote: '', lookNote: '',
+  relayBusy: false, relayStatus: '', core: null, coreError: '', restartNote: '', subagentNote: '',
   agents: [], panelAgent: null, agentChat: null, queue: null, commands: [], panelCommand: null, input: null, checkpoints: [], removed: [],
   git: null, gitError: '', gitSuggest: '', gitBusy: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, checks: null,
   checkBaselines: prefs.get<Record<string, Record<string, CheckState>>>('progravity.checkBaselines', {}), reviewBusy: false, panelCheck: null,
-  startup: null, launched: false, pendingSend: false,
+  startup: null, launched: false, firstRun: false, relinking: prefs.get<boolean>('progravity.relinking', false), pendingSend: false,
   accounts: null, accountBusy: '', accountNote: '', compactNotes: null, forkPreamble: null, handoffDialog: null, worktreeDialog: null, worktreeBusy: false, pendingMediaGen: null,
   goalSetup: null, goals: hydrateGoals(prefs.get<Record<string, GoalRun>>('progravity.goals', {})),
   snapshots: {}, archived: null,
@@ -1558,6 +1560,11 @@ export async function editQueued(id: string, text: string | null, chat = get().c
   } catch (e) { showNotice(err(e)); }
 }
 
+/** Move a queued message to just before `before` (any chat) or to the end; a refusal shows as a notice. */
+export async function moveQueued(chat: string, id: string, before: { chat: string; id: string } | null): Promise<boolean> {
+  try { await bridge.invoke('chat_queue_move', { chat, id, before }); return true; } catch (e) { showNotice(err(e)); return false; }
+}
+
 let queueRead = 0;
 /** Reads the queue across all chats; only the newest read is shown. */
 export async function loadQueue() {
@@ -1650,7 +1657,7 @@ export async function loadCoreSettings() {
   set({ coreError: '' });
   try {
     const core = await bridge.invoke('settings_get');
-    set({ core, coreError: '' });
+    set(s => ({ core, coreError: '', firstRun: s.firstRun || (s.core == null && (!core.settings.privacyAccepted || core.settings.connectionChosen === false)) }));
   } catch (e) {
     set({ coreError: err(e) || 'Could not load Progravity settings.' });
   }
@@ -1672,15 +1679,6 @@ export async function setSubagents(n: number) {
     await bridge.invoke('settings_set', { settings });
     set({ core: { ...core, settings }, subagentNote: '' });
   } catch (e) { set({ subagentNote: err(e) }); }
-}
-export async function setLookModel(lookModel: CoreSettings['lookModel']) {
-  const core = get().core;
-  if (!core) return;
-  const settings = { ...core.settings, lookModel };
-  try {
-    await bridge.invoke('settings_set', { settings });
-    set({ core: { ...core, settings }, lookNote: '' });
-  } catch (e) { set({ lookNote: err(e) }); }
 }
 async function saveCore(patch: Partial<CoreSettings>) {
   const core = get().core;
@@ -1705,6 +1703,19 @@ export async function acceptPrivacy(): Promise<string | null> {
   const core = get().core;
   if (!core) return null;
   const settings = { ...core.settings, privacyAccepted: true };
+  try {
+    await bridge.invoke('settings_set', { settings });
+    set({ core: { ...core, settings } });
+    return null;
+  } catch (e) {
+    return err(e);
+  }
+}
+/** First run, step 2 done: a stable address set up, or the quick tunnel chosen for now (Skip). */
+export async function markConnectionChosen(): Promise<string | null> {
+  const core = get().core;
+  if (!core) return null;
+  const settings = { ...core.settings, connectionChosen: true };
   try {
     await bridge.invoke('settings_set', { settings });
     set({ core: { ...core, settings } });
@@ -2030,6 +2041,17 @@ export async function setupRelay(token: string): Promise<void> {
   try {
     await bridge.invoke('relay_setup', { token });
     set({ relayStatus: 'All four relays are ready. Progravity links each extra entry the first time its page is needed.' });
+    if (get().core?.settings.connectionChosen === false) await markConnectionChosen().then(e => { if (e) set({ relayStatus: e }); });
+    else {
+      // Set up later, from Settings: restart, so Gemini is linked at the new address on a clean start
+      // and nothing is sent before (owner, 2026-12-14).
+      prefs.set('progravity.relinking', true);
+      set({ relayStatus: 'Restarting Progravity to link Gemini at the stable address.' });
+      await bridge.invoke('app_restart').catch(e => {
+        prefs.set('progravity.relinking', false);
+        set({ relayStatus: `${err(e)} Restart Progravity yourself to link Gemini at the stable address.` });
+      });
+    }
   } catch (e) {
     set({ relayStatus: err(e) });
   } finally {
@@ -2426,6 +2448,9 @@ function onTurn<K extends 'chat' | 'context' | 'chat-approval' | 'chat-tool' | '
 let launchTimer: ReturnType<typeof setTimeout> | null = null;
 function applyStartup(startup: StartupState) {
   set({ startup });
+  // A first run opens the workspace only once everything is ready, never on the timer.
+  if (startup.ready && get().firstRun) set({ firstRun: false });
+  if (startup.ready && get().relinking) { prefs.set('progravity.relinking', false); set({ relinking: false }); }
   if (get().launched) return;
   if (startup.ready) { set({ launched: true }); return; }
   launchTimer ??= setTimeout(() => set({ launched: true }), Math.max(0, startup.started_ms + 2500 - Date.now()));

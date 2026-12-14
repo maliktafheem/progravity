@@ -1003,6 +1003,19 @@ it('handles permission rules, /rewind, inline ! shell commands, hooks, MCP refre
   expect(useApp.getState().bridgeStatus?.connected_clients).toBe(2);
 });
 
+it('moves a queued message with the place the core expects, and shows a refusal', async () => {
+  const { useApp } = store;
+  const up = store.moveQueued('a', 'A2', { chat: 'b', id: 'B1' });
+  expect(args.get('chat_queue_move')).toEqual({ chat: 'a', id: 'A2', before: { chat: 'b', id: 'B1' } });
+  pending.chat_queue_move.resolve(undefined);
+  expect(await up).toBe(true);
+  const end = store.moveQueued('a', 'A1', null);
+  expect(args.get('chat_queue_move')).toEqual({ chat: 'a', id: 'A1', before: null });
+  pending.chat_queue_move.reject('A steering message goes with the turn it was sent to, so it cannot be moved.');
+  expect(await end).toBe(false);
+  expect(useApp.getState().notice).toBe('A steering message goes with the turn it was sent to, so it cannot be moved.');
+});
+
 it('never allocates inline empty arrays or objects inside useApp(useShallow(...)) selectors', () => {
   const sources = import.meta.glob('./*.tsx', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
   const offenders: string[] = [];

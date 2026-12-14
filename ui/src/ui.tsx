@@ -167,3 +167,29 @@ export class Safe extends Component<{ what: string; children: ReactNode }, { err
     );
   }
 }
+
+const SETUP_STEPS = ['Privacy', 'Connection', 'Gemini'] as const;
+
+/** Where the first run is: the privacy notice, the stable address (or Skip), then Gemini's sign-in and
+ *  setup. The workspace opens after the last (owner, 2026-12-14). */
+export function SetupSteps({ at }: { at: 0 | 1 | 2 }) {
+  return (
+    <ol aria-label="First-time setup" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+      {SETUP_STEPS.map((label, i) => (
+        <li key={label} aria-current={i === at ? 'step' : undefined}
+          className={cx('flex items-center gap-1.5', i === at ? 'font-medium text-text' : i < at ? 'text-text-2' : 'text-muted')}>
+          <span aria-hidden="true" className={cx('flex size-[18px] shrink-0 items-center justify-center rounded-full text-[10.5px] tabular-nums',
+            i < at ? 'bg-ok/15 text-ok' : i === at ? 'bg-primary text-on-primary' : 'border border-line-2')}>
+            {i < at ? <SetupCheck /> : i + 1}
+          </span>
+          <span>{label}{i < at && <span className="sr-only"> (done)</span>}</span>
+          {i < SETUP_STEPS.length - 1 && <span aria-hidden="true" className="ml-0.5 h-px w-5 bg-line-2 max-sm:hidden" />}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+function SetupCheck() {
+  return <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M2 5.2 4.1 7.2 8 3" /></svg>;
+}

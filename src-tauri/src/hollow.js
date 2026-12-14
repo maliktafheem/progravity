@@ -33,6 +33,11 @@ async (step, a) => {
   });
   const UPLOAD_ENDPOINT = 'https://push.clients6.google.com/upload/';
   const UPLOAD_TENANT_ID = 'bard-storage';
+  // Rust sends a file in parts of exactly this many bytes but the last (`hollow.rs` `UPLOAD_PART_BYTES`).
+  const UPLOAD_PART_BYTES = 4 * 1024 * 1024;
+  const UPLOAD_MAX_PARTS = 1024; // 4 GiB, above the 2 GB video limit
+  const UPLOAD_MAX_PENDING = 4;
+  const UPLOAD_IDLE_MS = 2 * 60 * 1000;
   const ALLOWED_MEDIA_STARTS = [
     'https://lh3.googleusercontent.com/gg-dl/',
     'https://lh3.googleusercontent.com/gg/',
@@ -51,6 +56,23 @@ async (step, a) => {
   const { tokens, streams } = state;
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // Errors leave this page only as one of these short codes (security review 2026-12-13, "Free-text
+  // errors from the page"): an exception's text can quote what it failed on (a `JSON.parse` error
+  // quotes the page's text, a fetch error its URL), which could one day hold a token.
+  const OWN_ERROR_CODES = new Set([
+    'bg_vm_init_timeout', 'bg_warmup_timeout', 'bg_init_timeout', 'bg_snapshot_timeout',
+    'unexpected_bg_script_origin', 'bg_script_load_failed', 'blocked_non_bg_script_url',
+  ]);
+  const errCode = (err, network = false) => {
+    if (err && typeof err.message === 'string' && OWN_ERROR_CODES.has(err.message)) return err.message;
+    const name = err && typeof err.name === 'string' ? err.name : '';
+    if (name === 'AbortError') return 'aborted';
+    if (name === 'TimeoutError') return 'timeout';
+    if (name === 'SyntaxError') return 'bad_json';
+    // `fetch` rejects with a TypeError when the network fails; elsewhere a TypeError is a bug.
+    if (name === 'TypeError' && network) return 'fetch_failed';
+    return 'unexpected';
+  };
   const zx = () => Math.random().toString(36).slice(2, 14).padEnd(12, 'a');
   const hexNonce = () => {
     const b = new Uint8Array(16);
@@ -285,7 +307,7 @@ async (step, a) => {
         return { ok: bg.ready, stage: bg.lastStage };
       } catch (err) {
         bg.ready = false;
-        bg.lastStage = String(err && err.message || err);
+        bg.lastStage = errCode(err);
         return { ok: false, stage: bg.lastStage };
       } finally {
         bg.initPromise = null;
@@ -307,7 +329,7 @@ async (step, a) => {
         bg.lastStage = bg.ready ? 'ok' : 'invalid_token';
       } catch (err) {
         bg.ready = false;
-        bg.lastStage = String(err && err.message || err);
+        bg.lastStage = errCode(err);
       }
       return { ok: bg.ready, stage: bg.lastStage };
     }
@@ -332,7 +354,7 @@ async (step, a) => {
         const ok = typeof token === 'string' && token.startsWith('!');
         return { ok, token: ok ? token : '', stage: ok ? 'ok' : 'invalid_token' };
       } catch (err) {
-        return { ok: false, token: '', stage: String(err && err.message || err) };
+        return { ok: false, token: '', stage: errCode(err) };
       }
     }
     const init = await initStandaloneBotguard();
@@ -347,7 +369,7 @@ async (step, a) => {
       const ok = typeof token === 'string' && token.startsWith('!');
       return { ok, token: ok ? token : '', stage: ok ? 'ok' : 'invalid_token' };
     } catch (err) {
-      return { ok: false, token: '', stage: String(err && err.message || err) };
+      return { ok: false, token: '', stage: errCode(err) };
     }
   };
 
@@ -578,7 +600,7 @@ async (step, a) => {
             });
             entry.status = res.status;
             if (!res.ok || !res.body) {
-              entry.error = `HTTP ${res.status}`;
+              entry.error = `http_${Number(res.status) || 0}`;
               break;
             }
             const reader = res.body.getReader();
@@ -604,7 +626,7 @@ async (step, a) => {
             if (controller.signal.aborted || entry.closed || entry.terminal) break;
             consecutiveErrors++;
             if (consecutiveErrors >= 3) {
-              entry.error = String(err);
+              entry.error = errCode(err, true);
               break;
             }
             entry.frameBuf = '';
@@ -843,7 +865,7 @@ async (step, a) => {
             ok: false,
             stage: opts.batchOfs01 ? 'ofs01_batch_network' : 'ofs1_network',
             status: 0,
-            error: String(err),
+            error: errCode(err, true),
             ofs1Attempted: true,
           };
         }
@@ -923,60 +945,107 @@ async (step, a) => {
       return { ok: res.ok, status: res.status, body: text };
     }
 
-    case 'upload_file': {
-      // Resumable upload to push.clients6.google.com/upload/ strictly in-page so Push-ID,
-      // X-Client-Pctx, upload_id, and Google cookies never leave the hollow page.
+    case 'upload_part': {
+      // Resumable upload to push.clients6.google.com/upload/, one part per step, strictly in-page
+      // so Push-ID, X-Client-Pctx, the upload URL and Google cookies never leave the hollow page.
+      // Part 0 opens the upload; every part goes to Google as it arrives (`upload` at its
+      // offset, the last one `upload, finalize`), so the page never holds more than one part of
+      // at most 4 MiB, however large the file (live 2026-12-14: holding a 269 MB video and
+      // sending it as one request took 2.8 GB). Only the file reference comes back.
+      const id = String((a && a.uploadId) || '');
+      const index = Number(a && a.index);
+      const total = Number(a && a.total);
+      const size = Number(a && a.size);
+      if (!/^[A-Za-z0-9_-]{8,64}$/.test(id) || !Number.isInteger(index) || !Number.isInteger(total)
+          || total < 1 || total > UPLOAD_MAX_PARTS || index < 0 || index >= total
+          || !Number.isInteger(size) || size <= (total - 1) * UPLOAD_PART_BYTES || size > total * UPLOAD_PART_BYTES) {
+        return { ok: false, stage: 'bad_part' };
+      }
+      const uploads = (state.uploads ||= new Map());
+      // Uploads nobody finished (the app quit or Rust gave up) are dropped after a while, and only
+      // a few are kept at once, oldest dropped first.
+      const now = Date.now();
+      for (const [key, up] of uploads) {
+        if (now - up.touched > UPLOAD_IDLE_MS) uploads.delete(key);
+      }
+      let up = uploads.get(id);
+      if (index === 0 ? up : (!up || up.total !== total || up.size !== size || up.next !== index)) {
+        uploads.delete(id);
+        return { ok: false, stage: index === 0 ? 'bad_part' : 'part_out_of_order' };
+      }
+      const last = index === total - 1;
+      const bytes = b64ToBytes(a && a.base64);
+      if (bytes.byteLength !== (last ? size - index * UPLOAD_PART_BYTES : UPLOAD_PART_BYTES)) {
+        uploads.delete(id);
+        return { ok: false, stage: 'bad_part' };
+      }
       if (!tokens.qKIAYe || !tokens.Ylro7b) {
+        uploads.delete(id);
         return { ok: false, stage: 'bootstrap_required', status: 0 };
       }
-      const bytes = b64ToBytes(a && a.base64);
-      if (!bytes.byteLength) return { ok: false, stage: 'empty_file', status: 0 };
-      const filename = String((a && a.filename) || 'file').replace(/[\r\n]/g, '_');
-      const mime = String((a && a.mime) || 'application/octet-stream');
       const uploadHeaders = {
         'Push-ID': tokens.qKIAYe,
         'X-Tenant-Id': UPLOAD_TENANT_ID,
         'X-Client-Pctx': tokens.Ylro7b,
       };
-      const startRes = await fetch(UPLOAD_ENDPOINT, {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          ...uploadHeaders,
-          'X-Goog-Upload-Protocol': 'resumable',
-          'X-Goog-Upload-Command': 'start',
-          'X-Goog-Upload-Header-Content-Length': String(bytes.byteLength),
-          'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-        },
-        body: `File name: ${filename}`,
-      });
-      const uploadUrl = startRes.headers.get('x-goog-upload-url') || '';
-      if (!startRes.ok || !uploadUrl.startsWith(UPLOAD_ENDPOINT)) {
-        return { ok: false, stage: 'upload_start', status: startRes.status };
+      if (index === 0) {
+        const filename = String((a && a.filename) || 'file').replace(/[\r\n]/g, '_');
+        const startRes = await fetch(UPLOAD_ENDPOINT, {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            ...uploadHeaders,
+            'X-Goog-Upload-Protocol': 'resumable',
+            'X-Goog-Upload-Command': 'start',
+            'X-Goog-Upload-Header-Content-Length': String(size),
+            'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+          },
+          body: `File name: ${filename}`,
+        });
+        const url = startRes.headers.get('x-goog-upload-url') || '';
+        if (!startRes.ok || !url.startsWith(UPLOAD_ENDPOINT)) {
+          return { ok: false, stage: 'upload_start', status: startRes.status };
+        }
+        // Every part but the last must be a whole number of the server's chunk size.
+        const granularity = Number(startRes.headers.get('x-goog-upload-chunk-granularity') || 0);
+        if (total > 1 && granularity > 0 && UPLOAD_PART_BYTES % granularity !== 0) {
+          return { ok: false, stage: 'upload_granularity', status: startRes.status, granularity };
+        }
+        while (uploads.size >= UPLOAD_MAX_PENDING) uploads.delete(uploads.keys().next().value);
+        up = { total, size, url, next: 0, touched: now };
+        uploads.set(id, up);
       }
-      const finRes = await fetch(uploadUrl, {
+      const res = await fetch(up.url, {
         method: 'POST',
         credentials: 'include',
         headers: {
           ...uploadHeaders,
-          'X-Goog-Upload-Command': 'upload, finalize',
-          'X-Goog-Upload-Offset': '0',
+          'X-Goog-Upload-Command': last ? 'upload, finalize' : 'upload',
+          'X-Goog-Upload-Offset': String(index * UPLOAD_PART_BYTES),
           'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
         },
         body: bytes,
       });
-      const fileRef = (await finRes.text()).trim();
-      if (!finRes.ok || !fileRef.startsWith('/contrib_service/')) {
-        return { ok: false, stage: 'upload_finalize', status: finRes.status };
+      if (!last) {
+        if (!res.ok) {
+          uploads.delete(id);
+          return { ok: false, stage: 'upload_part', status: res.status };
+        }
+        up.next = index + 1;
+        up.touched = Date.now();
+        return { ok: true, received: up.next };
       }
-      return {
-        ok: true,
-        status: finRes.status,
-        fileRef,
-        filename,
-        mime,
-        bytes: bytes.byteLength,
-      };
+      uploads.delete(id);
+      const fileRef = (await res.text()).trim();
+      if (!res.ok || !fileRef.startsWith('/contrib_service/')) {
+        return { ok: false, stage: 'upload_finalize', status: res.status };
+      }
+      return { ok: true, status: res.status, fileRef, bytes: size };
+    }
+
+    case 'upload_abort': {
+      if (state.uploads) state.uploads.delete(String((a && a.uploadId) || ''));
+      return { ok: true };
     }
 
     case 'fetch_media': {
@@ -1123,6 +1192,6 @@ async (step, a) => {
     }
 
     default:
-      throw new Error('unknown hollow step: ' + step);
+      throw new Error('unknown_step');
   }
 }

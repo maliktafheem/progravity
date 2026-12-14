@@ -144,6 +144,11 @@ async fn text_before_and_after_a_tool_call_shows_two_paragraphs() {
     assert!(calls[0].1.to_string().contains("first line"), "the read reached the project: {}", calls[0].1);
     assert_eq!(reply_text(&chat), "Checking the file now.\nThe file says first line.");
     assert_eq!(chat.messages.last().unwrap().error, None);
+    // The line before the call folds into the work trace; the answer stands alone.
+    let segments = serde_json::to_value(&chat.messages.last().unwrap().segments).unwrap();
+    assert_eq!(segments["work"][0]["blocks"][0]["c"][0]["s"], "Checking the file now.", "{segments}");
+    assert_eq!(segments["work"][1], json!({ "tool": 0 }), "{segments}");
+    assert_eq!(segments["answer"][0]["c"][0]["s"], "The file says first line.", "{segments}");
 }
 
 /// Seen live 2026-12-13: the frames after a call repeat it, so a frame ending on "AGENTS." got a
@@ -338,6 +343,35 @@ async fn a_no_tools_refusal_is_asked_again_twice() {
     assert_eq!(chat.messages.last().unwrap().error, None);
 }
 
+/// Seen live 2026-12-14 twice: Gemini answered a reply (a one-word answer, a step after a Wi-Fi
+/// cut) with 4 Hydrogen High on an account that has 4 Neon. The app used to mark 4 Neon
+/// unavailable for the session, so the reply's own retry and every later message failed with
+/// "Model '4 Neon' is not available on this account". A reply's model changes nothing now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_on_another_model_blocks_neither_its_retry_nor_the_next_message() {
+    let scene = Scene::new().await;
+    let other = |conversation: &str, text: &str| Reply::Stream(vec![Downlink::new().chunk(&[Frame::of(conversation, REPLY)
+        .model("4 Other")
+        .text(text)
+        .token("t1")
+        .done()])]);
+    let sim = Sim::install(vec![
+        other(CONV, NO_TOOLS),
+        answer("5c0ffee1", "notes.txt says first line."),
+        answer("5c0ffee1", "Still first line."),
+    ]);
+    let chat = scene.send(None, "What does notes.txt say?", Permission::Auto).await;
+
+    assert_eq!(sim.sends().len(), 2, "the retry was sent");
+    assert_eq!(chat.messages.last().unwrap().error, None);
+    assert_eq!(reply_text(&chat), "notes.txt says first line.");
+
+    let next = scene.send(Some(&chat.id), "And now?", Permission::Auto).await;
+    assert_eq!(sim.sends().len(), 3, "the next message goes to Gemini");
+    assert_eq!(next.messages.last().unwrap().error, None);
+    assert_eq!(reply_text(&next), "Still first line.");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_no_tools_refusal_in_an_ongoing_chat_asks_for_the_tools() {
     let scene = Scene::new().await;
@@ -459,10 +493,14 @@ async fn a_message_queued_during_the_reply_skips_the_snapshot() {
     assert_eq!(chat.snapshot_attempted, None, "a skipped snapshot can still be tried later");
 }
 
+/// Notes take about a minute on a long chat (56 s live, 2026-12-14). A message queued meanwhile
+/// waits for them: cutting them off spent the paid prompt and saved nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_message_queued_during_the_snapshot_cuts_it_off_after_the_grace() {
+async fn a_message_queued_during_the_snapshot_waits_for_the_notes() {
     let scene = Scene::new().await;
-    let sim = Sim::install(vec![answer(CONV, "Hello."), Reply::Stream(vec![Ev::Hang])]);
+    let Reply::Stream(mut notes) = answer(CONV, SNAPSHOT_TEXT) else { unreachable!() };
+    notes.insert(0, Ev::Gate("notes"));
+    let sim = Sim::install(vec![answer(CONV, "Hello."), Reply::Stream(notes)]);
     let started = start_due_for_snapshot(&scene);
     let id = started.chat.clone();
     let turn = scene.spawn(started);
@@ -474,13 +512,14 @@ async fn a_message_queued_during_the_snapshot_cuts_it_off_after_the_grace() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     interaction::queue_message(snapshot_turn, "And then?").unwrap();
-    tokio::time::timeout(Duration::from_secs(10), turn).await.expect("the grace ends the snapshot").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(RUN.lock().unwrap().iter().flatten().any(|r| r.snapshot), "the queued message does not cut the notes off");
+    sim.open("notes");
+    tokio::time::timeout(Duration::from_secs(10), turn).await.expect("the notes finish").unwrap();
     let chat = store::chat(&id).unwrap();
 
     assert_eq!(sim.sends().len(), 2);
-    assert!(sim.closed().iter().any(|s| s.starts_with("hs")), "the cut-off snapshot stream is closed: {:?}", sim.closed());
-    assert!(chat.compact_snapshot.is_none());
-    assert_eq!(chat.snapshot_attempted.as_deref(), Some(format!("/app/{CONV}").as_str()), "a sent snapshot is not tried again");
+    assert_eq!(chat.compact_snapshot.as_ref().map(|s| s.text.as_str()), Some("Goal: say hello"), "the notes are saved for the handoff");
     assert_eq!(reply_text(&chat), "Hello.");
 }
 
@@ -673,7 +712,7 @@ async fn try_again_after_a_dropped_reply_asks_once_more_in_the_same_chat() {
     let mut d = Downlink::new();
     let sim = Sim::install(vec![
         answer(CONV, "Hi."),
-        Reply::Stream(vec![d.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Fail("Failed to fetch".into())]),
+        Reply::Stream(vec![d.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Fail("TypeError".into())]),
         answer(CONV, "Hello there."),
     ]);
     let first = scene.send(None, "Hi", Permission::Auto).await;
@@ -699,7 +738,7 @@ async fn try_again_after_a_dropped_first_reply_hands_off_to_a_new_chat() {
     let scene = Scene::new().await;
     let mut d = Downlink::new();
     let sim = Sim::install(vec![
-        Reply::Stream(vec![d.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Fail("Failed to fetch".into())]),
+        Reply::Stream(vec![d.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Fail("TypeError".into())]),
         answer("5c0ffee1", "Hello there."),
     ]);
     let first = scene.send(None, "Say hello", Permission::Auto).await;
@@ -1145,7 +1184,7 @@ async fn network_loss_mid_stream_pauses_the_queue_without_a_resend() {
     let runner = QueueRunner::start(&scene);
     let mut d = Downlink::new();
     let sim = Sim::install(vec![
-        Reply::Stream(vec![d.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Gate("drop"), Ev::Fail("Failed to fetch".into())]),
+        Reply::Stream(vec![d.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Gate("drop"), Ev::Fail("TypeError".into())]),
         answer(CONV, "Then this."),
     ]);
     let started = scene.start(None, "Say hello", Permission::Auto);
@@ -1243,13 +1282,45 @@ async fn an_image_attachment_is_uploaded_and_sent_with_the_message() {
 
     let uploads = sim.uploads();
     assert_eq!(uploads.len(), 1, "one upload step");
-    assert_eq!((uploads[0].filename.as_str(), uploads[0].mime.as_str()), ("shot.png", "image/png"));
+    assert_eq!(uploads[0].filename, "shot.png");
+    assert_eq!(sim.sends()[0].mimes, ["image/png"], "the request names the file's type");
     assert_eq!(uploads[0].bytes, PNG, "the file's own bytes");
+    assert_eq!(uploads[0].parts, 1, "a small file is one part");
     let sends = sim.sends();
     assert_eq!(sends.len(), 1, "the upload is not a Gemini request");
     assert_eq!(sends[0].attachments, [uploads[0].file_ref.clone()], "the request carries the upload");
     assert_eq!(chat.messages[0].files.len(), 1, "the message records its file");
     assert_eq!(reply_text(&chat), "A single pixel.");
+}
+
+/// A large attachment goes to Google in parts of 4 MiB, in order, read from disk one at a time,
+/// and arrives whole as one upload (security review 2026-12-13, "Large attachments through
+/// `Runtime.evaluate`"; live 2026-12-14, a 269 MB video held whole took the app to 2.8 GB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_attachment_goes_to_the_page_in_parts_and_arrives_whole() {
+    let scene = Scene::new().await;
+    attach::init(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-sim-attachments"));
+    let part = crate::gemini::hollow::UPLOAD_PART_BYTES;
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.extend((0..2 * part + 1000).map(|i| (i % 251) as u8));
+    std::fs::write(scene.root.join("report.pdf"), &pdf).unwrap();
+    let root = scene.root.canonicalize().unwrap();
+    let file = attach::media(&root, root.join("report.pdf")).unwrap();
+    let sim = Sim::install(vec![answer(CONV, "It is a report.")]);
+    let mut turn = scene.turn(None, "Summarise the report.", Permission::Auto);
+    turn.media = vec![file];
+    let started = start_turn(&scene.app, turn, Pick::User).unwrap();
+    drive(scene.app.clone(), started, None).await;
+
+    let uploads = sim.uploads();
+    assert_eq!(uploads.len(), 1, "one upload");
+    assert_eq!(uploads[0].parts, 3, "two full parts and a short last one");
+    assert!(uploads[0].bytes == pdf, "the parts join into the file's own bytes, in order");
+    let steps = sim.steps();
+    assert_eq!(steps.iter().filter(|s| *s == "upload_part").count(), 3);
+    assert!(!steps.iter().any(|s| s == "upload_abort"), "nothing to free after a good upload");
+    assert_eq!(sim.sends().len(), 1, "the upload is not a Gemini request");
+    assert_eq!(sim.sends()[0].attachments, [uploads[0].file_ref.clone()]);
 }
 
 // ---- R12 release smoke as scenarios (handoff task 12, docs/release.md § 5) ----
@@ -1571,4 +1642,374 @@ async fn usage_9_each_distinct_write_tool_on_a_fresh_link_costs_one_card_request
     assert_eq!(sends.len(), 3, "the prompt and one card answer per distinct write tool");
     assert!(sends[1..].iter().all(|s| s.prompt == "Always allow"));
     assert_eq!(chat.messages.last().unwrap().error, None);
+}
+
+// Task 30: Gemini's frames in changed shapes. Each scenario sends a well-formed first frame (the
+// conversation and reply ids, as Gemini sends them first), then the reply in one changed shape,
+// then closes the stream. The turn ends at once with a typed reason, never as an empty reply.
+
+/// One chunk holding `frame` with `change` applied to it. `change` gets the frame's `detail`
+/// (`response[3][3]`, protocol.rs); the candidate is `detail[4][0]`.
+fn changed(d: &mut Downlink, frame: Frame, change: impl Fn(&mut Value)) -> Ev {
+    let Ev::Chunk(chunk) = d.chunk(&[frame]) else { unreachable!() };
+    let (_, json) = chunk.split_once('\n').unwrap();
+    let mut items: Value = serde_json::from_str(json).unwrap();
+    change(&mut items[0][1][0][1][6][0][3][3]);
+    let json = items.to_string();
+    Ev::Chunk(format!("{}\n{json}", json.len()))
+}
+
+/// A turn whose reply comes in a changed shape; it must end within the time limit.
+async fn changed_turn(scene: &Scene, chunks: impl FnOnce(&mut Downlink) -> Vec<Ev>) -> (store::Chat, Sim) {
+    let mut d = Downlink::new();
+    let mut events = vec![d.chunk(&[frame().model(sim::MODEL)])];
+    events.extend(chunks(&mut d));
+    let sim = Sim::install(vec![Reply::Stream(events)]);
+    let chat = tokio::time::timeout(Duration::from_secs(30), scene.send(None, "Say hello", Permission::Auto))
+        .await
+        .expect("a reply in a changed shape ends the turn within the time limit");
+    (chat, sim)
+}
+
+fn assert_changed_shape(chat: &store::Chat, sim: &Sim, reason: &str) {
+    assert_eq!(sim.sends().len(), 1, "a reply in a changed shape is never sent again by itself");
+    let reply = chat.messages.last().unwrap();
+    assert_eq!(reply.error.as_deref(), Some(reason));
+    assert!(!reply.error.as_deref().unwrap_or_default().contains("Hello"), "no frame text in the reason");
+    assert_eq!(chat.url.as_deref(), Some(format!("/app/{CONV}").as_str()), "the reply's chat is kept to check");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_with_a_field_removed_ends_with_the_changed_shape_reason() {
+    let scene = Scene::new().await;
+    // One slot before the candidate is gone, so the candidate sits one slot early.
+    let (chat, sim) = changed_turn(&scene, |d| vec![changed(d, frame().text("Hello.").done(), |detail| {
+        detail.as_array_mut().unwrap().remove(2);
+    })]).await;
+    assert_changed_shape(&chat, &sim, crate::gemini::protocol::CHANGED_SHAPE_REASON);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_with_a_field_of_another_type_ends_with_the_changed_shape_reason() {
+    let scene = Scene::new().await;
+    // The text comes as a bare string where it has always been a list of strings.
+    let (chat, sim) = changed_turn(&scene, |d| vec![changed(d, frame().text("Hello.").done(), |detail| detail[4][0][1] = json!("Hello."))]).await;
+    assert_changed_shape(&chat, &sim, crate::gemini::protocol::CHANGED_SHAPE_REASON);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_with_an_array_shortened_ends_with_the_changed_shape_reason() {
+    let scene = Scene::new().await;
+    // The candidate keeps only its id.
+    let (chat, sim) = changed_turn(&scene, |d| vec![changed(d, frame().text("Hello.").done(), |detail| {
+        detail[4][0].as_array_mut().unwrap().truncate(1);
+    })]).await;
+    assert_changed_shape(&chat, &sim, crate::gemini::protocol::CHANGED_SHAPE_REASON);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_with_reordered_entries_ends_with_the_changed_shape_reason() {
+    let scene = Scene::new().await;
+    let (chat, sim) = changed_turn(&scene, |d| vec![changed(d, frame().text("Hello.").done(), |detail| {
+        detail[4][0].as_array_mut().unwrap().reverse();
+    })]).await;
+    assert_changed_shape(&chat, &sim, crate::gemini::protocol::CHANGED_SHAPE_REASON);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_with_extra_fields_is_read_as_before() {
+    let scene = Scene::new().await;
+    let (chat, sim) = changed_turn(&scene, |d| vec![changed(d, frame().text("Hello.").token("t1").done(), |detail| {
+        detail.as_array_mut().unwrap().extend([json!("extra"), json!([1, { "x": null }])]);
+        detail[4][0].as_array_mut().unwrap().push(json!({ "new": true }));
+    })]).await;
+    assert_eq!(sim.sends().len(), 1);
+    assert_eq!(chat.messages.last().unwrap().error, None);
+    assert_eq!(reply_text(&chat), "Hello.");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reply_cut_partway_through_a_frame_ends_with_the_cut_reason() {
+    let scene = Scene::new().await;
+    let (chat, sim) = changed_turn(&scene, |d| {
+        let first = d.chunk(&[frame().text("Hello, this is the start")]);
+        let Ev::Chunk(last) = d.chunk(&[frame().text("Hello, this is the start and the end.").done()]) else { unreachable!() };
+        vec![first, Ev::Chunk(last[..last.len() / 2].to_string())]
+    })
+    .await;
+    assert_changed_shape(&chat, &sim, crate::gemini::protocol::CUT_FRAME_REASON);
+    assert_eq!(reply_text(&chat), "Hello, this is the start", "the part that came is kept with the reason");
+}
+
+// ---- Task 31: failed uplinks and the stream count ----
+
+/// What a turn holds while it runs and must give back when it ends: the page's open streams
+/// (`hollow.js` `streams`), the run slots, the hollow run maps, and the watch subscriptions on
+/// recovery and on each page's idle timer.
+#[derive(Debug, PartialEq, Eq)]
+struct Held {
+    page_streams: usize,
+    run_slots: usize,
+    hollow_runs: usize,
+    in_flight: usize,
+    page_slots: usize,
+    recovery_listeners: usize,
+    idle_listeners: [usize; PAGES],
+}
+
+fn held(sim: &Sim) -> Held {
+    Held {
+        page_streams: sim.open_streams(),
+        run_slots: RUN.lock().unwrap().iter().filter(|r| r.is_some()).count(),
+        hollow_runs: HOLLOW_RUNS.lock().unwrap().len(),
+        in_flight: HOLLOW_IN_FLIGHT.lock().unwrap().len(),
+        page_slots: HOLLOW_PAGE_SLOT.lock().unwrap().len(),
+        recovery_listeners: crate::gemini::recovery_listeners(),
+        idle_listeners: std::array::from_fn(|i| IDLE[i].receiver_count()),
+    }
+}
+
+/// Wait until everything a turn held is back at `base` (background tasks end on their own).
+async fn back_to(sim: &Sim, base: &Held, after: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while held(sim) != *base {
+        assert!(Instant::now() < deadline, "after {after}: {:?}, at the start {base:?}", held(sim));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// How many requests carried this prompt.
+fn sent(sim: &Sim, prompt: &str) -> usize {
+    sim.sends().iter().filter(|s| s.prompt == prompt || s.prompt.ends_with(&format!("\n{prompt}"))).count()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn uplinks_cut_mid_turn_end_the_turn_with_its_reason_and_never_send_a_prompt_twice() {
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let (mut d1, mut d2, mut d3) = (Downlink::new(), Downlink::new(), Downlink::new());
+    let sim = Sim::install(vec![
+        Reply::Stream(vec![
+            d1.chunk(&[frame().model(sim::MODEL).text("Half")]),
+            Ev::Gate("cut"),
+            d1.chunk(&[frame().text("Half and whole.").token("t1").done()]),
+        ]),
+        Reply::Stream(vec![
+            d2.chunk(&[frame().model(sim::MODEL).card(card(&title, "write file", "* path: new.txt\n* content: hello"))]),
+            Ev::Gate("cut again"),
+            d2.chunk(&[frame().token("t2").done()]),
+        ]),
+        Reply::Stream(vec![d3.chunk(&[Frame::of("5c0ffee9", REPLY).model(sim::MODEL).text("Back.").token("t3").done()])]),
+    ]);
+
+    // 1. The network drops while the reply streams: the reply still arrives in full; only the
+    //    page's "done" POST fails, and the turn does not wait on it.
+    let started = scene.start(None, "First", Permission::Auto);
+    let id = started.chat.clone();
+    let turn = scene.spawn(started);
+    until("the reply reaches the cut", || sim.waiting_at("cut")).await;
+    sim.cut_uplinks(Some(sim::Cut::OnPrompt));
+    sim.open("cut");
+    tokio::time::timeout(Duration::from_secs(20), turn).await.expect("the turn ends").unwrap();
+    let chat = store::chat(&id).unwrap();
+    assert_eq!(reply_text(&chat), "Half and whole.");
+    assert_eq!(chat.messages.last().unwrap().error, None);
+    assert!(sim.steps().contains(&"finish_turn".to_string()));
+
+    // 2. Still cut, the prompt's POST fails: whether Gemini got it is unknown, so the reply says
+    //    so and nothing is sent again by itself.
+    let chat = scene.send(None, "Second", Permission::Auto).await;
+    assert_eq!(chat.messages.last().unwrap().error.as_deref(), Some(receipt::UNCERTAIN));
+    assert_eq!(delivery(&chat), receipt::Delivery::Uncertain);
+
+    // 3. Cut before the prompt leaves: nothing reached Gemini, and the reply says the turn failed.
+    sim.cut_uplinks(Some(sim::Cut::BeforePrompt));
+    let starts = sim.steps().iter().filter(|s| *s == "start_turn").count();
+    let chat = scene.send(None, "Third", Permission::Auto).await;
+    assert!(chat.messages.last().unwrap().error.is_some());
+    assert_eq!(delivery(&chat), receipt::Delivery::NotSent);
+    assert_eq!(chat.url, None, "nothing reached Gemini");
+    let tries = sim.steps().iter().filter(|s| *s == "start_turn").count() - starts;
+    assert_eq!(tries, 1, "a prompt cut before it left is not tried again by itself");
+
+    // 4. Back, then cut again between the card and its answer: the card's answer fails to go up,
+    //    the turn ends with that reason, and the prompt is not sent again.
+    sim.cut_uplinks(None);
+    let started = scene.start(None, "Write new.txt", Permission::Auto);
+    let id = started.chat.clone();
+    let turn = scene.spawn(started);
+    until("the card reaches the cut", || sim.waiting_at("cut again")).await;
+    sim.cut_uplinks(Some(sim::Cut::OnPrompt));
+    sim.open("cut again");
+    tokio::time::timeout(Duration::from_secs(20), turn).await.expect("the turn ends").unwrap();
+    let chat = store::chat(&id).unwrap();
+    assert!(chat.messages.last().unwrap().error.is_some(), "the card's answer did not go up");
+    assert!(!scene.root.join("new.txt").exists());
+
+    // 5. The network is back: the next turn works.
+    sim.cut_uplinks(None);
+    let chat = scene.send(None, "Fifth", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "Back.");
+    assert_eq!(chat.messages.last().unwrap().error, None);
+
+    for prompt in ["First", "Second", "Write new.txt", "Always allow", "Fifth"] {
+        assert_eq!(sent(&sim, prompt), 1, "{prompt:?} went up once");
+    }
+    assert_eq!(sent(&sim, "Third"), 0, "a prompt cut before it left never reached Gemini");
+    assert_eq!(sim.unused(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ten_mixed_turns_give_back_every_stream_and_subscription_they_held() {
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let (mut stop, mut dropped, mut status, mut tool) = (Downlink::new(), Downlink::new(), Downlink::new(), Downlink::new());
+    let sim = Sim::install(vec![
+        answer(CONV, "Ready."),
+        answer(CONV, "One."),
+        Reply::Stream(vec![stop.chunk(&[frame().model(sim::MODEL).text("Partial")]), Ev::Hang]),
+        Reply::Stream(vec![dropped.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Fail("the page dropped the stream".into())]),
+        Reply::Refuse(json!({ "ok": false, "stage": "uplink", "ofs0Status": 400 })),
+        Reply::Stream(vec![status.status_error(13, "INTERNAL")]),
+        Reply::Stream(vec![
+            tool.chunk(&[frame().model(sim::MODEL).text("Checking.")]),
+            tool.chunk(&[frame().text("Checking.").tool(0, &title, 1)]),
+            Ev::Call { entry: 0, tool: "read_file".into(), args: json!({ "path": "notes.txt" }) },
+            tool.chunk(&[frame().text("Checking.").tool(0, &title, 4)]),
+            tool.chunk(&[frame().text("Checking.It says first line.").token("t1").done()]),
+        ]),
+        Reply::Stream({
+            let mut d = Downlink::new();
+            vec![d.chunk(&[frame().model(sim::MODEL)]), changed(&mut d, frame().text("Hello.").done(), |detail| detail[4][0][1] = json!("Hello."))]
+        }),
+        asks_for(&scene, "write_file", json!({ "path": "stopped.txt", "content": "no" }), "Not reached."),
+        answer(CONV, "Ten."),
+    ]);
+
+    // The first turn starts what lives on between turns (the page's idle timer), so the count
+    // starts after it.
+    scene.send(None, "Warm up", Permission::Auto).await;
+    back_to(&sim, &held(&sim), "the warm-up").await;
+    let base = held(&sim);
+    assert_eq!((base.page_streams, base.run_slots, base.hollow_runs, base.in_flight), (0, 0, 0, 0), "{base:?}");
+
+    // 1. A plain answer.
+    let chat = scene.send(None, "One", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "One.");
+    back_to(&sim, &base, "turn 1, an answer").await;
+
+    // 2. Stop while the reply streams.
+    let started = scene.start(None, "Two", Permission::Auto);
+    let turn_id = started.turn;
+    let turn = scene.spawn(started);
+    until("the stream is open", || sim.open_streams() == 1 && sim.steps().iter().filter(|s| *s == "drain_stream").count() > 8).await;
+    let running = held(&sim);
+    assert!(running.page_streams == 1 && running.hollow_runs + running.run_slots == 1 && running.page_slots == 1, "a running turn holds its stream: {running:?}");
+    chat_stop(Some(turn_id));
+    tokio::time::timeout(Duration::from_secs(10), turn).await.expect("Stop ends the turn").unwrap();
+    back_to(&sim, &base, "turn 2, Stop").await;
+
+    // 3. The page drops the stream.
+    let chat = scene.send(None, "Three", Permission::Auto).await;
+    assert!(chat.messages.last().unwrap().error.is_some());
+    back_to(&sim, &base, "turn 3, a dropped stream").await;
+
+    // 4. Gemini refuses the request.
+    let chat = scene.send(None, "Four", Permission::Auto).await;
+    assert!(chat.messages.last().unwrap().error.is_some());
+    back_to(&sim, &base, "turn 4, a refused request").await;
+
+    // 5. Gemini answers with an error status.
+    let chat = scene.send(None, "Five", Permission::Auto).await;
+    assert!(chat.messages.last().unwrap().error.is_some());
+    back_to(&sim, &base, "turn 5, an error status").await;
+
+    // 6. A tool call inside the reply.
+    let chat = scene.send(None, "Six", Permission::Auto).await;
+    assert_eq!(chat.messages.last().unwrap().error, None);
+    assert_eq!(sim.calls().len(), 1);
+    back_to(&sim, &base, "turn 6, a tool call").await;
+
+    // 7. A reply in a changed shape.
+    let chat = scene.send(None, "Seven", Permission::Auto).await;
+    assert_eq!(chat.messages.last().unwrap().error.as_deref(), Some(crate::gemini::protocol::CHANGED_SHAPE_REASON));
+    back_to(&sim, &base, "turn 7, a changed shape").await;
+
+    // 8. The network drops as the prompt goes up (the prompt is counted, and no reply is used).
+    sim.cut_uplinks(Some(sim::Cut::OnPrompt));
+    let chat = scene.send(None, "Eight", Permission::Auto).await;
+    sim.cut_uplinks(None);
+    assert_eq!(chat.messages.last().unwrap().error.as_deref(), Some(receipt::UNCERTAIN));
+    back_to(&sim, &base, "turn 8, a cut uplink").await;
+
+    // 9. Stop while a call waits for its approval.
+    let started = scene.start(None, "Nine", Permission::Ask);
+    let turn_id = started.turn;
+    let turn = scene.spawn(started);
+    until("the call asks", || !asks().is_empty()).await;
+    chat_stop(Some(turn_id));
+    tokio::time::timeout(Duration::from_secs(10), turn).await.expect("Stop ends the turn").unwrap();
+    assert!(!scene.root.join("stopped.txt").exists());
+    crate::binding::forget_owed();
+    back_to(&sim, &base, "turn 9, Stop at an approval").await;
+
+    // 10. A plain answer again.
+    let chat = scene.send(None, "Ten", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "Ten.");
+    back_to(&sim, &base, "turn 10, an answer").await;
+
+    assert_eq!(sim.unused(), 0);
+    assert_eq!(sim.sends().len(), 11, "one request a turn: nothing was sent again by itself");
+}
+
+
+// ---- Task 32: moving queued messages across chats ----
+
+/// Messages queued in two chats during the usage-limit hold are moved (A2 before A1, then B1 ahead
+/// of both); after the reset they go in the new order, each once, each in its own chat.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn messages_moved_across_chats_during_the_hold_go_in_the_new_order_after_the_reset() {
+    let scene = Scene::new().await;
+    interaction::TEST_RESET_MARGIN.store(300, Ordering::Relaxed);
+    let runner = QueueRunner::start(&scene);
+    let sim = Sim::install(vec![
+        gated(CONV, REPLY, "queue", LIMIT_TEXT),
+        answer("5c0ffeeb", "From B."),
+        answer(CONV, "Second from A."),
+        answer(CONV, "First from A."),
+    ]);
+    let reset = store::now() + 1_500;
+    sim.set_usage(sim::usage(100, Some(reset)));
+    let started = scene.start(None, "Say hello", Permission::Auto);
+    let (a, turn_id) = (started.chat.clone(), started.turn);
+    let turn = scene.spawn(started);
+    until("the reply reached the gate", || sim.waiting_at("queue")).await;
+    let a1 = interaction::queue_message(turn_id, "A1 first").unwrap();
+    let a2 = interaction::queue_message(turn_id, "A2 second").unwrap();
+    let queued_b = {
+        let mut runs = RUN.lock().unwrap();
+        interaction::enqueue_send(&scene.app, scene.turn(None, "B1 other chat", Permission::Auto), vec![], &mut runs).unwrap()
+    };
+    let (b, b1) = (queued_b["chat"].as_str().unwrap().to_owned(), queued_b["queued"].as_str().unwrap().to_owned());
+    sim.open("queue");
+    turn.await.unwrap();
+    assert!(interaction::holding());
+
+    interaction::move_queued(&a, &a2, Some((&a, &a1))).unwrap();
+    interaction::move_queued(&b, &b1, Some((&a, &a2))).unwrap();
+    assert_eq!(queued(&a).0, ["A2 second", "A1 first"]);
+    interaction::wake_queue();
+    sim.set_usage(sim::usage(20, None));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sim.sends().len(), 1, "nothing goes during the hold, moved or not");
+    until("the held messages went", || sim.sends().len() == 4).await;
+    until("their turns ended", || idle() && store::chat(&a).unwrap().messages.len() == 6).await;
+    drop(runner);
+
+    let prompts: Vec<_> = sim.sends().iter().skip(1).map(|s| s.prompt.clone()).collect();
+    for (prompt, text) in prompts.iter().zip(["B1 other chat", "A2 second", "A1 first"]) {
+        assert!(prompt.ends_with(text), "the new order: {prompts:?}");
+    }
+    assert_eq!(reply_text(&store::chat(&b).unwrap()), "From B.", "B1 went in its own chat");
+    assert_eq!((queued(&a), queued(&b)), ((vec![], vec![]), (vec![], vec![])));
 }

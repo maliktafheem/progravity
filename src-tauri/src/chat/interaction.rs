@@ -323,6 +323,10 @@ fn bounded(s: &str, max: usize) -> bool {
 fn plan_steps(value: &Value) -> Option<Vec<String>> {
     let steps: Vec<String> = match value {
         Value::Array(items) => items.iter().map(|v| v.as_str().map(|s| s.trim().to_owned())).collect::<Option<_>>()?,
+        // The card shows the array as JSON text: decode it, so an escaped quote reads as a quote
+        // (2026-12-14: a plan showed \"Start Here\"). Text that is not valid JSON is split by hand.
+        Value::String(text) if serde_json::from_str::<Vec<String>>(text.trim()).is_ok() =>
+            serde_json::from_str::<Vec<String>>(text.trim()).ok()?.into_iter().map(|s| s.trim().to_owned()).collect(),
         Value::String(text) => {
             let inner = text.trim().strip_prefix('[')?.strip_suffix(']')?.trim();
             inner.strip_prefix('"')?.strip_suffix('"')?.split("\",").enumerate()
@@ -333,6 +337,15 @@ fn plan_steps(value: &Value) -> Option<Vec<String>> {
         _ => return None,
     };
     ((1..=50).contains(&steps.len()) && steps.iter().all(|s| !s.is_empty())).then_some(steps)
+}
+
+#[test]
+fn a_plan_card_decodes_escaped_quotes_and_still_splits_text_that_is_not_json() {
+    let text = |s: &str| plan_steps(&json!(s)).unwrap();
+    assert_eq!(text(r#"["Write a README with \"Start Here\" links", "Verify"]"#), ["Write a README with \"Start Here\" links", "Verify"]);
+    assert_eq!(text(r#"["a, b", "c"]"#), ["a, b", "c"]);
+    // Not valid JSON (a stray backslash): split by hand as before.
+    assert_eq!(text(r#"["C:\Users path", "next"]"#), [r"C:\Users path", "next"]);
 }
 
 impl Prompt {
@@ -939,6 +952,81 @@ pub fn chat_queue_edit(webview: tauri::Webview, chat: String, id: String, text: 
     Ok(())
 }
 
+/// Where a queued message moves to: just before this queued message, in any chat.
+#[derive(Deserialize)]
+pub struct QueuePlace {
+    chat: String,
+    id: String,
+}
+
+/// Move one queued message to just before another, in any chat, or to the end with `before` null
+/// (ADR 0012, owner's decision 2026-12-14). The message stays in its own chat; only its place in the
+/// queue across chats changes.
+#[tauri::command]
+pub fn chat_queue_move(webview: tauri::Webview, chat: String, id: String, before: Option<QueuePlace>) -> Result<(), String> {
+    attach::main_only(&webview)?;
+    let _runs = RUN.lock().unwrap();
+    let changed = move_queued(&chat, &id, before.as_ref().map(|p| (p.chat.as_str(), p.id.as_str())))?;
+    if let Some(app) = app() {
+        for chat in &changed {
+            if let Some(c) = store::chat(chat) { emit_input(&app, chat, &c.input); }
+        }
+        if !changed.is_empty() { queue_changed(&app); }
+    }
+    Ok(())
+}
+
+/// Give the moved message its new place. The queue's existing `order` values are dealt out again in
+/// the new order, so no value is new, only the messages between the old and the new place change,
+/// and every chat's own list keeps the order it shows. Returns the chats whose queue changed.
+pub(super) fn move_queued(chat: &str, id: &str, before: Option<(&str, &str)>) -> Result<Vec<String>, String> {
+    store::update_inputs_atomic(|chats| {
+        let source = chats.iter().find(|c| c.id == chat).ok_or("That chat no longer exists.")?;
+        if source.input.steering.iter().any(|q| q.id == id) {
+            return Err("A steering message goes with the turn it was sent to, so it cannot be moved.".into());
+        }
+        if !source.input.queue.iter().any(|q| q.id == id) {
+            return Err("That message is no longer waiting: it is being sent or was removed.".into());
+        }
+        if source.input.ready_answer.as_deref() == Some(id) {
+            return Err("This answer goes out next with its turn, so it cannot be moved.".into());
+        }
+        if let Some((to_chat, to_id)) = before {
+            let target = chats.iter().find(|c| c.id == to_chat).ok_or("The chat to move it before no longer exists.")?;
+            if !target.input.queue.iter().any(|q| q.id == to_id) {
+                return Err("The message to move it before is no longer waiting.".into());
+            }
+            if (to_chat, to_id) == (chat, id) { return Ok(vec![]); }
+        }
+        let items = ordered_items(chats);
+        let values: Vec<u64> = items.iter().map(|(_, q)| q.order).collect();
+        let mut places: Vec<(String, String)> = items.iter().map(|(c, q)| (c.id.clone(), q.id.clone())).collect();
+        let from = places.iter().position(|(c, q)| c == chat && q == id).expect("the message is queued");
+        let moved = places.remove(from);
+        let to = before.map_or(places.len(), |(c, q)| places.iter().position(|p| p.0 == c && p.1 == q).expect("the target is queued"));
+        places.insert(to, moved);
+        let mut changed = vec![];
+        for ((c_id, q_id), order) in places.iter().zip(values) {
+            let c = chats.iter_mut().find(|c| &c.id == c_id).expect("a queued chat");
+            let item = c.input.queue.iter_mut().find(|q| &q.id == q_id).expect("a queued message");
+            if item.order != order {
+                item.order = order;
+                if !changed.contains(c_id) { changed.push(c_id.clone()); }
+            }
+        }
+        // The other messages keep their relative order; only the moved one changes its place in its
+        // chat's own list (an answer waiting to go first stays first).
+        let input = &mut chats.iter_mut().find(|c| c.id == chat).expect("the source chat").input;
+        let i = input.queue.iter().position(|q| q.id == id).expect("the message is queued");
+        let item = input.queue.remove(i);
+        let at = input.queue.iter()
+            .position(|q| q.order > item.order && input.ready_answer.as_deref() != Some(q.id.as_str()))
+            .unwrap_or(input.queue.len());
+        input.queue.insert(at, item);
+        Ok(changed)
+    })
+}
+
 #[tauri::command]
 pub fn chat_queue_resume(app: AppHandle, webview: tauri::Webview, chat: Option<String>) -> Result<(), String> {
     attach::main_only(&webview)?;
@@ -1002,8 +1090,9 @@ static QUEUE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Flow feature 5: Gemini's usage limit, with no other account free. While the hold stands, queued
 /// messages wait and new ones join the queue; at Gemini's own reset time they go in order. It is set
 /// when the turn fails (`until` unknown) and settled from the usage read that follows. Memory only:
-/// after a restart the queue is paused as before. A switch of account ends it. Editing a held message
-/// or sending one early waits on the owner's queue reorder decision.
+/// after a restart the queue is paused as before. A switch of account ends it. A held message can be
+/// edited (`chat_queue_edit`) and moved (`chat_queue_move`); nothing goes before the reset, which then
+/// sends in the new order. Moving never changes which account sends.
 struct Hold { until: Option<u64> }
 static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
 /// Gemini's reset can come a little after the time it shows.
@@ -1655,6 +1744,85 @@ mod tests {
         assert_eq!(next.project, a.id);
         next.item.config = serde_json::from_value(json!({"mode": "Model A", "permission": "retired"})).unwrap();
         assert!(next.next_turn(vec![]).is_err());
+    }
+
+    #[tokio::test]
+    async fn queue_move_within_and_across_chats() {
+        let _runs = super::super::tests::RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap();
+        let dir = crate::agent_files::tests::Fixture::new();
+        let path = dir.0.join("chats.json");
+        store::load(path.clone()).unwrap();
+        let project = store::add_project(dir.0.display().to_string());
+        let new_chat = |title| store::start_turn(None, &[], None, &project.id, title, [store::Message::default(), store::Message::default()], None).unwrap();
+        let (a, b) = (new_chat("Chat A"), new_chat("Chat B"));
+        let push = |chat: &str, text: &str, kind: Kind| {
+            let item = Queued::new(text.into(), kind, Config { mode: Some("Model".into()), level: None, permission: Some(Permission::Ask) });
+            let id = item.id.clone();
+            store::update_chat_atomic(chat, |c| {
+                if kind == Kind::Steer { c.input.steering.push(item) } else { c.input.queue.push(item) }
+                Ok(())
+            }).unwrap();
+            id
+        };
+        let (a1, a2, b1) = (push(&a, "A1", Kind::Message), push(&a, "A2", Kind::Message), push(&b, "B1", Kind::Message));
+        let order = || store::inspect_chats(|chats, _| ordered_items(chats).iter().map(|(_, q)| q.text.clone()).collect::<Vec<_>>());
+        let own = |chat: &str| store::chat(chat).unwrap().input.queued_texts().0;
+        assert_eq!(order(), ["A1", "A2", "B1"]);
+
+        // Within one chat: A2 before A1.
+        assert_eq!(move_queued(&a, &a2, Some((&a, &a1))).unwrap(), std::slice::from_ref(&a));
+        assert_eq!(order(), ["A2", "A1", "B1"]);
+        assert_eq!(own(&a), ["A2", "A1"], "the chat's own list follows");
+        // Across chats: B1 ahead of chat A's messages. It stays in chat B.
+        let mut changed = move_queued(&b, &b1, Some((&a, &a2))).unwrap();
+        changed.sort();
+        let mut both = vec![a.clone(), b.clone()];
+        both.sort();
+        assert_eq!(changed, both);
+        assert_eq!(order(), ["B1", "A2", "A1"]);
+        assert_eq!((own(&a), own(&b)), (vec!["A2".to_string(), "A1".into()], vec!["B1".to_string()]));
+        // To the end.
+        move_queued(&b, &b1, None).unwrap();
+        assert_eq!(order(), ["A2", "A1", "B1"]);
+        // To its own place, and the last one to the end: nothing changes.
+        assert!(move_queued(&a, &a1, Some((&a, &a1))).unwrap().is_empty());
+        assert!(move_queued(&b, &b1, None).unwrap().is_empty());
+        assert_eq!(order(), ["A2", "A1", "B1"]);
+        // Unknown ids, targets and chats.
+        assert_eq!(move_queued(&a, "gone", None).unwrap_err(), "That message is no longer waiting: it is being sent or was removed.");
+        assert_eq!(move_queued(&a, &a1, Some((&b, "gone"))).unwrap_err(), "The message to move it before is no longer waiting.");
+        assert_eq!(move_queued(&a, &a1, Some(("gone", &b1))).unwrap_err(), "The chat to move it before no longer exists.");
+        assert_eq!(move_queued("gone", &a1, None).unwrap_err(), "That chat no longer exists.");
+        assert_eq!(move_queued(&b, &a1, None).unwrap_err(), "That message is no longer waiting: it is being sent or was removed.", "an id is looked up in its own chat");
+        // A steering message, the message being sent and the answer about to go are refused.
+        let steer = push(&a, "Steer", Kind::Steer);
+        assert_eq!(move_queued(&a, &steer, None).unwrap_err(), "A steering message goes with the turn it was sent to, so it cannot be moved.");
+        assert_eq!(move_queued(&b, &b1, Some((&a, &steer))).unwrap_err(), "The message to move it before is no longer waiting.");
+        store::update_chat_atomic(&a, |c| { c.input.steering.clear(); Ok(()) }).unwrap();
+        store::update_chat_atomic(&a, |c| c.input.claim(&a2)).unwrap();
+        assert_eq!(move_queued(&a, &a2, None).unwrap_err(), "That message is no longer waiting: it is being sent or was removed.");
+        let answer = push(&b, "Answer", Kind::Answer);
+        store::update_chat_atomic(&b, |c| { c.input.ready_answer = Some(answer.clone()); Ok(()) }).unwrap();
+        assert_eq!(move_queued(&b, &answer, None).unwrap_err(), "This answer goes out next with its turn, so it cannot be moved.");
+        store::update_chat_atomic(&b, |c| { c.input.ready_answer = None; c.input.queue.retain(|q| q.id != answer); Ok(()) }).unwrap();
+        assert_eq!(order(), ["A1", "B1"], "refusals change nothing");
+        // A paused chat's message moves and stays paused.
+        store::update_chat_atomic(&b, |c| { c.input.paused = Some("The turn was stopped.".into()); Ok(()) }).unwrap();
+        move_queued(&b, &b1, Some((&a, &a1))).unwrap();
+        assert_eq!(order(), ["B1", "A1"]);
+        assert_eq!(store::chat(&b).unwrap().input.paused(), Some("The turn was stopped."));
+        // As before the move, a paused chat holds the whole queue until it is resumed.
+        assert!(store::inspect_chats(select_next).is_none());
+        store::resume_queue(None).unwrap();
+        assert_eq!(store::inspect_chats(select_next).unwrap().item.id, b1, "after Resume the moved message goes first");
+        // The order is saved and kept across a restart.
+        store::load(path).unwrap();
+        assert_eq!(order(), ["B1", "A1"]);
+        let a3 = push(&a, "A3", Kind::Message);
+        assert_eq!(order(), ["B1", "A1", "A3"], "a new message still joins the end");
+        move_queued(&a, &a3, Some((&b, &b1))).unwrap();
+        assert_eq!(order(), ["A3", "B1", "A1"]);
     }
 
     #[tokio::test]

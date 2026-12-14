@@ -344,6 +344,7 @@ fn card_args(card: &Value) -> Option<Value> {
     Some(Value::Object(o))
 }
 
+/// The UI matches this exact text to show a reply the user stopped (`ui/src/logic.ts` `STOPPED_BY_USER`).
 pub(crate) const STOPPED: &str = "The user stopped this reply, so this call was not run.";
 
 /// A tool call needs a running turn and permission to run. Calls that require approval wait
@@ -1197,11 +1198,6 @@ pub async fn run_hollow_chat_turn(app: &AppHandle, body: &Value) -> Result<Value
             .as_deref()
             .is_some_and(|got| !got.to_lowercase().starts_with(&want.to_lowercase()))
     });
-    if model_downgraded {
-        if let Some(want) = mode_label {
-            hollow::record_model_downgrade(app, want);
-        }
-    }
     if res.usage_limit.is_some() && persist_chat {
         crate::accounts::mark_limit(app, res.model_name.as_deref());
     }
@@ -1397,13 +1393,6 @@ pub(crate) fn lend_page() -> Option<Lent> {
         LOOKING[page.i()].store(true, Ordering::SeqCst);
         Some(Lent(Some(Engine::new(page, guard))))
     })
-}
-
-/// The model turn `turn` runs on, as Gemini showed it ({mode, level}).
-pub(crate) fn turn_model(turn: u64) -> Option<Value> {
-    RUN.lock().unwrap().iter().flatten().find(|r| r.turn == turn)
-        .and_then(|r| r.seen.as_ref().filter(|(mode, _)| !mode.is_empty()))
-        .map(|(mode, level)| json!({ "mode": mode, "level": level }))
 }
 
 pub(crate) fn engine_lock(page: Page) -> &'static tokio::sync::Mutex<()> { &ENGINES[page.i()] }
@@ -3280,6 +3269,10 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
         // Seen live 2026-12-12 from subagents on 4 Hydrogen Low.
         r"|\btool calls (?:are|were) (?:unavailable|not available)\b",
         r"|^there are no (?:gemini on steroids |progravity )?tool calls or tool results in this chat\b",
+        // Seen live 2026-12-14 from 4 Neon High after list_files and read_many_files had run.
+        r"|\b(?:hit|reached|exhausted|used up) (?:its|the|my|a) tool[- ]call (?:limit|budget)\b",
+        // Seen live 2026-12-14 from 4 Neon High after its own edits and command had run.
+        r"|\btool access (?:is|was) (?:unavailable|not available)\b|\bi have no tool access\b",
     )).unwrap());
     static ACTIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
         r"^(?:i (?:don't|do not) have (?:direct )?access to |i have no access to |",
@@ -3319,6 +3312,18 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
             })
     }
 
+    // A list after the verb, any item a project tool: "I cannot access your folder, run Progravity
+    // tools, or inspect files" and "… the local folder or execute Progravity tools" (live 2026-12-14).
+    fn listed(object: &str) -> bool {
+        object.split(',').flat_map(|p| p.split(" or ")).any(|part| {
+            let part = part.trim();
+            let part = part.strip_prefix("or ").or_else(|| part.strip_prefix("and ")).unwrap_or(part);
+            let Some(part) = ["run ", "execute ", "use ", "call ", "invoke "].iter().find_map(|v| part.strip_prefix(v)) else { return false };
+            let part = CONTEXT.find(part).map_or(part, |m| &part[..m.start()]);
+            target(part)
+        })
+    }
+
     blocks.as_array().into_iter().flatten().filter(|b| b["t"] == "p").any(|b| {
         let text = b["c"].as_array().into_iter().flatten().filter_map(|s| s["s"].as_str())
             .collect::<String>().to_lowercase().replace('\u{2019}', "'");
@@ -3342,7 +3347,7 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
                 let object = &claim[verb.end()..];
                 return target(object) || [" or ", " to "].iter().any(|sep| {
                     object.split_once(sep).is_some_and(|(first, _)| target(first))
-                });
+                }) || listed(&s[verb.end()..]);
             }
             if let Some(verb) = PASSIVE.find(claim) {
                 let subject = &claim[..verb.start()];
@@ -3610,16 +3615,31 @@ async fn turn_hollow(
         if expected_uploads.as_ref().is_some_and(|expected| *expected != journal.attempt.attachment_sha256) {
             return Err(fail("The attachments differ from the original message. Attach the original files before resending.".into()));
         }
-        for f in files {
-            if RUN.lock().unwrap()[slot].as_ref().is_none_or(|r| r.turn != turn_id || r.stop) {
+        let stopped = || RUN.lock().unwrap()[slot].as_ref().is_none_or(|r| r.turn != turn_id || r.stop);
+        // Each file is read part by part from the handle that was fingerprinted (it stays open,
+        // shared for reading only), so a large video never sits in memory whole.
+        for (f, mut guard) in files.iter().zip(guards) {
+            if stopped() {
                 return Err(fail(STOPPED.into()));
             }
-            let raw = std::fs::read(&f.path)
-                .map_err(|e| fail(format!("Could not read attachment '{}': {e}", f.name)))?;
+            let size = guard.metadata()
+                .map_err(|e| fail(format!("Could not read attachment '{}': {e}", f.name)))?.len();
+            let status = |sent: u64| {
+                // MB as the UI's `fileSize` writes them, so the line matches the file's chip.
+                let mb = |b: u64| { let v = b as f64 / 1048576.0; if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") } };
+                let _ = app.emit("chat", json!({ "chat": chat, "turn": turn_id, "done": false, "blocks": [],
+                    "status": format!("Uploading {}: {} of {} MB", f.name, mb(sent), mb(size)) }));
+            };
+            if hollow::upload_part_count(size) > 1 {
+                status(0);
+            }
             let mime = mime_for_attachment(&f.name, f.image);
-            hollow_attachments.push(hollow::upload_bytes(app, &f.name, mime, &raw).await.map_err(fail)?);
+            match hollow::upload_from(app, &f.name, mime, size, &mut guard, status, stopped).await {
+                Ok(attachment) => hollow_attachments.push(attachment),
+                Err(e) if e == hollow::UPLOAD_STOPPED || stopped() => return Err(fail(STOPPED.into())),
+                Err(e) => return Err(fail(e)),
+            }
         }
-        drop(guards);
     }
 
     let permission = {
@@ -3760,6 +3780,9 @@ async fn turn_hollow(
                     } else {
                         json!([])
                     };
+                    if let Some(r) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id) {
+                        r.trace.set_live(&live_blocks);
+                    }
                     let status = if !live_text.is_empty() { "Writing" } else { "Thinking" };
                     let _ = app.emit(
                         "chat",
@@ -4000,8 +4023,9 @@ async fn turn_hollow(
                 && !chosen_model_name.eq_ignore_ascii_case("Auto")
                 && !got.to_lowercase().contains("flash-lite")
             {
-                hollow::record_model_downgrade(app, &chosen_model_name);
-                log::add(format!("chat: model {chosen_model_name} downgraded to {got}"));
+                // Only noted: one reply's model says nothing about the account's access (see
+                // `hollow::fetch_catalog`).
+                log::add(format!("chat: {chosen_model_name} chosen, Gemini answered with {got}"));
             }
         }
     }
@@ -4058,17 +4082,74 @@ fn save_continuation(chat: &str, what: &str, f: impl FnOnce(&mut store::Chat) ->
     }
 }
 
+/// The type Gemini is told a file has, by its extension, as a browser would name it. A file
+/// sent as `application/octet-stream` reaches Gemini but cannot be opened ("could not be opened
+/// in this message", a 269 MB MP4 on 2026-12-14), so every kind Gemini takes is named here:
+/// images, video, audio, documents, spreadsheets, and text and code.
 fn mime_for_attachment(name: &str, image: bool) -> &'static str {
-    let lower = name.to_lowercase();
-    if lower.ends_with(".png") { "image/png" }
-    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
-    else if lower.ends_with(".webp") { "image/webp" }
-    else if lower.ends_with(".gif") { "image/gif" }
-    else if lower.ends_with(".pdf") { "application/pdf" }
-    else if lower.ends_with(".txt") || lower.ends_with(".md") { "text/plain" }
-    else if lower.ends_with(".json") { "application/json" }
-    else if image { "image/png" }
-    else { "application/octet-stream" }
+    let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "avif" => "image/avif",
+        "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
+        "mov" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "mpeg" | "mpg" => "video/mpeg",
+        "3gp" => "video/3gpp",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "m4a" => "audio/mp4",
+        "aif" | "aiff" => "audio/aiff",
+        "pdf" => "application/pdf",
+        "doc" | "dot" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "dotx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "rtf" => "application/rtf",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "csv" => "text/csv",
+        "tsv" => "text/tab-separated-values",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "xml" => "text/xml",
+        "txt" | "md" | "log" | "ini" | "cfg" | "conf" | "toml" | "yaml" | "yml" | "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx"
+        | "py" | "rs" | "go" | "java" | "kt" | "c" | "h" | "cpp" | "cc" | "hpp" | "cs" | "rb" | "php" | "swift" | "sql"
+        | "sh" | "ps1" | "bat" | "r" | "m" | "ipynb" | "tex" => "text/plain",
+        _ if image => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn every_kind_of_file_gemini_takes_is_sent_with_its_type() {
+    for (name, mime) in [
+        ("clip.MP4", "video/mp4"), ("a.mov", "video/quicktime"), ("a.webm", "video/webm"), ("song.mp3", "audio/mpeg"),
+        ("memo.m4a", "audio/mp4"), ("photo.HEIC", "image/heic"), ("scan.bmp", "image/bmp"), ("report.pdf", "application/pdf"),
+        ("notes.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        ("sheet.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), ("data.csv", "text/csv"),
+        ("main.py", "text/plain"), ("lib.rs", "text/plain"), ("README.md", "text/plain"), ("blob.bin", "application/octet-stream"),
+    ] {
+        assert_eq!(mime_for_attachment(name, false), mime, "{name}");
+    }
+    assert_eq!(mime_for_attachment("pasted", true), "image/png", "a pasted image without a known extension");
 }
 
 #[cfg(test)]
@@ -4133,6 +4214,12 @@ pub mod tests {
             "I don’t have direct access to the local filesystem.",
             "I can't use the Progravity tools in this chat.",
             "I’m unable to run PowerShell commands here.",
+            // Live 2026-12-14, 4 Neon High: before any tool, after four tools, and after update_plan.
+            "I cannot access your local Windows project folder (Gas Analysis), run Progravity tools, or inspect files on your computer from this chat, and the analysis text isn't included in your message.",
+            "I cannot access the local Gas Analysis folder or execute Progravity tools (list_files, read_many_files, use_skill, exec_command) in this session, so I cannot read the analysis files directly.",
+            "The review could not read scorecard_v2.md or run web verification because the session hit its tool-call limit immediately after update_plan.",
+            // Live 2026-12-14, 4 Neon High, a fresh conversation after an automatic handoff, after exec_command.
+            "I could not edit the files or rebuild the PDF and submission package because tool access is unavailable in this turn.",
         ];
         // Ambiguous availability alone is insufficient once a tool has run.
         let weak = [
@@ -4159,6 +4246,8 @@ pub mod tests {
             "I cannot access the project settings API without a login.",
             "I don't have access to the remote repository, so I reviewed the local diff.",
             "I cannot access your local files outside the project folder.",
+            "I can't access the API key, or use tools that need it.",
+            "I cannot access the registry, so I ran the project tools instead.",
             "I cannot call exec_command because you denied the request.",
             "You declined the write, so I can't invoke edit_file again without approval.",
             "The service cannot access the project directory under its current account.",
@@ -4287,18 +4376,6 @@ pub mod tests {
         assert_eq!(lend_page().unwrap().page(), last);
     }
 
-    #[tokio::test]
-    async fn a_look_uses_the_observed_model_and_never_guesses_from_the_request() {
-        let _runs = RUNS.lock().await;
-        let mut source = run(Permission::Ask);
-        source.choice = Some(json!({ "mode": "requested" }));
-        let turn = source.turn;
-        RUN.lock().unwrap()[0] = Some(source);
-        assert_eq!(turn_model(turn), None);
-        RUN.lock().unwrap()[0].as_mut().unwrap().seen = Some(("observed".into(), "Low".into()));
-        assert_eq!(turn_model(turn), Some(json!({ "mode": "observed", "level": "Low" })));
-        RUN.lock().unwrap()[0] = None;
-    }
 
     #[test]
     fn tool_refusal_recovery_requires_eligible_prose_and_conversation() {

@@ -4,10 +4,10 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
-import { Check, Clock, ChevronDown, Copy, CornerDownRight, Hand, Image as ImageIcon, ListChecks, MessageCircleQuestion, Pause, Pencil, Play, Send, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Clock, ChevronDown, Copy, CornerDownRight, Hand, Image as ImageIcon, ListChecks, MessageCircleQuestion, Pause, Pencil, Play, Send, X } from 'lucide-react';
 import type { InputRequest, Perm, Queued, Question, QuestionAnswer, StepRequest } from './tauri';
-import { appendDraft, heldText, PERM_ICON, PERM_TONE, PERMS, planSteps, typesText } from './logic';
-import { answerQuestion, decidePlan, decideStep, dismissRequest, editQueued, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
+import { appendDraft, heldText, PERM_ICON, PERM_TONE, PERMS, planSteps, queueMove, typesText, type QueueKey } from './logic';
+import { answerQuestion, decidePlan, decideStep, dismissRequest, editQueued, moveQueued, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
 import { Button, cx, focusLost, keepFocus, onTabKeys, Tip } from './ui';
 
 /** `code` spans of a plan step, the rest as text. */
@@ -171,6 +171,9 @@ function QuestionCard({ req }: { req: Extract<InputRequest, { kind: 'question' }
 function PlanCard({ req }: { req: Extract<InputRequest, { kind: 'plan' }> }) {
   const [busy, setBusy] = useState(false);
   const [keep, setKeep] = useState(false);
+  // The feedback box opens under the steps: bring it and its buttons into view, as the deny reason does (live 2026-12-14).
+  const keepForm = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { if (keep) keepForm.current?.scrollIntoView({ block: 'nearest' }); }, [keep]);
   const [feedback, setFeedback] = useState('');
   const steps = planSteps(req.plan);
   // A way to approve chosen in the menu: focus goes to the message box, not back to the menu's
@@ -190,7 +193,7 @@ function PlanCard({ req }: { req: Extract<InputRequest, { kind: 'plan' }> }) {
         {steps.map((s, i) => <li key={i} className="pl-1"><StepText text={s} /></li>)}
       </ol>
       {keep ? (
-        <div className="flex flex-col gap-2">
+        <div ref={keepForm} className="flex flex-col gap-2">
           <label htmlFor={`fb-${req.id}`} className="text-xs text-muted">What should change? (optional)</label>
           <textarea id={`fb-${req.id}`} autoFocus rows={2} maxLength={4000} value={feedback} onChange={e => setFeedback(e.target.value)} onFocus={caretAtEnd}
             aria-description="Esc moves what you typed to the message box"
@@ -313,7 +316,60 @@ function MediaRow({ q, running, paused }: { q: Queued; running: boolean; paused:
   );
 }
 
-function QueuedRow({ q, canEdit, running }: { q: Queued; canEdit: boolean; running: boolean }) {
+/** Moving queued messages (ADR 0012, owner 2026-12-14): Move up and Move down on a row, and Alt+Up or
+ *  Alt+Down anywhere in it. `own`: past this chat's messages only, as the chat's list above the message
+ *  box shows them; else in the send order across chats (Up next). Focus stays on the control that had
+ *  it, in the moved row, and a screen reader hears the new place. */
+export function useQueueMove(own: boolean) {
+  const items = useApp(s => s.queue?.items);
+  const [said, setSaid] = useState('');
+  const moved = useRef<{ key: QueueKey; focus: string | null } | null>(null);
+  useEffect(() => {
+    const m = moved.current;
+    if (!m || !items) return;
+    const peers = own ? items.filter(q => q.chat === m.key.chat) : items;
+    const at = peers.findIndex(q => q.chat === m.key.chat && q.id === m.key.id);
+    if (at < 0) return; // this read is older than the move: the next one comes with queue-changed
+    moved.current = null;
+    setSaid(`Moved to place ${at + 1} of ${peers.length}`);
+    const row = [...document.querySelectorAll('[data-queue-id]')].find(r => r.getAttribute('data-queue-id') === m.key.id);
+    const controls = [m.focus, 'row', 'up', 'down'].filter(Boolean).map(f => row?.querySelector<HTMLElement>(`[data-qf="${f}"]:not(:disabled)`));
+    controls.find(Boolean)?.focus();
+  }, [items, own]);
+  const can = (key: QueueKey, dir: -1 | 1) => !!items && queueMove(items, key, dir, own) !== undefined;
+  const move = async (key: QueueKey, dir: -1 | 1) => {
+    if (!items) return;
+    const before = queueMove(items, key, dir, own);
+    if (before === undefined) return;
+    const focus = (document.activeElement as HTMLElement | null)?.closest('[data-qf]')?.getAttribute('data-qf') ?? null;
+    moved.current = { key, focus };
+    if (!(await moveQueued(key.chat, key.id, before))) moved.current = null;
+  };
+  /** On the row: Alt+Up and Alt+Down move it. */
+  const onKeyDown = (key: QueueKey) => (e: KeyboardEvent) => {
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+    e.preventDefault(); e.stopPropagation();
+    void move(key, e.key === 'ArrowUp' ? -1 : 1);
+  };
+  const status = <span role="status" className="sr-only">{said}</span>;
+  return { can, move, onKeyDown, status };
+}
+
+/** The Move up and Move down buttons of a queued row (see `useQueueMove`). */
+export function MoveButtons({ k, mover, className, wrap }: { k: QueueKey; mover: ReturnType<typeof useQueueMove>; className: string; wrap?: string }) {
+  // A message with nowhere to go (the only one) shows no arrows at all.
+  if (!mover.can(k, -1) && !mover.can(k, 1)) return null;
+  return (
+    <span className={wrap ?? 'contents'}>
+      <Tip label="Move up (Alt+↑)"><button type="button" data-qf="up" className={className} aria-label="Move up" aria-keyshortcuts="Alt+ArrowUp" disabled={!mover.can(k, -1)}
+        onClick={() => void mover.move(k, -1)}><ArrowUp size={12} /></button></Tip>
+      <Tip label="Move down (Alt+↓)"><button type="button" data-qf="down" className={className} aria-label="Move down" aria-keyshortcuts="Alt+ArrowDown" disabled={!mover.can(k, 1)}
+        onClick={() => void mover.move(k, 1)}><ArrowDown size={12} /></button></Tip>
+    </span>
+  );
+}
+
+function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: boolean; running: boolean; chat: string; mover: ReturnType<typeof useQueueMove> }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(q.text);
   const row = useRef<HTMLLIElement>(null);
@@ -342,15 +398,18 @@ function QueuedRow({ q, canEdit, running }: { q: Queued; canEdit: boolean; runni
   // Steering now or removing it takes the row away: focus goes to the message box.
   const away = (go: () => unknown) => { keepFocus(row.current); void go(); };
   return (
-    <li ref={row} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[13px] text-text-2">
+    <li ref={row} data-queue-id={q.id} onKeyDown={canEdit ? mover.onKeyDown({ chat, id: q.id }) : undefined}
+      className="group flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[13px] text-text-2">
       <CornerDownRight size={13} className="shrink-0 text-muted" />
       <span className="shrink-0 font-medium text-text">{KIND_LABEL[q.kind]}</span>
       <Tip label={q.text}><span className="min-w-0 truncate">{q.text}</span></Tip>
       {canEdit && (
         <span className="ml-auto flex shrink-0 gap-1.5 pl-2">
           {q.kind === 'message' && running && <button type="button" className={act} onClick={() => away(() => steerQueued(q.id))}>Steer now</button>}
-          {q.kind === 'message' && <button type="button" data-edit className={act} aria-label="Edit queued message" onClick={() => { setText(q.text); setEditing(true); }}><Pencil size={12} /></button>}
-          <button type="button" className={act} aria-label="Remove from the queue" onClick={() => away(() => editQueued(q.id, null))}><X size={13} /></button>
+          {/* The arrows show while the pointer or focus is on the row, so a waiting message stays calm to read. */}
+          <MoveButtons k={{ chat, id: q.id }} mover={mover} wrap="hidden group-focus-within:contents group-hover:contents" className={cx(act, 'disabled:opacity-40 disabled:hover:text-muted')} />
+          {q.kind === 'message' && <button type="button" data-edit data-qf="edit" className={act} aria-label="Edit queued message" onClick={() => { setText(q.text); setEditing(true); }}><Pencil size={12} /></button>}
+          <button type="button" data-qf="remove" className={act} aria-label="Remove from the queue" onClick={() => away(() => editQueued(q.id, null))}><X size={13} /></button>
         </span>
       )}
     </li>
@@ -360,7 +419,8 @@ function QueuedRow({ q, canEdit, running }: { q: Queued; canEdit: boolean; runni
 /** Messages waiting for Gemini, above the message box: steering first (they go in sooner), then the queue. */
 export function QueueList() {
   const { input, running, chat, globalPause, held } = useApp(useShallow(s => ({ input: s.input, running: s.running, chat: s.chat, globalPause: s.queue?.paused ?? null, held: s.queue?.held_until ?? null })));
-  if (!input || (!input.queue.length && !input.steering.length)) return null;
+  const mover = useQueueMove(true);
+  if (!input || !chat || (!input.queue.length && !input.steering.length)) return null;
   const paused = input.paused ?? globalPause;
   const here = running != null && running === chat;
   return (
@@ -381,11 +441,12 @@ export function QueueList() {
         </div>
       )}
       <ul aria-label="Waiting messages" className="flex flex-col gap-1">
-        {input.steering.map(q => <QueuedRow key={q.id} q={q} canEdit={false} running={here} />)}
+        {input.steering.map(q => <QueuedRow key={q.id} q={q} canEdit={false} running={here} chat={chat} mover={mover} />)}
         {input.queue.map((q, i) => q.kind === 'media'
           ? <MediaRow key={q.id} q={q} running={here} paused={!here && !!paused && i === 0} />
-          : <QueuedRow key={q.id} q={q} canEdit running={here} />)}
+          : <QueuedRow key={q.id} q={q} canEdit running={here} chat={chat} mover={mover} />)}
       </ul>
+      {mover.status}
     </div>
   );
 }

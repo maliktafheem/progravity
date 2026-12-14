@@ -825,3 +825,278 @@ mod tests {
         assert!(!confirmed_refusal(&credential("cfut_fake"), &generic_forbidden, |_| panic!("unexpected verification")));
     }
 }
+
+/// The app's side of the relay (`keep` and `serve`) against a local fake relay that speaks the
+/// Worker's `/connect` protocol (`relay/worker.js`): the Bearer secret, the version header,
+/// text frames, `ping`/`pong`. Unix only: it uses the same WebSocket client the app uses there
+/// (tokio-tungstenite), which also serves the fake; on Windows the app's client is WinHTTP and
+/// these cases stay live (docs/testing.md). Only real Cloudflare and the network stay live.
+#[cfg(all(test, not(windows)))]
+mod fake_relay {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use std::{collections::VecDeque, sync::Mutex};
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::{handshake::server as handshake, http, Message};
+
+    const SECRET: &str = "test-secret-for-the-fake-relay";
+    const ENTRY: usize = 3;
+
+    /// What the fake relay does with one connection attempt.
+    #[derive(Clone, Copy)]
+    enum Plan {
+        /// Refuse the upgrade with this HTTP status.
+        Refuse(u16),
+        /// Accept it and report this `RELAY_VERSION`.
+        Serve(u32),
+    }
+
+    /// One accepted connection, driven by the test.
+    struct Conn {
+        to_app: mpsc::UnboundedSender<Message>,
+        from_app: mpsc::UnboundedReceiver<String>,
+    }
+
+    impl Conn {
+        fn request(&self, id: &str, method: &str, path: &str, headers: &[(&str, &str)]) {
+            let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            let r = json!({ "id": id, "method": method, "path": path, "headers": headers, "body": "" });
+            // After the connection ended, nothing is delivered (the test then sees no answer).
+            let _ = self.to_app.send(Message::Text(r.to_string().into()));
+        }
+        /// The app's next answer (pings are answered by the relay and skipped).
+        async fn answer(&mut self) -> Option<Value> {
+            loop {
+                let m = tokio::time::timeout(Duration::from_secs(5), self.from_app.recv()).await.ok()??;
+                if m != "ping" { return serde_json::from_str(&m).ok(); }
+            }
+        }
+        /// The relay closes the connection, as when Cloudflare drops it.
+        fn drop_connection(self) {
+            let _ = self.to_app.send(Message::Close(None));
+        }
+    }
+
+    struct Fake {
+        host: String,
+        attempts: Arc<Mutex<Vec<Instant>>>,
+        conns: mpsc::UnboundedReceiver<Conn>,
+        /// Set when an accepted connection ended (the app or the relay closed it).
+        ended: Arc<tokio::sync::Notify>,
+    }
+
+    impl Fake {
+        /// A relay that follows `plans` in order, then `then` for every later attempt.
+        async fn start(plans: Vec<Plan>, then: Plan) -> Fake {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let host = listener.local_addr().unwrap().to_string();
+            let attempts = Arc::new(Mutex::new(Vec::new()));
+            let (conn_tx, conns) = mpsc::unbounded_channel();
+            let ended = Arc::new(tokio::sync::Notify::new());
+            let plans = Arc::new(Mutex::new(VecDeque::from(plans)));
+            let (seen, ended_bg) = (attempts.clone(), ended.clone());
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    seen.lock().unwrap().push(Instant::now());
+                    let plan = plans.lock().unwrap().pop_front().unwrap_or(then);
+                    let (conn_tx, ended) = (conn_tx.clone(), ended_bg.clone());
+                    tokio::spawn(async move {
+                        let check = |req: &handshake::Request, mut res: handshake::Response| {
+                            let refuse = |status: u16| {
+                                let mut e = handshake::ErrorResponse::new(Some("Forbidden.".into()));
+                                *e.status_mut() = http::StatusCode::from_u16(status).unwrap();
+                                e
+                            };
+                            // As the Worker: only `/connect`, only with this install's secret.
+                            let bearer = req.headers().get("authorization").and_then(|v| v.to_str().ok());
+                            if req.uri().path() != "/connect" || bearer != Some(&format!("Bearer {SECRET}")) {
+                                return Err(refuse(403));
+                            }
+                            match plan {
+                                Plan::Refuse(status) => Err(refuse(status)),
+                                Plan::Serve(version) => {
+                                    res.headers_mut().insert("X-Progravity-Relay-Version", version.to_string().parse().unwrap());
+                                    Ok(res)
+                                }
+                            }
+                        };
+                        let Ok(ws) = tokio_tungstenite::accept_hdr_async(stream, check).await else { return };
+                        let (mut write, mut read) = ws.split();
+                        let (to_app, mut outgoing) = mpsc::unbounded_channel::<Message>();
+                        let (incoming, from_app) = mpsc::unbounded_channel();
+                        let _ = conn_tx.send(Conn { to_app: to_app.clone(), from_app });
+                        loop {
+                            tokio::select! {
+                                m = outgoing.recv() => {
+                                    let Some(m) = m else { break };
+                                    let close = matches!(m, Message::Close(_));
+                                    if write.send(m).await.is_err() || close { break; }
+                                }
+                                m = read.next() => match m {
+                                    Some(Ok(Message::Text(t))) => {
+                                        // The Worker's automatic answer to the heartbeat.
+                                        if t.as_str() == "ping" { let _ = to_app.send(Message::Text("pong".into())); }
+                                        let _ = incoming.send(t.to_string());
+                                    }
+                                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {}
+                                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                                },
+                            }
+                        }
+                        ended.notify_one();
+                    });
+                }
+            });
+            Fake { host, attempts, conns, ended }
+        }
+
+        fn conf(&self) -> Conf {
+            Conf { origin: format!("https://{}", self.host), secret: SECRET.into(), linked: None, title: String::new(),
+                   set_up_at: None, set_up_version: None }
+        }
+
+        fn attempts(&self) -> usize { self.attempts.lock().unwrap().len() }
+
+        async fn next_conn(&mut self) -> Conn {
+            tokio::time::timeout(Duration::from_secs(10), self.conns.recv()).await.expect("the app connects").unwrap()
+        }
+    }
+
+    /// Runs `keep` for the fake relay; dropping the returned receiver stops it.
+    fn keep_with(conf: Conf, router: axum::Router) -> (tokio::sync::watch::Receiver<Result<(), String>>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = tokio::sync::watch::channel(Err(CONNECTING.to_string()));
+        let slots = Arc::new(tokio::sync::Semaphore::new(8));
+        let task = tokio::spawn(keep(crate::gemini::sim::app(), ENTRY, conf, router, Arc::new(tx), slots));
+        (rx, task)
+    }
+
+    async fn until(up: &mut tokio::sync::watch::Receiver<Result<(), String>>, want: impl Fn(&Result<(), String>) -> bool) -> Result<(), String> {
+        tokio::time::timeout(Duration::from_secs(10), up.wait_for(|v| want(v))).await.expect("the state the test waits for").unwrap().clone()
+    }
+
+    fn routes() -> axum::Router {
+        use axum::routing::get;
+        axum::Router::new()
+            .route("/fast", get(|| async { "fast" }))
+            .route("/slow", get(std::future::pending::<&'static str>))
+    }
+
+    async fn stop(up: tokio::sync::watch::Receiver<Result<(), String>>, task: tokio::task::JoinHandle<()>) {
+        drop(up);
+        tokio::time::timeout(Duration::from_secs(10), task).await.expect("keep stops when nobody listens").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dropped_connection_reconnects_after_the_backoff_and_serves_again() {
+        let mut fake = Fake::start(vec![], Plan::Serve(VERSION)).await;
+        let (mut up, task) = keep_with(fake.conf(), routes());
+        let mut first = fake.next_conn().await;
+        let _ = until(&mut up, Result::is_ok).await;
+        first.request("1", "GET", "/fast", &[]);
+        let answer = first.answer().await.unwrap();
+        assert_eq!((answer["id"].as_str(), answer["status"].as_u64(), answer["body"].as_str()), (Some("1"), Some(200), Some("fast")));
+
+        let dropped = Instant::now();
+        first.drop_connection();
+        assert_eq!(until(&mut up, Result::is_err).await, Err("the connection to the relay dropped".into()));
+        let mut second = fake.next_conn().await;
+        let waited = dropped.elapsed();
+        assert!(waited >= Duration::from_millis(900), "the existing backoff (1 s) before reconnecting, not {waited:?}");
+        let _ = until(&mut up, Result::is_ok).await;
+        second.request("2", "GET", "/fast", &[]);
+        assert_eq!(second.answer().await.unwrap()["status"], 200, "it serves again");
+        assert_eq!(fake.attempts(), 2);
+        stop(up, task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_persistent_403_ends_in_the_setup_again_reason_and_retries_at_the_backoff_pace() {
+        let fake = Fake::start(vec![], Plan::Refuse(403)).await;
+        let (mut up, task) = keep_with(fake.conf(), routes());
+        let reason = until(&mut up, |v| v.as_ref().is_err_and(|e| e == SETUP_AGAIN)).await;
+        assert_eq!(crate::relay_problem(&reason.unwrap_err()), Some(crate::startup::Reason::RelayRefused));
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        let attempts = fake.attempts.lock().unwrap().clone();
+        // Pauses of 1, 2 and 4 seconds: three or four attempts in 4.5 s, never a tight loop.
+        assert!((3..=4).contains(&attempts.len()), "{} attempts", attempts.len());
+        for pair in attempts.windows(2) {
+            assert!(pair[1] - pair[0] >= Duration::from_millis(900), "attempts {:?} apart", pair[1] - pair[0]);
+        }
+        assert_eq!(*up.borrow(), Err(SETUP_AGAIN.into()), "still the same reason");
+        stop(up, task).await;
+
+        // A wrong secret is the same refusal (the Worker answers 403).
+        let fake = Fake::start(vec![], Plan::Serve(VERSION)).await;
+        let (mut up, task) = keep_with(Conf { secret: "another-secret".into(), ..fake.conf() }, routes());
+        let _ = until(&mut up, |v| v.as_ref().is_err_and(|e| e == SETUP_AGAIN)).await;
+        stop(up, task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_403_while_cloudflare_publishes_retries_every_second() {
+        let mut fake = Fake::start(vec![Plan::Refuse(403), Plan::Refuse(403)], Plan::Serve(VERSION)).await;
+        let conf = Conf { set_up_at: Some(crate::store::now()), set_up_version: Some(VERSION), ..fake.conf() };
+        let (mut up, task) = keep_with(conf, routes());
+        let _ = until(&mut up, |v| v.as_ref().is_err_and(|e| e == PUBLISHING)).await;
+        fake.next_conn().await;
+        let _ = until(&mut up, Result::is_ok).await;
+        let attempts = fake.attempts.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 3);
+        assert!(attempts[2] - attempts[0] < Duration::from_millis(3500), "every second, not the growing backoff");
+        stop(up, task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_relayed_401_for_the_current_grant_starts_the_relink() {
+        let dir = crate::test_dir::test_dir();
+        let state = server::load(dir.path().join("connection.json")).unwrap();
+        let expired = state.lock().unwrap().expired_current_token(ENTRY);
+        let repair = state.lock().unwrap().live[ENTRY].repair.subscribe();
+        let mut fake = Fake::start(vec![], Plan::Serve(VERSION)).await;
+        let (mut up, task) = keep_with(fake.conf(), server::router(state.clone(), ENTRY));
+        let mut conn = fake.next_conn().await;
+        let _ = until(&mut up, Result::is_ok).await;
+
+        conn.request("1", "POST", "/mcp", &[("authorization", "Bearer not-a-token"), ("content-type", "application/json")]);
+        assert_eq!(conn.answer().await.unwrap()["status"], 401);
+        assert!(!*repair.borrow(), "an unknown token is only refused");
+        let bearer = format!("Bearer {expired}");
+        conn.request("2", "POST", "/mcp", &[("authorization", bearer.as_str()), ("content-type", "application/json")]);
+        let answer = conn.answer().await.unwrap();
+        assert_eq!(answer["status"], 401);
+        assert!(answer["headers"].to_string().contains("invalid_token"), "Google is asked to sign in again");
+        assert!(*repair.borrow(), "the expired token of the current grant starts the re-link");
+        stop(up, task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn another_relay_version_closes_the_connection_and_serves_nothing() {
+        let mut fake = Fake::start(vec![], Plan::Serve(VERSION - 1)).await;
+        let (mut up, task) = keep_with(fake.conf(), routes());
+        let mut conn = fake.next_conn().await;
+        let _ = until(&mut up, |v| v.as_ref().is_err_and(|e| e == OUTDATED)).await;
+        tokio::time::timeout(Duration::from_secs(5), fake.ended.notified()).await.expect("the app closes the connection");
+        conn.request("1", "GET", "/fast", &[]);
+        assert!(conn.answer().await.is_none(), "nothing is served");
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(fake.attempts(), 1, "no reconnect: the relay needs an update");
+        assert!(!task.is_finished(), "it waits for the update, which restarts it");
+        stop(up, task).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stalled_request_does_not_block_other_calls() {
+        let mut fake = Fake::start(vec![], Plan::Serve(VERSION)).await;
+        let (mut up, task) = keep_with(fake.conf(), routes());
+        let mut conn = fake.next_conn().await;
+        let _ = until(&mut up, Result::is_ok).await;
+        conn.request("slow", "GET", "/slow", &[]);
+        for i in 0..3 {
+            let id = format!("fast{i}");
+            conn.request(&id, "GET", "/fast", &[]);
+            let answer = tokio::time::timeout(Duration::from_secs(2), conn.answer()).await.expect("answered while /slow waits").unwrap();
+            assert_eq!(answer["id"], id.as_str());
+        }
+        stop(up, task).await;
+    }
+}

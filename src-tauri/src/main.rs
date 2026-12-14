@@ -195,7 +195,7 @@ fn main() {
         chat::interaction::chat_step_decide,
         chat::interaction::chat_request_dismiss,
         chat::interaction::chat_queue, chat::interaction::chat_steer,
-        chat::interaction::chat_queue_edit, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
+        chat::interaction::chat_queue_edit, chat::interaction::chat_queue_move, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
         chat::models_get,
         attach::attach_pick, attach::attach_add, attach::attach_paste, attach::attach_read, attach::attach_remove,
         chrome::chrome_snap, chrome::context_menu_pick, chrome::spell_suggest, chrome::spell_add,
@@ -495,6 +495,8 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let mut relay_changes = relay::CHANGED.subscribe();
+        api::first_run_done(|| conn.lock().unwrap().saved.entry(0).relay.is_some(), &mut relay_changes).await;
         if let Err(reason) = run_connection(&app, conn, changes).await {
             report_connection_issue(&app, 0, reason);
         }

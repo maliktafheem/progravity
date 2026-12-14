@@ -87,6 +87,13 @@ pub fn markdown_to_blocks(md: &str) -> Value {
     markdown_to_blocks_with_images(md, &[])
 }
 
+/// Gemini's suggested next question, written as `<FollowUp label="..." query="..."/>` on a line of
+/// its own. Gemini's page shows it as a button; here it showed as raw text (live 2026-12-14), and the
+/// owner wants no follow-up suggestions, so the line is dropped.
+fn is_follow_up(trimmed: &str) -> bool {
+    trimmed.starts_with("<FollowUp") && trimmed.ends_with("/>")
+}
+
 /// Parse a standalone Gemini generated-image placeholder line, either the URL form
 /// (`http://googleusercontent.com/image_generation_content/<idx>`) or the XML form
 /// (`<Image alt="..." src="image_generation_content/<id>"/>`).
@@ -135,6 +142,10 @@ pub fn markdown_to_blocks_with_images(md: &str, images: &[String]) -> Value {
         // Gemini's own confirmation card stands in the text as a bare placeholder URL until the
         // app answers the card; the card is the app's to show, the URL is never the reply.
         if trimmed.is_empty() || trimmed.starts_with(crate::gemini::protocol::ACTION_CARD_PREFIX) {
+            i += 1;
+            continue;
+        }
+        if is_follow_up(trimmed) {
             i += 1;
             continue;
         }
@@ -575,6 +586,12 @@ mod tests {
         );
         assert_eq!(arr[5], json!({ "t": "quote", "c": [{ "s": "note" }] }));
         assert_eq!(arr[6], json!({ "t": "hr" }));
+    }
+
+    #[test]
+    fn a_follow_up_tag_is_dropped() {
+        let md = "Done.\n\n<FollowUp label=\"Want a 3-number example?\" query=\"Give me one.\"/>\n<FollowUp nothing/>";
+        assert_eq!(markdown_to_blocks(md), json!([{ "t": "p", "c": [{ "s": "Done." }] }]));
     }
 
     #[test]

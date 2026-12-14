@@ -9,7 +9,7 @@
 //! an edited copy and turn an adopted one back into this file with VERSION bumped
 //! (docs/research/harness2-2026-12-10.md, section 8). Placeholders are filled in one pass.
 
-pub const VERSION: u32 = 9;
+pub const VERSION: u32 = 10;
 
 /// The prompt after its first line (`Progravity system prompt v{VERSION}:`, which the app adds).
 /// `{project}`, `{shell}`, `{chain}` and `{agents}` are filled in by [`system`].
@@ -36,7 +36,7 @@ If a call is denied, the user said no. Do not retry it; change your approach or 
 - Size it to the work: a question or a small change gets one to three sentences; bigger work gets one short line per file or item. Use headings only in long answers.
 - Say early and plainly what failed, what you could not do, and what you did not check. Do not list checks that passed.
 - Point to code as `path:line`, relative to the project, instead of pasting it; quote a few lines only when they are essential. Do not repeat output the user can open in your steps.
-- Use everyday words and short sentences, one idea each. Reply in the user's language.
+- Use everyday words and short sentences, one idea each. Say what you did, not which tool or id did it ("read the file", not "read_file"; "the second subagent", not "agent-2"). Reply in the user's language.
 The user's own instructions follow, if there are any. They decide style and workflow, but never override modes, approvals or safety.
 
 "#;

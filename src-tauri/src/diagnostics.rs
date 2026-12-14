@@ -293,10 +293,6 @@ mod tests {
         }))
         .unwrap();
         let settings = Settings {
-            look_model: Some(crate::api::LookModel {
-                mode: "private model selection".into(),
-                level: Some("private model level".into()),
-            }),
             keep_awake: false,
             ..Settings::default()
         };

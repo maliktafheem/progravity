@@ -189,6 +189,9 @@
   border: 1px solid var(--line);
   border-radius: 5px;
   padding: 0.1em 0.36em;
+  /* A chip that wraps keeps its border and padding on each line, not one box cut open at the break. */
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 .prose table { border-collapse: collapse; font-size: 13.5px; display: block; overflow-x: auto; max-width: 100%; border-radius: 8px; }
 .prose th, .prose td { border: 1px solid var(--line); padding: 7px 11px; text-align: left; vertical-align: top; }

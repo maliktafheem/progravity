@@ -80,6 +80,10 @@ pub struct TurnFrame {
     pub continuation_token: Option<String>,
     pub linked_connectors: Vec<String>,
     pub tool_calls: Vec<(String, String, i64)>,
+    /// A slot this parser reads held a value of another type than Gemini has always sent there
+    /// (task 30). The frame is still used for whatever did parse; a turn that ends with nothing
+    /// usable and such frames gets a typed reason instead of an empty reply.
+    pub unrecognised: bool,
 }
 
 impl TurnFrame {
@@ -148,7 +152,18 @@ pub enum WebChannelEvent {
     Content(Box<TurnFrame>),
     End,
     StatusError { code: i64, message: String },
+    /// A data frame whose outline does not match any shape Gemini has been seen to send (task 30).
+    /// It carries no frame text, so nothing of the frame can reach a log or the saved reply.
+    Unrecognised,
 }
+
+/// The reason a turn gets when its reply frames came in shapes this parser does not recognise and
+/// nothing usable was read from them (task 30). Fixed text: no frame content ever goes in it.
+pub const CHANGED_SHAPE_REASON: &str =
+    "Gemini's reply came in a shape Progravity does not recognise, so nothing of it could be read. Gemini may have changed its page; an update to Progravity may be needed.";
+
+/// The reason a turn gets when the reply stream stopped partway through a frame (task 30).
+pub const CUT_FRAME_REASON: &str = "Gemini's reply stopped partway through, before the reply was complete.";
 
 /// Incremental streaming parser for Google WebChannel `<len>\n<json>` reply frames.
 ///
@@ -161,6 +176,8 @@ pub struct WebChannelParser {
     depth: usize,
     in_string: bool,
     escaped: bool,
+    /// A length line has begun and its frame has not started yet.
+    announced: bool,
     pub last_id: u64,
 }
 
@@ -181,13 +198,18 @@ impl WebChannelParser {
                 return Err("WebChannel frame exceeded 2 MiB limit".into());
             }
             if !self.expecting_json {
-                if b.is_ascii_digit() || b.is_ascii_whitespace() {
+                if b.is_ascii_digit() {
+                    self.announced = true;
+                    continue;
+                }
+                if b.is_ascii_whitespace() {
                     continue;
                 }
                 if b != b'[' {
                     return Err(format!("unexpected WebChannel prefix byte: 0x{b:02x}"));
                 }
                 self.expecting_json = true;
+                self.announced = false;
                 self.depth = 1;
                 self.in_string = false;
                 self.escaped = false;
@@ -229,9 +251,9 @@ impl WebChannelParser {
         Ok(())
     }
 
-    #[cfg(test)]
+    /// True while a frame has started and not yet closed (a stream that ends here was cut).
     pub fn is_incomplete(&self) -> bool {
-        self.expecting_json
+        self.expecting_json || self.announced
     }
 
     fn dispatch_frame(
@@ -241,16 +263,17 @@ impl WebChannelParser {
     ) -> Result<(), String> {
         let items: Value =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid WebChannel JSON: {e}"))?;
-        let Some(arr) = items.as_array() else {
+        let Some(arr) = items.as_array().filter(|a| !a.is_empty()) else {
+            UNRECOGNISED_WHY.set("batch");
+            on_event(WebChannelEvent::Unrecognised);
             return Ok(());
         };
         for item in arr {
-            let Some(pair) = item.as_array() else {
+            let Some(pair) = item.as_array().filter(|pair| pair.len() >= 2) else {
+                UNRECOGNISED_WHY.set("pair");
+                on_event(WebChannelEvent::Unrecognised);
                 continue;
             };
-            if pair.len() < 2 {
-                continue;
-            }
             let seq = pair[0].as_u64().unwrap_or(self.last_id);
             if seq > self.last_id {
                 self.last_id = seq;
@@ -632,6 +655,18 @@ pub fn resolve_model_choice(
     Ok((model.hex_id.clone(), model.mode, think))
 }
 
+/// The quickest model and level for a look (vision.rs): the last available model before Auto in
+/// Gemini's order (4 Hydrogen in 2026-12) at its first level (Low). Chosen by place, not name, so a
+/// renamed model still works; fixed, because a look must finish in the 55 s a tool call gets
+/// (owner, 2026-12-14).
+pub fn look_model_choice(options: &[ModelOption]) -> Result<(String, u32, u32), String> {
+    let sorted = sort_models(options);
+    let model = sorted.iter().rev()
+        .find(|m| m.available && !m.name.eq_ignore_ascii_case("Auto"))
+        .ok_or("No Gemini model is available for looks.")?;
+    Ok((model.hex_id.clone(), model.mode, model.thinking_levels.first().map_or(0, |l| l.id)))
+}
+
 /// Detect a Gemini usage-limit signal from a WebChannel status error or reply text.
 /// Returns a concise human-readable reason (e.g. `"Limit resets ..."` or `"Gemini usage limit reached."`).
 pub fn detect_usage_limit(status_error: Option<&str>, text: &str) -> Option<String> {
@@ -663,25 +698,109 @@ pub fn detect_usage_limit(status_error: Option<&str>, text: &str) -> Option<Stri
     None
 }
 
+thread_local! {
+    static UNRECOGNISED_WHY: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+/// Which check marked the last frame classified on this thread unrecognised: a fixed code, never
+/// frame text, so `hollow.log` can say what changed (live 2026-12-14: every turn had some).
+pub(crate) fn unrecognised_why() -> &'static str {
+    UNRECOGNISED_WHY.get()
+}
+
+/// Notes `code` as the reason and returns the unrecognised event.
+fn unknown(code: &'static str) -> Option<WebChannelEvent> {
+    UNRECOGNISED_WHY.set(code);
+    Some(WebChannelEvent::Unrecognised)
+}
+
+#[cfg(test)]
+#[test]
+fn an_unrecognised_frame_says_which_check_caught_it() {
+    for (payload, code) in [
+        (serde_json::json!({ "x": 1 }), "object"),
+        (serde_json::json!(["mystery"]), "tag"),
+        (serde_json::json!([[null, null]]), "body"),
+        (serde_json::json!([[null, [1, null, null, null, null, null, null]]]), "candidates"),
+    ] {
+        assert!(matches!(classify_payload(1, &payload), Some(WebChannelEvent::Unrecognised)), "{payload}");
+        assert_eq!(unrecognised_why(), code, "{payload}");
+    }
+    // A known slot with a value of another type names that slot (live 2026-12-14: "slot_types:9"
+    // on a subagent turn, which did not say which slot).
+    let mut detail = vec![Value::Null; 43];
+    detail[1] = serde_json::json!(["c_abcd", "r_1234"]);
+    detail[42] = serde_json::json!(5);
+    let payload = serde_json::json!([[null, [1, null, null, null, null, null, [[1, ["r_1234"], null, [null, null, null, detail]]]]]]);
+    assert!(matches!(classify_payload(1, &payload), Some(WebChannelEvent::Content(f)) if f.unrecognised), "{payload}");
+    assert_eq!(unrecognised_why(), "slot_types_model");
+}
+
+#[cfg(test)]
+#[test]
+fn an_empty_image_list_and_a_tool_label_are_known_shapes() {
+    let frame = |s12_7: Value, slot6: Value| {
+        let cand = serde_json::json!(["rc_1", ["Hello"], null, null, null, null, null, null, null, null, null, null,
+            [null, null, null, null, null, null, null, s12_7]]);
+        let detail = serde_json::json!([null, ["c_abcd", "r_1234"], null, null, [cand], null, slot6]);
+        classify_payload(1, &serde_json::json!([[null, [1, null, null, null, null, null, [[0, ["r_1234"], null, [null, null, null, detail]]]]]]))
+    };
+    let label = serde_json::json!([null, null, null, null, null, ["Listing files"]]);
+    let Some(WebChannelEvent::Content(f)) = frame(serde_json::json!([]), label.clone()) else { panic!("content") };
+    assert!(!f.unrecognised, "seen live on every turn: {}", unrecognised_why());
+    assert_eq!(f.text.as_deref(), Some("Hello"));
+    // Slot 11 may name the turn's connector; a candidate ID there, or a connector elsewhere, moved.
+    let with = |slot: usize, v: Value| {
+        let cand = serde_json::json!(["rc_1", ["Hello"]]);
+        let mut detail = vec![Value::Null; 12];
+        detail[1] = serde_json::json!(["c_abcd", "r_1234"]);
+        detail[4] = serde_json::json!([cand]);
+        detail[slot] = v;
+        classify_payload(1, &serde_json::json!([[null, [1, null, null, null, null, null, [[0, ["r_1234"], null, [null, null, null, detail]]]]]]))
+    };
+    let conn = format!("{CONNECTOR_PREFIX}abc");
+    for (slot, v, moved) in [
+        (11, serde_json::json!([[null, [conn.clone()]]]), false),
+        (11, serde_json::json!([[null, ["rc_2"]]]), true),
+        (9, serde_json::json!([[null, [conn]]]), true),
+    ] {
+        let Some(WebChannelEvent::Content(f)) = with(slot, v.clone()) else { panic!("content") };
+        assert_eq!(f.unrecognised, moved, "slot {slot}: {v}");
+    }
+    // Anything more in those slots is still a changed shape.
+    for (s12_7, slot6, code) in [
+        (serde_json::json!(["x"]), label.clone(), "image_slot"),
+        (serde_json::json!([]), serde_json::json!([null, null, null, null, null, ["a"], 1]), "tool_slot"),
+        (serde_json::json!([]), serde_json::json!([null, null, null, null, 1, ["a"]]), "tool_slot"),
+        (serde_json::json!([]), serde_json::json!([null, null, null, null, null, [1]]), "tool_slot"),
+    ] {
+        let Some(WebChannelEvent::Content(f)) = frame(s12_7.clone(), slot6.clone()) else { panic!("content") };
+        assert!(f.unrecognised, "{s12_7} {slot6}");
+        assert_eq!(unrecognised_why(), code, "{s12_7} {slot6}");
+    }
+}
+
 pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
     if let Some(obj) = payload.as_object() {
         if let Some(sm) = obj.get("__sm__").and_then(|v| v.get("status")) {
             return Some(parse_status_error(sm));
         }
-        return None;
+        return unknown("object");
     }
-    let arr = payload.as_array()?;
-    if arr.is_empty() {
-        return None;
-    }
+    let Some(arr) = payload.as_array().filter(|a| !a.is_empty()) else {
+        return unknown("empty");
+    };
     if let Some(tag) = arr[0].as_str() {
         return match tag {
             "close" => Some(WebChannelEvent::End),
-            _ => None, // "noop", "c" (session id stays in-page)
+            "noop" | "c" => None, // the session id stays in-page
+            _ => unknown("tag"),
         };
     }
 
-    let msg = arr[0].as_array()?;
+    let Some(msg) = arr[0].as_array() else {
+        return unknown("msg");
+    };
     if msg.len() == 1 && msg[0].as_array().is_some_and(Vec::is_empty) {
         return Some(WebChannelEvent::Ack);
     }
@@ -694,24 +813,45 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
         return Some(WebChannelEvent::End);
     }
 
-    let body = msg.get(1)?.as_array()?;
+    // The outline every content frame has had: [[null, [counter, …, [[done, [reply], _, [_, _, _, detail]]]]]].
+    let Some(body) = msg.get(1).and_then(Value::as_array) else {
+        return unknown("body");
+    };
     let counter = body
         .first()
         .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
-    let cands = body.get(6)?.as_array()?;
-    let first = cands.first()?.as_array()?;
-    let done = first.first().and_then(Value::as_i64) == Some(1);
+    let Some(first) = body
+        .get(6)
+        .and_then(Value::as_array)
+        .and_then(|cands| cands.first())
+        .and_then(Value::as_array)
+    else {
+        return unknown("candidates");
+    };
+    let Some(done) = first.first().and_then(Value::as_i64).map(|d| d == 1) else {
+        return unknown("done");
+    };
     let outer_reply = first
         .get(1)
         .and_then(Value::as_array)
         .and_then(|a| a.first())
         .and_then(Value::as_str);
-    let detail = first
+    let Some(detail) = first
         .get(3)
         .and_then(Value::as_array)
         .and_then(|wrap| wrap.get(3))
-        .and_then(Value::as_array);
-
+        .and_then(Value::as_array)
+    else {
+        return unknown("detail");
+    };
+    let mut why = if let Some(code) = unknown_slot_type(first, detail) {
+        Some(code)
+    } else if !detail.get(1).is_some_and(Value::is_array) {
+        Some("ids_slot")
+    } else {
+        None
+    };
+    let has_candidate = detail.get(4).and_then(Value::as_array).and_then(|c| c.first()).is_some_and(Value::is_array);
     let mut conversation = None;
     let mut reply = None;
     let mut text = None;
@@ -725,7 +865,8 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
     let mut linked_connectors = Vec::new();
     let mut tool_calls = Vec::new();
 
-    if let Some(d) = detail {
+    {
+        let d = detail;
         // detail[1] = ["c_<conv>", "r_<reply>"]
         if let Some(ids) = d.get(1).and_then(Value::as_array) {
             if let Some(c) = ids
@@ -878,6 +1019,49 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
         }
     }
 
+    // A slot that holds something but gave none of what it has always held changed its shape,
+    // and a candidate or tool part found outside its slot means the slots moved.
+    let cand = detail.get(4).and_then(Value::as_array).and_then(|c| c.first()).and_then(Value::as_array);
+    let s12 = cand.and_then(|c| c.get(12));
+    let held = |v: Option<&Value>| v.is_some_and(|v| !v.is_null());
+    // Seen live 2026-12-14 on every turn, and harmless: an empty image list in the candidate's
+    // image slot, and a tool slot holding only a list of strings at [5] (a label), with no
+    // announcement at [1]. Anything else in those slots still counts as a changed shape.
+    let images_held = |v: Option<&Value>| held(v) && !v.and_then(Value::as_array).is_some_and(Vec::is_empty);
+    let label_only = |v: Option<&Value>| {
+        v.and_then(Value::as_array).is_some_and(|slot| {
+            slot.len() == 6
+                && slot[..5].iter().all(Value::is_null)
+                && slot[5].as_array().is_some_and(|l| l.iter().all(Value::is_string))
+        })
+    };
+    let checks = [
+        (has_candidate && text.is_none() && thoughts.is_none() && generated_images.is_empty() && consent_card.is_none(), "empty_candidate"),
+        (held(detail.get(4)) && !has_candidate, "candidate_slot"),
+        (held(detail.get(6)) && tool_announcement.is_none() && !label_only(detail.get(6)), "tool_slot"),
+        // Status 1 and 4 have always come with the calling marker, and every announcement with a title.
+        (tool_announcement.as_ref().is_some_and(|t| {
+            t.title.is_empty() || (matches!(t.status, 1 | 4) && t.marker.as_deref() != Some(CALLING_MARKER))
+        }), "tool_announcement"),
+        (detail.get(24).and_then(|m| m.get(0)).and_then(Value::as_array).is_some_and(|c| !c.is_empty()) && tool_calls.is_empty(), "call_slot"),
+        (held(s12.and_then(|s| s.get(34))) && consent_card.is_none(), "card_slot"),
+        (images_held(s12.and_then(|s| s.get(7))) && generated_images.is_empty(), "image_slot"),
+        // Slot 11 names the connector the turn used (seen live 2026-12-14, once per turn).
+        (detail.iter().enumerate().any(|(i, v)| match i {
+            4 | 6 | 24 => false,
+            11 => holds_moved_part(v, false),
+            _ => holds_moved_part(v, true),
+        }), "moved_part"),
+        (!ids_have_known_prefixes(detail.get(1)), "id_prefix"),
+    ];
+    if why.is_none() {
+        why = checks.iter().find(|(hit, _)| *hit).map(|(_, code)| *code);
+    }
+    let unrecognised = why.is_some();
+    if let Some(code) = why {
+        UNRECOGNISED_WHY.set(code);
+    }
+
     if !done
         && conversation.is_none()
         && reply.is_none()
@@ -890,7 +1074,7 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
         && chat_title.is_none()
         && continuation_token.is_none()
     {
-        return None;
+        return unrecognised.then_some(WebChannelEvent::Unrecognised);
     }
 
     Some(WebChannelEvent::Content(Box::new(TurnFrame {
@@ -909,7 +1093,57 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
         continuation_token,
         linked_connectors,
         tool_calls,
+        unrecognised,
     })))
+}
+
+/// A candidate id (`rc_…`) or a connector id inside `v`: parts that belong in detail[4], [6] or [24].
+fn holds_moved_part(v: &Value, connectors: bool) -> bool {
+    match v {
+        Value::String(s) => s.starts_with("rc_") || (connectors && s.starts_with(CONNECTOR_PREFIX)),
+        Value::Array(a) => a.iter().any(|x| holds_moved_part(x, connectors)),
+        Value::Object(o) => o.values().any(|x| holds_moved_part(x, connectors)),
+        _ => false,
+    }
+}
+
+/// detail[1] is `["c_<conversation>", "r_<reply>"]`; the reply may be empty early in a turn.
+fn ids_have_known_prefixes(ids: Option<&Value>) -> bool {
+    let Some(ids) = ids.and_then(Value::as_array) else { return true };
+    let conv = ids.first().and_then(Value::as_str);
+    let reply = ids.get(1).and_then(Value::as_str);
+    conv.is_none_or(|c| c.starts_with("c_")) && reply.is_none_or(|r| r.is_empty() || r.starts_with("r_"))
+}
+
+/// Whether each slot `classify_payload` reads holds the type Gemini has always sent there, or
+/// nothing (`null`, or the array ends before it: Gemini drops trailing empty slots). A slot of
+/// another type means the frame's shape changed (task 30).
+/// Which known slot holds a value of an unknown type, if any: the `why=` code names it.
+fn unknown_slot_type(first: &[Value], detail: &[Value]) -> Option<&'static str> {
+    fn is(v: Option<&Value>, ok: impl Fn(&Value) -> bool) -> bool {
+        v.is_none_or(|v| v.is_null() || ok(v))
+    }
+    fn strings_or_null(v: &Value) -> bool {
+        v.as_array().is_some_and(|a| a.iter().all(|x| x.is_null() || x.is_string()))
+    }
+    let cand = detail.get(4).and_then(Value::as_array).and_then(|c| c.first());
+    let cand = cand.and_then(Value::as_array);
+    let checks: [(&'static str, bool); 11] = [
+        ("slot_types_reply", is(first.get(1), strings_or_null)),
+        ("slot_types_ids", is(detail.get(1), strings_or_null)),
+        ("slot_types_candidates", is(detail.get(4), |v| v.as_array().is_some_and(|c| c.iter().all(Value::is_array)))),
+        ("slot_types_cand_id", cand.is_none_or(|c| is(c.get(1), |v| v.as_array().and_then(|a| a.first()).is_some_and(Value::is_string)))),
+        ("slot_types_cand_images", cand.is_none_or(|c| is(c.get(12), Value::is_array))),
+        ("slot_types_cand_thoughts", cand.is_none_or(|c| is(c.get(37), |v| {
+            v.as_array().and_then(|a| a.first()).and_then(Value::as_array).and_then(|b| b.first()).is_some_and(Value::is_string)
+        }))),
+        ("slot_types_6", is(detail.get(6), Value::is_array)),
+        ("slot_types_title", is(detail.get(10), |v| v.as_array().and_then(|a| a.first()).is_some_and(Value::is_string))),
+        ("slot_types_24", is(detail.get(24), Value::is_array)),
+        ("slot_types_token", is(detail.get(25), Value::is_string)),
+        ("slot_types_model", is(detail.get(42), Value::is_string)),
+    ];
+    checks.into_iter().find(|(_, ok)| !ok).map(|(code, _)| code)
 }
 
 fn parse_status_error(status: &Value) -> WebChannelEvent {
@@ -1069,21 +1303,67 @@ mod tests {
         assert!(frame.has_turn_content());
     }
 
+    // Real frames captured from signed-in Windows Gate B (2026-12-06); continuation token at detail[25].
+    const GATE_B_STREAM: &str = concat!(
+        "14\n[[1,[\"noop\"]]]",
+        "12\n[[2,[[[]]]]]",
+        "147\n[[3,[[null,[\"1\",null,null,null,null,null,[[0,[\"c93c6873-fb65-4dbb-bf5c-9440b9f4e200\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"\"]]]]]]]]]]",
+        "147\n[[4,[[null,[\"2\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"]]]]]]]]]]",
+        "338\n[[5,[[null,[\"3\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,[null,[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\",[null,null,\"Progravity\",\"\",null,\"Connecting to {tool_logo_placeholder} {tool_name_placeholder}\"],1]]]]]]]]]]]",
+        "269\n[[6,[[null,[\"4\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,[null,[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\",[null,null,\"Progravity\",\"\"],5]]]]]]]]]]]",
+        "500\n[[9,[[null,[\"7\",null,null,null,null,null,[[1,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,[[\"rc_0fe61e46a36fbee5\",[\"0\"]]],null,null,null,\"IN\",null,null,null,null,null,1,null,null,null,null,\"en\",null,null,null,1,[[[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\",\"list_files\",2]],[0,1,0],[0,0,0,0,0,0],0,[],null,[[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\"],[\"custom_mcp__c97c781042343a68000661e5dfab5fad066c77cafe0dc983\"]],null,null,0],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,\"3.5 Flash-Lite\"]]]]]]]]]",
+        "211\n[[10,[[null,[\"8\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,null,null,null,null,[\"Project File Count\"]]]]]]]]]]",
+        "296\n[[11,[[null,[\"9\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,\"AwAAAAAAAAAQANM7mBjXKZR5a9yDJBo\"]]]]]]]]]",
+        "28\n[[13,[[null,null,null,[]]]]]"
+    );
+
+    const IMAGE_FRAME: &str = r#"[[9,[[null,["7",null,null,null,null,null,[[1,["r_5244a3ffcac1deac"],null,[null,null,null,[null,["c_427d24f45fe44866","r_5244a3ffcac1deac"],null,null,[["rc_b4f9b0b11e10154f",["http://googleusercontent.com/image_generation_content/0"],null,null,null,null,null,null,[2],null,null,null,[null,null,null,null,null,null,null,[[[[null,null,null,[null,1,"watermarked_img_1.png","https://lh3.googleusercontent.com/gg-dl/example-image-id",null,"$AdToken",null,null,null,["1796546432",840499441],null,"image/png",null,null,null,[1408,768,"1127976"]]],["http://googleusercontent.com/image_generation_content/0_1108"],null,[22],null,null,null,null,"im_b3697e5607a77356"]],null,[1]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,"Nano Banana 2 Lite"]]]]]]]]]"#;
+
+    const TITLE_FRAME: &str = r#"[[10,[[null,["8",null,null,null,null,null,[[0,["r_5244a3ffcac1deac"],null,[null,null,null,[null,["c_427d24f45fe44866","r_5244a3ffcac1deac"],null,null,null,null,null,null,null,null,["Blue Sphere Generation"]]]]]]]]]]"#;
+
+    const TOKEN_FRAME: &str = r#"[[11,[[null,["9",null,null,null,null,null,[[0,["r_5244a3ffcac1deac"],null,[null,null,null,[null,["c_427d24f45fe44866","r_5244a3ffcac1deac"],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,"AwAAAAexample"]]]]]]]]]"#;
+
+    /// Inline fixtures matching verbatim Windows consent-turn1/turn2 frames (self-contained).
+    fn consent_stream() -> String {
+        let card_payload = r#"[null,"Progravity","Let Gemini use **write file**?",null,null,null,[["Always allow",[null,null,null,"Always allow"]]],[["Allow once",[null,null,null,"Allow once"]]],[["Don't allow",[null,null,null,"Don't allow"]]],2,"help",[[null,null,"* Path: card1.txt\n* Content: CARD-ONE\n",1]]]"#;
+        let card_frame = {
+            let mut slot12 = vec![Value::Null; 35];
+            let card_val: Value = serde_json::from_str(card_payload).unwrap();
+            slot12[34] = serde_json::json!([
+                [["http://googleusercontent.com/action_card_content/286f86c1"], Value::Null, card_val]
+            ]);
+            let mut cand = vec![Value::Null; 13];
+            cand[0] = serde_json::json!("rc_6bc4c7d9e0c7be59");
+            cand[1] = serde_json::json!([" \n\nhttp://googleusercontent.com/action_card_content/286f86c1"]);
+            cand[12] = Value::Array(slot12);
+            let detail = serde_json::json!([
+                Value::Null,
+                ["c_241b8f40f4a4857a", "r_709e3cf1e3b32ca5"],
+                Value::Null,
+                Value::Null,
+                [Value::Array(cand)]
+            ]);
+            let frame = serde_json::json!([[
+                5,
+                [[Value::Null, ["3", Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, [[
+                    1,
+                    ["r_709e3cf1e3b32ca5"],
+                    Value::Null,
+                    [Value::Null, Value::Null, Value::Null, detail]
+                ]]]]]
+            ]]).to_string();
+            format!("{}\n{frame}", frame.len())
+        };
+        let cont_frame = format!(
+            "296\n[[7,[[null,[\"5\",null,null,null,null,null,[[0,[\"r_709e3cf1e3b32ca5\"],null,[null,null,null,[null,[\"c_241b8f40f4a4857a\",\"r_709e3cf1e3b32ca5\"],{}\"AwAAAAAAAAAQANM7mBjXKZSJtBeeJBo\"]]]]]]]]]",
+            "null,".repeat(23)
+        );
+        format!("{card_frame}{cont_frame}")
+    }
+
     #[tokio::test]
     async fn parses_real_signed_in_gate_a_and_gate_b_frames_and_binds_tool_call() {
-        // Real frames captured from signed-in Windows Gate B (2026-12-06); continuation token at detail[25].
-        let stream = concat!(
-            "14\n[[1,[\"noop\"]]]",
-            "12\n[[2,[[[]]]]]",
-            "147\n[[3,[[null,[\"1\",null,null,null,null,null,[[0,[\"c93c6873-fb65-4dbb-bf5c-9440b9f4e200\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"\"]]]]]]]]]]",
-            "147\n[[4,[[null,[\"2\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"]]]]]]]]]]",
-            "338\n[[5,[[null,[\"3\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,[null,[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\",[null,null,\"Progravity\",\"\",null,\"Connecting to {tool_logo_placeholder} {tool_name_placeholder}\"],1]]]]]]]]]]]",
-            "269\n[[6,[[null,[\"4\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,[null,[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\",[null,null,\"Progravity\",\"\"],5]]]]]]]]]]]",
-            "500\n[[9,[[null,[\"7\",null,null,null,null,null,[[1,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,[[\"rc_0fe61e46a36fbee5\",[\"0\"]]],null,null,null,\"IN\",null,null,null,null,null,1,null,null,null,null,\"en\",null,null,null,1,[[[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\",\"list_files\",2]],[0,1,0],[0,0,0,0,0,0],0,[],null,[[\"custom_mcp__fe1de003776333b7000661e29a889b1708e191846a070398\"],[\"custom_mcp__c97c781042343a68000661e5dfab5fad066c77cafe0dc983\"]],null,null,0],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,\"3.5 Flash-Lite\"]]]]]]]]]",
-            "211\n[[10,[[null,[\"8\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,null,null,null,null,[\"Project File Count\"]]]]]]]]]]",
-            "296\n[[11,[[null,[\"9\",null,null,null,null,null,[[0,[\"r_bdee03d8498bbbc3\"],null,[null,null,null,[null,[\"c_9b7a7cd47ecf5dbf\",\"r_bdee03d8498bbbc3\"],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,\"AwAAAAAAAAAQANM7mBjXKZR5a9yDJBo\"]]]]]]]]]",
-            "28\n[[13,[[null,null,null,[]]]]]"
-        );
+        let stream = GATE_B_STREAM;
 
         let mut parser = WebChannelParser::new();
         let mut events = Vec::new();
@@ -1152,41 +1432,7 @@ mod tests {
 
     #[test]
     fn parses_real_consent_card_and_detail_25_token_from_captured_turns() {
-        // Inline fixtures matching verbatim Windows consent-turn1/turn2 frames (self-contained).
-        let card_payload = r#"[null,"Progravity","Let Gemini use **write file**?",null,null,null,[["Always allow",[null,null,null,"Always allow"]]],[["Allow once",[null,null,null,"Allow once"]]],[["Don't allow",[null,null,null,"Don't allow"]]],2,"help",[[null,null,"* Path: card1.txt\n* Content: CARD-ONE\n",1]]]"#;
-        let card_frame = {
-            let mut slot12 = vec![Value::Null; 35];
-            let card_val: Value = serde_json::from_str(card_payload).unwrap();
-            slot12[34] = serde_json::json!([
-                [["http://googleusercontent.com/action_card_content/286f86c1"], Value::Null, card_val]
-            ]);
-            let mut cand = vec![Value::Null; 13];
-            cand[0] = serde_json::json!("rc_6bc4c7d9e0c7be59");
-            cand[1] = serde_json::json!([" \n\nhttp://googleusercontent.com/action_card_content/286f86c1"]);
-            cand[12] = Value::Array(slot12);
-            let detail = serde_json::json!([
-                Value::Null,
-                ["c_241b8f40f4a4857a", "r_709e3cf1e3b32ca5"],
-                Value::Null,
-                Value::Null,
-                [Value::Array(cand)]
-            ]);
-            let frame = serde_json::json!([[
-                5,
-                [[Value::Null, ["3", Value::Null, Value::Null, Value::Null, Value::Null, Value::Null, [[
-                    1,
-                    ["r_709e3cf1e3b32ca5"],
-                    Value::Null,
-                    [Value::Null, Value::Null, Value::Null, detail]
-                ]]]]]
-            ]]).to_string();
-            format!("{}\n{frame}", frame.len())
-        };
-        let cont_frame = format!(
-            "296\n[[7,[[null,[\"5\",null,null,null,null,null,[[0,[\"r_709e3cf1e3b32ca5\"],null,[null,null,null,[null,[\"c_241b8f40f4a4857a\",\"r_709e3cf1e3b32ca5\"],{}\"AwAAAAAAAAAQANM7mBjXKZSJtBeeJBo\"]]]]]]]]]",
-            "null,".repeat(23)
-        );
-        let stream = format!("{card_frame}{cont_frame}");
+        let stream = consent_stream();
         let mut parser = WebChannelParser::new();
         let mut card = None;
         let mut cont = None;
@@ -1214,12 +1460,9 @@ mod tests {
     fn parses_generated_image_url_from_live_image_reply_frame() {
         // Structure verified against docs/research/agent2-step2-2026-12-06/image-reply.frames.txt:
         // detail[4][0][12][7][0][i][0][3][3] holds the https://lh3.googleusercontent.com/gg-dl/... URL.
-        let image_frame = r#"[[9,[[null,["7",null,null,null,null,null,[[1,["r_5244a3ffcac1deac"],null,[null,null,null,[null,["c_427d24f45fe44866","r_5244a3ffcac1deac"],null,null,[["rc_b4f9b0b11e10154f",["http://googleusercontent.com/image_generation_content/0"],null,null,null,null,null,null,[2],null,null,null,[null,null,null,null,null,null,null,[[[[null,null,null,[null,1,"watermarked_img_1.png","https://lh3.googleusercontent.com/gg-dl/example-image-id",null,"$AdToken",null,null,null,["1796546432",840499441],null,"image/png",null,null,null,[1408,768,"1127976"]]],["http://googleusercontent.com/image_generation_content/0_1108"],null,[22],null,null,null,null,"im_b3697e5607a77356"]],null,[1]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,"Nano Banana 2 Lite"]]]]]]]]]"#;
-        let title_frame = r#"[[10,[[null,["8",null,null,null,null,null,[[0,["r_5244a3ffcac1deac"],null,[null,null,null,[null,["c_427d24f45fe44866","r_5244a3ffcac1deac"],null,null,null,null,null,null,null,null,["Blue Sphere Generation"]]]]]]]]]]"#;
-        let token_frame = r#"[[11,[[null,["9",null,null,null,null,null,[[0,["r_5244a3ffcac1deac"],null,[null,null,null,[null,["c_427d24f45fe44866","r_5244a3ffcac1deac"],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,"AwAAAAexample"]]]]]]]]]"#;
 
         let mut wire = String::new();
-        for f in [image_frame, title_frame, token_frame] {
+        for f in [IMAGE_FRAME, TITLE_FRAME, TOKEN_FRAME] {
             wire.push_str(&format!("{}
 {}
 ", f.len(), f));
@@ -1344,6 +1587,23 @@ mod tests {
             Caller::Nobody
         );
         cap.close(true);
+    }
+
+    #[test]
+    fn a_look_takes_the_last_model_before_auto_at_its_first_level_whatever_its_name() {
+        let model = |hex: &str, name: &str, available: bool| ModelOption {
+            hex_id: hex.into(), name: name.into(), subtitle: String::new(), mode: 1, available,
+            thinking_levels: vec![
+                ThinkingLevel { id: 7, label: "Low".into(), subtitle: String::new() },
+                ThinkingLevel { id: 9, label: "High".into(), subtitle: String::new() },
+            ],
+        };
+        let live = [model("a", "Auto", true), model("h", "4 Hydrogen", true), model("c", "4 Carbon", false), model("n", "4 Neon", true)];
+        assert_eq!(look_model_choice(&live).unwrap(), ("h".into(), 1, 7));
+        // Renamed models keep Gemini's own order.
+        let renamed = [model("x", "5 Xenon", true), model("k", "5 Krypton", true), model("a", "Auto", true)];
+        assert_eq!(look_model_choice(&renamed).unwrap().0, "k");
+        assert!(look_model_choice(&[model("a", "Auto", true), model("n", "4 Neon", false)]).is_err());
     }
 
     #[test]
@@ -1508,5 +1768,286 @@ mod tests {
         assert!(rb.contains("%61t=<redacted>"));
         assert!(rb.contains("%41uthorization=<redacted>"));
         assert!(rb.contains("count=1"));
+    }
+
+    // Task 30: Gemini's frames in changed shapes. Every fixture above and a set of simulator
+    // frames are mutated in a loop: a field removed, a field of another type, an array shortened,
+    // extra fields, reordered entries, and the frame cut short. None may panic; each mutation
+    // either parses exactly as the original did, or is marked (an `Unrecognised` event, a content
+    // frame marked `unrecognised`, a status error, or a parser error), so a turn built only of
+    // such frames ends with a typed reason instead of an empty reply (hollow.rs).
+
+    /// Every frame fixture: the real captured ones above and frames the simulator builds.
+    fn shape_fixtures() -> Vec<Value> {
+        let mut wire = String::from(GATE_B_STREAM);
+        wire.push_str(&consent_stream());
+        for f in [IMAGE_FRAME, TITLE_FRAME, TOKEN_FRAME] {
+            wire.push_str(f);
+        }
+        use crate::gemini::sim::{Card, Downlink, Ev, Frame};
+        let mut d = Downlink::new();
+        let card = Card {
+            entry_title: "Progravity".into(),
+            tool: "write file".into(),
+            details: "* Path: a.txt\n".into(),
+            options: vec!["Always allow".into(), "Allow once".into(), "Don't allow".into()],
+        };
+        let sim = [
+            d.chunk(&[Frame::of("5c0ffee0", "5e1f0001")]),
+            d.chunk(&[Frame::of("5c0ffee0", "5e1f0001").thoughts("Thinking it over")]),
+            d.chunk(&[Frame::of("5c0ffee0", "5e1f0001").text("Hello there.").model("3.5 Flash")]),
+            d.chunk(&[Frame::of("5c0ffee0", "5e1f0001").text("Calling.").tool(0, "Progravity", 1)]),
+            d.chunk(&[Frame::of("5c0ffee0", "5e1f0001").text("Allow?").card(card)]),
+            d.chunk(&[Frame::of("5c0ffee0", "5e1f0001").text("Done.").title("Greeting").token("t1").done()]),
+            d.status_error(8, "RESOURCE_EXHAUSTED"),
+        ];
+        for ev in sim {
+            let Ev::Chunk(c) = ev else { unreachable!() };
+            wire.push_str(&c);
+        }
+        let frames: Vec<Value> = serde_json::Deserializer::from_str(&wire)
+            .into_iter::<Value>()
+            .map(|v| v.expect("fixture JSON"))
+            .filter(Value::is_array)
+            .collect();
+        assert!(frames.len() >= 20, "{} fixture frames", frames.len());
+        frames
+    }
+
+    fn wire_of(frame: &Value) -> String {
+        let json = frame.to_string();
+        format!("{}\n{json}", json.len())
+    }
+
+    /// Feed `wire` in `step`-byte chunks; the events, the parser's error, and whether a frame is open.
+    fn feed_all(wire: &str, step: usize) -> (Vec<WebChannelEvent>, Option<String>, bool) {
+        let mut parser = WebChannelParser::new();
+        let mut events = Vec::new();
+        for chunk in wire.as_bytes().chunks(step) {
+            if let Err(e) = parser.feed(chunk, |ev| events.push(ev)) {
+                return (events, Some(e), parser.is_incomplete());
+            }
+        }
+        (events, None, parser.is_incomplete())
+    }
+
+    fn marked(events: &[WebChannelEvent], err: &Option<String>) -> bool {
+        err.is_some()
+            || events.iter().any(|e| match e {
+                WebChannelEvent::Unrecognised | WebChannelEvent::StatusError { .. } => true,
+                WebChannelEvent::Content(f) => f.unrecognised,
+                _ => false,
+            })
+    }
+
+    /// The events with each frame's position cleared: a changed sequence number moves no content.
+    fn normalized(events: &[WebChannelEvent]) -> Vec<WebChannelEvent> {
+        events
+            .iter()
+            .cloned()
+            .map(|e| match e {
+                WebChannelEvent::Content(mut f) => {
+                    f.position = (0, 0);
+                    WebChannelEvent::Content(f)
+                }
+                other => other,
+            })
+            .collect()
+    }
+
+    /// What a turn shows from these events: text, thoughts, images, consent card and tool calls.
+    /// (Ids, title, model and token are metadata: a frame that loses one still has its reply.)
+    type Shown = (Option<String>, Option<String>, Vec<String>, Option<ConsentCard>, Vec<(String, String, i64)>);
+    fn shown(events: &[WebChannelEvent]) -> Vec<Shown> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                WebChannelEvent::Content(f) => Some((
+                    f.text.clone(),
+                    f.thoughts.clone(),
+                    f.generated_images.clone(),
+                    f.consent_card.clone(),
+                    f.tool_calls.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn shows_something(events: &[WebChannelEvent]) -> bool {
+        events.iter().any(|e| matches!(e, WebChannelEvent::Content(f) if f.has_turn_content()))
+    }
+
+    /// Paths (array indexes and object keys) to every array and object inside `v`.
+    fn containers(v: &Value, path: &mut Vec<Value>, out: &mut Vec<Vec<Value>>) {
+        match v {
+            Value::Array(a) => {
+                out.push(path.clone());
+                for (i, x) in a.iter().enumerate() {
+                    path.push(Value::from(i));
+                    containers(x, path, out);
+                    path.pop();
+                }
+            }
+            Value::Object(o) => {
+                out.push(path.clone());
+                for (k, x) in o {
+                    path.push(Value::from(k.as_str()));
+                    containers(x, path, out);
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn at<'a>(v: &'a mut Value, path: &[Value]) -> &'a mut Value {
+        path.iter().fold(v, |v, step| match step {
+            Value::Number(n) => &mut v[n.as_u64().unwrap() as usize],
+            Value::String(k) => &mut v[k.as_str()],
+            _ => unreachable!(),
+        })
+    }
+
+    /// The same value as another JSON type (a string for an array, a number for a string, ...).
+    fn retyped(v: &Value) -> Value {
+        match v {
+            Value::String(_) => serde_json::json!(7),
+            Value::Number(_) => serde_json::json!("7"),
+            Value::Bool(_) => serde_json::json!("x"),
+            Value::Array(_) => serde_json::json!("x"),
+            Value::Object(_) => serde_json::json!([]),
+            Value::Null => serde_json::json!({}),
+        }
+    }
+
+    /// Every mutation of `frame`, each with the class it belongs to.
+    fn mutations(frame: &Value) -> Vec<(&'static str, Value)> {
+        let mut paths = Vec::new();
+        containers(frame, &mut Vec::new(), &mut paths);
+        let mut out = Vec::new();
+        for path in paths {
+            let mut push = |class, change: &dyn Fn(&mut Value)| {
+                let mut m = frame.clone();
+                change(at(&mut m, &path));
+                if &m != frame {
+                    out.push((class, m));
+                }
+            };
+            match at(&mut frame.clone(), &path).clone() {
+                Value::Array(a) => {
+                    for i in 0..a.len() {
+                        push("field removed", &|v| {
+                            v.as_array_mut().unwrap().remove(i);
+                        });
+                        if !a[i].is_null() {
+                            push("field of another type", &|v| v[i] = retyped(&v[i]));
+                        }
+                    }
+                    for keep in [0, a.len() / 2] {
+                        push("array shortened", &|v| v.as_array_mut().unwrap().truncate(keep));
+                    }
+                    push("extra fields", &|v| v.as_array_mut().unwrap().push(serde_json::json!("extra")));
+                    push("extra fields", &|v| v.as_array_mut().unwrap().push(serde_json::json!([1, { "x": null }])));
+                    push("reordered entries", &|v| v.as_array_mut().unwrap().reverse());
+                    if a.len() >= 2 {
+                        push("reordered entries", &|v| v.as_array_mut().unwrap().swap(0, 1));
+                    }
+                }
+                Value::Object(o) => {
+                    for k in o.keys() {
+                        push("field removed", &|v| {
+                            v.as_object_mut().unwrap().remove(k);
+                        });
+                        push("field of another type", &|v| v[k.as_str()] = retyped(&v[k.as_str()]));
+                    }
+                    push("extra fields", &|v| {
+                        v.as_object_mut().unwrap().insert("extra".into(), serde_json::json!(1));
+                    });
+                }
+                _ => unreachable!(),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_known_good_fixtures_parse_unmarked() {
+        for frame in shape_fixtures() {
+            let (events, err, open) = feed_all(&wire_of(&frame), usize::MAX);
+            assert!(err.is_none() && !open, "a fixture frame failed to parse");
+            assert!(
+                !events.iter().any(|e| matches!(e, WebChannelEvent::Unrecognised)
+                    || matches!(e, WebChannelEvent::Content(f) if f.unrecognised)),
+                "a fixture frame was marked as a changed shape: {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_changed_shape_parses_as_before_or_is_marked_and_none_panics() {
+        let mut counts = std::collections::BTreeMap::<&str, (usize, usize, usize, usize, usize)>::new();
+        let mut silent = Vec::new();
+        for frame in shape_fixtures() {
+            let (original, err, _) = feed_all(&wire_of(&frame), usize::MAX);
+            assert!(err.is_none());
+            let original = normalized(&original);
+            for (class, mutated) in mutations(&frame) {
+                let wire = wire_of(&mutated);
+                let (events, err, open) = feed_all(&wire, usize::MAX);
+                // Split chunks give the same result as one whole chunk.
+                let (split, split_err, _) = feed_all(&wire, 7);
+                assert_eq!((normalized(&split), split_err.is_some()), (normalized(&events), err.is_some()));
+                assert!(!open, "a whole mutated frame left the parser open");
+                let entry = counts.entry(class).or_default();
+                entry.0 += 1;
+                if marked(&events, &err) {
+                    entry.1 += 1;
+                } else if shows_something(&original) && !shows_something(&events) {
+                    // A frame that lost its whole part (no candidate or connector id is left in it)
+                    // reads like a metadata frame; only a part that is still there can be judged.
+                    let wire = mutated.to_string();
+                    if wire.contains("\"rc_") || wire.contains("\"custom_mcp__") {
+                        silent.push(format!("{class}: {mutated}"));
+                    } else {
+                        entry.4 += 1;
+                    }
+                } else if shown(&events) != shown(&original) {
+                    entry.2 += 1;
+                } else if normalized(&events) != original {
+                    entry.3 += 1;
+                }
+            }
+        }
+        for (class, (all, marked, partly, metadata, whole)) in &counts {
+            println!(
+                "{class}: {all} mutations, {marked} marked, {partly} still show part of the reply, \
+                 {metadata} lost only metadata, {whole} lost a whole part, the rest parse as before"
+            );
+        }
+        assert_eq!(counts.len(), 5, "every class was generated");
+        assert!(silent.is_empty(), "{} silent changes, first: {:#?}", silent.len(), silent.iter().map(|s| s.chars().take(400).collect::<String>()).step_by(silent.len() / 40 + 1).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_frame_cut_short_is_never_read_and_leaves_the_parser_open() {
+        let fixtures = shape_fixtures();
+        for (i, frame) in fixtures.iter().enumerate() {
+            let wire = wire_of(frame);
+            for cut in 1..wire.len() {
+                let Some(prefix) = wire.get(..cut) else { continue };
+                let (events, err, open) = feed_all(prefix, usize::MAX);
+                assert!(events.is_empty(), "a cut frame gave an event");
+                assert!(err.is_some() || open, "a cut frame left no sign it was cut");
+                // The stream goes on with the next frame after the cut: still never silent (a cut
+                // inside the length line only joins two length lines, which are never read).
+                if !prefix.contains('[') {
+                    continue;
+                }
+                let next = wire_of(&fixtures[(i + 1) % fixtures.len()]);
+                let (events, err, open) = feed_all(&format!("{prefix}{next}"), 5);
+                assert!(err.is_some() || open || marked(&events, &None) || events.is_empty(), "a cut frame was read as whole");
+            }
+        }
     }
 }

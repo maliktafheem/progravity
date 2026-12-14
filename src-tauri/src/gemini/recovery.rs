@@ -117,6 +117,10 @@ static RECOVERED: std::sync::LazyLock<watch::Sender<u64>> = std::sync::LazyLock:
 
 pub(crate) fn recovery_changes() -> watch::Receiver<u64> { RECOVERED.subscribe() }
 
+/// Tasks waiting on a recovery now (task 31: back to their starting count after each turn).
+#[cfg(test)]
+pub(crate) fn recovery_listeners() -> usize { RECOVERED.receiver_count() }
+
 pub(in super::super) async fn unavailable(page: Page) {
     let process = &page.window_state().process;
     let mut state = process.state().subscribe();
@@ -358,6 +362,8 @@ fn a_persistent_hang_marks_the_page_unavailable_and_claims_one_rebuild() {
 pub(crate) use win_imp::{browser_exit, recovery_changes, watch_process, PAGE_FAILED};
 #[cfg(windows)]
 pub(super) use win_imp::{unavailable, watch_page, Process};
+#[cfg(all(windows, test))]
+pub(crate) use win_imp::recovery_listeners;
 
 #[cfg(not(windows))]
 mod unix_imp {
@@ -399,6 +405,12 @@ mod unix_imp {
         RECOVERED.subscribe()
     }
 
+    /// Tasks waiting on a recovery now (task 31: back to their starting count after each turn).
+    #[cfg(test)]
+    pub(crate) fn recovery_listeners() -> usize {
+        RECOVERED.receiver_count()
+    }
+
     pub(in super::super) async fn unavailable(page: Page) {
         let process = &page.window_state().process;
         let mut state = process.state().subscribe();
@@ -429,3 +441,5 @@ mod unix_imp {
 pub(crate) use unix_imp::{browser_exit, recovery_changes, watch_process, PAGE_FAILED};
 #[cfg(not(windows))]
 pub(super) use unix_imp::{unavailable, watch_page, Process};
+#[cfg(all(not(windows), test))]
+pub(crate) use unix_imp::recovery_listeners;
