@@ -150,7 +150,7 @@ export function Launch() {
         <div className="flex max-w-[420px] flex-col items-center text-center">
           <span className="mb-5 flex size-12 items-center justify-center rounded-full bg-auto/12 text-auto" aria-hidden="true"><n.icon size={22} /></span>
           <h1 className="font-display text-lg font-semibold tracking-tight">{n.title}</h1>
-          <p className="mt-2 text-sm leading-relaxed text-text-2">{need.detail && need.detail !== n.title ? `${need.detail}. ` : ''}{n.text}</p>
+          <p className="mt-2 text-sm leading-relaxed text-text-2">{need.detail && need.detail !== n.title ? `${/[.!?]$/.test(need.detail) ? need.detail : `${need.detail}.`} ` : ''}{n.text}</p>
           <Button variant="primary" autoFocus className="mt-6 h-9 px-4" onClick={n.act}>{n.button}</Button>
         </div>
       </main>

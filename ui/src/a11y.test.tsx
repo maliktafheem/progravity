@@ -377,3 +377,15 @@ describe('text size', () => {
     expect(store.useApp.getState().zoom).toBe(1);
   });
 });
+
+describe('startup screens', () => {
+  // The core's reason already ends with a full stop; the screen read "Gemini's window.. Gemini's page
+  // opens" on the fresh 1.0.1 install (2026-12-14).
+  it.each(['signin', 'robot', 'setup'])('?launch=%s says the reason with one full stop', async launch => {
+    await open(`?s=chat&launch=${launch}`);
+    await settle(200);
+    const text = document.querySelector('main p')?.textContent ?? '';
+    expect(text).toMatch(/^[^.]+\. \S/);
+    expect(text).not.toContain('..');
+  });
+});

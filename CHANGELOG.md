@@ -2,6 +2,10 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## Unreleased
+
+- The sign-in screen no longer shows two full stops after its first sentence.
+
 ## 1.0.1
 
 - Shorter, clearer replies: Gemini starts with the result, says plainly what failed or what it did not check, and points to code by file and line instead of pasting it.

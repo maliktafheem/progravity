@@ -65,7 +65,7 @@ const tools: ToolEvent[] = [
 ];
 
 const answer: Chat['messages'][number] = {
-  id: 'r1', role: 'gemini', mode: 'Pro, extended thinking', tools, time: Date.now() - 180_000, done: Date.now() - 77_000,
+  id: 'r1', role: 'gemini', mode: '4 Neon High', tools, time: Date.now() - 180_000, done: Date.now() - 77_000,
   blocks: [
     { t: 'p', c: [{ s: 'The export command now takes ' }, { s: '--json', code: true }, { s: '. With the flag it writes the loaded rows as indented JSON and skips the CSV writer; without it nothing changes.' }] },
     { t: 'h', l: 3, c: [{ s: 'What changed' }] },
@@ -80,7 +80,7 @@ const messages: Record<string, Chat['messages']> = {
     'Customers get two invoices since the migration, see https://example.com/workspaces/northwind/projects/q3-launch/issues/9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f?tab=comments&filter=unresolved') }, answer],
   c2: [{ role: 'user', text: 'Why does the date parser fail on 29 Feb?' }, { id: 'r2', role: 'gemini', blocks: [{ t: 'p', c: [{ s: 'It builds the date from the year of the previous invoice.' }] }] }],
   // Every reply format chat.js extracts: maths, coloured code, a nested list and a table with formatted cells.
-  c3: [{ role: 'user', text: 'Explain the tax rounding rules' }, { id: 'r3', role: 'gemini', mode: 'Pro', blocks: [
+  c3: [{ role: 'user', text: 'Explain the tax rounding rules' }, { id: 'r3', role: 'gemini', mode: '4 Neon', blocks: [
     { t: 'p', c: [{ s: 'Tax is rounded half up to the cent, once per invoice. For an amount ' }, { s: 'a', m: ['math', {}, ['mi', {}, 'a']] }, { s: ' in euros:' }] },
     { t: 'math', s: 'r = \\frac{\\lfloor 100a + 0.5 \\rfloor}{100}', m: ['math', { display: 'block' }, ['mrow', {}, ['mi', {}, 'r'], ['mo', {}, '='],
       ['mfrac', {}, ['mrow', {}, ['mo', {}, '⌊'], ['mn', {}, '100'], ['mi', {}, 'a'], ['mo', {}, '+'], ['mn', {}, '0.5'], ['mo', {}, '⌋']], ['mn', {}, '100']]]] },
@@ -123,10 +123,16 @@ const people = [
 ];
 const accounts = { activeId: 'default', accounts: people.slice(0, Number(params.get('accounts') ?? 2)) };
 
+// The live menu of a Google AI Pro account (docs/gemini-ui.md, protocol.rs models_menu): Carbon is an
+// Ultra model, so it shows greyed out; the levels are Gemini's own labels and hints.
+const levels = (on: string) => [['Low', 'Fast and efficient'], ['Medium', 'Balanced depth'], ['High', 'Extra thorough']]
+  .map(([label, hint]) => ({ label, hint, on: label === on }));
 const modes: Modes = {
   modes: [
-    { label: 'Fast', hint: 'Answers quickly', on: false, levels: [] },
-    { label: 'Pro', hint: 'Reasons through harder tasks', on: true, levels: [{ label: 'Standard', hint: 'Balanced', on: true }, { label: 'Extended thinking', hint: 'Takes longer on hard problems', on: false }] },
+    { label: '4 Carbon', hint: 'Code and complex work', on: false, levels: [], limited: 'Not available on this account' },
+    { label: '4 Neon', hint: 'Deeper analysis', on: true, levels: levels('High') },
+    { label: '4 Hydrogen', hint: 'Everyday help', on: false, levels: levels('Low') },
+    { label: 'Auto', hint: 'Adapts to your needs', on: false, levels: [] },
   ],
 };
 

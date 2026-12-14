@@ -7,7 +7,7 @@
 **Use Gemini as a coding agent on Windows.**
 
 Tell Gemini what you want in plain words. It reads your project, edits files and runs commands,<br>
-and you see each step in the app. You need your Google account, nothing else: no API key and no extra cost.
+and you see each step in the app. All you need is your Google account: no API key and no extra cost.
 
 [![Download for Windows](https://img.shields.io/badge/Download_for_Windows-ff8a3d?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/maliktafheem/progravity/releases/latest)
 
@@ -17,17 +17,36 @@ and you see each step in the app. You need your Google account, nothing else: no
 
 <br>
 
+<table>
+<tr>
+<td align="center">
+
+### Google AI Pro from Jio or a student offer?<br>Get the models Antigravity locks.
+
+Google Antigravity treats Jio, student and other trial plans as trials and locks Gemini's best coding models.<br>
+The Gemini website gives your plan every model it includes, and Progravity works through the Gemini website.
+
+**Gemini 4 Neon with Google AI Pro, and 4 Carbon with Ultra, whether you pay for the plan or got it free.**
+
+</td>
+</tr>
+</table>
+
+<br>
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.png">
   <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.png">
   <img src=".github/assets/hero-dark.png" width="900" alt="A Progravity chat. Gemini added a --json option to a project. The plan and the changed file are in the panel on the right.">
 </picture>
 
+[Get started](#get-started) &ensp;|&ensp; [Features](#features) &ensp;|&ensp; [Privacy](#privacy) &ensp;|&ensp; [Questions](#questions)
+
 </div>
 
 ## What you get
 
-- **Your own Gemini plan.** Progravity uses the Gemini website with your Google account. There is no API key and no bill per message.
+- **All of your Gemini plan.** Progravity uses the Gemini website with your Google account, so you get every model your plan includes, also on Jio, student and trial plans. There is no API key and no bill per message.
 - **Real work on your code.** Gemini opens and searches files, makes changes, runs your tests and builds, and keeps going until the task is finished.
 - **Every step on screen.** Each file Gemini reads, each change and each command appears as it happens, next to a checklist of the plan.
 - **You decide how much it can do.** Gemini can only look, or ask you before each change, or work on its own. You choose.
@@ -59,7 +78,7 @@ Windows may show **"Windows protected your PC"**. This happens because the app i
 
 ### 2. Sign in to Google
 
-Open Progravity and sign in to your Google account in the window that opens. Progravity then connects Gemini by itself. This takes a minute or two.
+Open Progravity and read the short privacy notice. Then sign in to your Google account in the window that opens. Progravity connects Gemini by itself, which takes a minute or two.
 
 If the account has never used Gemini, Gemini's welcome steps appear in the same window. Finish them, and Progravity continues by itself.
 
@@ -70,7 +89,7 @@ Without this step, Progravity connects Gemini again each time you open it, which
 1. Make a free Cloudflare account at [dash.cloudflare.com/sign-up](https://dash.cloudflare.com/sign-up), if you don't have one.
 2. In the Cloudflare dashboard, open **Workers & Pages** once. If it asks for a name, type any name.
 3. In Progravity, open **Settings › Connection** and click **Cloudflare's token form**. The form is already filled in.
-4. Leave the end date empty, so the token does not expire. Click **Continue to summary**, then **Create Token**. Copy the token.
+4. Leave the end date under **TTL** empty, so the token does not expire. Click **Continue to summary**, then **Create Token**. Copy the token.
 5. Paste the token into Progravity and click **Set up**.
 
 Progravity keeps the token encrypted on your PC. It uses the token only to update its own small relay on your Cloudflare account. You can delete the token in the same place.
@@ -86,7 +105,7 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 ### What you need
 
 - Windows 10 or 11, 64-bit
-- A Google account with Gemini. We recommend Google AI Pro: Gemini can then keep much more of a big project in mind.
+- A Google account with Gemini. Google AI Pro or Ultra works best: Gemini then has its stronger models and can keep much more of a big project in mind. A plan you got through Jio, a student offer or a trial counts too.
 
 ## Features
 
@@ -97,7 +116,7 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - Attach files and pictures to a message
 - Let Gemini take screenshots of your app to check its own work
 - Let Gemini read web pages, such as documentation or an error message
-- Split a big task: Gemini can start up to three helpers that work at the same time
+- Split a big task: Gemini hands parts to helpers, and up to three work at the same time (you choose how many in Settings)
 - **Goal mode:** set a goal, and Gemini keeps working until it is met
 
 <picture>
@@ -145,6 +164,7 @@ Choose a mode in the message box:
 
 ### Long sessions
 
+- **Models:** choose Gemini's model and how hard it thinks in the message box. Progravity starts with the best model your account has.
 - **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary. Gemini can still look up anything from earlier.
 - **Several Google accounts:** switch with one click, or let Progravity switch when one account reaches its limit.
 - **Usage meter:** see how much of your Gemini limit is used and when it resets.
@@ -163,7 +183,7 @@ Choose a mode in the message box:
 
 - **Your code stays on your PC.** Gemini sees only what it reads during a chat, as if you had pasted it into Gemini yourself.
 - **Your Google sign-in stays in Progravity's Gemini window.** It is not written to logs and not sent anywhere else.
-- **No account, no analytics, no tracking.** Progravity sends nothing about you. Once a day it asks GitHub if there is an update. You can turn this off.
+- **No account, no analytics, no tracking.** Progravity sends nothing about you. When it starts and once a day, it asks GitHub if there is an update. You can turn this off.
 - **Gemini works only in the folders you add.** Its commands run with your normal Windows rights, which is why *Ask first* is the default.
 - **One data folder.** Chats and settings are in `.progravity` in your user folder. To remove everything, uninstall from **Windows Settings › Apps** and tick **Delete the application data**.
 
@@ -175,6 +195,12 @@ The full list is in the app under **Settings › Privacy**.
 <summary><b>Is it free?</b></summary>
 <br>
 Yes. Progravity is free and open source. It uses your Google account and the normal usage limits of your Gemini plan. There is nothing else to pay.
+</details>
+
+<details>
+<summary><b>I got Google AI Pro through Jio or a student offer. Do I get the Pro models?</b></summary>
+<br>
+Yes. Progravity uses the Gemini website, which gives your plan the same models as the Gemini app: 4 Neon with Google AI Pro, and 4 Carbon as well with Ultra. Google Antigravity treats these plans as trials and locks those models, but the Gemini website does not.
 </details>
 
 <details>
@@ -204,7 +230,7 @@ No. Gemini runs in a hidden window inside Progravity.
 <details>
 <summary><b>What happens when Google changes the Gemini website?</b></summary>
 <br>
-Parts of Progravity may stop working until an update fixes them. Progravity checks for updates once a day, so a fix reaches you soon after it is released.
+Parts of Progravity may stop working until an update fixes them. Progravity checks for updates when it starts and once a day, so a fix reaches you soon after it is released.
 </details>
 
 <details>
@@ -227,4 +253,4 @@ npm run build
 
 <br>
 
-<sub>Progravity is an independent project. It is not made by, connected to or approved by Google or Cloudflare. It works by using the Gemini website, which may go against Google's terms. Use it at your own risk. The token counter uses Google's Gemma 4 tokenizer under the Apache License 2.0.</sub>
+<sub>Progravity is an independent project. It is not made by, connected to or approved by Google or Cloudflare. Gemini and Google Antigravity are Google's products. Progravity works by using the Gemini website, which may go against Google's terms. Use it at your own risk. The token counter uses Google's Gemma 4 tokenizer under the Apache License 2.0.</sub>
