@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in Progravity does not work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report this. Please never paste Google cookies, tokens, your Cloudflare token or private code here: this page is public.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what Progravity did instead.
+      placeholder: |
+        I asked Gemini to … in Ask first mode.
+        I expected …
+        Instead …
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it again
+      description: If you can make it happen again, list the steps.
+      placeholder: |
+        1. Open a project
+        2. Send …
+        3. …
+  - type: input
+    id: version
+    attributes:
+      label: Progravity version
+      description: Settings › About shows it.
+      placeholder: "1.0.5"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"
+  - type: input
+    id: setup
+    attributes:
+      label: Model and mode
+      description: From the message box, if it matters.
+      placeholder: "4 Neon High, Ask first"
+  - type: textarea
+    id: report
+    attributes:
+      label: Report from the app
+      description: Settings › About › Report a problem shows a report for you to read and copy. Paste it here if you are happy to share it.
+      render: text
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Drag pictures in here. Check that they show nothing private.
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you send
+      options:
+        - label: I checked that this report has no tokens, passwords or private code.
+          required: true
