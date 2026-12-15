@@ -734,7 +734,7 @@ export interface Events {
   startup: StartupState;
   chat: { chat: string; turn: number; done: boolean; blocks?: Block[]; status?: string; segments?: Message['segments'] | null };
   'chat-approval': { chat: string; turn: number; ask: Ask | null };
-  'chat-tool': { chat: string; turn: number; tool: ToolEvent };
+  'chat-tool': { chat: string; turn: number; tool: ToolEvent; segments?: Message['segments'] };
   'chat-receipt': { chat: string; reply: string };
   'chat-delivery': { chat: string; reply: string; delivery: Delivery };
   usage: Usage;

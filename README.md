@@ -138,7 +138,7 @@ Choose a mode in the message box:
 | **Ask first** | Read files. It asks before each change and each command. This is the default. |
 | **Accept edits** | Read and change files. It asks before commands. |
 | **Auto** | Most things. It asks before risky commands and before touching sensitive files. |
-| **Full access** | Everything. It asks only before screenshots. |
+| **Full access** | Everything, screenshots included. It never asks. |
 
 <table>
 <tr>

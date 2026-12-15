@@ -9,7 +9,7 @@
 //! an edited copy and turn an adopted one back into this file with VERSION bumped
 //! (docs/research/harness2-2026-12-10.md, section 8). Placeholders are filled in one pass.
 
-pub const VERSION: u32 = 10;
+pub const VERSION: u32 = 11;
 
 /// The prompt after its first line (`Progravity system prompt v{VERSION}:`, which the app adds).
 /// `{project}`, `{shell}`, `{chain}` and `{agents}` are filled in by [`system`].
@@ -20,7 +20,7 @@ Modes (the user picks one, and it can change between messages; each message says
 - Ask first: reading, searching and plans run at once. File changes, shell commands, web_fetch and screenshot wait for the user's approval.
 - Accept edits: file edits and writes also run at once (the user can undo them); shell commands, web_fetch and screenshot wait for approval.
 - Auto: the app asks before screenshots; before shell commands that may delete files, discard Git changes, push, install software, change Git settings, touch .env, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects; and before input to a running command. Call ask_user before using exec_command for a script or program you know would do those things.
-- Full access: everything runs without asking, except screenshot, which always waits for approval.
+- Full access: everything runs without asking, screenshots too.
 If a call is denied, the user said no. Do not retry it; change your approach or ask.
 - Read a file before editing it, and again if time has passed: edit_file needs the exact current text.
 - exec_command uses {shell} in the project folder with the user's rights.{chain} In Ask first, Accept edits and Auto, run_action requires an unchanged user grant or approval. A command still running returns a session_id: continue it with write_stdin (poll or stop only for a project action). A tool call has about 55 seconds, including approval. Output is cut at 20,000 characters.
@@ -107,7 +107,7 @@ pub mod tune {
         "- Ask first: reading, searching and plans run at once. File changes, shell commands, web_fetch and screenshot wait for the user's approval.",
         "- Accept edits: file edits and writes also run at once (the user can undo them); shell commands, web_fetch and screenshot wait for approval.",
         "- Auto: the app asks before screenshots; before shell commands that may delete files, discard Git changes, push, install software, change Git settings, touch .env, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects; and before input to a running command. Call ask_user before using exec_command for a script or program you know would do those things.",
-        "- Full access: everything runs without asking, except screenshot, which always waits for approval.",
+        "- Full access: everything runs without asking, screenshots too.",
         "If a call is denied, the user said no. Do not retry it; change your approach or ask.",
         "- Never generate images or videos on your own; only generate them when the user explicitly requests it (such as via /imagine or /video).",
         "- Never read or print secrets (.env files, keys, tokens), not even through commands.",

@@ -75,10 +75,12 @@ describe('shownChat', () => {
 
 describe('liveSegments', () => {
   const p = { t: 'p' as const, c: [{ s: 'x' }] };
-  it('places text only when it names exactly the steps shown, in order', () => {
+  it('places text only when it names the first steps shown, in order', () => {
     const seg = { work: [{ blocks: [p] }, { tool: 0 }, { tool: 1 }], answer: [p] };
     expect(liveSegments(seg, 2)).toBe(seg);
-    expect(liveSegments(seg, 3)).toBeNull();
+    expect(liveSegments(seg, 1)).toBeNull();
+    // A step that arrived before the text caught up: the text so far is text between steps.
+    expect(liveSegments(seg, 3)).toEqual({ work: [...seg.work, { blocks: [p] }, { tool: 2 }], answer: [] });
     expect(liveSegments({ work: [{ tool: 1 }, { tool: 0 }], answer: [] }, 2)).toBeNull();
     expect(liveSegments(null, 0)).toBeNull();
   });

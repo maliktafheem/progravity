@@ -2,6 +2,13 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.4
+
+- While Gemini works, the lines it writes between its steps go into the Working section with the steps as each step starts, and only the answer shows below. Before, every line showed below the section until the reply ended.
+- When Gemini wrongly answers that Progravity's tools are not available, for example "test.txt was not created because the local Progravity file and command tools are not available in this turn", Progravity now recognises it and sends the message again, as it already did for other wordings. Before, a file name in the sentence or the words "file and command tools" hid it.
+- Full access takes screenshots without asking, as it does everything else. Every other mode still asks before each screenshot.
+- Each mode in the mode menu has an ⓘ that shows its full description. The description box under the list is gone: it changed height from mode to mode, so the modes moved under the pointer.
+
 ## 1.0.3
 
 - When Progravity closes while Gemini is working, for example while a command of Gemini's runs, the chat comes back listed under "A chat stopped when the app closed" with Resume and Keep paused. Before, it came back as "Delivery uncertain", although Gemini had clearly received the message, and every queued message waited until you settled it.

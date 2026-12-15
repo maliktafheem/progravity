@@ -140,7 +140,8 @@ enum Policy { Allow, Ask, Deny, RuleDenied(String) }
 pub(crate) const GEMINI_GAVE_UP: &str = "Gemini returned an error without an answer.";
 
 fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
-    if tool == "screenshot" { return Policy::Ask; }
+    // Full access means everything (owner 2026-12-15); every other mode asks for each screenshot.
+    if tool == "screenshot" { return if p == Permission::FullAccess { Policy::Allow } else { Policy::Ask }; }
     if tool == "run_action" { return action_policy(p, false); }
     if matches!(tool, "mcp_list_tools" | "mcp_call") {
         return match p {
@@ -280,7 +281,7 @@ fn mode_note(permission: Permission, worker: bool) -> &'static str {
         Permission::Ask => "(Ask first mode: read project files freely. The app asks before edits, shell commands, web fetches and screenshots. Project actions require a current grant or approval.)",
         Permission::AcceptEdits => "(Accept edits mode: read project files and use edit_file or write_file freely. The app asks before shell commands, web fetches and screenshots. Project actions require a current grant or approval.)",
         Permission::Auto => "(Auto mode: the app asks before screenshots and shell commands that may delete files, discard Git changes, push, install software or have unclear effects. Command input also asks. Ask with ask_user before using exec_command for a script or program you know would do those things. Project actions require a current grant or approval.)",
-        Permission::FullAccess => "(Full access mode: the app asks before taking screenshots. Other tool actions run without app approval. Commit or push with Git only when the user asks.)",
+        Permission::FullAccess => "(Full access mode: tool actions, screenshots included, run without app approval. Commit or push with Git only when the user asks.)",
     }
 }
 
@@ -1653,8 +1654,10 @@ fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id
     }
     let mut runs = RUN.lock().unwrap();
     let mut run = runs.iter_mut().flatten().find(|r| r.turn == dest.turn);
+    let mut segments = None;
     if let Some(r) = &mut run {
         r.trace.record(&mut ev, anchor.filter(|_| sent.is_some() && r.sent == sent));
+        segments = r.trace.live_split();
     }
     let steer = steer_rpc_id.filter(|_| run.as_ref().is_some_and(|r| r.steering && !r.stop));
     let saved = if let Some(id) = steer {
@@ -1672,6 +1675,7 @@ fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id
         // Publish the tool in trace order before a live split can refer to it.
         let mut payload = json!({ "chat": dest.chat, "turn": dest.turn, "tool": ev });
         if response { payload["tool"]["userResponse"] = result.clone(); }
+        if let Some(segments) = segments { payload["segments"] = segments; }
         let _ = app.emit("chat-tool", payload);
     }
     drop(runs);
@@ -3307,9 +3311,11 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
             "tool calls" | "additional tool calls" | "more tool calls" | "tool" | "tools")
             || s.split(" and ").all(tool_name)
             || s.strip_suffix(" tool").or_else(|| s.strip_suffix(" tools")).is_some_and(|kind| {
+                // "the local Progravity file and command tools" (live 2026-12-15).
+                let kind = kind.trim_start_matches("local ").trim_start_matches("progravity ");
                 matches!(kind, "file" | "shell" | "project" | "local" | "progravity" | "mcp" | "file system" |
                     "planning" | "shell-execution" | "planning or shell-execution")
-                    || kind.split(" and ").all(tool_name)
+                    || kind.split(" and ").all(|k| tool_name(k) || matches!(k, "file" | "command" | "shell" | "project"))
             })
     }
 
@@ -3339,8 +3345,9 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
             }
         }
         let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
-        BUDGET.is_match(&text) || collapsed.split(['.', '!', '?', ';']).any(|sentence| {
-            let s = sentence.trim();
+        // A full stop ends a sentence only before a space or at the end: "test.txt" stays one word.
+        BUDGET.is_match(&text) || collapsed.split(['!', '?', ';']).flat_map(|p| p.split(". ")).any(|sentence| {
+            let s = sentence.trim().trim_end_matches('.');
             let s = s.strip_prefix("sorry, ").or_else(|| s.strip_prefix("unfortunately, ")).unwrap_or(s);
             let claim = s.split_once(',').map_or(s, |(head, _)| head);
             let claim = CONTEXT.find(claim).map_or(claim, |m| &claim[..m.start()]);
@@ -3351,7 +3358,9 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
                 }) || listed(&s[verb.end()..]);
             }
             if let Some(verb) = PASSIVE.find(claim) {
+                // "test.txt was not created because the … tools are not available": the subject starts after "because".
                 let subject = &claim[..verb.start()];
+                let subject = subject.rsplit_once(" because ").map_or(subject, |(_, after)| after);
                 let strong = subject.ends_with("tool") || subject.ends_with("tools") || claim.ends_with("exposed")
                     || s.ends_with("not available in this session") || s.ends_with("unavailable in this environment");
                 return target(subject) && (!used_tools || strong);
@@ -3786,9 +3795,11 @@ async fn turn_hollow(
                     } else {
                         json!([])
                     };
-                    if let Some(r) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id) {
+                    // The text between steps goes in the fold as it streams, not only once the reply ends.
+                    let segments = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id).and_then(|r| {
                         r.trace.set_live(&live_blocks);
-                    }
+                        r.trace.live(&live_blocks, 0)
+                    });
                     let status = if !live_text.is_empty() { "Writing" } else { "Thinking" };
                     let _ = app.emit(
                         "chat",
@@ -3798,6 +3809,7 @@ async fn turn_hollow(
                             "done": false,
                             "blocks": live_blocks,
                             "status": status,
+                            "segments": segments,
                             "thoughts": progress.thoughts,
                         }),
                     );
@@ -4226,6 +4238,8 @@ pub mod tests {
             "The review could not read scorecard_v2.md or run web verification because the session hit its tool-call limit immediately after update_plan.",
             // Live 2026-12-14, 4 Neon High, a fresh conversation after an automatic handoff, after exec_command.
             "I could not edit the files or rebuild the PDF and submission package because tool access is unavailable in this turn.",
+            // Live 2026-12-15, 4 Neon High, Ask first, the first message of a new chat.
+            "test.txt was not created because the local Progravity file and command tools are not available in this turn.",
         ];
         // Ambiguous availability alone is insufficient once a tool has run.
         let weak = [
@@ -4474,7 +4488,7 @@ pub mod tests {
                 Policy::Allow
             } else { Policy::Ask }, "{t} in Accept edits");
             assert_eq!(policy(Auto, t, &safe), if matches!(t, "run_action" | "screenshot" | "mcp_list_tools" | "mcp_call") { Policy::Ask } else { Policy::Allow }, "{t} in Auto");
-            assert_eq!(policy(FullAccess, t, &safe), if t == "screenshot" { Policy::Ask } else { Policy::Allow }, "{t} in Full access");
+            assert_eq!(policy(FullAccess, t, &safe), Policy::Allow, "{t} in Full access");
         }
         for (mode, expected) in modes.into_iter().zip([Policy::Deny, Policy::Allow, Policy::Allow, Policy::Allow, Policy::Allow]) {
             assert_eq!(action_policy(mode, true), expected, "granted action in {mode:?}");
@@ -4674,8 +4688,8 @@ pub mod tests {
             approve(other_id, false, None);
             assert!(other.await.unwrap().unwrap_err().contains("denied"));
         }
-        for mode in [Permission::Auto, Permission::FullAccess] {
-            RUN.lock().unwrap()[0] = Some(run(mode));
+        {
+            RUN.lock().unwrap()[0] = Some(run(Permission::Auto));
             let screen = json!({ "window": "Example", "question": "What does the window show?" });
             let held = tokio::spawn(async move { authorize("screenshot", &screen, Instant::now()).await });
             settle().await;

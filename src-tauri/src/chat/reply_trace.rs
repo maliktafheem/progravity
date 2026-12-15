@@ -103,7 +103,13 @@ impl Trace {
         Some(segments)
     }
 
-    #[cfg(test)]
+    /// The streaming reply split at its steps so far: sent with a step as it is recorded, so the
+    /// line before it folds at once instead of when Gemini next writes.
+    pub fn live_split(&self) -> Option<Value> {
+        self.live.as_ref().and_then(|blocks| self.live(blocks, 0))
+    }
+
+    /// The reply as it streams, split into the text between steps and the answer so far.
     pub fn live(&self, blocks: &Value, reply_index: u64) -> Option<Value> {
         self.split(blocks, reply_index, self.anchors.len(), None)
             .map(|(_, segments)| segments)
@@ -406,5 +412,16 @@ mod tests {
         let stored = json!({ "role": "gemini", "blocks": [para("Answer.")], "tools": [{ "name": "read_file" }] });
         let reply: crate::store::Message = serde_json::from_value(stored.clone()).unwrap();
         assert_eq!(json!(reply), stored);
+    }
+
+    #[test]
+    fn a_step_folds_the_line_before_it_as_it_is_recorded() {
+        let mut trace = Trace::default();
+        trace.set_live(&json!([para("Reading a.txt.")]));
+        trace.record(&mut json!({}), None);
+        assert_eq!(
+            trace.live_split().unwrap(),
+            json!({ "work": [{ "blocks": [para("Reading a.txt.")] }, { "tool": 0 }], "answer": [] })
+        );
     }
 }

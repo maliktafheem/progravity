@@ -4,13 +4,13 @@ import type { StorageReport, StoragePartId, ActionApproval, CheckSummary, TurnRe
 
 // What Gemini may do in a turn. The backend enforces it; these are the words the user sees.
 /** Each mode in full (`text`) and in one line for the mode menu (`short`; the menu shows the full text of
- *  the mode under the pointer at its foot). */
+ *  each mode in its tooltip, from the ⓘ beside its name). */
 export const PERMS: Record<Perm, { label: string; short: string; text: string }> = {
   plan: { label: 'Plan', short: 'Reads and plans, changes nothing', text: 'Gemini can list files, read files, and update the plan. New file changes and commands are blocked.' },
   ask: { label: 'Ask first', short: 'Asks before every change or command', text: 'Gemini asks before changing files, running commands, reading web pages or taking screenshots.' },
   accept_edits: { label: 'Accept edits', short: 'Edits files, asks before commands', text: "Gemini edits files without asking, and you can undo a reply's edits. It asks before commands, web pages and screenshots. If this project has approved hooks or MCP servers, an edit can change what they run." },
   auto: { label: 'Auto', short: 'Asks only before risky commands', text: 'Gemini works without asking, except before screenshots and commands that may delete files, discard Git changes, push, install software, change Git settings, touch secrets or Progravity\'s own settings, or do something unclear.' },
-  full_access: { label: 'Full access', short: 'Never asks, except for screenshots', text: 'Gemini runs everything without asking, including commands that delete files, discard changes or push. Screenshots still ask.' },
+  full_access: { label: 'Full access', short: 'Never asks', text: 'Gemini runs everything without asking, including commands that delete files, discard changes or push, and screenshots of your screen.' },
 };
 export const PERM_ICON: Record<Perm, LucideIcon> = { plan: MapIcon, ask: ShieldCheck, accept_edits: FilePen, auto: Zap, full_access: ShieldOff };
 export const PERM_TONE: Record<Perm, string> = { plan: 'text-plan', ask: 'text-text-2', accept_edits: 'text-text-2', auto: 'text-auto', full_access: 'text-bad' };
@@ -873,12 +873,16 @@ export function cleanOutput(text: string): string {
     .split('\n').map(line => line.slice(line.lastIndexOf('\r', line.length - 2) + 1).replace(/\r$/, '')).join('\n');
 }
 
-/** A live reply's text between steps, only when it names exactly the steps shown (in order, each once);
- *  otherwise null, and the reply shows its text under the steps as before. */
+/** A live reply's text between steps, only when it names the first steps shown (in order, each once);
+ *  otherwise null, and the reply shows its text under the steps as before. A step that arrived before
+ *  the text caught up follows the text so far, which is then text between steps, not the answer. */
 export function liveSegments(seg: Message['segments'] | null | undefined, tools: number): Message['segments'] | null {
   if (!seg) return null;
   const order = seg.work.flatMap(w => ('tool' in w ? [w.tool] : []));
-  return order.length === tools && order.every((t, i) => t === i) ? seg : null;
+  if (order.length > tools || !order.every((t, i) => t === i)) return null;
+  if (order.length === tools) return seg;
+  const rest = Array.from({ length: tools - order.length }, (_, i) => ({ tool: order.length + i }));
+  return { work: [...seg.work, ...(seg.answer.length ? [{ blocks: seg.answer }] : []), ...rest], answer: [] };
 }
 
 /** What a screen reader needs to know about the open chat, sampled from the store. */

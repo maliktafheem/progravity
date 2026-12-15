@@ -2522,9 +2522,10 @@ export function listenToCore() {
   });
   onTurn('chat-tool', async p => {
     if (agentTurn(p.chat)) {
-      set(s => { const live = s.agentChat!.live ?? freshLive(); return { agentChat: { ...s.agentChat!, live: { ...live, tools: [...live.tools, p.tool] } } }; });
+      set(s => { const live = s.agentChat!.live ?? freshLive(); return { agentChat: { ...s.agentChat!, live: { ...live, tools: [...live.tools, p.tool], segments: p.segments ?? live.segments } } }; });
     } else if (activeTurn(p)) {
-      set(s => ({ live: { ...s.live!, tools: [...s.live!.tools, p.tool], heard: Date.now() } }));
+      // The split as of this step: the line before it folds now, not when Gemini next writes.
+      set(s => ({ live: { ...s.live!, tools: [...s.live!.tools, p.tool], segments: p.segments ?? s.live!.segments, heard: Date.now() } }));
     } else if (get().chat === p.chat) {
       try { await loadMessages(p.chat); } catch (e) { if (get().chat === p.chat) showNotice(err(e)); }
     }

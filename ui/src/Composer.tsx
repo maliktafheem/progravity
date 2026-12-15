@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Popover } from '@base-ui/react/popover';
-import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, ListPlus, ListTodo, MessageSquareText, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
 import type { Perm } from './tauri';
 import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount } from './logic';
 import { cancelMediaGen, confirmMediaGen, dismissUndoToast, goToRunning, loadModes, MAX_FILES, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
@@ -81,24 +81,31 @@ function ModelMenu() {
   );
 }
 
-export function Choice({ value, label, hint, icon, disabled, detail, onShow, closeOnClick = true }: {
+// Stops a press on the info mark from picking the item it sits in.
+const keep = (e: { stopPropagation(): void; preventDefault(): void }) => { e.stopPropagation(); e.preventDefault(); };
+
+export function Choice({ value, label, hint, icon, disabled, detail, closeOnClick = true }: {
   value: string; label: string; hint?: string; icon?: ReactNode; disabled?: boolean;
   /** False keeps the menu open, for a pick that leads to a second choice in the same menu. */
   closeOnClick?: boolean;
-  /** The full description, for screen readers (the menu shows it at its foot). */
+  /** The full description: an info mark beside the label shows it, and screen readers hear it with the item. */
   detail?: string;
-  /** Called when the pointer or the keyboard reaches this item. */
-  onShow?: () => void;
 }) {
   return (
-    <Menu.RadioItem value={value} className="menu-item" closeOnClick={closeOnClick} disabled={disabled} aria-description={detail}
-      onPointerEnter={onShow} onFocus={onShow}>
+    <Menu.RadioItem value={value} className="menu-item" closeOnClick={closeOnClick} disabled={disabled} aria-description={detail}>
       <span className="mt-0.5 flex size-4 items-center justify-center">
         {icon ?? <Menu.RadioItemIndicator><Check size={14} /></Menu.RadioItemIndicator>}
       </span>
       <span className="min-w-0">
         <span className="flex items-center gap-2 text-sm">
           {label}
+          {detail && (
+            <Tip label={detail} side="right">
+              <span aria-hidden="true" className="-m-1 inline-flex p-1 text-muted hover:text-text" onClick={keep} onPointerDown={keep} onPointerUp={keep}>
+                <Info size={13} />
+              </span>
+            </Tip>
+          )}
           {icon && <Menu.RadioItemIndicator className="ml-auto text-text-2"><Check size={14} /></Menu.RadioItemIndicator>}
         </span>
         {hint && <span className="mt-0.5 block text-xs leading-snug text-muted">{hint}</span>}
@@ -110,10 +117,8 @@ export function Choice({ value, label, hint, icon, disabled, detail, onShow, clo
 function ModeMenu() {
   const { perm, sending } = useApp(useShallow(s => ({ perm: s.perm, sending: s.sending })));
   const Icon = PERM_ICON[perm];
-  // The mode whose full description the menu's foot shows: the one under the pointer or keyboard.
-  const [shown, setShown] = useState<Perm>(perm);
   return (
-    <Menu.Root onOpenChange={open => { if (open) setShown(perm); }}>
+    <Menu.Root>
       <Tip label={PERMS[perm].text}>
         {/* Not disabled while a switch is in flight: the menu hands focus back to this button when
             it closes, and a disabled one would drop it. setPerm ignores a second switch meanwhile. */}
@@ -127,12 +132,10 @@ function ModeMenu() {
         <Menu.RadioGroup value={perm} onValueChange={v => void setPerm(v as Perm)}>
           {(Object.keys(PERMS) as Perm[]).map(p => {
             const I = PERM_ICON[p];
-            return <Choice key={p} value={p} label={PERMS[p].label} hint={PERMS[p].short} detail={PERMS[p].text} onShow={() => setShown(p)}
+            return <Choice key={p} value={p} label={PERMS[p].label} hint={PERMS[p].short} detail={PERMS[p].text}
               icon={<I size={14} className={PERM_TONE[p]} />} />;
           })}
         </Menu.RadioGroup>
-        {/* Three lines' room, so the menu keeps its height whichever mode is shown. */}
-        <p aria-hidden="true" className="mx-1 mt-1 min-h-[calc(3lh+16px)] w-[264px] border-t border-line px-2.5 pt-2 pb-2 text-xs leading-snug text-text-2">{PERMS[shown].text}</p>
       </MenuPopup>
     </Menu.Root>
   );

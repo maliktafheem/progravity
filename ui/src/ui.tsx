@@ -84,7 +84,8 @@ export function Tip({ label, children, side = 'top', disabled }: { label: ReactN
     <Tooltip.Root disabled={disabled}>
       <Tooltip.Trigger render={children} />
       <Tooltip.Portal>
-        <Tooltip.Positioner side={side} sideOffset={6}>
+        {/* Above menus and dialogs (z-50) and the right-click menu (z-[60]): a tip can belong to an item inside them. */}
+        <Tooltip.Positioner side={side} sideOffset={6} className="z-[70]">
           <Tooltip.Popup className="tip pop">{label}</Tooltip.Popup>
         </Tooltip.Positioner>
       </Tooltip.Portal>
