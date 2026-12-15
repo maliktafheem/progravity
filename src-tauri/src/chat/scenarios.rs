@@ -252,8 +252,64 @@ async fn a_card_for_another_entry_lets_that_entry_refuse_the_call() {
     assert_eq!(reply_text(&chat), "That was refused.");
 }
 
+/// The same for a question (live 2026-12-15: Gemini sent an ask_user card to "Progravity 4", was
+/// refused there, and asked again through this chat's connector). No question opens for the
+/// other entry's card, and the refusal names this chat's connector.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ask_user_card_for_another_entry_tells_gemini_this_chats_connector() {
+    // Without an announcement the call is refused as nobody's; announced in this chat's stream
+    // (as live) it is tied to this turn, which opened no question for it.
+    for announced in [false, true] {
+        ask_user_card_for_another_entry(announced).await;
+    }
+}
+
+async fn ask_user_card_for_another_entry(announced: bool) {
+    let scene = Scene::new().await;
+    let (own, other) = (entry_title(&scene, 0), entry_title(&scene, 1));
+    let started = scene.start(None, "Ask me a colour", Permission::Auto);
+    let key = format!("{}-1", started.msg);
+    let questions = r#"[{"header":"Colour","question":"Which colour?","options":[{"label":"Red"},{"label":"Blue"}]}]"#;
+    let (mut d1, mut d2) = (Downlink::new(), Downlink::new());
+    let sim = Sim::install(vec![
+        Reply::Stream(vec![d1.chunk(&[frame()
+            .model(sim::MODEL)
+            .card(card(&other, "ask user", &format!("* key: {key}\n* questions: {questions}")))
+            .token("t1")
+            .done()])]),
+        Reply::Stream(
+            announced.then(|| d2.chunk(&[Frame::of(CONV, REPLY2).tool(1, &other, 1)])).into_iter()
+                .chain([
+                    Ev::Call { entry: 1, tool: "ask_user".into(), args: json!({ "key": key, "questions": questions }) },
+                    d2.chunk(&[Frame::of(CONV, REPLY2).text("That was refused.").token("t2").done()]),
+                ])
+                .collect(),
+        ),
+    ]);
+    let id = started.chat.clone();
+    scene.spawn(started).await.unwrap();
+
+    let sends = sim.sends();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1].prompt, "Allow once", "never Always allow for another entry");
+    let calls = sim.calls();
+    assert_eq!(calls.len(), 1);
+    let refusal = calls[0].1.to_string();
+    assert!(refusal.contains(&own) && refusal.contains(&other), "announced {announced}: {refusal}");
+    assert!(!interaction::has_open_request(&id), "no question was opened for the other entry's card");
+}
+
+/// Every wording Gemini uses for the tool opens the question: bold name, quoted name
+/// (docs/gemini-ui.md) and title. Live 2026-12-15, one card was read as an ordinary tool, answered
+/// at once, and the question never showed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ask_user_card_is_answered_allow_once_after_the_user_picks() {
+    for label in ["ask user", "Let Gemini use \"ask user\" from Progravity", "Let Gemini use **Ask the user**?"] {
+        ask_user_card_answered_after_the_pick(label).await;
+    }
+}
+
+async fn ask_user_card_answered_after_the_pick(label: &str) {
     let scene = Scene::new().await;
     let title = entry_title(&scene, 0);
     let sim = Sim::install(vec![]);
@@ -263,7 +319,7 @@ async fn an_ask_user_card_is_answered_allow_once_after_the_user_picks() {
     let (mut d1, mut d2) = (Downlink::new(), Downlink::new());
     sim.push(Reply::Stream(vec![d1.chunk(&[frame()
         .model(sim::MODEL)
-        .card(card(&title, "ask user", &format!("* key: {key}\n* questions: {questions}")))
+        .card(card(&title, label, &format!("* key: {key}\n* questions: {questions}")))
         .token("t1")
         .done()])]));
     sim.push(Reply::Stream(vec![
@@ -276,7 +332,7 @@ async fn an_ask_user_card_is_answered_allow_once_after_the_user_picks() {
     let turn = scene.spawn(started);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !interaction::has_open_request(&id) {
-        assert!(Instant::now() < deadline, "the question card never opened");
+        assert!(Instant::now() < deadline, "the question card never opened for {label}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(sim.sends().len(), 1, "no card answer before the user picks");

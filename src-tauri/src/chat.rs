@@ -3465,12 +3465,9 @@ fn title(text: &str) -> String {
 /// Convert a hollow `ConsentCard` (`detail[4][0][12][34]`) into `(tool_name, card_json)` in the
 /// shape `interaction::prepare_card` and `card_args` expect.
 fn consent_card_to_value(card: &crate::gemini::protocol::ConsentCard, hop: u32) -> (String, Value) {
-    let tool = card
-        .prompt_text
-        .split("**")
-        .nth(1)
-        .map(|s| s.trim().replace(' ', "_"))
-        .unwrap_or_default();
+    let tool = card_tool(&card.prompt_text).unwrap_or_else(|| {
+        card.prompt_text.split("**").nth(1).unwrap_or_default().trim().replace(' ', "_")
+    });
     let mut args = Vec::new();
     if let Some(details) = card.details.as_deref() {
         for raw in details.lines() {
@@ -3496,16 +3493,42 @@ fn consent_card_to_value(card: &crate::gemini::protocol::ConsentCard, hop: u32) 
     (tool, val)
 }
 
+/// The advertised tool a card's sentence names. Gemini writes the name with spaces, in bold
+/// ("Let Gemini use **ask user**?") or in quotes ("Let Gemini use "read file" from Progravity",
+/// docs/gemini-ui.md), and may write the title ("Ask the user"). The longest name or title that
+/// appears as whole words wins. A question whose card was read as an ordinary tool was answered at
+/// once and never shown (live 2026-12-15, installed 1.0.5).
+fn card_tool(text: &str) -> Option<String> {
+    let words = |s: &str| {
+        let spaced: String = s.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { ' ' }).collect();
+        format!(" {} ", spaced.split_whitespace().collect::<Vec<_>>().join(" "))
+    };
+    let text = words(text);
+    let mut best: Option<(usize, String)> = None;
+    for tool in crate::tools::advertised().as_array()? {
+        let Some(name) = tool["name"].as_str() else { continue };
+        for label in [Some(name.replace('_', " ")), tool["title"].as_str().map(str::to_owned)].into_iter().flatten() {
+            let label = words(&label);
+            if label.trim().is_empty() || !text.contains(&label) { continue; }
+            if best.as_ref().is_none_or(|(len, _)| label.len() > *len) {
+                best = Some((label.len(), name.to_owned()));
+            }
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
 /// The text that answers a Gemini consent card. Each answer is a new Gemini request that costs
 /// usage like a prompt (measured 2026-12-12: four write cards cost about 2 points more than four
 /// reads without cards), so an allowed ordinary tool gets "Always allow" when the card offers it
 /// and Gemini stops asking for that tool on that entry. Owner-approved: the app's own gate (mode,
 /// rules, entry ownership) still decides every call at the MCP server, and it already answered
-/// every such card with Allow once. Interactive tools keep Allow once: their card is the wait.
-fn card_answer(allow: bool, interactive: bool, options: &[String]) -> &'static str {
+/// every such card with Allow once. Interactive tools keep Allow once: their card is the wait. So
+/// does a card whose tool the app cannot name: Always allow would let its calls skip the card.
+fn card_answer(allow: bool, once: bool, options: &[String]) -> &'static str {
     if !allow {
         "Don't allow"
-    } else if !interactive && options.iter().any(|o| o == "Always allow") {
+    } else if !once && options.iter().any(|o| o == "Always allow") {
         "Always allow"
     } else {
         "Allow once"
@@ -3528,6 +3551,7 @@ async fn wait_for_interactive_card(page: Page, turn_id: u64, tool: &str, card: &
                 Ok(Some(allow)) => Some(allow),
                 Ok(None) => None,
                 Err(error) => {
+                    crate::gemini::hollow::append_hollow_log(&format!("card for {tool} not opened: {error}"));
                     r.card_error = Some(error);
                     Some(true)
                 }
@@ -3887,6 +3911,10 @@ async fn turn_hollow(
                     if card.entry_title == entry_title {
                         let (card_tool_name, card_val) = consent_card_to_value(&card, hop);
                         let interactive = interaction::TOOLS.contains(&card_tool_name.as_str());
+                        // The label only (Gemini's name for the tool), never the card's arguments.
+                        // The tool's name only, or Gemini's sentence when no tool matched; never the card's arguments.
+                        let named = if card_tool(&card.prompt_text).is_some() { card_tool_name.clone() } else { format!("unknown: {}", card.prompt_text.chars().take(160).collect::<String>()) };
+                        hollow::append_hollow_log(&format!("card tool '{named}' interactive={interactive} options={:?}", card.options));
                         let allow = if harness && (harness_refusal(&card_tool_name, &Value::Null).is_some()
                             || crate::harness::role_refusal(chat, &card_tool_name).is_some()) {
                             false
@@ -3899,7 +3927,8 @@ async fn turn_hollow(
                             true
                         };
                         cards_answered += 1;
-                        req.prompt = card_answer(allow, interactive, &card.options).into();
+                        let known = card_tool(&card.prompt_text).is_some();
+                        req.prompt = card_answer(allow, interactive || !known, &card.options).into();
                         req.tool_mentions.clear();
                         req.attachments.clear();
                         req.conversation_id = Some(cid);
@@ -4340,6 +4369,18 @@ pub mod tests {
         };
         let (tool, val) = super::consent_card_to_value(&card, 2);
         assert_eq!(tool, "ask_user");
+        let titled = crate::gemini::protocol::ConsentCard { prompt_text: "Let Gemini use **Ask the user**?".into(), ..card.clone() };
+        assert_eq!(super::consent_card_to_value(&titled, 2).0, "ask_user", "a title names the tool too");
+        let quoted = crate::gemini::protocol::ConsentCard { prompt_text: "Let Gemini use \"ask user\" from Progravity".into(), ..card.clone() };
+        assert_eq!(super::consent_card_to_value(&quoted, 2).0, "ask_user", "the quoted form (docs/gemini-ui.md)");
+        let plain = crate::gemini::protocol::ConsentCard { prompt_text: "Let Gemini use step for you?".into(), ..card.clone() };
+        assert_eq!(super::consent_card_to_value(&plain, 2).0, "step_for_you", "no bold or quotes");
+        assert_eq!(super::card_tool("Let Gemini use **Run command**?").as_deref(), Some("exec_command"));
+        assert_eq!(super::card_tool("Let Gemini use **read many files**?").as_deref(), Some("read_many_files"), "longest match");
+        assert_eq!(super::card_tool("Let Gemini use **read file**?").as_deref(), Some("read_file"));
+        assert_eq!(super::card_tool("Let Gemini use **something new**?"), None);
+        assert_eq!(super::card_tool("Let Gemini use **edit files**?"), None, "whole words only");
+        assert_eq!(super::card_tool(""), None);
         assert_eq!(val["instance"], "hc-2");
         let parsed = super::card_args(&val).expect("args parsed");
         assert_eq!(parsed["key"], "msg1-1");
@@ -4357,6 +4398,7 @@ pub mod tests {
         assert_eq!(super::card_answer(true, true, &write), "Allow once");
         assert_eq!(super::card_answer(false, false, &write), "Don't allow");
         assert_eq!(super::card_answer(true, false, &read), "Allow once");
+        assert_eq!(super::card_answer(true, true, &write), "Allow once", "an unknown tool is never Always allow");
     }
 
     #[test]

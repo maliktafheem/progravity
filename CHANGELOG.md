@@ -2,6 +2,10 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.6
+
+- A question or a step Gemini asks you about is always shown to you. If Gemini named the tool differently on its card, Progravity could answer the card by itself, and Gemini then said the question went unanswered.
+
 ## 1.0.5
 
 - Gemini can make an image in the middle of its work, for example a logo for the project it is building, and carry on in the same turn. Ask for it in your own words or with /imagine. If the project needs the image, Gemini saves it as a new file, such as `assets/logo.png`, and never overwrites an existing one (a taken name becomes `logo-2.png`). It can also edit project images you name, for example "add sunglasses to banana.png". Saving follows your mode, like any other new file. Gemini makes images and videos only when you ask for one.

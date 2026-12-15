@@ -394,7 +394,8 @@ pub(crate) struct Frame {
 #[derive(Clone, Debug)]
 pub(crate) struct Card {
     pub entry_title: String,
-    /// The tool's name as Gemini shows it, with spaces (`write file`).
+    /// The tool's name as Gemini shows it, with spaces (`write file`), or a whole sentence that
+    /// starts with "Let Gemini use" for Gemini's other card wordings (docs/gemini-ui.md).
     pub tool: String,
     pub details: String,
     pub options: Vec<String>,
@@ -430,7 +431,7 @@ impl Frame {
         if let Some(card) = &self.card {
             let mut slot: Vec<Value> = vec![Value::Null; 12];
             slot[1] = json!(card.entry_title);
-            slot[2] = json!(format!("Allow **{}** to run?", card.tool));
+            slot[2] = json!(if card.tool.starts_with("Let Gemini use") { card.tool.clone() } else { format!("Allow **{}** to run?", card.tool) });
             for (i, option) in card.options.iter().take(3).enumerate() {
                 slot[6 + i] = json!([[option]]);
             }
