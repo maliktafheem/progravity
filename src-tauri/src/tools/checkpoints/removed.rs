@@ -1,5 +1,5 @@
 //! Recovery copies for files removed by Undo or code rewind.
-use super::{id_ok, FILES, MAX_EDIT_BYTES, SHARE_EDIT};
+use super::{id_ok, FILES, MAX_UNDO_BYTES, SHARE_EDIT};
 use crate::{
     chat,
     log::{self, Code, Event},
@@ -216,7 +216,7 @@ fn read_record(dir: &Path, chat: &str, id: &str) -> Result<Record, String> {
         return Err("The recovery record is too large.".into());
     }
     let record: Record = store::decode_json(file.take(MAX_RECORD_BYTES), "removed file record")?;
-    if record.file.chat != chat || record.file.id != id || record.file.size > MAX_EDIT_BYTES {
+    if record.file.chat != chat || record.file.id != id || record.file.size > MAX_UNDO_BYTES {
         return Err("Invalid removed file record.".into());
     }
     Ok(record)
@@ -443,6 +443,36 @@ pub async fn chat_restore_removed(
 mod tests {
     use super::*;
 
+    /// A new image Gemini saved is often over the 2 MB a text write may have (4.6 MB live,
+    /// 2026-12-15): Undo still removes it with a copy, and Put back returns the same bytes.
+    #[test]
+    fn undo_removes_and_puts_back_a_new_file_over_two_megabytes() {
+        let _store = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::test_dir::test_dir();
+        let data = fixture.path();
+        let workspace = data.join("project");
+        fs::create_dir(&workspace).unwrap();
+        let root = workspace.canonicalize().unwrap();
+        store::load(data.join("chats.json")).unwrap();
+        let project = store::add_project(workspace.to_string_lossy().into_owned());
+        let chat = store::start_turn_for_account(None, &[], None, &project.id, "Big image", [
+            store::Message { role: "user".into(), ..Default::default() },
+            store::Message { role: "gemini".into(), id: "reply".into(), ..Default::default() },
+        ], (None, crate::accounts::DEFAULT)).unwrap();
+        let owner = Owner { data, chat: &chat, reply: "reply" };
+        let bytes: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let path = root.join("hero.png");
+        fs::write(&path, &bytes).unwrap();
+        let change = super::super::Change { path: "hero.png".into(), original: None, previous: None, intended: super::super::hash(&bytes) };
+        let result = serde_json::to_value(super::super::undo_file(&root, &crate::agent_files::ProjectIgnores::new(&root),
+            change, false, owner, || Ok(()))).unwrap();
+        assert_eq!(result["status"], "removed", "{result}");
+        assert!(!path.exists());
+        let id = result["kept"].as_str().unwrap();
+        assert_eq!(restore(data, &chat, id, &root, || Ok(())).unwrap(), Path::new("hero.png"));
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
     #[test]
     fn undo_keeps_the_exact_bytes_until_restore_expiry_or_chat_deletion() {
         let _store = store::TEST_STORE.lock().unwrap();
@@ -548,7 +578,11 @@ mod tests {
         assert_eq!(recover(id, &root).unwrap(), Path::new("new.txt"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert!(!dir.join(id).exists());
-        assert!(recover(id, &root).is_err());
+        // Task 35 (b): a second Put back changes nothing. The recovery copy went with the first,
+        // so the app cannot tell "already back" from "expired" and says the copy is gone.
+        assert_eq!(recover(id, &root).unwrap_err(), "This removed file is no longer available.");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "the file put back is left as it is");
+        assert!(list(data, &chat).unwrap().is_empty());
 
         assert_eq!(undo().status, "removed");
         let record = list(data, &chat).unwrap().pop().unwrap();

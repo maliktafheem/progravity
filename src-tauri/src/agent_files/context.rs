@@ -675,7 +675,12 @@ pub fn first_message(
             aliases.join(", ")
         ));
     }
-    message.push_str(&ctx.text);
+    if crate::lean_context::enabled() {
+        let text = crate::lean_context::without_repeats(&message, &ctx.text);
+        message.push_str(&text);
+    } else {
+        message.push_str(&ctx.text);
+    }
     if first_tree_enabled() {
         if let Some(tree) = crate::tools::first_tree(root) { message.push_str(&tree); }
     }

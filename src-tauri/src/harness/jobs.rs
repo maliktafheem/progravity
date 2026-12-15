@@ -1284,4 +1284,72 @@ mod format_repair {
             |_| async { Err::<String, _>("The step was stopped.".to_owned()) }).await;
         assert_eq!(failed.err().unwrap(), "The step was stopped.");
     }
+
+    /// Task 35 (c): a reflection still without its `<edits>` block after the one repair prompt
+    /// fails only the reflection: the run finishes, `EXPERIENCE.md` gets nothing, and the error
+    /// keeps the reply's start (the reflector's chat is deleted with the run).
+    #[tokio::test]
+    async fn a_reflection_without_edits_after_the_repair_finishes_the_run_without_a_lesson() {
+        let error = read_answer("Chat00000001", "Here is my analysis.\nNO_ENTRY", reply::reflection,
+            prompts::repair_reflection, |_| async { Ok::<_, String>("Still my analysis, no block.\nNO_ENTRY".to_owned()) })
+            .await.err().unwrap();
+        assert!(error.starts_with("The reflection has no <edits> block. Reply start:\nStill my analysis, no block."), "{error}");
+        assert!(error.ends_with("(Asked once more after: The reflection has no <edits> block.)"), "{error}");
+
+        let _root = test_root();
+        let mut run = test_run();
+        delivered_base(&mut run);
+        failure(&mut run.record, "Chat00000001", Job::Reflect, error.clone()).unwrap();
+        let reflection = run.record.reflection.clone().unwrap();
+        assert_eq!((reflection.edits.as_str(), reflection.experience.is_none()), ("", true));
+        assert_eq!(reflection.error.as_deref(), Some(error.as_str()));
+        run.record.selection = Some(Selection { choice: Label::Base, why: String::new(), harness: Label::Base, chat: None });
+        let dir = run_dir(&run.project, &run.id).unwrap();
+        save_output(&dir, Label::Base, b"patch", "Done.");
+        write(&candidate(&dir, Label::Base).join("AGENTS.md"), b"# Base").unwrap();
+        let library = library_dir(&run.project).unwrap();
+        write(&library.join("EXPERIENCE.md"), b"# Lessons\n").unwrap();
+
+        finish(&mut run).unwrap();
+        assert_eq!(fs::read(library.join("EXPERIENCE.md")).unwrap(), b"# Lessons\n", "no lesson is appended");
+        let index = String::from_utf8(fs::read(library.join("INDEX.md")).unwrap()).unwrap();
+        assert!(index.ends_with(&format!("run {}: chose `base`; 0 harness file(s) offered; lesson: reflection failed\n", run.id)), "{index}");
+        assert_eq!(fs::read(dir.join("result").join("attempt.diff")).unwrap(), b"patch", "the owner still gets the result");
+    }
+}
+
+#[cfg(test)]
+mod account_change {
+    use super::*;
+
+    /// Task 35 (a): the active Gemini account changes during a run. A turn about to start parks
+    /// the run and sends nothing, and the run's next step pauses instead of going on.
+    #[tokio::test]
+    async fn an_account_change_pauses_the_run_and_never_sends_on_the_other_account() {
+        let _scenario = crate::gemini::sim::SCENARIO.lock().await;
+        let _root = test_root();
+        let app = crate::gemini::sim::app();
+        let sim = crate::gemini::sim::Sim::install(vec![]);
+        crate::connect::status(&app, "connected");
+        let mut run = test_run();
+        assert_ne!(crate::accounts::active_id(&app), run.account, "the run started on another account");
+        let changed = Stage::Paused { reason: "The active Gemini account changed.".into(), resume_at: None };
+
+        run.stage = Stage::Base;
+        save(&app, &run).unwrap();
+        let error = turn(&app, &run, "Chat00000001", &Stage::Base, "prompt".into(), String::new()).await.unwrap_err();
+        assert_eq!(error, "The active Gemini account changed.");
+        let parked = get(&run.id).unwrap();
+        assert_eq!(parked.stage, changed);
+        assert!(parked.resume == Some(Stage::Base), "Resume picks the step up again");
+
+        let propose = Stage::Propose { reason: String::new() };
+        run.stage = propose.clone();
+        save(&app, &run).unwrap();
+        step(&app, run.clone()).await.unwrap();
+        let paused = get(&run.id).unwrap();
+        assert_eq!(paused.stage, changed);
+        assert!(paused.resume == Some(propose));
+        assert!(sim.sends().is_empty(), "nothing reaches Gemini on the other account");
+    }
 }

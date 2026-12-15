@@ -199,6 +199,8 @@ export interface ToolEvent {
   steered?: { id?: string; text: string }[] | null;
   /** A write_file that made a new file (server.rs), so the trace says "Created". */
   created?: boolean;
+  /** save_image and generate_image: the project file the image went to. */
+  saved?: string;
 }
 /** A file the user attached: picked, dropped or pasted. The core keeps its path. */
 export interface Attachment { id: string; name: string; size: number; image: boolean }

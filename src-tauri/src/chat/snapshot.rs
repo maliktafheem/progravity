@@ -125,7 +125,7 @@ pub(super) fn reserve(
         tools: vec![],
         trace: Default::default(),
         stop: false,
-        page_failed: false,
+        page_failed: false, generated: vec![],
         sent: None,
         chosen: permission,
         permission,

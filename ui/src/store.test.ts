@@ -650,15 +650,18 @@ it('requires explicit quota confirmation for /imagine and /video and blocks them
   const confirming = store.confirmMediaGen();
   expect(useApp.getState().pendingMediaGen).toBe(null);
   expect(calls.get('chat_send')).toBe(beforeCalls + 1);
-  expect((args.get('chat_send') as { text: string }).text).toContain('Generate an image with Gemini');
+  expect((args.get('chat_send') as { text: string }).text).toContain('Generate an image with generate_image (with a path if the project needs it):\n\na watercolor diagram of a cache');
   pending.chat_send.resolve({ chat: 'c', queued: 'q-img' });
   await confirming;
   expect(useApp.getState().draft).toBe('');
 
-  // Blocked during a running turn.
+  // During a running turn it asks for confirmation too, and sends nothing until then.
+  const sends = calls.get('chat_send');
   useApp.setState({ running: 'c', turn: 88, draft: '/video sunset timelapse', notice: '' });
   await store.sendWhileRunning('queue');
-  expect(useApp.getState().notice).toContain('requires confirmation once Gemini is idle');
+  expect(useApp.getState().pendingMediaGen).toMatchObject({ kind: 'video', prompt: 'sunset timelapse', chat: 'c' });
+  expect(calls.get('chat_send')).toBe(sends);
+  store.cancelMediaGen();
   useApp.setState({ running: null, turn: null, draft: '' });
 });
 

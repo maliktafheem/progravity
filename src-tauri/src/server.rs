@@ -147,8 +147,9 @@ impl Saved {
             // entries are checked), so switching back keeps its link and needs no relink.
             entry.relay = self.entry(i).relay.clone().map(|mut conf| {
                 let prior = entry.relay.as_ref();
-                conf.linked = prior.filter(|p| p.origin == conf.origin && p.title == conf.title)
-                    .and_then(|p| p.linked.clone());
+                let same = prior.filter(|p| p.origin == conf.origin && p.title == conf.title);
+                conf.linked = same.and_then(|p| p.linked.clone());
+                conf.tools = same.and_then(|p| p.tools.clone());
                 conf
             });
             if entry.relay.as_ref().is_some_and(|r| r.linked.is_none()) { entry.revoke(); }
@@ -376,7 +377,8 @@ impl Inner {
     /// connection is up.
     pub fn relay_ready(&self, i: usize) -> bool {
         let live = &self.live[i];
-        self.saved.entry(i).relay.as_ref().is_some_and(|r| r.linked == Some(format!("{}/mcp", r.origin)))
+        self.saved.entry(i).relay.as_ref().is_some_and(|r| r.linked == Some(format!("{}/mcp", r.origin))
+            && r.tools.as_deref() == Some(crate::tools::fingerprint()))
             && !*live.repair.borrow()
             && live.transport.upgrade().is_some_and(|up| !up.is_closed() && up.borrow().is_ok())
     }
@@ -420,9 +422,10 @@ impl Inner {
     pub fn save_link(&mut self, i: usize, link: Option<String>) -> Result<(), String> {
         if link.is_none() { return self.revoke(i); }
         let relay = self.saved.entry_mut(i).relay.as_mut().ok_or("the relay is no longer configured")?;
-        let previous = std::mem::replace(&mut relay.linked, link);
+        let previous = (std::mem::replace(&mut relay.linked, link), relay.tools.replace(crate::tools::fingerprint().to_owned()));
         if let Err(e) = self.save() {
-            self.saved.entry_mut(i).relay.as_mut().unwrap().linked = previous;
+            let relay = self.saved.entry_mut(i).relay.as_mut().unwrap();
+            (relay.linked, relay.tools) = previous;
             return Err(e);
         }
         Ok(())
@@ -431,7 +434,8 @@ impl Inner {
         if self.live[i].listed != Some(attempt) || self.resource(i).as_deref() != Some(resource) {
             return Ok(false);
         }
-        if self.saved.entry(i).relay.as_ref().is_some_and(|relay| relay.linked.as_deref() != Some(resource)) {
+        if self.saved.entry(i).relay.as_ref().is_some_and(|relay| relay.linked.as_deref() != Some(resource)
+            || relay.tools.as_deref() != Some(crate::tools::fingerprint())) {
             self.save_link(i, Some(resource.to_owned()))?;
         }
         Ok(true)
@@ -518,6 +522,7 @@ pub(crate) fn test_relay(state: &Shared, entry: usize) -> TestRelay {
     g.live[entry].transport = Arc::downgrade(&tx);
     g.saved.entry_mut(entry).relay = Some(serde_json::from_value(json!({
         "origin": "https://sim.invalid", "secret": "test", "linked": "https://sim.invalid/mcp", "title": name(entry),
+        "tools": crate::tools::fingerprint(),
     })).unwrap());
     TestRelay { state: state.clone(), entry, _tx: tx, _rx: rx }
 }
@@ -1017,7 +1022,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
                         }
                     }
                     // Answered now on another page (vision.rs), unless the real file was asked for.
-                    Ok(a) if tool == "screenshot" || (tool == "view_media" && args["attach"] != true) => crate::vision::call(&a, tool, &args).await,
+                    Ok(a) if tool == "screenshot" || tool == "generate_image" || tool == "generate_video" || (tool == "view_media" && args["attach"] != true) => crate::vision::call(&a, tool, &args).await,
                     Ok(a) if tool == "view_media" && a.dest.worker.is_some() => Err(crate::chat::interaction::MEDIA_ROOT_ONLY.into()),
                     Ok(a) if tool == "view_media" => match tools::call_in(a.dest.chat.clone(), a.project, a.deadline, tool, &args).await {
                         Ok(file) => crate::chat::interaction::queue_media(&a.dest, &file),
@@ -1146,6 +1151,10 @@ async fn mcp_request(a: At, request: Request) -> Response {
             if let Some(reason) = denial_reason { event["denialReason"] = json!(reason); }
             // A write that made a new file reads "Created" in the trace (fresh-user test 2026-12-13).
             if tool == "write_file" && !is_error && result["created"] == json!(true) { event["created"] = json!(true); }
+            // Where an image was saved, which can differ from the path asked for (format, a -2 sibling).
+            if matches!(tool, "save_image" | "generate_image" | "generate_video") && !is_error {
+                if let Some(path) = result["path"].as_str() { event["saved"] = json!(path); }
+            }
             crate::chat::tool_event_caller(caller, page, dest, event, &mut result, can_steer.then_some(&id), tokens).await;
             if let Some(batch) = &mut completions { batch.delivered(); }
             if let Some(item) = media {
@@ -1364,6 +1373,11 @@ mod tests {
         assert!(*wanted.borrow_and_update());
         assert!(g.request_relay(1));
         assert!(!wanted.has_changed().unwrap(), "repeated requests do not restart the link");
+        g.save_link(1, Some("https://local.invalid/mcp".into())).unwrap();
+        assert!(g.relay_ready(1));
+        // Linked before an update changed the tools: Google still routes by the old list.
+        g.saved.entry_mut(1).relay.as_mut().unwrap().tools = Some("list_files,read_file".into());
+        assert!(!g.relay_ready(1), "an entry linked with another tool list links again");
         g.save_link(1, Some("https://local.invalid/mcp".into())).unwrap();
         assert!(g.relay_ready(1));
         g.live[1].repair.send_replace(true);

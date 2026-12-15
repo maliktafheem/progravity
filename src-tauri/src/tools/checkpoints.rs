@@ -1,5 +1,5 @@
 //! Write-ahead records for file tools. The project mutation can only start after its record is saved.
-use super::{FILES, MAX_EDIT_BYTES, OWNER, REPLY, SHARE_EDIT};
+use super::{FILES, MAX_UNDO_BYTES, OWNER, REPLY, SHARE_EDIT};
 use crate::{chat, store};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -143,14 +143,14 @@ fn make_room(
     Ok(())
 }
 
-fn prepare(path: &Path, workspace: Option<&Path>, rel: &Path, old: Option<&str>, new: &str) -> Result<Vec<u8>, String> {
+fn prepare(path: &Path, workspace: Option<&Path>, rel: &Path, old: Option<&str>, new: impl AsRef<[u8]>) -> Result<Vec<u8>, String> {
     let mut record = read(path)?.unwrap_or_default();
     if record.files.is_empty() { record.workspace = workspace.map(Path::to_path_buf); }
     if record.workspace.as_deref() != workspace {
         return Err("This reply's checkpoint belongs to a different workspace.".into());
     }
     let previous = old.map(|text| hash(text.as_bytes()));
-    let intended = hash(new.as_bytes());
+    let intended = hash(new.as_ref());
     if let Some(change) = record.files.iter_mut().find(|change| change.path == rel) {
         if previous != change.previous && previous != Some(change.intended) {
             return Err("This file changed outside this turn. No file was changed.".into());
@@ -168,7 +168,7 @@ fn prepare(path: &Path, workspace: Option<&Path>, rel: &Path, old: Option<&str>,
     serde_json::to_vec(&record).map_err(|e| e.to_string())
 }
 
-pub(super) fn before_write(path: &Path, old: Option<&str>, new: &str) -> Result<(), String> {
+pub(super) fn before_write(path: &Path, old: Option<&str>, new: impl AsRef<[u8]>) -> Result<(), String> {
     let Ok(reply) = REPLY.try_with(Clone::clone) else {
         return Ok(());
     }; // direct, unadmitted test calls
@@ -238,10 +238,10 @@ fn open_restore(
     };
     let current = if let Some(file) = &mut file {
         let mut data = Vec::new();
-        file.take(MAX_EDIT_BYTES as u64 + 1)
+        file.take(MAX_UNDO_BYTES as u64 + 1)
             .read_to_end(&mut data)
             .map_err(|e| e.to_string())?;
-        (data.len() <= MAX_EDIT_BYTES).then(|| hash(&data))
+        (data.len() <= MAX_UNDO_BYTES).then(|| hash(&data))
     } else {
         None
     };
@@ -296,9 +296,9 @@ fn apply_restore(
             super::check_file_handle(&path, &file).map_err(|e| e.to_string())?;
             file.rewind().map_err(|e| e.to_string())?;
             let mut bytes = Vec::new();
-            (&mut file).take(MAX_EDIT_BYTES as u64 + 1).read_to_end(&mut bytes)
+            (&mut file).take(MAX_UNDO_BYTES as u64 + 1).read_to_end(&mut bytes)
                 .map_err(|e| e.to_string())?;
-            if bytes.len() > MAX_EDIT_BYTES || Some(hash(&bytes)) != current {
+            if bytes.len() > MAX_UNDO_BYTES || Some(hash(&bytes)) != current {
                 return Err("The file changed before its copy could be kept.".into());
             }
             let kept = removed::keep(removal, root, &change.path, &bytes, || {
@@ -371,6 +371,9 @@ pub struct RewindResult {
     rolled_back_replies: usize,
     new_chat: Option<store::ChatSummary>,
     message: Option<String>,
+    /// Queued messages the conversation rewind dropped, as (chat, queued ID).
+    #[serde(skip)]
+    withdrawn: Vec<(String, String)>,
 }
 
 fn turns(messages: &[store::Message]) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -484,7 +487,10 @@ fn preflight(
     Ok(RestorePlan { journals, ready })
 }
 
-fn rewind_conversation(chat: &str, keep: usize, root: &Path) -> Result<Vec<crate::attach::QueuedFile>, String> {
+type Dropped = (Vec<crate::attach::QueuedFile>, Vec<(String, String)>);
+
+/// Rewinds the conversation; returns the queued files and messages that went with its input.
+fn rewind_conversation(chat: &str, keep: usize, root: &Path) -> Result<Dropped, String> {
     let mut surviving = store::chat(chat).ok_or("That chat no longer exists.")?;
     surviving.messages.truncate(keep);
     surviving.compact_notes = None;
@@ -494,6 +500,7 @@ fn rewind_conversation(chat: &str, keep: usize, root: &Path) -> Result<Vec<crate
     let preamble = (!surviving.messages.is_empty()).then(|| chat::handoff::at_rewind_point(&surviving, root, reason));
     store::update_chat_atomic(chat, |chat| {
         let files = chat.input.queued_files().cloned().collect();
+        let queued = chat.input.queued_ids().map(|queued| (chat.id.clone(), queued.to_owned())).collect();
         chat.messages.truncate(keep);
         chat.pending_bangs.retain(|entry| chat.messages.iter().any(|message| {
             message.role == "bang" && message.blocks["id"] == entry.id
@@ -515,7 +522,7 @@ fn rewind_conversation(chat: &str, keep: usize, root: &Path) -> Result<Vec<crate
         chat.tokens_trimmed_estimated = false;
         chat.goal = None;
         chat.updated = store::now();
-        Ok(files)
+        Ok((files, queued))
     })
 }
 
@@ -526,7 +533,7 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
         .ok_or("That turn is no longer available for rewind.")?;
     let keep = if inclusive { answer + 1 } else { user };
     let mut result = RewindResult { ok: false, applied: false, files: vec![], rolled_back_replies: 0,
-        new_chat: None, message: None };
+        new_chat: None, message: None, withdrawn: vec![] };
     if mode == RewindMode::Fork {
         let mut source = saved.clone();
         source.messages.truncate(keep);
@@ -572,7 +579,10 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
     }
     if matches!(mode, RewindMode::ConversationOnly | RewindMode::Both) {
         match rewind_conversation(&saved.id, keep, root) {
-            Ok(files) => files.iter().for_each(crate::attach::QueuedFile::discard),
+            Ok((files, queued)) => {
+                files.iter().for_each(crate::attach::QueuedFile::discard);
+                result.withdrawn = queued;
+            }
             Err(error) => {
                 result.message = Some(error);
                 return Ok(result);
@@ -624,6 +634,7 @@ pub async fn chat_rewind(
     }).await.map_err(|_| "The rewind task could not finish.")??;
     if let Some(summary) = &result.new_chat { let _ = app.emit_to("main", "chat-organized", summary); }
     if result.ok && matches!(mode, RewindMode::ConversationOnly | RewindMode::Both) {
+        crate::chat::interaction::withdrawn(&app, &result.withdrawn);
         crate::chat::interaction::queue_changed(&app);
     }
     if result.applied {
@@ -767,6 +778,31 @@ pub fn sweep() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rewinding the conversation clears the chat's input, queued messages included. Each one is
+    /// handed back, so `chat_rewind` can tell its schedule and a waiting local bridge client.
+    #[test]
+    fn a_conversation_rewind_reports_the_queued_messages_it_drops() {
+        let _store = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let fixture = crate::test_dir::test_dir();
+        let (root, dir) = (fixture.path().join("project"), fixture.path().join("checkpoints"));
+        for folder in [&root, &dir] { fs::create_dir(folder).unwrap(); }
+        store::load(fixture.path().join("chats.json")).unwrap();
+        let project = store::add_project(root.to_string_lossy().into_owned());
+        let add_turn = |chat, reply: &str| store::start_turn(chat, &[], None, &project.id, "Rewind test", [
+            store::Message { role: "user".into(), text: "Request".into(), ..Default::default() },
+            store::Message { role: "gemini".into(), id: reply.into(), ..Default::default() },
+        ], None).unwrap();
+        let chat = add_turn(None, "first");
+        add_turn(Some(&chat), "second");
+        let queued = store::update_chat_atomic(&chat, |c| Ok(c.input.queue_for_test("Waiting"))).unwrap();
+        let work = Rollback { root: &root, dir: &dir, worktree: None };
+        let result = rewind(&work, &store::chat(&chat).unwrap(),
+            RewindTarget { reply: "first", inclusive: true, mode: RewindMode::ConversationOnly, force: false }).unwrap();
+        assert!(result.ok && result.applied);
+        assert!(!store::chat(&chat).unwrap().input.has_queue());
+        assert_eq!(result.withdrawn, [(chat, queued)]);
+    }
 
     #[test]
     fn rewind_preflights_every_file_and_restores_the_net_state() {

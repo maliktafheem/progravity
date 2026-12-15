@@ -2,8 +2,10 @@
 //! a reply and gets its answer as the tool result. Tool results reach Gemini as text only, and its
 //! page takes no input during a reply (both measured, docs/research/token-counting.md), so a free
 //! extra page opens the file in a temporary chat, which stays out of the history, asks the
-//! question and reads the answer. Measured 2026-12-04 on 4 Hydrogen Low: 9-11 s from a cold page,
-//! exact for a screenshot's text, a scanned two-page PDF and shapes with their colours and places.
+//! question and reads the answer. generate_image and generate_video make media the same way on a
+//! lent page (a video's chat is saved, read back, then deleted). Measured 2026-12-04 on 4
+//! Hydrogen Low: 9-11 s from a cold page, exact for a screenshot's text, a scanned two-page PDF
+//! and shapes with their colours and places.
 use crate::{attach::MediaUploads, chat::{self, Admit}, gemini::Page, log};
 use serde_json::{json, Value};
 use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
@@ -30,6 +32,22 @@ fn screenshot_window(args: &Value) -> Result<Option<String>, String> {
 }
 
 async fn stage(a: &Admit, tool: &str, args: &Value) -> Result<(MediaUploads, Value), String> {
+    if tool == "generate_image" || tool == "generate_video" {
+        let refs: Vec<String> = match args.get("images") {
+            None => vec![],
+            Some(list) => list.as_array().filter(|l| l.len() <= 4)
+                .and_then(|l| l.iter().map(|p| p.as_str().map(str::to_owned)).collect::<Option<_>>())
+                .ok_or("images must be a list of up to 4 project image paths.")?,
+        };
+        let root = a.project.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            crate::tools::check_workspace_root(&root)?;
+            let ignores = crate::agent_files::ProjectIgnores::new(&root);
+            let files = refs.iter().map(|rel| crate::tools::project_media(&root, rel, &ignores)).collect::<Result<Vec<_>, _>>()?;
+            MediaUploads::stage(files)
+        }).await.map_err(|e| e.to_string())??;
+        return Ok((staged, json!({})));
+    }
     if tool == "screenshot" {
         let window = screenshot_window(args)?;
         // PrintWindow can stay blocked after the caller's deadline. One window capture may run
@@ -73,7 +91,7 @@ fn capture_on_thread(slot: &'static tokio::sync::Semaphore, window: Option<Strin
 struct Pending {
     key: String,
     turn: u64,
-    look: tokio::task::JoinHandle<Result<String, String>>,
+    look: tokio::task::JoinHandle<Result<Got, String>>,
     cancel: Cancel,
     previews: tokio::task::JoinHandle<Vec<String>>,
     result: Value,
@@ -95,15 +113,31 @@ fn take_pending(key: &str, turn: u64) -> Option<Pending> {
 }
 
 fn look_key(chat: &str, tool: &str, args: &Value, question: &str) -> String {
-    json!([chat, tool, args.get("path"), args.get("window"), question]).to_string()
+    json!([chat, tool, args.get("path"), args.get("window"), args.get("portrait"), question]).to_string()
 }
 
-/// view_media with a question, and screenshot.
+/// What a look brings back: Gemini's answer, or the image or video generate_image or
+/// generate_video asked for.
+enum Got {
+    Answer(String),
+    Made(Vec<u8>),
+}
+
+/// view_media with a question, screenshot, and generate_image (a new image made the same way, in a
+/// temporary chat on an extra page, and saved into the project, as Codex's image tool works inside
+/// a turn: owner, 2026-12-15).
 pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> {
-    let question = args["question"].as_str().map(str::trim).filter(|q| !q.is_empty())
-        .ok_or(if tool == "screenshot" { "question is missing. Say what you need to know from the screenshot." }
-               else { "question is missing. Say what you need to know about the file, or set attach to true to get the file with the next message." })?
-        .to_string();
+    let (field, missing) = match tool {
+        "generate_image" => ("prompt", "prompt is missing. Describe the image to make."),
+        "generate_video" => ("prompt", "prompt is missing. Describe the video to make."),
+        "screenshot" => ("question", "question is missing. Say what you need to know from the screenshot."),
+        _ => ("question", "question is missing. Say what you need to know about the file, or set attach to true to get the file with the next message."),
+    };
+    let question = args[field].as_str().map(str::trim).filter(|q| !q.is_empty()).ok_or(missing)?.to_string();
+    let path = args.get("path").map(|p| p.as_str().map(str::trim).filter(|p| !p.is_empty())
+        .ok_or(if tool == "generate_video" { "path must be a project-relative file such as assets/intro.mp4. Leave it out to only show the video." }
+               else { "path must be a project-relative file such as assets/hero.png. Leave it out to only show the image." })).transpose()?;
+    if args.get("portrait").is_some_and(|p| !p.is_boolean()) { return Err("portrait must be true or false.".into()); }
     let end = a.deadline.checked_sub(MARGIN).unwrap_or(a.deadline);
     let key = look_key(&a.dest.chat, tool, args, &question);
     let mut p = match take_pending(&key, a.dest.turn) {
@@ -133,7 +167,20 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
     // Usually done long before the answer; a failed look keeps none.
     let images = tokio::time::timeout(Duration::from_secs(3), previews).await.ok().and_then(Result::ok).unwrap_or_default();
     let answer = match answer {
-        Ok(answer) => answer,
+        Ok(Got::Answer(answer)) => answer,
+        Ok(Got::Made(bytes)) => {
+            // The trace shows the new image or video, not the references it was made from.
+            preview::remove(&images);
+            // Kept by the app either way: the reply shows it, and save_image can save it later.
+            let kept = preview::save_generated(&a.dest.chat, &bytes);
+            let mut result = match path {
+                Some(path) => crate::tools::save_generated(a, path, bytes).await?,
+                None if tool == "generate_video" => json!({ "shown": true, "note": "The user sees the video under your reply. To use it in the project, call save_image with an .mp4 path in a later reply." }),
+                None => json!({ "shown": true, "note": "The user sees the image under your reply. To use it in the project, call save_image in a later reply, or generate it again with path." }),
+            };
+            if let Some(image) = kept { result["images"] = json!([image]); }
+            return Ok(result);
+        }
         Err(e) => {
             preview::remove(&images);
             return Err(e);
@@ -164,6 +211,8 @@ async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Insta
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel = Cancel(cancelled.clone());
     let turn = a.dest.turn;
+    let make = tool.to_string();
+    let portrait = args["portrait"] == true;
     let look = tokio::spawn(async move {
         let app = chat::app().ok_or("The Gemini engine is not initialized.")?;
         let live = || {
@@ -173,7 +222,11 @@ async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Insta
         };
         live()?;
         let _keep_lent = lent;
-        ask(&app, page, &files, &question, t0, live).await
+        match make.as_str() {
+            "generate_image" => imagine(&app, page, &files, &question, t0, live).await.map(Got::Made),
+            "generate_video" => film(&app, page, &files, &question, portrait, t0, live).await.map(Got::Made),
+            _ => ask(&app, page, &files, &question, t0, live).await.map(Got::Answer),
+        }
     });
     Ok(Pending { key, turn, look, cancel, previews, result, page, t0 })
 }
@@ -182,25 +235,12 @@ async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Insta
 /// Every step checks `cancelled` first.
 async fn ask(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
              question: &str, t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<String, String> {
-    use crate::gemini::hollow::{self, HollowAttachment, HollowTurnRequest};
+    use crate::gemini::hollow::{self, HollowTurnRequest};
 
     live()?;
     let catalog = hollow::models(app).await?;
     let (model_hex_id, mode, think) = crate::gemini::protocol::look_model_choice(&catalog)?;
-    let mut attachments: Vec<HollowAttachment> = Vec::new();
-    for f in &files.files {
-        live()?;
-        let bytes = std::fs::read(&f.path)
-            .map_err(|e| format!("Could not read media file '{}': {e}", f.name))?;
-        let lower = f.name.to_lowercase();
-        let mime = if lower.ends_with(".png") { "image/png" }
-            else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
-            else if lower.ends_with(".webp") { "image/webp" }
-            else if lower.ends_with(".pdf") { "application/pdf" }
-            else if f.image { "image/png" }
-            else { "application/octet-stream" };
-        attachments.push(hollow::upload_bytes(app, &f.name, mime, &bytes).await?);
-    }
+    let attachments = upload(app, files, &live).await?;
     live()?;
     let req = HollowTurnRequest {
         prompt: question.to_string(),
@@ -214,15 +254,7 @@ async fn ask(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
         ..Default::default()
     };
     let res = hollow::run_turn_streaming(app, req, None, |_| {}, || live().is_err()).await?;
-    if res.stopped {
-        return Err("Stopped.".into());
-    }
-    if let Some(limit) = res.usage_limit {
-        return Err(format!("Gemini usage limit: {limit}"));
-    }
-    if !res.ok {
-        return Err(res.status_error.unwrap_or_else(|| "Gemini reported an error while looking. Try again.".into()));
-    }
+    check_reply(&res)?;
     let blocks = crate::gemini::blocks::markdown_to_blocks(&res.text);
     let answer = look_answer(&blocks)?;
     log::add(format!(
@@ -232,6 +264,158 @@ async fn ask(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
         t0.elapsed().as_millis()
     ));
     Ok(answer)
+}
+
+/// Make the image `prompt` describes in a temporary chat on `page`, from `files` if any are given,
+/// and fetch it as Gemini's image download serves it.
+async fn imagine(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
+                 prompt: &str, t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
+    use crate::gemini::hollow::{self, HollowTurnRequest};
+    use base64::Engine as _;
+
+    live()?;
+    let catalog = hollow::models(app).await?;
+    let (model_hex_id, mode, think) = crate::gemini::protocol::look_model_choice(&catalog)?;
+    let attachments = upload(app, files, &live).await?;
+    live()?;
+    let from = if attachments.is_empty() { "" } else { ", using the attached images as it says" };
+    let req = HollowTurnRequest {
+        prompt: format!("Generate an image based on this prompt{from}:\n\n{prompt}"),
+        model_hex_id,
+        mode,
+        think,
+        temporary: true,
+        attachments,
+        timeout_secs: Some(600),
+        ..Default::default()
+    };
+    let res = hollow::run_turn_streaming(app, req, None, |_| {}, || live().is_err()).await?;
+    check_reply(&res)?;
+    let Some(url) = res.generated_images.first() else {
+        let said: String = res.text.trim().chars().take(400).collect();
+        return Err(if said.is_empty() { "Gemini returned no image. Try another prompt.".into() }
+                   else { format!("Gemini returned no image. It said: {said}") });
+    };
+    live()?;
+    let media = hollow::fetch_media(app, url).await?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(media.base64.as_bytes())
+        .map_err(|_| "The generated image could not be read.")?;
+    log::add(format!("imagine: hollow {} on {} in {} ms, {} bytes", page.label(),
+        res.model_name.as_deref().unwrap_or("?"), t0.elapsed().as_millis(), bytes.len()));
+    Ok(bytes)
+}
+
+/// Make the video `prompt` describes with Gemini web's Video tool (Veo) in its own chat on `page`.
+/// Gemini takes the Video tool only as a follow-up turn, so a short first turn opens the chat; the
+/// video then renders on Google's side after the reply, and the chat is read every few seconds until
+/// it is there (FarisHijazi/gemini-web-api, docs/devlog, 2026-07-08 and 2026-09-16).
+async fn film(app: &tauri::AppHandle, page: Page, files: &MediaUploads, prompt: &str, portrait: bool,
+              t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
+    use crate::gemini::hollow::{self, HollowTurnRequest, VideoState};
+
+    live()?;
+    let catalog = hollow::models(app).await?;
+    let (model_hex_id, mode, think) = crate::gemini::protocol::look_model_choice(&catalog)?;
+    // A saved chat, not a temporary one: the video is read from the chat's history, which a
+    // temporary chat does not have (live 2026-12-15). The chat is deleted once the video is in.
+    let opening = HollowTurnRequest {
+        prompt: "I am about to ask for a video. Reply with just: READY".into(),
+        model_hex_id: model_hex_id.clone(),
+        mode,
+        think,
+        timeout_secs: Some(120),
+        ..Default::default()
+    };
+    let first = hollow::run_turn_streaming(app, opening, None, |_| {}, || live().is_err()).await?;
+    let conversation = first.conversation_id.clone().ok_or("Gemini opened no chat for the video.")?;
+    let made = async {
+        check_reply(&first)?;
+        let attachments = upload(app, files, &live).await?;
+        live()?;
+        let from = if attachments.is_empty() { "" } else { ", using the attached images as it says" };
+        let req = HollowTurnRequest {
+            prompt: format!("Generate a video based on this prompt{from}:\n\n{prompt}"),
+            model_hex_id,
+            mode,
+            think,
+            attachments,
+            conversation_id: Some(conversation.clone()),
+            continuation_token: first.continuation_token.clone(),
+            turn_index: 1,
+            media_tool: if portrait { 2 } else { 1 },
+            timeout_secs: Some(240),
+            ..Default::default()
+        };
+        let res = hollow::run_turn_streaming(app, req, None, |_| {}, || live().is_err()).await?;
+        // The reply is only Gemini's own video tool starting (live 2026-12-15: one announcement in a
+        // shape the chat parser does not know, no text), so the chat itself says how the video goes.
+        if res.stopped { return Err("Stopped.".to_string()); }
+        if let Some(limit) = &res.usage_limit { return Err(format!("Gemini usage limit: {limit}")); }
+        if !res.uplink_sent { return Err(res.status_error.clone().unwrap_or_else(|| "Gemini did not take the video request.".into())); }
+        let said: String = res.text.trim().chars().take(400).collect();
+        hollow::append_hollow_log(&format!("video: asked on {} in {} ms, reply {} chars, error {}", page.label(), t0.elapsed().as_millis(),
+            res.text.len(), res.status_error.is_some()));
+        // Veo takes one to two minutes; ten is a guard against a turn that never ends.
+        let t1 = Instant::now();
+        loop {
+            live()?;
+            match hollow::fetch_video(app, &conversation, res.reply_id.as_deref(), first.reply_id.as_deref()).await? {
+                VideoState::Ready(bytes) => {
+                    if preview::format(&bytes) != Some("mp4") { return Err("Gemini's video download was not an MP4 file.".into()); }
+                    hollow::append_hollow_log(&format!("video: hollow {} in {} ms, {} bytes", page.label(), t0.elapsed().as_millis(), bytes.len()));
+                    return Ok(bytes);
+                }
+                VideoState::Stopped(reason) => {
+                    let why = if reason.trim().is_empty() { said } else { reason };
+                    return Err(if why.is_empty() { "Gemini made no video.".into() } else { format!("Gemini made no video. It said: {why}") });
+                }
+                VideoState::Missing if t1.elapsed() > Duration::from_secs(45) =>
+                    return Err(if said.is_empty() { "Gemini did not start the video.".into() } else { format!("Gemini did not start the video. It said: {said}") }),
+                VideoState::Working if t1.elapsed() > Duration::from_secs(600) => return Err("The video was not ready after 10 minutes.".into()),
+                VideoState::Missing | VideoState::Working => tokio::time::sleep(Duration::from_secs(6)).await,
+            }
+        }
+    }.await;
+    // Gemini's copy is not needed once the video is here, or when it failed.
+    let path = format!("/app/{}", conversation.trim_start_matches("c_"));
+    if let Err(e) = hollow::delete_failed_attempt(app, &path).await {
+        hollow::append_hollow_log(&format!("video: its chat was not deleted ({})", e.chars().take(80).collect::<String>()));
+    }
+    made
+}
+
+fn check_reply(res: &crate::gemini::hollow::HollowTurnResult) -> Result<(), String> {
+    if res.stopped {
+        return Err("Stopped.".into());
+    }
+    if let Some(limit) = &res.usage_limit {
+        return Err(format!("Gemini usage limit: {limit}"));
+    }
+    if !res.ok {
+        return Err(res.status_error.clone().unwrap_or_else(|| "Gemini reported an error while looking. Try again.".into()));
+    }
+    Ok(())
+}
+
+/// The staged files, uploaded for a temporary chat.
+async fn upload(app: &tauri::AppHandle, files: &MediaUploads, live: &impl Fn() -> Result<(), String>)
+                -> Result<Vec<crate::gemini::hollow::HollowAttachment>, String> {
+    use crate::gemini::hollow;
+    let mut attachments = Vec::new();
+    for f in &files.files {
+        live()?;
+        let bytes = std::fs::read(&f.path)
+            .map_err(|e| format!("Could not read media file '{}': {e}", f.name))?;
+        let lower = f.name.to_lowercase();
+        let mime = if lower.ends_with(".png") { "image/png" }
+            else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+            else if lower.ends_with(".webp") { "image/webp" }
+            else if lower.ends_with(".pdf") { "application/pdf" }
+            else if f.image { "image/png" }
+            else { "application/octet-stream" };
+        attachments.push(hollow::upload_bytes(app, &f.name, mime, &bytes).await?);
+    }
+    Ok(attachments)
 }
 
 fn look_answer(blocks: &Value) -> Result<String, String> {

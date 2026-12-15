@@ -660,6 +660,15 @@ async (step, a) => {
       if (attSlot.length === 0) attSlot = null;
     }
     inner[0] = [queryText, 0, null, attSlot, null, null, 0];
+    if (opts.mediaTool === 1 || opts.mediaTool === 2) {
+      // Gemini web's Video tool (FarisHijazi/gemini-web-api, video.py, captured from the web UI): the
+      // message's field 10 carries the media tool flag, 1 landscape or 2 portrait, with the aspect code
+      // in field 56 (16 landscape, 17 portrait) and an empty field 55. Gemini takes it only as a
+      // follow-up turn in an existing conversation.
+      inner[0].push(null, null, [null, null, null, null, null, null, [[null, null, null, opts.mediaTool]]]);
+      inner[54] = [];
+      inner[55] = [[opts.mediaTool === 2 ? 17 : 16]];
+    }
     inner[1] = [locale];
     inner[3] = bgToken || ''; // Field 4 (.1.8.5.1.4): BotGuard attestation token (qh = SHA-256(queryText + salt))
     inner[4] = salt;          // Field 5 (.1.8.5.1.5): 16-byte hex salt
@@ -1093,9 +1102,135 @@ async (step, a) => {
       return { ok: false, stage: 'too_many_hops', status: 0 };
     }
 
+    case 'fetch_video': {
+      // Read-only: lists the newest turns of one conversation (hNvQHb, as Gemini web reads a chat) and,
+      // once the turn's video is ready, downloads it here, so its signed link never leaves the page.
+      // Returns the state only: working, ready (with the bytes) or stopped (with Gemini's reason).
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const cid = String((a && a.conversationId) || '');
+      const rid = String((a && a.replyId) || '');
+      // The opening turn's reply: never the video's, when the video turn's own id is not known.
+      const skip = String((a && a.skipReplyId) || '');
+      if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) return { ok: false, stage: 'invalid_conversation_id', status: 0 };
+      const qs = new URLSearchParams({ rpcids: 'hNvQHb', 'source-path': `/app/${cid.slice(2)}`, hl: 'en-GB',
+        _reqid: String((state.reqId += 100000)), rt: 'c' });
+      if (tokens.cfb2h) qs.set('bl', tokens.cfb2h);
+      if (tokens.FdrFJe) qs.set('f.sid', tokens.FdrFJe);
+      const freq = JSON.stringify([[['hNvQHb', JSON.stringify([cid, 4, null, 1, [1], [4], null, 1]), null, 'generic']]]);
+      const res = await fetch(`${BATCH_ENDPOINT}?${qs.toString()}`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+        body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.SNlM0e)}&`,
+      });
+      if (!res.ok) return { ok: false, stage: 'read_failed', status: res.status };
+      const txt = await res.text();
+      let turns = null;
+      // Types and sizes only, for the log when no turns come back.
+      const kind = v => Array.isArray(v) ? `a${v.length}` : v === null ? 'n' : typeof v === 'string' ? `s${v.length}` : typeof v;
+      let seen = 'no_row';
+      for (const line of txt.split('\n')) {
+        if (!line.startsWith('[')) continue;
+        let rows; try { rows = JSON.parse(line); } catch { continue; }
+        for (const row of rows) {
+          if (Array.isArray(row) && row[0] === 'wrb.fr' && row[1] === 'hNvQHb') {
+            seen = row.map(kind).join(',') + (Array.isArray(row[5]) ? ` err=${JSON.stringify(row[5]).slice(0, 40)}` : '');
+            if (typeof row[2] !== 'string') continue;
+            try { const body = JSON.parse(row[2]); seen += ` body=${Array.isArray(body) ? body.map(kind).join(',') : kind(body)}`; turns = body[0]; } catch {}
+          }
+        }
+      }
+      if (!Array.isArray(turns)) return { ok: false, stage: 'no_turns', status: res.status, shape: seen };
+      // Rich content is a list, or an object keyed by field number (index + 1).
+      const rich = (cand, i) => { const r = cand && cand[12]; return Array.isArray(r) ? r[i] : r && r[String(i + 1)]; };
+      const id = t => (t && t[0] && t[0][1]) || '';
+      const turn = rid ? turns.find(t => id(t) === rid) : turns.find(t => id(t) !== skip);
+      if (!turn) return { ok: true, state: 'missing', shape: { turns: turns.length } };
+      const cands = (turn[3] && turn[3][0]) || [];
+      let url = '', working = false, status = 0, reason = '';
+      // The finished video's download link, wherever the turn holds it: its place has moved before
+      // (gemini-web-api reads candidate[12][59]; live 2026-12-15 it was not there). The thumbnail
+      // is an lh3 image, never this host. `at` is where it was found, for the log.
+      const DOWNLOAD = /^https:\/\/[a-z0-9-]+\.usercontent\.google\.com\/download\?/;
+      let at = '';
+      const find = (v, path, depth) => {
+        if (url || depth > 40) return;
+        if (typeof v === 'string') { if (DOWNLOAD.test(v)) { url = v; at = path; } return; }
+        if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) find(x, `${path}.${k}`, depth + 1);
+      };
+      for (const cand of cands) {
+        find(cand, 'c', 0);
+        if (rich(cand, 6)?.[0] != null) working = true;
+        status = cand?.[8]?.[0] || status;
+        if (typeof cand?.[1]?.[0] === 'string') reason = cand[1][0];
+      }
+      const richKeys = cands[0] && cands[0][12] && typeof cands[0][12] === 'object'
+        ? Object.entries(cands[0][12]).filter(([, x]) => x != null).map(([k]) => k).join(',') : '';
+      const shape = { turns: turns.length, cands: cands.length, status, working, at, rich: richKeys, said: reason.length };
+      if (!url) {
+        // Status 1 is a turn still going (Veo renders after the reply; seen live 2026-12-15), and a
+        // reply marked finished (2) can still have its video rendering; only another status
+        // without progress has ended for good.
+        const going = working || status === 1 || status === 2;
+        return { ok: true, state: going ? 'working' : 'stopped', reason: going ? '' : reason.slice(0, 600), shape };
+      }
+      if (!/^https:\/\/[a-z0-9-]+\.usercontent\.google\.com\/download\?/.test(url)) return { ok: false, stage: 'url_not_allowed', shape };
+      const get = () => fetch(url, { credentials: 'include' });
+      let got = await get();
+      if (got.status === 403) {
+        // The download host wants a cookie for its own host, which the browser makes when a <video>
+        // first loads the link (gemini-web-api devlog, 2026-07-08).
+        await new Promise(done => {
+          const v = document.createElement('video');
+          const end = () => { v.removeAttribute('src'); v.load(); done(); };
+          v.muted = true; v.preload = 'metadata';
+          v.onloadedmetadata = end; v.onerror = end; setTimeout(end, 15000);
+          v.src = url;
+        });
+        got = await get();
+      }
+      if (!got.ok) return { ok: false, stage: 'download_failed', status: got.status, shape };
+      const buf = new Uint8Array(await got.arrayBuffer());
+      if (buf.byteLength > 100 * 1024 * 1024) return { ok: false, stage: 'too_large', bytes: buf.byteLength };
+      return { ok: true, state: 'ready', mime: (got.headers.get('content-type') || '').trim(), bytes: buf.byteLength, base64: bytesToB64(buf), shape };
+    }
+
+    case 'list_chat_ids': {
+      // Read-only (MaZiqc, as Gemini web lists its chats, pinned and not): the active account's chat
+      // ids only, never their titles. For the developer-only "delete every chat" (owner 2026-12-15).
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const ids = new Set();
+      for (const pinned of [1, 0]) {
+        const qs = new URLSearchParams({ rpcids: 'MaZiqc', 'source-path': '/app', hl: 'en-GB',
+          _reqid: String((state.reqId += 100000)), rt: 'c' });
+        if (tokens.cfb2h) qs.set('bl', tokens.cfb2h);
+        if (tokens.FdrFJe) qs.set('f.sid', tokens.FdrFJe);
+        const freq = JSON.stringify([[['MaZiqc', JSON.stringify([100, null, [pinned, null, 1]]), null, 'generic']]]);
+        const res = await fetch(`${BATCH_ENDPOINT}?${qs.toString()}`, {
+          method: 'POST', credentials: 'include',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+          body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.SNlM0e)}&`,
+        });
+        if (!res.ok) return { ok: false, stage: 'list_failed', status: res.status };
+        for (const line of (await res.text()).split('\n')) {
+          if (!line.startsWith('[')) continue;
+          let rows; try { rows = JSON.parse(line); } catch { continue; }
+          for (const row of rows) {
+            if (!Array.isArray(row) || row[0] !== 'wrb.fr' || row[1] !== 'MaZiqc' || typeof row[2] !== 'string') continue;
+            let body; try { body = JSON.parse(row[2]); } catch { continue; }
+            for (const chat of Array.isArray(body && body[2]) ? body[2] : []) {
+              const id = Array.isArray(chat) ? chat[0] : null;
+              if (typeof id === 'string' && /^c_[0-9a-f]{8,64}$/i.test(id)) ids.add(id);
+            }
+          }
+        }
+      }
+      return { ok: true, ids: [...ids] };
+    }
+
     case 'delete_failed_chat': {
-      // Dedicated narrow allowlist for GzXR5e: ONLY deletes a single failed-attempt conversation ID
-      // (c_<hex>) created by Progravity in the active account (owner-approved 2026-12-06).
+      // Dedicated narrow allowlist for GzXR5e: deletes one conversation ID (c_<hex>) in the active
+      // account: a failed attempt Progravity made (owner-approved 2026-12-06), a video's own chat,
+      // or, in developer mode only, every chat (owner 2026-12-15).
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
       const cid = String((a && a.conversationId) || '');
       if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) {

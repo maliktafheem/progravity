@@ -166,3 +166,44 @@ pub(super) fn exit_code(process: &ProcessHandle) -> io::Result<i32> {
     guard.code = Some(c);
     Ok(c)
 }
+
+/// A `pre_exec` hook that has Linux end the child with SIGTERM when the thread that spawned it
+/// exits, so a crashed or killed app leaves no child running (Windows uses a job object). Spawn
+/// from a thread that lives as long as the app, such as a tokio worker. Only async-signal-safe
+/// calls run in the child.
+#[cfg(target_os = "linux")]
+pub(crate) fn die_with_parent() -> impl FnMut() -> io::Result<()> + Send + Sync + 'static {
+    let parent = unsafe { libc::getpid() };
+    move || {
+        if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        // The parent may have gone between fork and prctl; then no signal would ever come.
+        if unsafe { libc::getppid() } != parent {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod death_tests {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    #[test]
+    fn a_child_ends_when_the_thread_that_spawned_it_ends() {
+        let child = std::thread::spawn(|| {
+            let mut cmd = std::process::Command::new("/bin/sleep");
+            cmd.arg("30");
+            unsafe { cmd.pre_exec(super::die_with_parent()) };
+            cmd.spawn().unwrap()
+        })
+        .join()
+        .unwrap();
+        let mut child = child;
+        let started = std::time::Instant::now();
+        let status = child.wait().unwrap();
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+}

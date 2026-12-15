@@ -38,6 +38,8 @@ struct Run {
     trace: reply_trace::Trace,
     stop: bool,
     page_failed: bool,
+    /// Image links this reply showed while it streamed (before the reply ends and they are saved).
+    generated: Vec<String>,
     /// The prompt of this turn is on its way to Gemini. Google sends no chat id and opens a new
     /// MCP session for every call, so a call is tied to a turn by time only: before this, a call
     /// can only be left over from an earlier chat, and is refused.
@@ -143,6 +145,8 @@ fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
     // Full access means everything (owner 2026-12-15); every other mode asks for each screenshot.
     if tool == "screenshot" { return if p == Permission::FullAccess { Policy::Allow } else { Policy::Ask }; }
     if tool == "run_action" { return action_policy(p, false); }
+    // Without a path generate_image only makes and shows an image, as a look only reads.
+    if matches!(tool, "generate_image" | "generate_video") && args.get("path").is_none() { return Policy::Allow; }
     if matches!(tool, "mcp_list_tools" | "mcp_call") {
         return match p {
             Permission::Plan => Policy::Deny,
@@ -153,7 +157,7 @@ fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
     match p {
         Permission::Auto if shell_approval(tool, args) => Policy::Ask,
         Permission::Auto | Permission::FullAccess => Policy::Allow,
-        Permission::AcceptEdits if matches!(tool, "write_file" | "edit_file") => Policy::Allow,
+        Permission::AcceptEdits if matches!(tool, "write_file" | "edit_file" | "save_image" | "generate_image" | "generate_video") => Policy::Allow,
         // A subagent works in the parent's mode, so starting or waiting for one only looks.
         _ if tools::read_only(tool) || agents::TOOLS.contains(&tool) || matches!(tool, "exit_plan_mode" | "remember") => Policy::Allow,
         _ if tool == "web_fetch" => Policy::Ask,
@@ -202,7 +206,7 @@ fn harness_refusal(tool: &str, args: &Value) -> Option<&'static str> {
         "remember" => Some("Project memory is outside this run. Include the observation in your reply."),
         "list_context_folders" => Some("The run can read only its worktree."),
         _ if tools::MEDIA_EXPERIMENT_TOOLS.contains(&tool) => Some("Run tools cannot use experimental media."),
-        "view_media" => Some("Live media uses an extra page. Work from project text and report any missing evidence."),
+        "view_media" | "generate_image" | "generate_video" => Some("Live media uses an extra page. Work from project text and report any missing evidence."),
         _ if agents::TOOLS.contains(&tool) => Some("Harness runs cannot start or manage subagents. Complete the work on this page."),
         _ if args.get("context_folder").is_some() => Some("Read paths relative to this run's worktree."),
         _ => None,
@@ -269,18 +273,18 @@ fn shell_approval(tool: &str, args: &Value) -> bool {
 }
 
 fn plan_refusal(tool: &str) -> String {
-    format!("Plan mode blocked {tool}. You can use {}, and web_fetch or screenshot with approval. Investigate with those, then submit the final plan with exit_plan_mode.", tools::READ_ONLY.join(", "))
+    format!("Plan mode blocked {tool}. You can use {}, web_fetch or screenshot with approval, and generate_image or generate_video without path for an image or video the user asked for. Investigate with those, then submit the final plan with exit_plan_mode.", tools::READ_ONLY.join(", "))
 }
 
-const PLAN_NOTE: &str = "(Plan mode: investigate with read-only tools (list, search and read project files). If the task needs changes, submit your final plan using exit_plan_mode; if it is a question or a review, just answer. Web research with web_fetch and screen capture with screenshot require user approval for each request. Use ask_user if you need clarification. Do not try to change files or run commands while in Plan mode.)";
+const PLAN_NOTE: &str = "(Plan mode: investigate with read-only tools (list, search and read project files). If the task needs changes, submit your final plan using exit_plan_mode; if it is a question or a review, just answer. Web research with web_fetch and screen capture with screenshot require user approval for each request. An image or video the user asks for can still be made with generate_image or generate_video without path, to show only. Use ask_user if you need clarification. Do not try to change files or run commands while in Plan mode.)";
 
 fn mode_note(permission: Permission, worker: bool) -> &'static str {
     match permission {
         Permission::Plan if worker => "(Plan mode: investigate with read-only tools and return your findings to the parent. Web fetches and screenshots require user approval.)",
         Permission::Plan => PLAN_NOTE,
-        Permission::Ask => "(Ask first mode: read project files freely. The app asks before edits, shell commands, web fetches and screenshots. Project actions require a current grant or approval.)",
-        Permission::AcceptEdits => "(Accept edits mode: read project files and use edit_file or write_file freely. The app asks before shell commands, web fetches and screenshots. Project actions require a current grant or approval.)",
-        Permission::Auto => "(Auto mode: the app asks before screenshots and shell commands that may delete files, discard Git changes, push, install software or have unclear effects. Command input also asks. Ask with ask_user before using exec_command for a script or program you know would do those things. Project actions require a current grant or approval.)",
+        Permission::Ask => "(Ask first mode: read project files freely. The app asks before edits, shell commands, web fetches, screenshots and other MCP servers' tools. Project actions require a current grant or approval.)",
+        Permission::AcceptEdits => "(Accept edits mode: read project files and change or create them freely (edit_file, write_file, save_image, and generate_image or generate_video with path). The app asks before shell commands, web fetches, screenshots and other MCP servers' tools. Project actions require a current grant or approval.)",
+        Permission::Auto => "(Auto mode: the app asks before screenshots, other MCP servers' tools, and shell commands that may delete files, discard Git changes, push, install software, change Git settings, touch .env, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects. Command input also asks. Ask with ask_user before using exec_command for a script or program you know would do those things. Project actions require a current grant or approval.)",
         Permission::FullAccess => "(Full access mode: tool actions, screenshots included, run without app approval. Commit or push with Git only when the user asks.)",
     }
 }
@@ -998,7 +1002,7 @@ pub async fn run_hollow_chat_turn(app: &AppHandle, body: &Value) -> Result<Value
                 tools: Vec::new(),
                 trace: reply_trace::Trace::default(),
                 stop: false,
-                page_failed: false,
+                page_failed: false, generated: vec![],
                 sent: Some(started),
                 chosen: permission,
                 permission,
@@ -1046,6 +1050,7 @@ pub async fn run_hollow_chat_turn(app: &AppHandle, body: &Value) -> Result<Value
         parent_response_id: None,
         pre_request: body["preRequest"].as_bool(),
         batch_ofs01: body["batchOfs01"].as_bool(),
+        media_tool: 0,
     };
 
     let mut cards_answered = 0u32;
@@ -2025,7 +2030,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     }.map_err(Fail)?;
     files.extend(media);
     let turn = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
-    g[page.i()] = Some(Run { harness, snapshot: false, turn, project_id: p.id.clone(), project: root, chat: id.clone(), msg: msg.clone(), tools: vec![], trace: Default::default(), stop: false, page_failed: false,
+    g[page.i()] = Some(Run { harness, snapshot: false, turn, project_id: p.id.clone(), project: root, chat: id.clone(), msg: msg.clone(), tools: vec![], trace: Default::default(), stop: false, page_failed: false, generated: vec![],
                     queued_id: queued.map(str::to_owned),
                     sent: None, chosen: t.permission, permission: t.permission, permission_version: 0, blocked: false,
                     asks: vec![], results: vec![], choice: choice.clone(), seen: None, ever_sent: false, worker: t.worker,
@@ -3054,6 +3059,12 @@ pub struct RunInfo {
     pub stop: bool,
 }
 
+/// Whether the running reply `msg` of `chat` showed a generated image while it streamed: its
+/// images are saved only when the reply ends.
+pub(crate) fn streamed_images(chat: &str, msg: &str) -> bool {
+    RUN.lock().unwrap().iter().flatten().any(|r| r.chat == chat && r.msg == msg && !r.generated.is_empty())
+}
+
 pub fn run_info(turn: u64) -> Option<RunInfo> {
     with_run_info(turn, |info| info)
 }
@@ -3296,7 +3307,7 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
 
     fn tool_name(name: &str) -> bool {
         tools::READ_ONLY.contains(&name) || matches!(name,
-            "remember" | "exit_plan_mode" | "edit_file" | "write_file" | "exec_command" |
+            "remember" | "exit_plan_mode" | "edit_file" | "write_file" | "save_image" | "generate_image" | "generate_video" | "exec_command" |
             "write_stdin" | "run_action" | "web_fetch" | "screenshot" | "mcp_list_tools" | "mcp_call")
     }
 
@@ -3659,7 +3670,7 @@ async fn turn_hollow(
     };
     let mut prompt_text = format!("{} {text}", mode_note(permission, request_prefix.is_none()));
     if let Some(prefix) = request_prefix {
-        prompt_text = format!("(For ask_user, step_for_you and exit_plan_mode: set key to {prefix} followed by a dash and a fresh number for each card.) {prompt_text}");
+        prompt_text = format!("({} {prefix} followed by a dash and a fresh number for each card.) {prompt_text}", crate::store::CARD_KEY_NOTE);
     }
     let mut completions = if follow_up { None } else { command_completions(turn_id, None) };
     if let Some(notice) = completions.as_ref().and_then(crate::shell::Completions::text) {
@@ -3720,6 +3731,7 @@ async fn turn_hollow(
         parent_response_id: None,
         pre_request: None,
         batch_ofs01: None,
+        media_tool: 0,
     };
 
     let mut cards_answered = 0u32;
@@ -3788,6 +3800,11 @@ async fn turn_hollow(
                 }
                 if let Some(ref t) = progress.text {
                     live_text = t.clone();
+                }
+                if !progress.generated_images.is_empty() {
+                    if let Some(r) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id) {
+                        r.generated = progress.generated_images.clone();
+                    }
                 }
                 if progress.text.is_some() || progress.thoughts.is_some() {
                     let live_blocks = if !live_text.is_empty() {
@@ -3891,7 +3908,14 @@ async fn turn_hollow(
                         req.turn_index = base_turn_index + hop + 1;
                         continue;
                     } else {
-                        req.prompt = "Don't allow".into();
+                        // Gemini chose another Progravity entry for the call (live 2026-12-15, every
+                        // generate_video in some runs). "Don't allow" made it give up ("Ok, I left
+                        // everything the same."). Allowed once, the call reaches that entry's server,
+                        // which refuses it, runs nothing, and names this turn's connector
+                        // (server.rs refusal_text), so Gemini calls again through it.
+                        hollow::append_hollow_log(&format!("card for entry '{}' passed to its server in a turn on '{entry_title}': {}", card.entry_title,
+                            card.prompt_text.chars().take(160).collect::<String>()));
+                        req.prompt = "Allow once".into();
                         req.tool_mentions.clear();
                         req.attachments.clear();
                         req.conversation_id = Some(cid);
@@ -3978,6 +4002,12 @@ async fn turn_hollow(
     }
     let res = last_res.ok_or_else(|| fail("Hollow turn produced no result.".into()))?;
     let mut saved_images: Vec<String> = Vec::new();
+    // The images generate_image made in this reply show in its answer too: the work fold closes
+    // when the reply ends, and save_image finds them there.
+    let made: Vec<String> = RUN.lock().unwrap()[slot].as_ref().filter(|r| r.turn == turn_id).map(|r| r.tools.iter()
+        .filter(|e| (e["name"] == "generate_image" || e["name"] == "generate_video") && e["ok"] == true)
+        .flat_map(|e| e["images"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_owned)))
+        .collect()).unwrap_or_default();
     for url in res.generated_images.iter().take(if harness { 0 } else { 4 }) {
         match hollow::fetch_media(app, url).await {
             Ok(media) if !media.base64.is_empty() => {
@@ -3992,6 +4022,8 @@ async fn turn_hollow(
             Err(e) => log::add(format!("hollow: generated image fetch skipped: {e}")),
         }
     }
+    // After Gemini's own images, whose placeholders count from 0; these join at the end.
+    saved_images.extend(made);
     let blocks = crate::gemini::blocks::markdown_to_blocks_with_images(&res.text, &saved_images);
     let conv_path = best_conv_id
         .as_deref()
@@ -4413,7 +4445,7 @@ pub mod tests {
     }
 
     pub(super) fn run(permission: Permission) -> Run {
-        Run { harness: false, snapshot: false, turn: 7, project_id: "p".into(), project: std::env::temp_dir(), chat: "c".into(), msg: "m".into(), tools: vec![], trace: Default::default(), stop: false, page_failed: false, sent: Some(Instant::now() - Duration::from_secs(90)),
+        Run { harness: false, snapshot: false, turn: 7, project_id: "p".into(), project: std::env::temp_dir(), chat: "c".into(), msg: "m".into(), tools: vec![], trace: Default::default(), stop: false, page_failed: false, generated: vec![], sent: Some(Instant::now() - Duration::from_secs(90)),
               queued_id: None,
               chosen: permission, permission, permission_version: 0, blocked: false, asks: vec![], results: vec![],
               choice: None, seen: None, ever_sent: true, worker: None, gate: None, card_error: None, question_keys: Default::default(), has_input: false, steering: false }
@@ -4475,20 +4507,28 @@ pub mod tests {
         }
         assert_eq!(policy(Auto, "write_stdin", &json!({ "chars": "", "session_id": 3 })), Policy::Allow);
         assert_eq!(policy(Auto, "write_stdin", &json!({ "chars": "anything", "kill": true })), Policy::Allow);
-        let all = ["list_context_folders", "list_files", "read_file", "view_media", "glob", "grep_search", "read_many_files", "recall", "update_plan", "ask_user", "step_for_you", "use_skill", "remember", "exit_plan_mode", "edit_file", "write_file", "exec_command", "write_stdin", "list_actions", "run_action", "web_fetch", "screenshot", "mcp_list_tools", "mcp_call", "no_such_tool"];
+        let all = ["list_context_folders", "list_files", "read_file", "view_media", "glob", "grep_search", "read_many_files", "recall", "update_plan", "ask_user", "step_for_you", "use_skill", "remember", "exit_plan_mode", "edit_file", "write_file", "save_image", "generate_image", "generate_video", "exec_command", "write_stdin", "list_actions", "run_action", "web_fetch", "screenshot", "mcp_list_tools", "mcp_call", "no_such_tool"];
         let advertised: Vec<String> = tools::list().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         assert!(advertised.iter().all(|t| all.contains(&t.as_str())), "a new tool needs a row in this table");
         for t in all {
             let looks = tools::READ_ONLY.contains(&t);
-            let allowed = looks || matches!(t, "exit_plan_mode" | "remember");
+            // `safe` has no path: generate_image then only makes and shows an image.
+            let allowed = looks || matches!(t, "exit_plan_mode" | "remember" | "generate_image" | "generate_video");
             let plan = if allowed { Policy::Allow } else if matches!(t, "web_fetch" | "screenshot") { Policy::Ask } else { Policy::Deny };
             assert_eq!(policy(Plan, t, &safe), plan, "{t} in Plan");
             assert_eq!(policy(Ask, t, &safe), if allowed { Policy::Allow } else { Policy::Ask }, "{t} in Ask first");
-            assert_eq!(policy(AcceptEdits, t, &safe), if allowed || matches!(t, "edit_file" | "write_file") {
+            assert_eq!(policy(AcceptEdits, t, &safe), if allowed || matches!(t, "edit_file" | "write_file" | "save_image" | "generate_image" | "generate_video") {
                 Policy::Allow
             } else { Policy::Ask }, "{t} in Accept edits");
             assert_eq!(policy(Auto, t, &safe), if matches!(t, "run_action" | "screenshot" | "mcp_list_tools" | "mcp_call") { Policy::Ask } else { Policy::Allow }, "{t} in Auto");
             assert_eq!(policy(FullAccess, t, &safe), Policy::Allow, "{t} in Full access");
+        }
+        // With a path it writes a project file, so it follows write_file.
+        let saved = json!({ "prompt": "a cube", "path": "assets/cube.png" });
+        for mode in modes {
+            for tool in ["generate_image", "generate_video"] {
+                assert_eq!(policy(mode, tool, &saved), policy(mode, "write_file", &saved), "{tool} with a path in {mode:?}");
+            }
         }
         for (mode, expected) in modes.into_iter().zip([Policy::Deny, Policy::Allow, Policy::Allow, Policy::Allow, Policy::Allow]) {
             assert_eq!(action_policy(mode, true), expected, "granted action in {mode:?}");
@@ -5091,7 +5131,7 @@ pub mod tests {
                 tools: Vec::new(),
                 trace: reply_trace::Trace::default(),
                 stop: false,
-                page_failed: false,
+                page_failed: false, generated: vec![],
                 sent: Some(started),
                 chosen: Permission::Ask,
                 permission: Permission::Ask,

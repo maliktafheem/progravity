@@ -220,10 +220,13 @@ async fn a_write_card_is_answered_always_allow() {
     assert_eq!(chat.messages.last().unwrap().error, None);
 }
 
+/// Gemini may send a call's card to another Progravity entry (live 2026-12-15, generate_video).
+/// "Don't allow" made it give up, so the card is allowed once: the call then reaches that entry,
+/// which refuses it without running it and names this chat's connector.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_card_for_another_entry_is_declined() {
+async fn a_card_for_another_entry_lets_that_entry_refuse_the_call() {
     let scene = Scene::new().await;
-    let other = entry_title(&scene, 1);
+    let (own, other) = (entry_title(&scene, 0), entry_title(&scene, 1));
     let (mut d1, mut d2) = (Downlink::new(), Downlink::new());
     let sim = Sim::install(vec![
         Reply::Stream(vec![d1.chunk(&[frame()
@@ -231,16 +234,22 @@ async fn a_card_for_another_entry_is_declined() {
             .card(card(&other, "write file", "* path: new.txt\n* content: hello"))
             .token("t1")
             .done()])]),
-        Reply::Stream(vec![d2.chunk(&[Frame::of(CONV, REPLY2).text("That was not allowed.").token("t2").done()])]),
+        Reply::Stream(vec![
+            Ev::Call { entry: 1, tool: "write_file".into(), args: json!({ "path": "new.txt", "content": "hello" }) },
+            d2.chunk(&[Frame::of(CONV, REPLY2).text("That was refused.").token("t2").done()]),
+        ]),
     ]);
     let chat = scene.send(None, "Write new.txt", Permission::FullAccess).await;
 
     let sends = sim.sends();
     assert_eq!(sends.len(), 2);
-    assert_eq!(sends[1].prompt, "Don't allow", "another page's entry is never allowed from this turn");
-    assert!(sim.calls().is_empty());
-    assert!(!scene.root.join("new.txt").exists());
-    assert_eq!(reply_text(&chat), "That was not allowed.");
+    assert_eq!(sends[1].prompt, "Allow once", "never Always allow for another entry");
+    let calls = sim.calls();
+    assert_eq!(calls.len(), 1);
+    let refusal = calls[0].1.to_string();
+    assert!(refusal.contains("refused") && refusal.contains(&own), "{refusal}");
+    assert!(!scene.root.join("new.txt").exists(), "nothing ran through the other entry");
+    assert_eq!(reply_text(&chat), "That was refused.");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

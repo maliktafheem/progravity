@@ -1948,7 +1948,7 @@ fn two_outputs_go_to_the_blind_selector_and_base_failure_ends_the_run() {
 }
 
 #[test]
-fn parked_h1_runs_load_and_fail_plainly_and_stages_pause_and_resume() {
+fn parked_h1_runs_load_and_fail_plainly_and_a_paused_stage_is_due_only_with_a_resume_time() {
     let mut run = test_run();
     let mut json = serde_json::to_value(&run).unwrap();
     for field in ["resume", "jobs", "record"] {

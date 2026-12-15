@@ -200,7 +200,7 @@ if (params.has('stopped')) {
     tools: [...(last.tools ?? []), { name: 'exec_command', args: { cmd: 'npm test' }, ok: false, summary: 'The user stopped this reply, so this call was not run' }] }];
 }
 // ?updated: the good-news notice after an update installed.
-if (params.has('updated')) setTimeout(() => store.showNotice("Progravity updated to 1.0.4. What's new is in Settings, About.", true), 400);
+if (params.has('updated')) setTimeout(() => store.showNotice("Progravity updated to 1.0.5. What's new is in Settings, About.", true), 400);
 if (params.has('notes')) setTimeout(() => store.useApp.setState({ snapshots: { c1: 7 } }), 400);
   // ?s=uncertain: the last message may not have reached Gemini (Delivery uncertain card).
 if (scene === 'uncertain') {
@@ -792,7 +792,7 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
     // The browser has no page zoom to set from script; CSS zoom stands in for the design mock.
     setZoom: scale => { document.documentElement.style.zoom = String(scale); },
     setTheme: () => {},
-    version: async () => '1.0.4',
+    version: async () => '1.0.5',
     paste: async (name: string, bytes: ArrayBuffer) => ({ id: `p${Date.now()}`, name, size: bytes.byteLength, image: /\.(png|jpe?g|gif|webp)$/i.test(name) }),
     onDragDrop: () => {},
   };

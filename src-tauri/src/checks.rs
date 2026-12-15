@@ -353,6 +353,15 @@ pub(crate) fn forget_action(project: &str, name: &str) -> Result<(), String> {
     update(project, |data, _| ((), data.forget(name)))
 }
 
+/// A deleted worktree chat's runs and their output go with it.
+pub(crate) fn forget_chat(project: &str, chat: &str) -> Result<(), String> {
+    update(project, |data, _| {
+        let before = data.0.len();
+        data.0.retain(|row| row.chat.as_deref() != Some(chat));
+        ((), before != data.0.len())
+    })
+}
+
 pub(crate) fn forget_project(project: &str) -> Result<(), String> {
     let guard = STORE.lock().unwrap();
     let path = path(project)?;
@@ -794,6 +803,69 @@ mod tests {
             assert_eq!(detail[0]["state"], "stale");
             assert_eq!(refresh(project.clone(), None, None).await.unwrap()[0]["state"], "passed");
         })).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Current-thread test runtime serializes global TEST_STORE across test threads.
+    async fn a_failed_action_save_leaves_its_check_history_alone() {
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = Fixture::new();
+        let data = fixture.root.with_file_name("data");
+        fs::create_dir(&data).unwrap();
+        store::load(data.join("chats.json")).unwrap();
+        let project = store::add_project(browse::display_path(&fixture.root)).id;
+        actions::tests::seed_for(&fixture, &project);
+
+        TEST_DIR.scope(data.clone(), actions::TEST_PATH.scope(fixture.data.clone(), async {
+            save(&path(&project).unwrap(), &Data(vec![completed(1, "example", StopReason::Exited, Some(0))])).unwrap();
+            let rows = || load(&path(&project).unwrap()).unwrap().0;
+            let edited = actions::tests::timed_definition(100);
+
+            // A directory where the actions store stages its save makes that save fail.
+            let stage = fixture.data.with_extension("tmp");
+            fs::create_dir(&stage).unwrap();
+            assert!(actions::edit_action(&project, "example", edited.clone()).is_err());
+            assert!(!rows()[0].invalidated, "a failed edit must not mark the passed check stale");
+            assert!(actions::delete_action(&project, "example").is_err());
+            assert_eq!(rows().len(), 1, "a failed delete must keep the action's check history");
+
+            fs::remove_dir(&stage).unwrap();
+            actions::edit_action(&project, "example", edited).unwrap();
+            assert!(rows()[0].invalidated);
+            actions::delete_action(&project, "example").unwrap();
+            assert!(rows().is_empty());
+        })).await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Current-thread test runtime serializes global TEST_STORE across test threads.
+    async fn deleting_a_worktree_chat_forgets_its_check_runs() {
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = Fixture::new();
+        let data = fixture.root.with_file_name("data");
+        fs::create_dir(&data).unwrap();
+        store::load(data.join("chats.json")).unwrap();
+        let project = store::add_project(browse::display_path(&fixture.root)).id;
+        let worktree_chat = |title: &str| {
+            let chat = store::new_id();
+            let checkout = data.join("worktrees").join(&project).join(&chat);
+            fs::create_dir_all(&checkout).unwrap();
+            let checkout = checkout.canonicalize().unwrap().to_str().unwrap().to_owned();
+            store::create_worktree_chat(chat.clone(), &project, title, crate::accounts::DEFAULT,
+                store::ChatWorktree { root: checkout.clone(), path: checkout, branch: title.into(), base: String::new() },
+            ).unwrap();
+            chat
+        };
+        let (gone, kept) = (worktree_chat("gone"), worktree_chat("kept"));
+
+        TEST_DIR.scope(data.clone(), async {
+            let row = |id: usize, chat: Option<&String>| Run { chat: chat.cloned(),
+                ..completed(id, "test", StopReason::Exited, Some(0)) };
+            save(&path(&project).unwrap(), &Data(vec![row(1, Some(&gone)), row(2, Some(&kept)), row(3, None)])).unwrap();
+            store::delete_chat(&gone).unwrap();
+            let ids: Vec<_> = load(&path(&project).unwrap()).unwrap().0.into_iter().map(|row| row.id).collect();
+            assert_eq!(ids, ["2", "3"], "the deleted chat's run and its output stay on disk");
+        }).await;
     }
 
     #[tokio::test]

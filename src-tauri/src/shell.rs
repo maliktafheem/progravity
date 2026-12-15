@@ -23,7 +23,23 @@ pub(crate) fn shell_path() -> std::io::Result<&'static Path> {
     platform::shell()
 }
 
+/// The system the prompt names off Windows.
+#[cfg(target_os = "macos")]
+pub(crate) const SYSTEM: &str = "macOS";
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) const SYSTEM: &str = "Linux";
+
+/// The shell exec_command runs off Windows, as the prompt and the tool description name it.
+#[cfg(not(windows))]
+pub(crate) fn unix_shell_name() -> &'static str {
+    platform::shell().ok().and_then(Path::file_name).and_then(std::ffi::OsStr::to_str).unwrap_or("sh")
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use unix::die_with_parent;
+
 /// Commands run in PowerShell 7 (a desktop install on PATH), else Windows PowerShell 5.1.
+#[cfg_attr(not(windows), allow(dead_code))] // Windows only
 pub fn is_pwsh() -> bool {
     platform::shell().is_ok_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pwsh.exe")))
 }

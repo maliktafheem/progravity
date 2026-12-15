@@ -118,6 +118,7 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - Read, search, change and create files anywhere in the project
 - Run builds, tests and scripts, with live output and a time limit
 - Attach files to a message: pictures, PDFs, Word and Excel files, code, audio and video. Large files, such as a long video, upload in small pieces with a progress line, so the app stays light
+- Ask Gemini for images and short videos for your project while it works, such as a logo or a hero clip, saved as new files (or type /imagine or /video). It makes them only when you ask
 - Let Gemini take screenshots of your app to check its own work
 - Let Gemini read web pages, such as documentation or an error message
 - Split a big task: Gemini hands parts to helpers, and up to three work at the same time (you choose how many in Settings)
@@ -216,7 +217,7 @@ Windows warns about new apps that do not have a paid code signing certificate. P
 <details>
 <summary><b>Does it use my Gemini limits?</b></summary>
 <br>
-Yes, the same way chats on the Gemini website do. The meter in the bottom-left corner shows how much is used and when it resets. If you add more than one Google account, Progravity can move to the next one when a limit is reached.
+Yes, the same way chats on the Gemini website do. The meter in the bottom-left corner shows how much is used and when it resets. Images and videos also count toward your plan's own image and video allowance, and a video uses much more of the meter than a normal message. If you add more than one Google account, Progravity can move to the next one when a limit is reached.
 </details>
 
 <details>
@@ -261,7 +262,7 @@ npm --prefix ui ci
 npm run build
 ```
 
-`npm run build` makes the small, fully optimised build that releases use; it takes a few minutes. While you work on a change, `npm run build:fast` rebuilds in seconds (the app is in `src-tauri\target\fast-release`).
+`npm run build` makes the small, fully optimised build that releases use; it takes a few minutes. While you work on a change, `npm run build:fast` builds much faster (the app is in `src-tauri\target\fast-release`); use it for trying things out, not for a release.
 
 <br>
 

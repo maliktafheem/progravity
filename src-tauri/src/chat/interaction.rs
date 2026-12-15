@@ -236,6 +236,8 @@ impl Input {
 
     pub fn has_queue(&self) -> bool { !self.queue.is_empty() || !self.steering.is_empty() }
     pub(crate) fn has_queue_item(&self, id: &str) -> bool { self.queue.iter().any(|item| item.id == id) }
+    /// The queued messages' IDs (a schedule's run or a local bridge turn waits on one).
+    pub(crate) fn queued_ids(&self) -> impl Iterator<Item = &str> { self.queue.iter().map(|item| item.id.as_str()) }
 
     pub fn queued_files(&self) -> impl Iterator<Item = &attach::QueuedFile> {
         self.queue.iter().chain(&self.steering).flat_map(|q| &q.attachments)
@@ -247,6 +249,14 @@ impl Input {
     pub(crate) fn queued_texts(&self) -> (Vec<String>, Vec<String>) {
         let texts = |items: &[Queued]| items.iter().map(|q| q.text.clone()).collect();
         (texts(&self.queue), texts(&self.steering))
+    }
+    /// Tests only: queue a plain message and return its ID.
+    #[cfg(test)]
+    pub(crate) fn queue_for_test(&mut self, text: &str) -> String {
+        let item = Queued::new(text.into(), Kind::Message, Config { mode: Some("Model".into()), level: None, permission: Some(Permission::Ask) });
+        let id = item.id.clone();
+        self.queue.push(item);
+        id
     }
 
     pub fn resume(&mut self) { self.paused = None; }
@@ -957,6 +967,11 @@ pub(crate) fn withdraw_bridge_turns(settings: (bool, bool)) -> usize {
 /// schedule's run that has not gone yet).
 pub(crate) fn remove_queued(chat: &str, id: &str) -> Result<(), String> {
     let _runs = RUN.lock().unwrap();
+    take_queued(chat, id)
+}
+
+/// `remove_queued` for a caller that already holds `RUN`.
+fn take_queued(chat: &str, id: &str) -> Result<(), String> {
     let files = update(chat, |c| {
         let queue = &mut c.input.queue;
         let i = queue.iter().position(|q| q.id == id).ok_or("That queued message is no longer waiting.")?;
@@ -968,13 +983,23 @@ pub(crate) fn remove_queued(chat: &str, id: &str) -> Result<(), String> {
         Ok(files)
     })?;
     for file in files { file.discard(); }
-    crate::schedules::turn_status(chat, Some(id), "cancelled");
     if let Some(app) = app() {
-        // A local bridge client waiting on this message hears that it will not run.
-        let _ = app.emit_to("main", "chat-withdrawn", json!({ "chat": chat, "id": id }));
+        withdrawn(&app, &[(chat.to_owned(), id.to_owned())]);
         queue_changed(&app);
+    } else {
+        crate::schedules::turn_status(chat, Some(id), "cancelled");
     }
     Ok(())
+}
+
+/// Queued messages that will not run: removed one by one, or dropped with their chat (deleted, or its
+/// conversation rewound). A schedule's run is recorded as cancelled, and a local bridge client
+/// waiting on one hears that it will not run (it would otherwise wait out its 20-minute deadline).
+pub(crate) fn withdrawn(app: &AppHandle, items: &[(String, String)]) {
+    for (chat, id) in items {
+        crate::schedules::turn_status(chat, Some(id), "cancelled");
+        let _ = app.emit_to("main", "chat-withdrawn", json!({ "chat": chat, "id": id }));
+    }
 }
 
 /// Where a queued message moves to: just before this queued message, in any chat.
@@ -1436,6 +1461,22 @@ pub(super) async fn run_queue(app: AppHandle) {
     }
 }
 
+fn schedule_refuses(item: &Queued, chat: &str) -> bool {
+    let (Some(BackgroundOrigin::Schedule(id)), Some(permission)) = (&item.background, item.config.permission) else { return false };
+    crate::schedules::check_dispatch(id, chat, &item.id, permission).is_err()
+}
+
+/// Tests only: offer the queue's head to `dispatch` as `run_queue` does (no files). `None` when
+/// nothing is ready; else whether the queue stops there.
+#[cfg(test)]
+pub(crate) fn dispatch_head(app: &AppHandle) -> Option<bool> {
+    let next = match admission(&RUN.lock().unwrap()) {
+        Admission::Ready { next, .. } => *next,
+        _ => return None,
+    };
+    Some(dispatch(app, next, Ok(vec![])))
+}
+
 /// Check the head again after file work. Only the same item, still eligible, can claim the page.
 fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attachment>, String>) -> bool {
     let mut runs = RUN.lock().unwrap();
@@ -1468,6 +1509,12 @@ fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attach
             tauri::async_runtime::spawn(drive(app.clone(), started, None));
         }
         Err(Refused::Wait(_)) => {}
+        // A schedule paused, deleted or lowered while its run was on its way here: the run is
+        // withdrawn, as Pause, Delete and Edit do, and the other queued messages go on.
+        Err(Refused::Fail(_)) if schedule_refuses(item, &next.chat) => {
+            if let Err(err) = take_queued(&next.chat, &item.id) { store_failed(app, &err); }
+            return false;
+        }
         Err(Refused::Fail(e)) => {
             crate::schedules::turn_status(&next.chat, Some(&item.id), "failed");
             if let Err(err) = store::pause_queue(&e) { store_failed(app, &err); }
@@ -1769,6 +1816,48 @@ mod tests {
         assert_eq!(next.project, a.id);
         next.item.config = serde_json::from_value(json!({"mode": "Model A", "permission": "retired"})).unwrap();
         assert!(next.next_turn(vec![]).is_err());
+    }
+
+    /// A chat deleted (with its subagents' chats) or a project removed while messages wait in their
+    /// queues: each waiting message is reported, so its schedule run is cancelled and a local bridge
+    /// client waiting on it hears "removed" at once instead of waiting out its 20-minute deadline.
+    #[tokio::test]
+    async fn deleting_a_chat_or_project_withdraws_its_queued_messages() {
+        use tauri::Listener;
+        let _runs = super::super::tests::RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::agent_files::tests::Fixture::new();
+        store::load(dir.0.join("chats.json")).unwrap();
+        let project = store::add_project(dir.0.display().to_string());
+        let chat = |parent: Option<&str>, project: &str| store::start_turn(None, &[], parent, project, "Chat",
+            [store::Message::default(), store::Message::default()], None).unwrap();
+        let queue = |chat: &str, text: &str| store::update_chat_atomic(chat, |c| Ok(c.input.queue_for_test(text))).unwrap();
+        let (parent, other) = (chat(None, &project.id), chat(None, &project.id));
+        let child = chat(Some(&parent), &project.id);
+        let waiting = [(parent.clone(), queue(&parent, "One")), (child.clone(), queue(&child, "Two"))];
+        let kept = queue(&other, "Kept");
+
+        let mut dropped = store::delete_chat(&parent).unwrap();
+        dropped.sort();
+        let mut expected = waiting.to_vec();
+        expected.sort();
+        assert_eq!(dropped, expected, "the chat's and its subagent's waiting messages");
+        assert!(store::chat(&other).unwrap().input.has_queue_item(&kept), "another chat keeps its queue");
+
+        // What the delete hands to `withdrawn` reaches a bridge client's listener as chat-withdrawn.
+        let app = crate::gemini::sim::app();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = app.listen_any("chat-withdrawn", move |event| { tx.send(event.payload().to_owned()).unwrap(); });
+        withdrawn(&app, &dropped);
+        app.unlisten(listener);
+        let heard: Vec<Value> = rx.try_iter().map(|payload| serde_json::from_str(&payload).unwrap()).collect();
+        assert_eq!(heard.len(), 2);
+        for (chat, id) in &dropped {
+            assert!(heard.contains(&json!({ "chat": chat, "id": id })), "{chat} {id}");
+        }
+
+        let removed = store::remove_project(&project.id, || {}).unwrap();
+        assert_eq!(removed, [(other, kept)], "a removed project's waiting messages");
     }
 
     #[tokio::test]

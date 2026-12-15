@@ -53,6 +53,12 @@ pub struct Conf {
     /// restart: Google keeps the entry and refreshes its token, so nothing is needed in Gemini.
     #[serde(default)]
     pub linked: Option<String>,
+    /// The tool names Gemini read when the entry was linked (`tools::fingerprint`). Google keeps
+    /// that list and sends a call only to an entry whose list has the tool: after an update added
+    /// generate_video, Gemini sent it to another, newer entry, whose card this chat's turn had to
+    /// refuse (live 2026-12-15). A different list links the entry again.
+    #[serde(default)]
+    pub tools: Option<String>,
     #[serde(default)]
     pub title: String,
     // Cloudflare may serve the previous version for a while after setup.
@@ -328,7 +334,8 @@ fn publish(app: &AppHandle, state: &server::Shared, a: &Account, setup: &mut Set
             if moved { *entry = server::Entry::new(); }
             entry.relay = Some(Conf {
                 origin: a.origin(i), title: entry.title(i), secret: setup.entries[i].secret.clone(),
-                linked: entry.relay.as_ref().and_then(|r| r.linked.clone()), set_up_at: Some(crate::store::now()),
+                linked: entry.relay.as_ref().and_then(|r| r.linked.clone()), tools: entry.relay.as_ref().and_then(|r| r.tools.clone()),
+                set_up_at: Some(crate::store::now()),
                 set_up_version: Some(setup.version),
             });
         }
@@ -728,7 +735,7 @@ mod tests {
         let mut saved = server::load(dir.0.join("connection.json")).unwrap().lock().unwrap().saved.clone();
         for origin in [None, Some("https://gemini-on-steroids.other.workers.dev")] {
             saved.entry_mut(0).relay = origin.map(|origin| Conf {
-                origin: origin.into(), secret: "test-secret".into(), linked: None,
+                origin: origin.into(), secret: "test-secret".into(), linked: None, tools: None,
                 set_up_at: None, set_up_version: None, title: server::legacy_title(0),
             });
             let mut setup = Setup::resume(&saved, &a, false).unwrap();
@@ -758,7 +765,7 @@ mod tests {
 
     #[test]
     fn only_a_setup_of_this_version_waits_for_publishing() {
-        let conf = |version| Conf { origin: String::new(), secret: String::new(), linked: None, title: String::new(),
+        let conf = |version| Conf { origin: String::new(), secret: String::new(), linked: None, tools: None, title: String::new(),
                                     set_up_at: Some(100), set_up_version: version };
         assert_eq!(conf(Some(VERSION)).published_at(), Some(100));
         // An older app's fresh setup is an outdated relay to this one: update at once.
@@ -951,7 +958,7 @@ mod fake_relay {
         }
 
         fn conf(&self) -> Conf {
-            Conf { origin: format!("https://{}", self.host), secret: SECRET.into(), linked: None, title: String::new(),
+            Conf { origin: format!("https://{}", self.host), secret: SECRET.into(), linked: None, tools: None, title: String::new(),
                    set_up_at: None, set_up_version: None }
         }
 

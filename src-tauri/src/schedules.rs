@@ -396,7 +396,9 @@ pub fn schedules_list(webview: Webview, project: Option<String>) -> Result<Vec<S
     Ok(state.rows.iter().filter(|s| project.as_ref().is_none_or(|project| *project == s.project)).cloned().collect())
 }
 
-fn upsert(input: ScheduleInput) -> Result<Schedule, String> {
+/// Save a new or edited schedule, with the runs it still has waiting that the edit makes unsendable:
+/// a paused schedule or a lower permission fails `check_dispatch` when the run's turn comes.
+fn upsert(input: ScheduleInput) -> Result<(Schedule, Vec<(String, String)>), String> {
     let _operation = MUTATIONS.lock().unwrap();
     validate_input(&input)?;
     let due = input.enabled.then(|| input.cadence.next(store::now())).transpose()?;
@@ -407,6 +409,8 @@ fn upsert(input: ScheduleInput) -> Result<Schedule, String> {
                 kind: input.kind, permission: input.permission, cadence: input.cadence, enabled: input.enabled, last_run_at: None,
                 next_run_at: due, last_chat: None, last_status: None, history: vec![] }
         };
+        let refused = !input.enabled || input.permission.rank() < next.permission.rank();
+        let waiting = if input.id.is_some() && refused { next.waiting() } else { vec![] };
         next.project = input.project;
         next.name = input.name.trim().into();
         next.prompt = input.prompt;
@@ -419,15 +423,22 @@ fn upsert(input: ScheduleInput) -> Result<Schedule, String> {
         next.enabled = input.enabled;
         if let Some(id) = input.id { *row(rows, &id)? = next.clone(); }
         else { rows.push(next.clone()); }
-        Ok(next)
+        Ok((next, waiting))
     })
 }
 
 #[tauri::command]
 pub fn schedule_upsert(app: AppHandle, webview: Webview, input: ScheduleInput) -> Result<Schedule, String> {
     attach::main_only(&webview)?;
-    let saved = upsert(input)?;
-    changed(&app);
+    schedule_edit(&app, input)
+}
+
+fn schedule_edit(app: &AppHandle, input: ScheduleInput) -> Result<Schedule, String> {
+    let (saved, waiting) = upsert(input)?;
+    // As Pause and Delete do: a waiting run the edit makes unsendable would be refused when its turn
+    // came, and the refusal pauses every chat's queue.
+    withdraw(waiting);
+    changed(app);
     Ok(saved)
 }
 
@@ -556,7 +567,7 @@ mod tests {
         let mut unknown = input("Review changes", interval);
         unknown.project = "unknown".into();
         assert!(upsert(unknown).is_err());
-        let schedule = upsert(input("Review changes", interval)).unwrap();
+        let schedule = upsert(input("Review changes", interval)).unwrap().0;
         assert!(check_dispatch(&schedule.id, "queued-chat", "pending", Permission::Plan).is_err());
         update(|rows| {
             rows[0].history.push(ScheduleRun { at: 1, chat: Some("queued-chat".into()), queued: Some("pending".into()), harness_run: None,
@@ -587,6 +598,89 @@ mod tests {
         *STATE.lock().unwrap() = None;
     }
 
+    /// The owner edits a schedule whose run still waits in a chat's queue. An edit that pauses it or
+    /// lowers its permission must take that run out, as Pause and Delete do: left there, it is refused
+    /// when its turn comes and the refusal pauses every chat's queue. A rename leaves it waiting.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // TEST_STORE is held across the test, as in the scenarios.
+    async fn an_edit_that_pauses_or_lowers_a_waiting_run_takes_it_out_of_the_queue() {
+        let _scenario = crate::gemini::sim::SCENARIO.lock().await;
+        let _runs = crate::chat::tests::RUNS.lock().await;
+        let _test = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let app = crate::gemini::sim::app();
+        let data = crate::test_dir::test_dir();
+        store::load(data.path().join("chats.json")).unwrap();
+        let project = store::add_project(data.path().display().to_string());
+        load(data.path().join("schedules.json")).unwrap();
+        crate::connect::status(&app, "connected");
+        let _sim = crate::gemini::sim::Sim::install(vec![]);
+        chat::models_get(app.clone()).await.unwrap();
+        let input = |id: Option<&str>, name: &str, permission, enabled| ScheduleInput { id: id.map(Into::into),
+            project: project.id.clone(), name: name.into(), prompt: "Review changes".into(), kind: ScheduleKind::Turn,
+            permission, cadence: ScheduleCadence::Interval { minutes: 15 }, enabled };
+        let waiting = |id: &str| {
+            let schedule = get(id).unwrap();
+            let in_queue = schedule.waiting().into_iter().filter(|(chat, queued)| store::chat(chat)
+                .is_some_and(|chat| chat.input.has_queue_item(queued))).count();
+            (schedule.waiting().len(), in_queue)
+        };
+
+        for (name, permission, enabled, gone) in [
+            ("Renamed", Permission::Auto, true, false),
+            ("Lowered", Permission::Plan, true, true),
+            ("Paused", Permission::Auto, false, true),
+        ] {
+            let schedule = upsert(input(None, "Nightly", Permission::Auto, true)).unwrap().0;
+            run(&app, &schedule.id, false).unwrap();
+            assert_eq!(waiting(&schedule.id), (1, 1), "the run waits in its chat's queue");
+            schedule_edit(&app, input(Some(&schedule.id), name, permission, enabled)).unwrap();
+            let (chat, queued) = get(&schedule.id).unwrap().history.last().map(|run| (run.chat.clone().unwrap(), run.queued.clone().unwrap())).unwrap();
+            if gone {
+                // Its history becomes "cancelled" through `turn_status`, as for Pause (it needs the running app).
+                assert_eq!(waiting(&schedule.id).1, 0, "{name}: the waiting run left the queue");
+                assert!(!store::chat(&chat).unwrap().input.has_queue(), "{name}");
+            } else {
+                assert_eq!(waiting(&schedule.id), (1, 1), "{name}: a rename keeps the waiting run");
+                assert!(check_dispatch(&schedule.id, &chat, &queued, Permission::Auto).is_ok(), "{name}: it can still go");
+                chat::interaction::remove_queued(&chat, &queued).unwrap();
+            }
+        }
+        crate::connect::status(&app, "");
+        *STATE.lock().unwrap() = None;
+    }
+
+    /// The race the edit above cannot catch: the schedule is paused after its run reached the head
+    /// of the queue but before the run was withdrawn. The refusal withdraws that run and leaves the
+    /// queue running, instead of failing it and pausing every chat's queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // TEST_STORE is held across the test, as in the scenarios.
+    async fn a_run_its_schedule_refuses_at_dispatch_is_withdrawn_without_pausing_the_queue() {
+        let _scenario = crate::gemini::sim::SCENARIO.lock().await;
+        let _runs = crate::chat::tests::RUNS.lock().await;
+        let _test = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let app = crate::gemini::sim::app();
+        let data = crate::test_dir::test_dir();
+        store::load(data.path().join("chats.json")).unwrap();
+        let project = store::add_project(data.path().display().to_string());
+        load(data.path().join("schedules.json")).unwrap();
+        crate::connect::status(&app, "connected");
+        let _sim = crate::gemini::sim::Sim::install(vec![]);
+        chat::models_get(app.clone()).await.unwrap();
+        let schedule = upsert(ScheduleInput { id: None, project: project.id.clone(), name: "Nightly".into(),
+            prompt: "Review changes".into(), kind: ScheduleKind::Turn, permission: Permission::Auto,
+            cadence: ScheduleCadence::Interval { minutes: 15 }, enabled: true }).unwrap().0;
+        run(&app, &schedule.id, false).unwrap();
+        let (chat, _) = get(&schedule.id).unwrap().waiting().pop().unwrap();
+        // Paused in the schedule store only: the Pause button's withdrawal has not run yet.
+        update(|rows| { row(rows, &schedule.id)?.enabled = false; Ok(()) }).unwrap();
+
+        assert_eq!(chat::interaction::dispatch_head(&app), Some(false), "the queue goes on to its next message");
+        assert!(!store::chat(&chat).unwrap().input.has_queue(), "the refused run left the queue");
+        assert!(store::inspect_chats(|_, pause| pause.is_none()), "no chat's queue is paused");
+        crate::connect::status(&app, "");
+        *STATE.lock().unwrap() = None;
+    }
+
     /// roadmap.md › C: "Race a scheduled start with removal and verify both operations settle."
     /// The scheduled start holds the schedule lock while it waits for harness control, and the
     /// removal holds harness control until the project is gone, then needs the schedule lock.
@@ -614,7 +708,7 @@ mod tests {
         let due = |project: &store::Project| {
             let schedule = upsert(ScheduleInput { id: None, project: project.id.clone(), name: "Tune nightly".into(),
                 prompt: "Tidy the README.".into(), kind: ScheduleKind::Harness, permission: Permission::Plan,
-                cadence: ScheduleCadence::Interval { minutes: 15 }, enabled: true }).unwrap();
+                cadence: ScheduleCadence::Interval { minutes: 15 }, enabled: true }).unwrap().0;
             update(|rows| { row(rows, &schedule.id)?.next_run_at = Some(store::now()); Ok(()) }).unwrap();
             schedule.id
         };

@@ -708,13 +708,15 @@ pub fn set_project_config_approval(id: &str, name: &str, sha256: Option<String>)
     Ok(())
 }
 
-/// Forget a project and its chats (files on disk are untouched).
-pub fn remove_project(id: &str, after_commit: impl FnOnce()) -> Result<(), String> {
-    remove(Some(id), |c| c.project == id)?;
+/// Forget a project and its chats (files on disk are untouched). Returns the queued messages that
+/// went with them, as `delete_chat` does.
+pub fn remove_project(id: &str, after_commit: impl FnOnce()) -> Result<Vec<(String, String)>, String> {
+    let dropped = remove(Some(id), |c| c.project == id)?;
     // Scheduled starts hold the schedule mutex while acquiring harness control.
     // Once the project is gone no new run can start, so release control first.
     after_commit();
-    crate::schedules::remove_project(id)
+    crate::schedules::remove_project(id)?;
+    Ok(dropped)
 }
 
 /// Active chats without their messages, pinned first and newest first within each group.
@@ -1301,6 +1303,9 @@ impl Chat {
     }
 
     pub fn save_gemini_title(&mut self, title: &str) {
+        // A title that is only the start of the prompt the app sent ("@Progravity (For ask_user, …",
+        // seen 2026-12-15 on a turn that ended at a card) says nothing: the prompt's title stays.
+        if title.contains(CARD_KEY_NOTE) { return; }
         // Gemini may name the chat after the card key the prompt gives it ("HR2mVKMUcDhm-1 Manual Step",
         // seen 2026-12-15): a key is one of this chat's message ids, a dash and a number.
         let is_key = |word: &str| self.messages.iter().any(|m| !m.id.is_empty() && word.strip_prefix(m.id.as_str())
@@ -1382,12 +1387,13 @@ impl Message {
 
 }
 
-/// Delete a chat and its subagents' chats.
-pub fn delete_chat(id: &str) -> Result<(), String> {
+/// Delete a chat and its subagents' chats. Returns the queued messages that went with them, as
+/// (chat, queued ID), for `chat::interaction::withdrawn`.
+pub fn delete_chat(id: &str) -> Result<Vec<(String, String)>, String> {
     remove(None, |c| c.id == id || c.parent.as_deref() == Some(id))
 }
 
-fn remove(project: Option<&str>, matches: impl Fn(&Chat) -> bool) -> Result<(), String> {
+fn remove(project: Option<&str>, matches: impl Fn(&Chat) -> bool) -> Result<Vec<(String, String)>, String> {
     let removed_files = crate::tools::checkpoints::removed::lock();
     let mut g = DATA.lock().unwrap();
     let (path, data) = g.as_mut().expect("store not loaded");
@@ -1410,16 +1416,27 @@ fn remove(project: Option<&str>, matches: impl Fn(&Chat) -> bool) -> Result<(), 
         for (_, chat) in &removed { crate::tools::checkpoints::removed::remove_chat(root, &chat.id); }
     }
     drop(removed_files);
+    let mut dropped = vec![];
     for (_, c) in removed {
         crate::shell::forget_owned(&c.id);
         if let Some(root) = &root { crate::chat::recall::remove(root, &c.id); }
+        // Check runs of a worktree chat are kept per chat; a project removal drops the whole store.
+        if project.is_none() && c.worktree.is_some() {
+            if let Err(error) = crate::checks::forget_chat(&c.project, &c.id) {
+                crate::log::add(format!("checks: could not forget a deleted chat's runs ({error})"));
+            }
+        }
         for file in c.input.queued_files() { file.discard(); }
+        dropped.extend(c.input.queued_ids().map(|queued| (c.id.clone(), queued.to_owned())));
     }
-    Ok(())
+    Ok(dropped)
 }
 
 #[cfg(test)]
 pub(crate) static TEST_STORE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The note on card keys that starts a prompt (chat.rs), never a chat title.
+pub const CARD_KEY_NOTE: &str = "For ask_user, step_for_you and exit_plan_mode: set key to";
 
 #[cfg(test)]
 mod tests {
@@ -1700,6 +1717,7 @@ mod tests {
         assert_eq!(chat("Construction-1 Plan"), "Construction-1 Plan");
         assert_eq!(chat("Temperature -5 Check"), "Temperature -5 Check");
         assert_eq!(chat("HR2mVKMUcDhm-1"), "First prompt");
+        assert_eq!(chat("@Progravity (For ask_user, step_for_you and exit_plan_mode: set key to JLtCK4hmZ88x followed by a da"), "First prompt");
     }
 
     #[test]

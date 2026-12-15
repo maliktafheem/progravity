@@ -9,7 +9,7 @@ import {
   GitCommitHorizontal, ListOrdered, ListTodo, MessageSquareText, Minus, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload, X,
 } from 'lucide-react';
 import type { AgentInfo, AgentStatus, CheckResult, CheckState, CheckSummary, CommandSummary, ContextFolder, DirEntry, GitDiffScope, GitFile, GitScope, GitStatus, Message } from './tauri';
-import { ago, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
+import { ago, mediaLabel, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
 import { diffChecks } from './review';
 import {
   addComment, addContextFolder, editQueued, gitCommit, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand, openContextFolder, openDiff, openFile, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, removeContextFolder, resumeQueue,
@@ -206,7 +206,8 @@ function Changed() {
             <Tip key={f.path} label={f.path}><li className="flex h-7 items-center gap-2.5 text-sm">
               <FileText size={14} className="shrink-0 text-muted" />
               <span className="min-w-0 flex-1 truncate text-left font-mono text-[12.5px]" dir="rtl"><bdi>{f.path}</bdi></span>
-              {(f.add > 0 || f.del > 0) && <span className="shrink-0 text-xs tabular-nums"><span className="text-ok">+{f.add}</span> <span className="text-bad">−{f.del}</span></span>}
+              {f.image ? <span className="shrink-0 text-xs text-muted">{mediaLabel(f.path)}</span>
+                : (f.add > 0 || f.del > 0) && <span className="shrink-0 text-xs tabular-nums"><span className="text-ok">+{f.add}</span> <span className="text-bad">−{f.del}</span></span>}
             </li></Tip>
           ))}
         </ul>

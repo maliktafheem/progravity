@@ -16,6 +16,8 @@ const EDIT_TOOLS = ['edit_file', 'write_file'];
 export function editedFiles(m: Message): string[] {
   const out: string[] = [];
   for (const t of m.tools ?? []) {
+    // An image save_image or generate_image saved: where it went, not the path asked for.
+    if (t.ok && t.saved) { if (!out.includes(t.saved)) out.push(t.saved); continue; }
     const path = t.args?.path;
     if (t.ok && EDIT_TOOLS.includes(t.name) && typeof path === 'string' && !out.includes(path)) out.push(path);
   }

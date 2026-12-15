@@ -147,6 +147,15 @@ describe('replyDiff', () => {
     expect(replyDiff(m, 'c.ts')).toBe('');
     expect(changedFiles([m])).toEqual([{ path: 'a.ts', add: 1, del: 1 }, { path: 'b.ts', add: 1, del: 0 }]);
   });
+
+  it('lists an image Gemini saved at the path it went to, as an image', () => {
+    const m = { role: 'gemini' as const, tools: [
+      { name: 'generate_image', ok: true, args: { prompt: 'a cube', path: 'assets/cube.png' }, saved: 'assets/cube-2.jpg' },
+      { name: 'generate_image', ok: true, args: { prompt: 'only shown' } },
+      { name: 'save_image', ok: false, args: { path: 'x.png' } },
+    ] };
+    expect(changedFiles([m])).toEqual([{ path: 'assets/cube-2.jpg', add: 0, del: 0, image: true }]);
+  });
 });
 
 describe('diff comments', () => {

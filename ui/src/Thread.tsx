@@ -14,7 +14,7 @@ import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
 import { GeneratedImage, LookStrip } from './Looks';
 import { FindingCards } from './Findings';
 import { extractFindings } from './review';
-import { ago, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, type Line } from './logic';
+import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, type Line } from './logic';
 import { addProject, approve, openCheck, openFile, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
@@ -92,7 +92,13 @@ function ReplyChanges({ m }: { m: Message }) {
         {(add > 0 || del > 0) && <span className="ml-auto font-mono text-[11.5px] tabular-nums"><span className="text-ok">+{add}</span> <span className="text-bad">−{del}</span></span>}
       </div>
       <ul className="divide-y divide-line/60">
-        {shown.map(f => (
+        {shown.map(f => f.image ? (
+          // An image has no text diff to open; the reply shows the picture itself.
+          <li key={f.path} className="flex h-8 items-center gap-2.5 px-3">
+            <span className="min-w-0 flex-1 truncate text-left font-mono text-[12.5px] text-text" dir="rtl"><bdi>{f.path}</bdi></span>
+            <span className="shrink-0 text-[11.5px] text-muted">{mediaLabel(f.path)}</span>
+          </li>
+        ) : (
           <li key={f.path}>
             <Tip label={`${f.path}: open what this reply changed`}>
               <button type="button" onClick={() => openReplyDiff(f.path, replyDiff(m, f.path))}

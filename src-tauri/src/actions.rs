@@ -427,26 +427,39 @@ pub fn action_add(webview: Webview, project: String, definition: Definition) -> 
 #[tauri::command]
 pub fn action_edit(webview: Webview, project: String, name: String, definition: Definition) -> Result<(), String> {
     attach::main_only(&webview)?;
-    let entry = Entry::new(&files::project_root(&project)?, definition)?;
-    edit(&project, |entries| {
-        let old = entries.get(&name).ok_or("That action no longer exists.")?;
+    edit_action(&project, &name, definition)
+}
+
+/// Check history follows the saved actions, so it changes only after the actions file is saved:
+/// a failed save leaves both the action and its check results as they were.
+pub(crate) fn edit_action(project: &str, name: &str, definition: Definition) -> Result<(), String> {
+    let entry = Entry::new(&files::project_root(project)?, definition)?;
+    let mut checks = (false, false);
+    edit(project, |entries| {
+        let old = entries.get(name).ok_or("That action no longer exists.")?;
         let renamed = entry.definition.name != name;
         let changed = entry.definition != old.definition || entry.program_path != old.program_path
             || entry.launch_args != old.launch_args;
-        upsert(entries, Some(&name), entry)?;
-        if renamed { crate::checks::forget_action(&project, &name)?; }
-        else if changed { crate::checks::invalidate(&project, Some(&name))?; }
+        upsert(entries, Some(name), entry)?;
+        checks = (renamed, changed);
         Ok(())
-    })
+    })?;
+    match checks {
+        (true, _) => crate::checks::forget_action(project, name),
+        (false, true) => crate::checks::invalidate(project, Some(name)),
+        _ => Ok(()),
+    }
 }
 
 #[tauri::command]
 pub fn action_delete(webview: Webview, project: String, name: String) -> Result<(), String> {
     attach::main_only(&webview)?;
-    edit(&project, |entries| {
-        entries.remove(&name).ok_or("That action no longer exists.")?;
-        crate::checks::forget_action(&project, &name)
-    })
+    delete_action(&project, &name)
+}
+
+pub(crate) fn delete_action(project: &str, name: &str) -> Result<(), String> {
+    edit(project, |entries| entries.remove(name).map(drop).ok_or("That action no longer exists.".into()))?;
+    crate::checks::forget_action(project, name)
 }
 
 fn revoke(entries: &mut BTreeMap<String, Entry>, name: &str) -> Result<(), String> {
@@ -542,6 +555,10 @@ pub(crate) mod tests {
     fn definition() -> Definition {
         Definition { name: "example".into(), program: "./runner.exe".into(),
             args: vec!["script.js".into()], folder: ".".into(), timeout_ms: None }
+    }
+
+    pub(crate) fn timed_definition(timeout_ms: u64) -> Definition {
+        Definition { timeout_ms: Some(timeout_ms), ..definition() }
     }
 
     pub(crate) fn seed(fixture: &Fixture) {

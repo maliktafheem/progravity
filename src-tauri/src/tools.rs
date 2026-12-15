@@ -28,6 +28,8 @@ tokio::task_local! {
     /// When this call's result must be on its way to Gemini (it stops waiting soon after).
     static DEADLINE: std::time::Instant;
     static IGNORES: crate::agent_files::ProjectIgnores;
+    /// A new image generate_image hands to save_image.
+    static GENERATED: Vec<u8>;
     static REPLY: String;
 }
 
@@ -152,6 +154,9 @@ struct Replacement {
 
 const MAX_EDITS: usize = 32;
 const MAX_EDIT_BYTES: usize = 2 * 1024 * 1024;
+/// The largest file Undo can recognise and keep a copy of: a new image Gemini saved can pass the
+/// 2 MB a text write may have (generated images are kept up to 16 MB, vision/preview.rs).
+const MAX_UNDO_BYTES: usize = 16 * 1024 * 1024;
 
 fn replacements(args: &Value) -> Result<Vec<Replacement>, String> {
     let args = args.as_object().ok_or("Expected edit_file arguments.")?;
@@ -824,6 +829,47 @@ pub(crate) fn commit_edit(path: &Path, original: &std::fs::File, text: &str) -> 
     result
 }
 
+/// An image as a new project file at `path`, as Codex's image skill saves one: its extension follows
+/// the image's format, and a taken name gets the next free "-2" to "-99" sibling, so nothing is
+/// replaced. The result's path is where it went. Undo removes it.
+fn save_new_image(path: &str, bytes: &[u8]) -> Result<Value, String> {
+    let format = crate::vision::preview::format(bytes).ok_or("Gemini did not return a PNG, JPEG or WebP image or an MP4 video.")?;
+    let wanted = Path::new(path);
+    let stem = wanted.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).ok_or("path needs a file name.")?;
+    let name = |n: u32| {
+        let file = if n == 1 { format!("{stem}.{format}") } else { format!("{stem}-{n}.{format}") };
+        wanted.with_file_name(file).to_str().map(|p| p.replace('\\', "/")).ok_or("path is not Unicode.")
+    };
+    let mut free = None;
+    for n in 1..=99 {
+        let candidate = name(n)?;
+        if !resolve_new(&candidate)?.exists() { free = Some(candidate); break; }
+    }
+    let rel = free.ok_or("Every name from that one to -99 is taken. Choose another path.")?;
+    let f = resolve_new(&rel)?;
+    if let Some(p) = f.parent() { make_parents(&project_root()?, p)?; }
+    let f = resolve_new(&rel)?;
+    checkpoints::before_write(&f, None, bytes)?;
+    invalidate_checks()?;
+    commit_new(&f, bytes)?;
+    Ok(json!({ "path": rel, "bytes": bytes.len(), "format": format, "created": true }))
+}
+
+/// generate_image's result saved as save_image saves an image, for the turn that admitted it.
+pub(crate) async fn save_generated(a: &crate::chat::Admit, path: &str, bytes: Vec<u8>) -> Result<Value, String> {
+    let args = json!({ "path": path });
+    let call = call_in(a.dest.chat.clone(), a.project.clone(), a.deadline, "save_image", &args);
+    GENERATED.scope(bytes, REPLY.scope(a.dest.msg.clone(), call)).await
+}
+
+/// The kept images ("<chat>/<id>") of the newest reply that has any, in their order.
+fn newest_images(messages: &[crate::store::Message]) -> Vec<String> {
+    messages.iter().rev().filter(|m| m.role == "gemini").map(|m| {
+        m.blocks.as_array().into_iter().flatten()
+            .filter(|b| b["t"] == "img").filter_map(|b| b["id"].as_str().map(str::to_owned)).collect::<Vec<_>>()
+    }).find(|images| !images.is_empty()).unwrap_or_default()
+}
+
 pub(crate) fn commit_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let stage = path.with_file_name(format!(".progravity-edit-{}", crate::store::new_id()));
@@ -855,13 +901,21 @@ pub(crate) fn commit_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if result.is_err() { let _ = std::fs::remove_file(&stage); }
     result.map_err(|e| e.to_string())
 }
+/// The shell exec_command runs, as its description names it.
+pub(crate) fn exec_shell() -> &'static str {
+    #[cfg(not(windows))]
+    return crate::shell::unix_shell_name();
+    #[cfg(windows)]
+    return if crate::shell::is_pwsh() { "PowerShell 7" } else { "Windows PowerShell 5.1 (no && or ||: write a && b as a; if ($?) { b })" };
+}
+
 pub fn list() -> Value {
     let ro = json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false });
     let write = json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false });
     let shell = json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true });
     // Tool descriptions reach the model on every turn; the MCP server instructions do not (prompt.rs).
-    let exec = format!("Run {} in workdir relative to the project root. Waits up to yield_ms (default 30000, max 50000). expected_runtime_ms (default 120000, max 600000) ends the wait while the command keeps running. Use write_stdin with the running session_id. Do not start a second copy. Set keep_running: true for servers or watchers. Other commands expire 10 min after the turn or 60 min total. Never print secrets. Commit or push only when asked. Auto asks before commands that may delete files, discard Git changes, push, install software, or have unclear effects. Call ask_user first if a script or program does any of these.",
-        if crate::shell::is_pwsh() { "PowerShell 7" } else { "Windows PowerShell 5.1 (no && or ||: write a && b as a; if ($?) { b })" });
+    let exec = format!("Run {} in workdir relative to the project root. Waits up to yield_ms (default 30000, max 50000). expected_runtime_ms (default 120000, max 600000) ends the wait while the command keeps running. Use write_stdin with the running session_id. Do not start a second copy. Set keep_running: true for servers or watchers. Other commands expire 10 min after the turn or 60 min total. Never print secrets. Commit or push only when asked. Auto asks before commands that may delete files, discard Git changes, push, install software, change Git settings, touch .env, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects. Call ask_user first if a script or program does any of these.",
+        exec_shell());
     let mut list = json!([
         {
             "name": "list_files",
@@ -969,6 +1023,32 @@ pub fn list() -> Value {
             "description": "Create a file, or replace its whole content (read an existing file in full with read_file or read_many_files first). Creates missing folders.",
             "inputSchema": { "type": "object", "required": ["path", "content"], "properties": {
                 "path": { "type": "string" }, "content": { "type": "string" } } },
+            "annotations": write
+        },
+        {
+            "name": "generate_image",
+            "title": "Generate image",
+            "description": "Make an image now, during this reply, with Gemini's image generation in a separate temporary chat on another page; the user sees it under your reply. Only when the user asks for an image, never on your own. prompt describes it (subject, style, composition, exact text in quotes). For an image the project uses, give path (project-relative, such as assets/hero.png): it is saved there as a new file, its extension follows the image's format and a taken name gets a -2 sibling, so read path in the result; then use the file (reference it, or change it with exec_command). Leave path out for an image only to show. images lists up to 4 project images to edit or follow, each used as prompt says. Use it for raster art (illustration, photo, texture, sprite, mockup), not for what SVG, HTML/CSS or code can draw. If the result says running, call again with exactly the same arguments.",
+            "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
+                "prompt": { "type": "string" }, "path": { "type": "string" },
+                "images": { "type": "array", "items": { "type": "string" } } } },
+            "annotations": write
+        },
+        {
+            "name": "generate_video",
+            "title": "Generate video",
+            "description": "Make a short video (about 10 seconds, with sound) with Gemini's video generation (Veo), in a separate chat on another page that is deleted afterwards; the user sees it under your reply. Only when the user asks for a video: each one uses the account's small daily video allowance. It takes one to a few minutes: if the result says running, call again with exactly the same arguments. prompt describes it (subject, action, camera, style, sound, spoken lines in quotes). For a video the project uses, give path (project-relative, such as assets/intro.mp4): it is saved there as a new MP4 file and a taken name gets a -2 sibling, so read path in the result. images lists up to 4 project images to start from or follow. portrait true makes a 9:16 video instead of 16:9.",
+            "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
+                "prompt": { "type": "string" }, "path": { "type": "string" },
+                "images": { "type": "array", "items": { "type": "string" } }, "portrait": { "type": "boolean" } } },
+            "annotations": write
+        },
+        {
+            "name": "save_image",
+            "title": "Save generated image",
+            "description": "Save an image shown earlier in this chat (from the user's /imagine or your own image generation) as a new project file, so commands and tools can use it. It takes the newest earlier reply that has images; image picks one of them (1-based, default 1). path is project-relative; its extension follows the image's format and a taken name gets a -2 sibling, so read path in the result. For a new image during this reply, use generate_image.",
+            "inputSchema": { "type": "object", "required": ["path"], "properties": {
+                "path": { "type": "string" }, "image": { "type": "integer" } } },
             "annotations": write
         },
         {
@@ -1102,6 +1182,19 @@ pub fn list() -> Value {
 }
 
 /// The tools Gemini is offered: the project tools, and the subagent tools when they are on.
+/// The advertised tool names, sorted: what Google keeps from an entry's link (relay::Conf::tools).
+/// ponytail: computed once; the names are fixed for a run (debug builds' media experiment aside).
+pub fn fingerprint() -> &'static str {
+    static NAMES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let (tools, agents) = (list(), crate::agents::definitions());
+        let mut names: Vec<&str> = tools.as_array().unwrap().iter().chain(agents.as_array().unwrap())
+            .filter_map(|t| t["name"].as_str()).collect();
+        names.sort_unstable();
+        names.join(",")
+    });
+    &NAMES
+}
+
 pub fn advertised() -> Value {
     let mut all = list();
     if crate::agents::enabled() {
@@ -1110,6 +1203,9 @@ pub fn advertised() -> Value {
     #[cfg(debug_assertions)]
     if crate::experiment::enabled() {
         all.as_array_mut().unwrap().extend(crate::experiment::media::definitions());
+    }
+    if crate::lean_context::enabled() {
+        crate::lean_context::shorten(&mut all);
     }
     all
 }
@@ -1209,7 +1305,7 @@ fn invalidate_checks() -> Result<(), String> {
 }
 
 async fn call(name: &str, args: &Value) -> Result<Value, String> {
-    let _files = if matches!(name, "read_file" | "edit_file" | "write_file") { Some(FILES.lock().await) } else { None };
+    let _files = if matches!(name, "read_file" | "edit_file" | "write_file" | "save_image") { Some(FILES.lock().await) } else { None };
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match name {
         "list_context_folders" => {
@@ -1321,6 +1417,27 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
             };
             mark_seen(&f, FileVersion::of(mtime(&f), content));
             Ok(json!({ "path": s("path"), "bytes": content.len(), "created": !existed, "diff": diff(&s("path"), &old, content) }))
+        }
+        "save_image" => {
+            // generate_image's new image, handed over by the app (Gemini cannot set this).
+            if let Ok(bytes) = GENERATED.try_with(Clone::clone) { return save_new_image(&s("path"), &bytes); }
+            let n = match args.get("image") {
+                None => 1,
+                Some(v) => v.as_u64().filter(|n| (1..=4).contains(n)).ok_or("image must be a whole number from 1 to 4.")? as usize,
+            };
+            let owner = OWNER.with(String::clone);
+            if REPLY.try_with(|reply| crate::chat::streamed_images(&owner, reply)).unwrap_or(false) {
+                return Err("The image from this reply is saved when this reply ends. Finish this reply saying you will save it next, then call save_image in your next reply.".into());
+            }
+            let images = crate::store::chat(&owner).map(|c| newest_images(&c.messages)).unwrap_or_default();
+            let Some(image) = images.get(n - 1) else {
+                return Err(match images.len() {
+                    0 => "No image you generated in this chat is kept here.".into(),
+                    count => format!("Your newest reply with images has {count}; image picks 1 to {count}."),
+                });
+            };
+            let bytes = crate::vision::preview::generated(image).ok_or("That image is no longer kept.")?;
+            save_new_image(&s("path"), &bytes)
         }
         "list_actions" => {
             if !args.as_object().is_some_and(serde_json::Map::is_empty) {
@@ -1954,5 +2071,40 @@ mod tests {
         assert!(root.join("made.txt").exists(), "commands run in the project folder");
         }).await;
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// generate_image and save_image save as Codex's image skill does: a new file only, its
+    /// extension from the image's real format, a taken name moved to the next "-2" sibling.
+    #[tokio::test]
+    async fn an_image_is_saved_as_a_new_file_with_its_real_extension() {
+        use std::time::{Duration, Instant};
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path().canonicalize().unwrap();
+        let png = b"\x89PNG\r\n\x1a\nrest".to_vec();
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2].to_vec();
+        OWNER.scope("image-test".into(), ROOT.scope(root.clone(), IGNORES.scope(Default::default(),
+            DEADLINE.scope(Instant::now() + Duration::from_secs(15), async {
+                let saved = save_new_image("assets/hero.png", &png).unwrap();
+                assert_eq!((saved["path"].as_str(), saved["format"].as_str()), (Some("assets/hero.png"), Some("png")));
+                assert_eq!(std::fs::read(root.join("assets/hero.png")).unwrap(), png);
+                // The same name again keeps the first file and takes the next free sibling.
+                assert_eq!(save_new_image("assets/hero.png", &png).unwrap()["path"], "assets/hero-2.png");
+                assert_eq!(std::fs::read(root.join("assets/hero.png")).unwrap(), png);
+                // A JPEG asked for as .png is saved as .jpg; no extension gets one.
+                assert_eq!(save_new_image("assets/photo.png", &jpeg).unwrap()["path"], "assets/photo.jpg");
+                assert_eq!(save_new_image("logo", &png).unwrap()["path"], "logo.png");
+                assert!(save_new_image("assets/x.png", b"not an image").is_err());
+                assert!(save_new_image("../outside.png", &png).is_err(), "never outside the project");
+            }))));
+    }
+
+    #[test]
+    fn save_image_takes_the_newest_reply_that_has_images() {
+        let reply = |role: &str, images: &[&str]| crate::store::Message { role: role.into(),
+            blocks: json!(images.iter().map(|id| json!({ "t": "img", "id": id })).chain([json!({ "t": "p", "text": "x" })]).collect::<Vec<_>>()),
+            ..Default::default() };
+        let messages = [reply("gemini", &["c/old"]), reply("gemini", &["c/a", "c/b"]), reply("user", &["c/user"]), reply("gemini", &[])];
+        assert_eq!(newest_images(&messages), ["c/a", "c/b"]);
+        assert!(newest_images(&messages[3..]).is_empty());
     }
 }

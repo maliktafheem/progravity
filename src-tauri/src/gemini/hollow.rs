@@ -176,7 +176,7 @@ fn lines_between_tool_calls_get_a_paragraph_break() {
 }
 
 /// Append one non-secret diagnostic line to `~/.progravity/hollow.log` (rotated at 256 KiB).
-fn append_hollow_log(line: &str) {
+pub(crate) fn append_hollow_log(line: &str) {
     // The simulator's turns must not land in the user's own log: `cargo test` wrote 694 of them
     // into ~/.progravity/hollow.log, among the real turns a problem report is read from (2026-12-14).
     if cfg!(test) { return; }
@@ -232,6 +232,9 @@ pub struct HollowTurnRequest {
     pub pre_request: Option<bool>,
     #[serde(default)]
     pub batch_ofs01: Option<bool>,
+    /// Gemini web's Video tool: 1 landscape, 2 portrait, 0 off (`hollow.js` `buildOfs0Payload`).
+    #[serde(default)]
+    pub media_tool: u8,
 }
 
 /// Reference to a file uploaded via `push.clients6.google.com/upload/` inside `hollow.js`.
@@ -970,8 +973,32 @@ pub async fn resolve_connector(app: &AppHandle, title: &str) -> Result<[String; 
     Ok([found.connector_id, found.title])
 }
 
-/// Delete a single failed-attempt conversation created by Progravity in the active account
-/// (`GzXR5e` with `["c_<hex>"]`, owner-approved 2026-12-06). Never call on a user's chat.
+/// Delete every chat in the active Gemini account (owner 2026-12-15: "delete all the chats in the
+/// gemini account from here"). Developer mode only (`api::gemini_chats_delete_all`). Lists ids in
+/// pages of up to 100 (pinned and not) and deletes them one by one; returns how many went.
+pub async fn delete_all_chats(app: &AppHandle) -> Result<usize, String> {
+    ensure_bootstrapped(app).await?;
+    let mut deleted = 0;
+    // ponytail: a cap, not a loop that trusts the list to shrink; 50 pages is 5,000 chats.
+    for _ in 0..50 {
+        let res = run_step(app, "list_chat_ids", json!({})).await?;
+        if res["ok"].as_bool() != Some(true) {
+            return Err(format!("Gemini's chat list could not be read ({}).", res["stage"].as_str().unwrap_or("unknown")));
+        }
+        let ids: Vec<String> = res["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
+        if ids.is_empty() { return Ok(deleted); }
+        let before = deleted;
+        for id in ids {
+            if delete_failed_attempt(app, &format!("/app/{}", id.trim_start_matches("c_"))).await.is_ok() { deleted += 1; }
+        }
+        if deleted == before { return Err(format!("Gemini refused to delete its remaining chats ({deleted} deleted).")); }
+    }
+    Ok(deleted)
+}
+
+/// Delete one conversation in the active account (`GzXR5e` with `["c_<hex>"]`): a failed attempt
+/// Progravity made (owner-approved 2026-12-06), a video's own chat, or every chat in developer mode
+/// (`delete_all_chats`). Never call on a user's chat otherwise.
 pub async fn delete_failed_attempt(app: &AppHandle, path: &str) -> Result<(), String> {
     let hex = path
         .strip_prefix("/app/")
@@ -1188,6 +1215,38 @@ pub async fn fetch_media(app: &AppHandle, url: &str) -> Result<HollowMedia, Stri
     })
 }
 
+/// Where a generated video stands, from the conversation as Gemini web reads it.
+pub enum VideoState {
+    Working,
+    /// The chat has no turn for the video (yet).
+    Missing,
+    Ready(Vec<u8>),
+    /// Gemini's reason, such as "You're out of videos for now".
+    Stopped(String),
+}
+
+/// Read conversation `conversation_id` and, once reply `reply_id`'s video is ready, download it
+/// inside `hollow.js` (its signed link never leaves the page).
+pub async fn fetch_video(app: &AppHandle, conversation_id: &str, reply_id: Option<&str>, skip_reply_id: Option<&str>) -> Result<VideoState, String> {
+    use base64::Engine as _;
+    open(app).await?;
+    let res = run_step(app, "fetch_video", json!({ "conversationId": conversation_id, "replyId": reply_id.unwrap_or(""), "skipReplyId": skip_reply_id.unwrap_or("") })).await?;
+    let state = res["state"].as_str().unwrap_or("");
+    // Counts and flags only (`hollow.js`): how the read looked, for the log.
+    append_hollow_log(&format!("video: read {} {} {}", if state.is_empty() { res["stage"].as_str().unwrap_or("?") } else { state },
+        res["status"], res["shape"]));
+    if res["ok"].as_bool() != Some(true) {
+        return Err(format!("Gemini's video could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
+    }
+    Ok(match state {
+        "ready" => VideoState::Ready(base64::engine::general_purpose::STANDARD.decode(res["base64"].as_str().unwrap_or("").as_bytes())
+            .map_err(|_| "The generated video could not be read.")?),
+        "stopped" => VideoState::Stopped(res["reason"].as_str().unwrap_or("").to_string()),
+        "missing" => VideoState::Missing,
+        _ => VideoState::Working,
+    })
+}
+
 /// Run one standalone `processSession` turn with its own isolated `HollowCapture` slot.
 #[cfg(debug_assertions)] // Used by the debug bridge hollow_turn and hollow_look actions.
 pub async fn run_turn(
@@ -1267,6 +1326,7 @@ pub(crate) async fn run_turn_streaming_with_id(
         "parentResponseId": req.parent_response_id,
         "turnIndex": req.turn_index,
         "temporary": req.temporary,
+        "mediaTool": req.media_tool,
         "attachments": req.attachments,
         "preRequest": req.pre_request.unwrap_or_else(|| EXPERIMENT_PRE_REQUEST.load(Ordering::Relaxed)),
         "batchOfs01": req.batch_ofs01.unwrap_or_else(|| EXPERIMENT_BATCH_OFS01.load(Ordering::Relaxed)),

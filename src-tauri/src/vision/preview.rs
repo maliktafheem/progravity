@@ -48,43 +48,56 @@ pub fn make(chat: &str, files: &[Attachment]) -> Vec<String> {
     out
 }
 
-/// Save a downloaded generated image for `chat`, returning `"<chat>/<id>"` for `look_image`.
-/// Rejects non-image payloads and images over 16 MB; cleaned up automatically by `sweep()`.
+/// Save a downloaded generated image or video for `chat`, returning `"<chat>/<id>"` for
+/// `look_image`. Rejects other payloads, images over 16 MB and videos over 100 MB; cleaned up
+/// automatically by `sweep()`.
 pub fn save_generated(chat: &str, bytes: &[u8]) -> Option<String> {
-    const MAX_GEN_BYTES: usize = 16 * 1024 * 1024;
-    if !plain_id(chat) || bytes.is_empty() || bytes.len() > MAX_GEN_BYTES {
-        return None;
-    }
-    let is_png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-    let is_jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
-    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
-    if !(is_png || is_jpeg || is_webp) {
+    let video = format(bytes)? == "mp4";
+    let max = if video { 100 } else { 16 } * 1024 * 1024;
+    if !plain_id(chat) || bytes.len() > max {
         return None;
     }
     let folder = dir().ok()?.join(chat);
     std::fs::create_dir_all(&folder).ok()?;
     let id = crate::store::new_id();
-    std::fs::write(folder.join(format!("{id}.jpg")), bytes).ok()?;
+    // Images keep the .jpg name every preview has (the UI reads the type from the bytes).
+    std::fs::write(folder.join(format!("{id}.{}", if video { "mp4" } else { "jpg" })), bytes).ok()?;
     Some(format!("{chat}/{id}"))
+}
+
+/// A generated file's type from its first bytes: "png", "jpg", "webp" or "mp4".
+pub fn format(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some("png"); }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) { return Some("jpg"); }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" { return Some("mp4"); }
+    (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP").then_some("webp")
+}
+
+/// The kept file of `"<chat>/<id>"`: a preview or generated image (.jpg) or a generated video (.mp4).
+fn kept(image: &str) -> Option<PathBuf> {
+    let (chat, id) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i))?;
+    let folder = dir().ok()?.join(chat);
+    ["jpg", "mp4"].iter().map(|ext| folder.join(format!("{id}.{ext}"))).find(|p| p.is_file())
+}
+
+/// A kept generated image's or video's bytes ("<chat>/<id>" as `save_generated` returned it).
+pub fn generated(image: &str) -> Option<Vec<u8>> {
+    std::fs::read(kept(image)?).ok()
 }
 
 /// A preview's bytes, for the trace ("<chat>/<id>" as `make` returned it).
 #[tauri::command]
 pub async fn look_image(webview: tauri::Webview, image: String) -> Result<tauri::ipc::Response, String> {
     crate::attach::main_only(&webview)?;
-    let (chat, id) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i)).ok_or("Not a preview.")?;
-    let path = dir()?.join(chat).join(format!("{id}.jpg"));
+    let path = kept(&image).ok_or("This preview is no longer kept.")?;
     let bytes = tokio::fs::read(&path).await.map_err(|_| "This preview is no longer kept.")?;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Remove previews `make` returned (a look that failed after all).
 pub fn remove(images: &[String]) {
-    let Ok(root) = dir() else { return };
-    for image in images {
-        if let Some((chat, id)) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i)) {
-            let _ = std::fs::remove_file(root.join(chat).join(format!("{id}.jpg")));
-        }
+    for path in images.iter().filter_map(|image| kept(image)) {
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -202,5 +215,7 @@ mod tests {
         assert!(save_generated("../escape", png).is_none());
         assert!(save_generated("validChat1", b"<html>not an image</html>").is_none());
         assert!(save_generated("validChat1", b"").is_none());
+        assert_eq!(format(b"\0\0\0\x18ftypmp42\0\0\0\0"), Some("mp4"), "a video from Veo");
+        assert_eq!(format(b"\0\0\0\x18ftyp"), None, "too short to tell");
     }
 }

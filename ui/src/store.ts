@@ -647,9 +647,11 @@ export async function confirmMediaGen() {
     return;
   }
   set({ pendingMediaGen: null, sending: true });
+  // An image goes through generate_image and a video through generate_video, as Codex's image tool
+  // works inside a turn: Gemini saves it into the project when the work needs it, and carries on.
   const explicit = req.kind === 'image'
-    ? `Generate an image with Gemini based on this prompt:\n\n${req.prompt}`
-    : `Generate a video with Gemini based on this prompt:\n\n${req.prompt}`;
+    ? `Generate an image with generate_image (with a path if the project needs it):\n\n${req.prompt}`
+    : `Generate a video with generate_video (with a path if the project needs it):\n\n${req.prompt}`;
   const { mode, level } = sendChoice(s.modes, s.choice);
   const pending: (() => void)[] = (queued = []);
   try {
@@ -1502,8 +1504,13 @@ export async function sendWhileRunning(how: 'steer' | 'queue') {
   // /compact is the app's own command: it applies to the next message, never goes to Gemini as text.
   const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(text);
   if (compact) return void compactChat(compact[1]?.trim() || null);
-  if (/^\/(imagine|video)(?:\s|$)/i.test(text)) {
-    showNotice('Image and video generation requires confirmation once Gemini is idle.');
+  // /imagine and /video confirm first, then wait in the queue like any message sent during a turn.
+  const media = /^\/(imagine|video)(?:\s+([\s\S]*))?$/i.exec(text);
+  if (media) {
+    const prompt = (media[2] ?? '').trim();
+    if (!s.project) return;
+    if (!prompt) { showNotice(`Describe what you want to generate after /${media[1].toLowerCase()}.`); return; }
+    set({ pendingMediaGen: { kind: media[1].toLowerCase() === 'video' ? 'video' : 'image', prompt, chat: s.chat, project: s.project, rawDraft: text } });
     return;
   }
   if (/^\/goal(?:\s|$)/i.test(text)) {

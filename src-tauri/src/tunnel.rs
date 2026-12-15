@@ -30,6 +30,10 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     let host = format!("127.0.0.1:{port}");
     cmd.args(["tunnel", "--no-autoupdate", "--url", &format!("http://{host}"), "--http-host-header", &host])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
+    // Without this a killed or crashed app leaves cloudflared running on Linux (plan-mac-linux.md section 4).
+    // start runs on a tokio worker thread, which lives as long as the app.
+    #[cfg(target_os = "linux")]
+    unsafe { cmd.pre_exec(crate::shell::die_with_parent()); }
     let t0 = std::time::Instant::now();
     let mut child = crate::shell::create_process(|| cmd.spawn())
         .map_err(|e| match e.kind() {

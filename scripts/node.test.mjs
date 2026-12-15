@@ -598,6 +598,81 @@ test('hollow.js enforces narrow allowlists for batchexecute, delete_failed_chat,
   assert.equal(fetched, 0);
 });
 
+test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and never returns its link', async () => {
+  const signed = 'https://contribution-qw.usercontent.google.com/download?c=SIGNED_SECRET&filename=video.mp4';
+  const cand = (status, video, progress) => {
+    const c = ['rc_1', ['Your video is ready!']];
+    c[8] = [status];
+    const rich = [];
+    if (video) { const info = []; info[7] = ['https://lh3.googleusercontent.com/gg/thumb', video]; rich[59] = [[[[info]]]]; }
+    if (progress) rich[6] = [1];
+    c[12] = rich;
+    return c;
+  };
+  let turns = [];
+  const downloads = [];
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: { tokens: { SNlM0e: 'tok:1' }, streams: new Map(), reqId: 100000 } },
+    location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    fetch: async (url, init) => {
+      if (url.startsWith('https://gemini.google.com/_/BardChatUi/data/batchexecute')) {
+        assert.ok(url.includes('rpcids=hNvQHb'));
+        assert.ok(decodeURIComponent(init.body).includes('c_0123456789abcdef'));
+        const row = JSON.stringify([['wrb.fr', 'hNvQHb', JSON.stringify([turns]), null, null, null, 'generic']]);
+        return { ok: true, status: 200, text: async () => `)]}'\n\n${row.length}\n${row}\n` };
+      }
+      downloads.push(url);
+      const mp4 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'video/mp4' }), arrayBuffer: async () => mp4.buffer };
+    },
+  });
+  const read = () => step('fetch_video', { conversationId: 'c_0123456789abcdef', replyId: 'r_2' });
+  turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, null, true)]]]];
+  assert.equal((await read()).state, 'working', 'rendering');
+  turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, null, false)]]]];
+  assert.equal((await read()).state, 'working', 'a finished reply can still be rendering its video');
+  turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(1, null, false)]]]];
+  assert.equal((await read()).state, 'working', 'status 1: Veo still going');
+  turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(3, null, false)]]]];
+  const stopped = await read();
+  assert.equal(stopped.state, 'stopped');
+  assert.equal(stopped.reason, 'Your video is ready!');
+  turns = [[['c_0123456789abcdef', 'r_1'], null, null, [[cand(2, null, false)]]], [['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, signed, false)]]]];
+  const ready = await read();
+  assert.equal(ready.state, 'ready', 'the matching reply, not the first turn');
+  assert.equal(Buffer.from(ready.base64, 'base64').subarray(4, 8).toString(), 'ftyp');
+  assert.deepEqual(downloads, [signed]);
+  assert.equal(JSON.stringify(ready).includes('SIGNED_SECRET'), false, 'the signed link stays in the page');
+  turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, 'https://evil.example.com/download?x', false)]]]];
+  assert.equal((await read()).state, 'working', 'only a Google download link counts as the video');
+  assert.equal(downloads.length, 1);
+  // Without the video's own reply id: any turn but the opening one, and none yet is "missing".
+  turns = [[['c_0123456789abcdef', 'r_1'], null, null, [[cand(2, null, false)]]]];
+  assert.equal((await step('fetch_video', { conversationId: 'c_0123456789abcdef', skipReplyId: 'r_1' })).state, 'missing');
+  turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, null, true)]]], ...turns];
+  assert.equal((await step('fetch_video', { conversationId: 'c_0123456789abcdef', skipReplyId: 'r_1' })).state, 'working');
+  assert.equal((await step('fetch_video', { conversationId: '../x' })).stage, 'invalid_conversation_id');
+});
+
+test('hollow.js list_chat_ids returns only chat ids, pinned and not, never titles', async () => {
+  const pages = { 1: [['c_aaaaaaaa11112222', 'Pinned secret title', true]], 0: [['c_bbbbbbbb33334444', 'My private chat'], ['c_aaaaaaaa11112222', 'dup'], ['../evil', 'x']] };
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: { tokens: { SNlM0e: 'tok:1' }, streams: new Map(), reqId: 100000 } },
+    location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    fetch: async (url, init) => {
+      assert.ok(url.includes('rpcids=MaZiqc'));
+      const pinned = JSON.parse(JSON.parse(new URLSearchParams(init.body).get('f.req'))[0][0][1])[2][0];
+      const row = JSON.stringify([['wrb.fr', 'MaZiqc', JSON.stringify([null, null, pages[pinned]]), null, null, null, 'generic']]);
+      return { ok: true, status: 200, text: async () => `)]}'\n\n${row.length}\n${row}\n` };
+    },
+  });
+  const res = await step('list_chat_ids', {});
+  assert.equal(JSON.stringify(res), JSON.stringify({ ok: true, ids: ['c_aaaaaaaa11112222', 'c_bbbbbbbb33334444'] }));
+  assert.equal(JSON.stringify(res).includes('title'), false);
+});
+
 test('hollow.js fetch_usage returns only parsed 5-hourly and weekly pools', async () => {
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: {},

@@ -15,6 +15,15 @@ pub(crate) fn developer_only() -> Result<(), String> {
     if developer() { Ok(()) } else { Err("Harness² is a developer tool. Start Progravity with PROGRAVITY_DEVELOPER=1 to use it.".into()) }
 }
 
+/// Delete every chat in the active Gemini account (Gemini's history, not Progravity's chats).
+/// Developer mode only: no button; the team uses it to empty a test account (owner 2026-12-15).
+#[tauri::command]
+pub async fn gemini_chats_delete_all(app: AppHandle, webview: Webview) -> Result<usize, String> {
+    crate::attach::main_only(&webview)?;
+    if !developer() { return Err("Start Progravity with PROGRAVITY_DEVELOPER=1 to delete every Gemini chat.".into()); }
+    crate::gemini::hollow::delete_all_chats(&app).await
+}
+
 /// Everything the sidebar needs on start.
 #[tauri::command]
 pub fn state_get(app: AppHandle) -> Value {
@@ -136,7 +145,8 @@ pub async fn chat_delete(app: AppHandle, webview: Webview, id: String) -> Result
     let _idle = crate::chat::reserve_workspace(&project, Some(&id))?;
     let chat = worktree.map(|worktree| (id.clone(), worktree)).into_iter().collect();
     let checkouts = crate::git::prepare_chat_deletion(&project, chat).await?;
-    store::delete_chat(&id)?;
+    let dropped = store::delete_chat(&id)?;
+    crate::chat::interaction::withdrawn(&app, &dropped);
     crate::agents::forget(|job| job.parent == id);
     crate::git::cleanup_deleted_chats(&project, checkouts).await;
     crate::chat::interaction::queue_changed(&app);
@@ -194,13 +204,14 @@ pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Res
         .filter_map(|c| c.worktree.clone().map(|worktree| (c.id.clone(), worktree))).collect());
     let checkouts = crate::git::prepare_chat_deletion(&id, chats).await?;
     crate::checks::forget_project(&id)?;
-    store::remove_project(&id, || {
+    let dropped = store::remove_project(&id, || {
         #[cfg(windows)]
         {
             crate::harness::remove_results(results);
             drop(harness);
         }
     })?;
+    crate::chat::interaction::withdrawn(&app, &dropped);
     if crate::actions::forget_project(&id).is_err() {
         crate::log::add("actions: could not remove saved actions for a removed project".into());
     }

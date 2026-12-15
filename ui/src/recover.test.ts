@@ -13,6 +13,8 @@ describe('undo', () => {
       { name: 'edit_file', ok: true, args: { path: 'src/a.ts' } },
     ] };
     expect(editedFiles(m)).toEqual(['src/a.ts', 'src/c.ts']);
+    const image: Message = { role: 'gemini', tools: [{ name: 'generate_image', ok: true, args: { prompt: 'x', path: 'a.png' }, saved: 'a.jpg' }] };
+    expect(editedFiles(image)).toEqual(['a.jpg']);
   });
   it('sums up what the undo did', () => {
     expect(undoSummary([{ path: 'a', status: 'restored' }, { path: 'b', status: 'conflict' }, { path: 'c', status: 'unchanged' }])).toBe('Undo: 1 restored, 1 kept.');

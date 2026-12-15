@@ -46,7 +46,7 @@ const DONE: Record<string, string> = {
   list_files: 'Listed', read_file: 'Read', view_media: 'Asked to see', edit_file: 'Edited', write_file: 'Wrote', exec_command: 'Ran', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Found', grep_search: 'Searched', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Asked you', exit_plan_mode: 'Plan sent',
   start_agent: 'Started subagent', wait_agent: 'Waited for', cancel_agent: 'Stopped subagent', list_agents: 'Listed subagents',
-  use_skill: 'Used skill', remember: 'Remembered', screenshot: 'Looked at',
+  use_skill: 'Used skill', remember: 'Remembered', screenshot: 'Looked at', generate_image: 'Generated image', generate_video: 'Generated video', save_image: 'Saved image',
   mcp_list_tools: 'Listed MCP tools', mcp_call: 'Called MCP tool',
 };
 const FAILED: Record<string, string> = {
@@ -54,7 +54,7 @@ const FAILED: Record<string, string> = {
   list_files: 'List', read_file: 'Read', view_media: 'Ask to see', edit_file: 'Edit', write_file: 'Write', exec_command: 'Run', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Find', grep_search: 'Search', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Ask you', exit_plan_mode: 'Send plan',
   start_agent: 'Start subagent', wait_agent: 'Wait for', cancel_agent: 'Stop subagent', list_agents: 'List subagents',
-  use_skill: 'Use skill', remember: 'Remember', screenshot: 'Look at',
+  use_skill: 'Use skill', remember: 'Remember', screenshot: 'Look at', generate_image: 'Generate image', generate_video: 'Generate video', save_image: 'Save image',
   mcp_list_tools: 'List MCP tools', mcp_call: 'Call MCP tool',
 };
 /** view_media answers now (a look), unless Gemini asked for the real file with the next message. */
@@ -93,6 +93,7 @@ export function stepArg(t: ToolEvent): string {
     case 'use_skill': return s(a.name) + (s(a.file) ? ` / ${s(a.file)}` : '');
     case 'remember': return s(a.text);
     case 'screenshot': return s(a.window) || 'the screen';
+    case 'generate_image': case 'generate_video': return s(a.path) || s(a.prompt);
     case 'mcp_list_tools': return s(a.server) || 'configured servers';
     case 'mcp_call': return [s(a.server), s(a.tool)].filter(Boolean).join('/');
   }
@@ -140,7 +141,7 @@ export function detailLines(t: ToolEvent): Line[] {
   });
 }
 
-const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool',
+const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image into a file', generate_video: 'generate a video into a file', save_image: 'save an image into a file',
   // Listing may start the local MCP servers (programs on this computer), so the card says so.
   mcp_list_tools: 'start your local MCP servers and list their tools' };
 
@@ -596,11 +597,15 @@ export const STOPPED_BY_USER = 'The user stopped this reply, so this call was no
 /** A call that did not run because the user pressed Stop (its summary may lack the full stop). */
 export const stoppedStep = (t: ToolEvent) => !t.ok && !!t.summary && STOPPED_BY_USER.startsWith(t.summary.replace(/\.$/, ''));
 
-export interface Changed { path: string; add: number; del: number }
-/** Files this chat changed, in the order first changed, with their +/− from each edit's summary ("+9 −2"). */
+export interface Changed { path: string; add: number; del: number; image?: boolean }
+/** The Changed list's word for a saved image or video. */
+export const mediaLabel = (path: string) => /\.mp4$/i.test(path) ? 'new video' : 'new image';
+/** Files this chat changed, in the order first changed, with their +/− from each edit's summary ("+9 −2").
+ *  An image or video Gemini saved (save_image, generate_image, generate_video) has no lines: it is marked as one. */
 export function changedFiles(messages: Message[], liveTools: ToolEvent[] = []): Changed[] {
   const out = new Map<string, Changed>();
   for (const t of [...messages.flatMap(m => m.tools ?? []), ...liveTools]) {
+    if (t.ok && t.saved) { out.set(t.saved, { path: t.saved, add: 0, del: 0, image: true }); continue; }
     if (!t.ok || (t.name !== 'edit_file' && t.name !== 'write_file') || typeof t.args?.path !== 'string') continue;
     const c = out.get(t.args.path) ?? { path: t.args.path, add: 0, del: 0 };
     const m = /^\+(\d+)\s*[−-](\d+)/.exec(t.summary ?? '');

@@ -2,6 +2,22 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.5
+
+- Gemini can make an image in the middle of its work, for example a logo for the project it is building, and carry on in the same turn. Ask for it in your own words or with /imagine. If the project needs the image, Gemini saves it as a new file, such as `assets/logo.png`, and never overwrites an existing one (a taken name becomes `logo-2.png`). It can also edit project images you name, for example "add sunglasses to banana.png". Saving follows your mode, like any other new file. Gemini makes images and videos only when you ask for one.
+- /imagine works while Gemini is busy: after you confirm, it waits in the queue and runs next. Before, it only worked in an idle chat, and the image stayed in the chat where Gemini's tools could not use it.
+- Gemini can save an image from an earlier reply into the project, so a follow-up such as "now give it a red tint" works on a real file.
+- /video works. Before, Gemini answered that it had no video tool. Gemini now makes a 10-second video with sound (Veo, the video maker in Gemini's own app) in the middle of its work, landscape or portrait, for example a short demo clip for the project it is building, and carries on. It plays in the reply; if the project needs it, it is saved as a new MP4 file, such as `assets/intro.mp4`. It takes about a minute, counts toward your Gemini video allowance, and uses much more of the usage meter than a normal message.
+- When Gemini sent a tool's approval to another of Progravity's connections, Progravity refused it and Gemini gave up with "Ok, I left everything the same.". The call is now sent on, refused there without running anything, and Gemini calls again through the right connection.
+- After an update that adds tools, Progravity links Gemini's custom app again once when it starts (about a minute), so Gemini can use the new tools.
+- Gemini's instructions now say exactly what each mode lets it do. In Plan mode, Gemini can still make an image or video you ask for, to show in the chat (it is not saved); before, its instructions said Plan was for reading only. Tools from your own MCP servers ask first in every mode except Full access, and Gemini now knows it.
+- A chat is no longer named after Progravity's own instructions, such as "@Progravity (For ask_user, step_for_you…", when Gemini gives it no name.
+- Saved images show in Changed and in the Undo card. Undo and Put back now cover new files up to 16 MB, images and videos alike; before, a new file over 2 MB stayed when you pressed Undo.
+- A scheduled run that can no longer go, because its schedule was edited to be paused or to use a lower permission, or was paused or deleted just as the run's turn came, is removed from the queue, and the other queued messages go on. Before, the run was refused when its turn came and every chat's queue paused.
+- Deleting a chat or a project, or rewinding a conversation, while messages wait in its queue now cancels their scheduled runs at once.
+- Deleting a worktree chat also deletes its check results.
+- If saving a project action fails, its check history stays as it was. Before, the history could change while the action did not.
+
 ## 1.0.4
 
 - While Gemini works, the lines it writes between its steps go into the Working section with the steps as each step starts, and only the answer shows below. Before, every line showed below the section until the reply ended.

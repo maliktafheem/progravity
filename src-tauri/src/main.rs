@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "256"] // tools::list() is one json! literal
 
 mod agent_files;
 mod actions;
@@ -37,6 +38,7 @@ mod harness {
         Some("Harness² runs need Windows.")
     }
 }
+mod lean_context;
 mod log;
 #[cfg(windows)]
 mod local_bridge;
@@ -135,6 +137,7 @@ fn main() {
         api::project_context_folder_open,
         browse::browse_places, browse::browse_list, browse::browse_create_dir,
         api::project_remove,
+        api::gemini_chats_delete_all,
         api::open_link,
         api::project_open,
         api::data_folder_open, storage::storage_report, storage::storage_clean,
@@ -971,7 +974,8 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
         (g.live[i].repair.subscribe(), g.live[i].wanted.subscribe())
     };
     let url = format!("{}/mcp", r.origin);
-    let mut linked = r.linked.as_deref() == Some(url.as_str());
+    // Linked with an older tool list counts as not linked (relay::Conf::tools).
+    let mut linked = r.linked.as_deref() == Some(url.as_str()) && r.tools.as_deref() == Some(tools::fingerprint());
     if i != 0 && !linked {
         wanted.wait_for(|want| *want).await.map_err(|_| Reason::ConnectionStopped)?;
     }

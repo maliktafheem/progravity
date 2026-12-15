@@ -12,7 +12,7 @@ export const GEMINI_PRIVACY_URL = 'https://support.google.com/gemini/answer/1359
 export const PRIVACY_ITEMS: { title: string; text: string }[] = [
   {
     title: 'Where your work goes',
-    text: 'Progravity works through your own Gemini account. What you ask, and what Gemini reads while it works (files, command output, screenshots you allow), goes to Google as part of your Gemini chats.',
+    text: 'Progravity works through your own Gemini account. What you ask, and what Gemini reads while it works (files, command output, screenshots, and project images it looks at or edits), goes to Google as part of your Gemini chats.',
   },
   {
     title: 'What Google keeps',
