@@ -145,7 +145,10 @@ pub async fn chat_delete(app: AppHandle, webview: Webview, id: String) -> Result
     let _idle = crate::chat::reserve_workspace(&project, Some(&id))?;
     let chat = worktree.map(|worktree| (id.clone(), worktree)).into_iter().collect();
     let checkouts = crate::git::prepare_chat_deletion(&project, chat).await?;
+    let conversations = store::conversations(|c| c.id == id || c.parent.as_deref() == Some(id.as_str()));
     let dropped = store::delete_chat(&id)?;
+    // Gemini deletes them too (owner, 2026-12-20).
+    crate::notebooks::forget(&app, conversations, &[]);
     crate::chat::interaction::withdrawn(&app, &dropped);
     crate::agents::forget(|job| job.parent == id);
     crate::git::cleanup_deleted_chats(&project, checkouts).await;
@@ -204,6 +207,7 @@ pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Res
         .filter_map(|c| c.worktree.clone().map(|worktree| (c.id.clone(), worktree))).collect());
     let checkouts = crate::git::prepare_chat_deletion(&id, chats).await?;
     crate::checks::forget_project(&id)?;
+    let conversations = store::conversations(|c| c.project == id);
     let dropped = store::remove_project(&id, || {
         #[cfg(windows)]
         {
@@ -211,6 +215,8 @@ pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Res
             drop(harness);
         }
     })?;
+    // Gemini deletes the chats and the project's notebooks too (owner, 2026-12-20).
+    crate::notebooks::forget(&app, conversations, std::slice::from_ref(&id));
     crate::chat::interaction::withdrawn(&app, &dropped);
     if crate::actions::forget_project(&id).is_err() {
         crate::log::add("actions: could not remove saved actions for a removed project".into());
@@ -314,6 +320,9 @@ pub struct Settings {
     pub harness_model: String,
     #[serde(default = "harness_level_default")]
     pub harness_level: String,
+    /// Keep Progravity's chats in Gemini notebooks, one per project (notebooks.rs). On by default
+    /// (owner, 2026-12-19).
+    pub notebooks: bool,
 }
 
 fn made() -> bool { true }
@@ -359,7 +368,7 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default() } }
+    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true } }
 }
 
 /// The most subagents at once: one per extra relay entry (`gemini::PAGES` is the main page and three
@@ -526,6 +535,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     if settings.compact_at.is_some_and(|n| !(50_000..=900_000).contains(&n)) {
         return Err("Context handoff must be off or between 50,000 and 900,000 tokens.".into());
     }
+    let notebooks_on = settings.notebooks && !self::settings().notebooks;
     {
         let mut current = SETTINGS.lock().unwrap();
         settings.tray_note_shown = current.as_ref().is_some_and(|saved| saved.tray_note_shown);
@@ -537,6 +547,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     }
     SAVED.notify_waiters();
     crate::awake::refresh(&app);
+    if notebooks_on { crate::notebooks::kick(&app); }
     Ok(())
 }
 

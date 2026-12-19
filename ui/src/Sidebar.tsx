@@ -3,9 +3,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Toolbar } from '@base-ui/react/toolbar';
-import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FlaskConical, Folder, FolderInput, FolderPlus, GitBranch, GitFork, History, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FlaskConical, Folder, FolderInput, FolderPlus, GitBranch, GitFork, History, MessageSquare, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react';
 import type { ChatSummary, Project } from './tauri';
-import { age, bulkPlan, connView, hasUsage, matchesSearch, pickRange, resetText, togglePick, waitingChats } from './logic';
+import { age, bulkPlan, connView, hasUsage, matchesSearch, pickRange, PLAIN, resetText, togglePick, waitingChats } from './logic';
 import { addProject, clearPicked, deleteChat, newChat, openHandoffDialog, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, organizeChat, organizePicked, prefs, removeProject, selectChat, selectProject, showGemini, useApp, openHarnessStart } from './store';
 import { Button, cx, IconButton, Kbd, Tip } from './ui';
 import { AccountMenu } from './Accounts';
@@ -24,9 +24,11 @@ function Confirm({ text, action, onDo, onCancel, indent }: { text: string; actio
   );
 }
 
-/** A chat's own menu: rename, pin, move to another project, archive, delete. */
+/** A chat's own menu: rename, pin, move to another project, archive, delete. A chat without a project
+ *  can move into one, taking its files along; a project's chat never moves out to Chats. */
 function ChatMenu({ c, running, onRename, onDelete }: { c: ChatSummary; running: boolean; onRename: () => void; onDelete: () => void }) {
-  const others = useApp(useShallow(s => s.projects.filter(p => p.id !== c.project)));
+  const others = useApp(useShallow(s => s.projects.filter(p => p.id !== c.project && !p.plain)));
+  const plain = c.project === PLAIN;
   const developer = useApp(s => s.developer);
   // Rename and Delete replace the row with a field or a confirmation that takes the focus itself;
   // the menu must not hand it back to its (then gone) button, which would land in the message box.
@@ -51,7 +53,7 @@ function ChatMenu({ c, running, onRename, onDelete }: { c: ChatSummary; running:
               <Menu.SubmenuTrigger className="menu-item text-sm" disabled={running || !!c.worktree || !others.length}
                 style={{ gridTemplateColumns: '16px 1fr auto' }}>
                 <FolderInput size={14} className="mt-0.5" />
-                <span>Move to project{(running || c.worktree) && <span className="block text-xs text-muted">{running ? 'Not while Gemini works in it.' : 'Remove worktree first.'}</span>}</span>
+                <span>Move to project{(running || c.worktree || plain) && <span className="block text-xs text-muted">{running ? 'Not while Gemini works in it.' : c.worktree ? 'Remove worktree first.' : others.length ? 'Its files go with it.' : 'Add a project first.'}</span>}</span>
                 <ChevronRight size={14} className="mt-0.5 text-muted" />
               </Menu.SubmenuTrigger>
               <Menu.Portal>
@@ -72,7 +74,7 @@ function ChatMenu({ c, running, onRename, onDelete }: { c: ChatSummary; running:
                 <span>Worktree handoff…{running && <span className="block text-xs text-muted">Not while Gemini works in it.</span>}</span>
               </Menu.Item>
             )}
-            {developer && (
+            {developer && !plain && (
               <Menu.Item className="menu-item text-sm" onClick={() => void openHarnessStart(c.id, c.project)}>
                 <FlaskConical size={14} className="mt-0.5" aria-hidden="true" />Tune the harness with this task
               </Menu.Item>
@@ -132,8 +134,9 @@ const BAR_BUTTON = 'inline-flex size-7 shrink-0 items-center justify-center roun
 /** Shown while chats are picked: Move to project, Archive (or Unarchive when all are archived) and Clear.
  *  One Tab stop; Left and Right move between its buttons and wrap around (Base UI Toolbar). */
 function PickedBar() {
-  const { picked, projects, chats, archived, running } = useApp(useShallow(s => ({ picked: s.picked, projects: s.projects, chats: s.chats, archived: s.archived, running: s.running })));
+  const { picked, all: allProjects, chats, archived, running } = useApp(useShallow(s => ({ picked: s.picked, all: s.projects, chats: s.chats, archived: s.archived, running: s.running })));
   if (!picked.length) return null;
+  const projects = allProjects.filter(p => !p.plain);
   const all = [...chats, ...(archived ?? [])];
   const restore = bulkPlan(all, picked, running, 'archive').restore;
   const n = picked.length === 1 ? '1 chat selected' : `${picked.length} chats selected`;
@@ -141,7 +144,7 @@ function PickedBar() {
     <Toolbar.Root aria-label="Selected chats" className="mt-2 flex h-8 items-center gap-0.5 rounded-lg border border-line bg-surface pr-0.5 pl-2.5 text-xs">
       <span role="status" className="min-w-0 flex-1 truncate text-text-2">{n}</span>
       <Menu.Root>
-        <Tip label="Move to project"><Menu.Trigger render={<Toolbar.Button />} aria-label="Move to project" disabled={projects.length < 2} className={BAR_BUTTON}>
+        <Tip label="Move to project"><Menu.Trigger render={<Toolbar.Button />} aria-label="Move to project" disabled={!projects.length} className={BAR_BUTTON}>
           <FolderInput size={14} />
         </Menu.Trigger></Tip>
         <Menu.Portal>
@@ -187,7 +190,7 @@ function ChatRow({ c, now, withProject }: { c: ChatSummary; now: number; withPro
   if (mode === 'confirm') {
     return (
       <li>
-        <Confirm text={c.worktree ? 'Delete chat and clean up worktree?' : 'Delete this chat?'} action="Delete" indent="pl-7" onDo={() => void deleteChat(c.id)} onCancel={back} />
+        <Confirm text={c.worktree ? 'Delete here and in Gemini, worktree too?' : c.project === PLAIN ? 'Delete here and in Gemini, files too?' : 'Delete here and in Gemini?'} action="Delete" indent="pl-7" onDo={() => void deleteChat(c.id)} onCancel={back} />
       </li>
     );
   }
@@ -260,7 +263,7 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
     return (
       <section>
         <Confirm indent="pl-2" action="Remove" onDo={() => void removeProject(p.id)}
-          text={`Remove ${p.name}${all ? ` and delete its ${all === 1 ? 'chat' : `${all} chats`}` : ''}? The folder stays on disk.`}
+          text={`Remove ${p.name}${all ? ` and its ${all === 1 ? 'chat' : `${all} chats`} everywhere` : ''}?`}
           onCancel={() => { setConfirm(false); requestAnimationFrame(() => head.current?.focus()); }} />
       </section>
     );
@@ -295,7 +298,7 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
                 {/* Removing a project deletes its chats from the app, so it is confirmed, and not while one of them runs. */}
                 <Menu.Item className="menu-item text-sm text-bad" disabled={hasRunning} onClick={() => setConfirm(true)}>
                   <X size={14} className="mt-0.5" />
-                  <span>Remove from list<span className="block text-xs text-muted">{hasRunning ? 'Not while Gemini works in one of its chats.' : 'Its chats are deleted; the folder and its files stay on disk.'}</span></span>
+                  <span>Remove from list<span className="block text-xs text-muted">{hasRunning ? 'Not while Gemini works in one of its chats.' : 'Its chats are deleted here and in Gemini; the folder stays on disk.'}</span></span>
                 </Menu.Item>
               </Menu.Popup>
             </Menu.Positioner>
@@ -305,6 +308,33 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
       {open && (
         <ul className="mt-0.5 mb-2 flex flex-col gap-px">
           {chats.length ? chats.map(c => <ChatRow key={c.id} c={c} now={now} />) : <li className="py-1 pl-7 text-xs text-muted">{total ? 'Its chats are pinned above' : 'No chats yet'}</li>}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+/** Chats without a project: quick questions and one-off work, each in a folder of its own. */
+function PlainChats({ chats, now, open, toggle, searching }: { chats: ChatSummary[]; now: number; open: boolean; toggle: () => void; searching: boolean }) {
+  const current = useApp(s => s.project === PLAIN);
+  const total = useApp(s => s.chats.filter(c => c.project === PLAIN).length);
+  if (searching && !chats.length) return null;
+  return (
+    <section className="mt-2">
+      <div className="group flex h-8 items-center gap-1 rounded-lg pr-1 hover:bg-fill">
+        <Tip label="Chats without a project. Each keeps its files in a folder of its own."><button type="button" onClick={toggle} aria-expanded={open}
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 pl-2 text-left text-sm">
+          <ChevronRight size={14} className={cx('shrink-0 text-muted transition-transform', open && 'rotate-90')} />
+          <span className={cx('truncate font-medium', current ? 'text-text' : 'text-text-2')}>Chats</span>
+        </button></Tip>
+        <IconButton label="New chat without a project" onClick={() => void newChat(PLAIN)} tipSide="right">
+          <SquarePen size={13} />
+        </IconButton>
+      </div>
+      {open && (
+        <ul className="mt-0.5 mb-2 flex flex-col gap-px">
+          {chats.length ? chats.map(c => <ChatRow key={c.id} c={c} now={now} />)
+            : <li className="flex items-center gap-1.5 py-1 pl-7 text-xs text-muted"><MessageSquare size={12} aria-hidden="true" />{total ? 'Its chats are pinned above' : 'Ask anything, no folder needed'}</li>}
         </ul>
       )}
     </section>
@@ -360,7 +390,8 @@ function UsageBlock() {
 const NO_CHATS: ChatSummary[] = [];
 
 export function Sidebar() {
-  const { projects, chats, conn, archived } = useApp(useShallow(s => ({ projects: s.projects, chats: s.chats, conn: s.conn, archived: s.archived ?? NO_CHATS })));
+  const { all, chats, conn, archived } = useApp(useShallow(s => ({ all: s.projects, chats: s.chats, conn: s.conn, archived: s.archived ?? NO_CHATS })));
+  const projects = useMemo(() => all.filter(p => !p.plain), [all]);
   const [showArchived, setShowArchived] = useState(false);
   const [q, setQ] = useState('');
   const [closed, setClosed] = useState<string[]>(() => prefs.get('progravity.closedProjects', []));
@@ -379,29 +410,25 @@ export function Sidebar() {
     <aside data-region="sidebar" className="flex w-[264px] shrink-0 flex-col overflow-y-auto px-2.5 pt-1.5 pb-2.5" aria-label="Projects and chats"
       onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented && useApp.getState().picked.length) { e.preventDefault(); clearPicked(); } }}>
 
-      {projects.length > 0 && (
-        <button type="button" onClick={() => void newChat()}
-          className="flex h-8 items-center gap-2.5 rounded-lg border border-line/80 bg-surface/65 px-2.5 text-sm font-medium text-text shadow-[var(--card-shadow)] transition-colors hover:border-line-2 hover:bg-surface">
-          <SquarePen size={14} className="text-text-2" aria-hidden="true" />New chat<span className="ml-auto"><Kbd>Ctrl N</Kbd></span>
-        </button>
-      )}
-      {projects.length > 0 && (
-        <label className="mt-2 flex h-8 items-center gap-2 rounded-lg border border-line/70 bg-fill/80 px-2.5 text-sm text-muted transition-colors focus-within:border-accent/55 focus-within:bg-surface hover:border-line-2">
-          <Search size={14} aria-hidden="true" />
-          <input
-            id="search"
-            aria-label="Search chats"
-            autoComplete="off"
-            spellCheck={false}
-            value={q}
-            onChange={e => setQ(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Escape') setQ(''); }}
-            placeholder="Search chats…"
-            className="min-w-0 flex-1 bg-transparent text-[13px] text-text outline-none placeholder:text-muted"
-          />
-          {q && <button type="button" aria-label="Clear search" onClick={() => setQ('')} className="text-muted hover:text-text"><X size={13} aria-hidden="true" /></button>}
-        </label>
-      )}
+      <button type="button" onClick={() => void newChat()}
+        className="flex h-8 items-center gap-2.5 rounded-lg border border-line/80 bg-surface/65 px-2.5 text-sm font-medium text-text shadow-[var(--card-shadow)] transition-colors hover:border-line-2 hover:bg-surface">
+        <SquarePen size={14} className="text-text-2" aria-hidden="true" />New chat<span className="ml-auto"><Kbd>Ctrl N</Kbd></span>
+      </button>
+      <label className="mt-2 flex h-8 items-center gap-2 rounded-lg border border-line/70 bg-fill/80 px-2.5 text-sm text-muted transition-colors focus-within:border-accent/55 focus-within:bg-surface hover:border-line-2">
+        <Search size={14} aria-hidden="true" />
+        <input
+          id="search"
+          aria-label="Search chats"
+          autoComplete="off"
+          spellCheck={false}
+          value={q}
+          onChange={e => setQ(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Escape') setQ(''); }}
+          placeholder="Search chats…"
+          className="min-w-0 flex-1 bg-transparent text-[13px] text-text outline-none placeholder:text-muted"
+        />
+        {q && <button type="button" aria-label="Clear search" onClick={() => setQ('')} className="text-muted hover:text-text"><X size={13} aria-hidden="true" /></button>}
+      </label>
 
       <PickedBar />
       <nav className="quiet-scroll -mr-1.5 mt-4 min-h-24 flex-1 overflow-y-auto pr-1.5" aria-label="Projects">
@@ -415,9 +442,11 @@ export function Sidebar() {
           if (q.trim() && !list.length) return null;
           return <ProjectItem key={p.id} p={p} chats={list} now={now} open={!!q.trim() || !closed.includes(p.id)} toggle={() => toggle(p.id)} />;
         })}
+        {!projects.length && !q.trim() && <p className="px-2 py-1 text-xs leading-relaxed text-muted">Add a folder to work on its files with Gemini.</p>}
+        <PlainChats chats={shown.filter(c => c.project === PLAIN && !c.pinned)} now={now} searching={!!q.trim()}
+          open={!!q.trim() || !closed.includes(PLAIN)} toggle={() => toggle(PLAIN)} />
         <ChatSection label="Archived" withProject chats={shownArchived} now={now} open={showArchived || !!q.trim()} toggle={() => setShowArchived(!showArchived)} />
         {q.trim() && !shown.length && !shownArchived.length && <p className="px-2 py-1 text-xs text-muted">No chat titles match.</p>}
-        {!projects.length && <p className="px-2 py-1 text-xs leading-relaxed text-muted">Projects you add appear here with their chats.</p>}
       </nav>
 
       <div className="mt-2 flex flex-col gap-0.5 border-t border-line pt-2">

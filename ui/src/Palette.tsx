@@ -7,7 +7,7 @@ import {
   PanelLeft, Play, Search, Settings, Shield, ShieldCheck, Shrink, SlidersHorizontal, SquarePen, SquareTerminal, Sun, Target, UnfoldVertical, Users,
 } from 'lucide-react';
 import type { ChatSummary } from './tauri';
-import { age, orderedChats, rankPalette, waitingChats, type PaletteMatchable } from './logic';
+import { age, orderedChats, PLAIN, rankPalette, waitingChats, type PaletteMatchable } from './logic';
 import {
   addContextFolder, jumpToChat, jumpToNextWaiting, MAX_CONTEXT_FOLDERS, newChat, openDataFolder, openGoalSetup, openHandoffDialog, openHarnessStart, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, reviewChanges,
   setPalette, setTheme, showGemini, switchProject, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp,
@@ -56,11 +56,16 @@ export function CommandPalette() {
     const actions: PaletteItem[] = [
       ...(projects.length ? [{
         id: 'act-new-chat', group: 'Actions' as const, icon: SquarePen, title: 'New chat',
-        subtitle: project ? `In ${projectName.get(project) ?? 'current project'}` : undefined,
+        subtitle: currentProject?.plain ? 'Without a project' : project ? `In ${projectName.get(project) ?? 'current project'}` : undefined,
         shortcut: 'Ctrl N', keywords: 'create start conversation',
         run: () => { close(); void newChat(); },
       }] : []),
-      ...(project && contextCount < MAX_CONTEXT_FOLDERS ? [{
+      ...(!currentProject?.plain ? [{
+        id: 'act-new-plain-chat', group: 'Actions' as const, icon: SquarePen, title: 'New chat without a project',
+        subtitle: 'A quick question or one-off work, with a folder of its own', keywords: 'create start conversation plain quick no project',
+        run: () => { close(); void newChat(PLAIN); },
+      }] : []),
+      ...(project && !currentProject?.plain && contextCount < MAX_CONTEXT_FOLDERS ? [{
         id: 'act-context-folder', group: 'Actions' as const, icon: FolderPlus, title: 'Attach read-only context folder...',
         subtitle: `Let Gemini read another folder alongside ${projectName.get(project) ?? 'current project'} (${contextCount}/${MAX_CONTEXT_FOLDERS})`,
         keywords: 'context reference folder monorepo read only attach',
@@ -218,7 +223,7 @@ export function CommandPalette() {
       })),
     ];
 
-    const projectItems: PaletteItem[] = projects.map(p => ({
+    const projectItems: PaletteItem[] = projects.filter(p => !p.plain).map(p => ({
       id: `proj-${p.id}`, group: 'Projects' as const, icon: Folder,
       title: p.name, subtitle: p.path, keywords: 'switch project folder',
       badge: p.id === project ? 'Open' : undefined,

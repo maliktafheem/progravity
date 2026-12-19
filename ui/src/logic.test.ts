@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
+import { COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
 import type { ChatSummary, Modes } from './tauri';
 
 describe('modes and approvals', () => {
@@ -544,6 +544,8 @@ describe('new chat suggestions', () => {
   const base = { uncommitted: 0, failedCheck: null, noAgents: false, lastChat: null, now: 10_000_000 };
   it('offers general work when the app knows nothing else', () => {
     expect(newChatSuggestions(base).map(s => s.key)).toEqual(['explore', 'bugs']);
+  // A chat without a project gets starters for one-off work, never the project's (no folder to explore).
+  expect(newChatSuggestions({ ...base, uncommitted: 3, noAgents: true, plain: true }).map(s => s.key)).toEqual(['research', 'image', 'script']);
   });
   it('puts what the project needs first and keeps four at most', () => {
     const all = newChatSuggestions({ ...base, uncommitted: 3, failedCheck: 'test', noAgents: true, lastChat: { id: 'c1', title: 'Fix the parser', updated: 10_000_000 - 7_200_000 } });
@@ -824,5 +826,13 @@ describe('queueMove', () => {
     expect(queueMove(items, q('a', 'A1'), 1, true)).toEqual(q('c', 'C1')); // just after A2, so still before C1
     expect(queueMove(items, q('a', 'A2'), 1, true)).toBeUndefined();
     expect(queueMove(items, q('b', 'B1'), -1, true)).toBeUndefined();
+  });
+});
+
+describe('typedText (owner, 2026-12-20: "Show what I typed")', () => {
+  it('shows the command a user typed, not the instruction Gemini got, and leaves other text alone', () => {
+    for (const [command, ask] of Object.values(COMMAND_ASKS)) expect(typedText(`${ask}an orange planet`)).toBe(`/${command} an orange planet`);
+    expect(typedText('Generate an image of a cat')).toBe('Generate an image of a cat');
+    expect(typedText('/imagine a cat')).toBe('/imagine a cat');
   });
 });

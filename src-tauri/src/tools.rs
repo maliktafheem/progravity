@@ -30,6 +30,8 @@ tokio::task_local! {
     static IGNORES: crate::agent_files::ProjectIgnores;
     /// A new image generate_image hands to save_image.
     static GENERATED: Vec<u8>;
+    /// deep_research's finished report, handed to save_report (empty: only check the path).
+    static REPORT: Vec<u8>;
     static REPLY: String;
 }
 
@@ -381,7 +383,7 @@ pub(crate) fn check_project_root(root: &Path) -> Result<(), String> {
 
 pub(crate) fn check_workspace_root(root: &Path) -> Result<(), String> {
     check_project_root(root).or_else(|error| {
-        if crate::store::is_worktree_workspace(root) { Ok(()) } else { Err(error) }
+        if crate::store::is_worktree_workspace(root) || crate::store::is_plain_workspace(root) { Ok(()) } else { Err(error) }
     })
 }
 
@@ -829,11 +831,45 @@ pub(crate) fn commit_edit(path: &Path, original: &std::fs::File, text: &str) -> 
     result
 }
 
-/// An image as a new project file at `path`, as Codex's image skill saves one: its extension follows
-/// the image's format, and a taken name gets the next free "-2" to "-99" sibling, so nothing is
+/// An image, video or track as a new project file at `path`, as Codex's image skill saves one: its
+/// extension follows the file's format, and a taken name gets the next free "-2" to "-99" sibling, so nothing is
 /// replaced. The result's path is where it went. Undo removes it.
 fn save_new_image(path: &str, bytes: &[u8]) -> Result<Value, String> {
-    let format = crate::vision::preview::format(bytes).ok_or("Gemini did not return a PNG, JPEG or WebP image or an MP4 video.")?;
+    let format = crate::vision::preview::format(bytes).ok_or("Gemini did not return a PNG, JPEG or WebP image, an MP4 video or an MP3 track.")?;
+    let rel = free_name(path, format)?;
+    write_new(&rel, bytes)?;
+    Ok(json!({ "path": rel, "bytes": bytes.len(), "format": format, "created": true }))
+}
+
+/// A new project file at the free name `rel`, with its parent folders; Undo removes it.
+fn write_new(rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let f = resolve_new(rel)?;
+    if let Some(p) = f.parent() { make_parents(&project_root()?, p)?; }
+    let f = resolve_new(rel)?;
+    checkpoints::before_write(&f, None, bytes)?;
+    invalidate_checks()?;
+    commit_new(&f, bytes)
+}
+
+/// Copy `from` to `rel` in `root` as a new file there, never a replacement, with a new file's checks:
+/// no link on the way and inside the project (a chat without a project moving into one).
+pub(crate) fn copy_new_into(root: &Path, rel: &Path, from: &Path) -> Result<PathBuf, String> {
+    let to = resolve_at(root, rel, true)?;
+    if let Some(p) = to.parent() { make_parents(root, p)?; }
+    let to = resolve_at(root, rel, true)?;
+    let mut source = std::fs::File::open(from).map_err(|e| e.to_string())?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)
+        .map_err(|e| format!("{}: {e}", rel.display()))?;
+    if let Err(e) = std::io::copy(&mut source, &mut target) {
+        drop(target);
+        let _ = std::fs::remove_file(&to);
+        return Err(format!("{}: {e}", rel.display()));
+    }
+    Ok(to)
+}
+
+/// The first free name for a new `format` file at `path`: its own extension, then "-2" to "-99".
+fn free_name(path: &str, format: &str) -> Result<String, String> {
     let wanted = Path::new(path);
     let stem = wanted.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).ok_or("path needs a file name.")?;
     let name = |n: u32| {
@@ -845,14 +881,7 @@ fn save_new_image(path: &str, bytes: &[u8]) -> Result<Value, String> {
         let candidate = name(n)?;
         if !resolve_new(&candidate)?.exists() { free = Some(candidate); break; }
     }
-    let rel = free.ok_or("Every name from that one to -99 is taken. Choose another path.")?;
-    let f = resolve_new(&rel)?;
-    if let Some(p) = f.parent() { make_parents(&project_root()?, p)?; }
-    let f = resolve_new(&rel)?;
-    checkpoints::before_write(&f, None, bytes)?;
-    invalidate_checks()?;
-    commit_new(&f, bytes)?;
-    Ok(json!({ "path": rel, "bytes": bytes.len(), "format": format, "created": true }))
+    free.ok_or_else(|| "Every name from that one to -99 is taken. Choose another path.".into())
 }
 
 /// generate_image's result saved as save_image saves an image, for the turn that admitted it.
@@ -860,6 +889,15 @@ pub(crate) async fn save_generated(a: &crate::chat::Admit, path: &str, bytes: Ve
     let args = json!({ "path": path });
     let call = call_in(a.dest.chat.clone(), a.project.clone(), a.deadline, "save_image", &args);
     GENERATED.scope(bytes, REPLY.scope(a.dest.msg.clone(), call)).await
+}
+
+/// deep_research's report as a new Markdown file in `root`, for reply `msg` of `chat`, as save_image
+/// saves a new image: a taken name gets a "-2" sibling and Undo removes it. With no report it only
+/// checks the path and returns where the report would go.
+pub(crate) async fn save_report(chat: String, root: PathBuf, msg: String, path: &str, report: Vec<u8>) -> Result<Value, String> {
+    let args = json!({ "path": path });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    REPORT.scope(report, REPLY.scope(msg, call_in(chat, root, deadline, "save_report", &args))).await
 }
 
 /// The kept images ("<chat>/<id>") of the newest reply that has any, in their order.
@@ -1044,9 +1082,25 @@ pub fn list() -> Value {
             "annotations": write
         },
         {
+            "name": "generate_music",
+            "title": "Generate music",
+            "description": "Make a music track (about a minute, MP3) with Gemini's music generation (Lyria), in a separate chat on another page that is deleted afterwards; the user can play it under your reply. Only when the user asks for music: it uses the account's Gemini allowance. It takes about a minute: if the result says running, call again with exactly the same arguments. prompt describes it (genre, mood, tempo, instruments, vocals or instrumental, lyrics in quotes). For a track the project uses, give path (project-relative, such as assets/theme.mp3): it is saved there as a new MP3 file and a taken name gets a -2 sibling, so read path in the result.",
+            "inputSchema": { "type": "object", "required": ["prompt"], "properties": {
+                "prompt": { "type": "string" }, "path": { "type": "string" } } },
+            "annotations": write
+        },
+        {
+            "name": "deep_research",
+            "title": "Deep research",
+            "description": "Run Gemini's Deep Research on a question: for 5 to 60 minutes on Google's side it reads many websites and writes a long report with its sources. Only when the user asks for deep research: it uses the account's small Deep Research allowance. The call returns at once. The app saves the report as a new Markdown file at path (project-relative, such as docs/research/topic.md; a taken name gets a -2 sibling) and tells the user when it is in. Do not wait for it, check on it or call it again for the same question. question says what to research: the topic, its scope and what the report should compare or answer.",
+            "inputSchema": { "type": "object", "required": ["question", "path"], "properties": {
+                "question": { "type": "string" }, "path": { "type": "string" } } },
+            "annotations": write
+        },
+        {
             "name": "save_image",
             "title": "Save generated image",
-            "description": "Save an image shown earlier in this chat (from the user's /imagine or your own image generation) as a new project file, so commands and tools can use it. It takes the newest earlier reply that has images; image picks one of them (1-based, default 1). path is project-relative; its extension follows the image's format and a taken name gets a -2 sibling, so read path in the result. For a new image during this reply, use generate_image.",
+            "description": "Save an image, video or track shown earlier in this chat (from the user's /imagine, /video or /music or your own generation) as a new project file, so commands and tools can use it. It takes the newest earlier reply that has images, videos or tracks; image picks one of them (1-based, default 1). path is project-relative; its extension follows the file's format and a taken name gets a -2 sibling, so read path in the result. For a new image during this reply, use generate_image.",
             "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string" }, "image": { "type": "integer" } } },
             "annotations": write
@@ -1305,7 +1359,7 @@ fn invalidate_checks() -> Result<(), String> {
 }
 
 async fn call(name: &str, args: &Value) -> Result<Value, String> {
-    let _files = if matches!(name, "read_file" | "edit_file" | "write_file" | "save_image") { Some(FILES.lock().await) } else { None };
+    let _files = if matches!(name, "read_file" | "edit_file" | "write_file" | "save_image" | "save_report") { Some(FILES.lock().await) } else { None };
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match name {
         "list_context_folders" => {
@@ -1417,6 +1471,14 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
             };
             mark_seen(&f, FileVersion::of(mtime(&f), content));
             Ok(json!({ "path": s("path"), "bytes": content.len(), "created": !existed, "diff": diff(&s("path"), &old, content) }))
+        }
+        "save_report" => {
+            // Only for the app's own deep_research job (Gemini cannot set this).
+            let report = REPORT.try_with(Clone::clone).map_err(|_| "Unknown tool.")?;
+            let rel = free_name(&s("path"), "md")?;
+            if report.is_empty() { return Ok(json!({ "path": rel })); }
+            write_new(&rel, &report)?;
+            Ok(json!({ "path": rel, "bytes": report.len(), "created": true }))
         }
         "save_image" => {
             // generate_image's new image, handed over by the app (Gemini cannot set this).

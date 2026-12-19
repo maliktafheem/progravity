@@ -983,6 +983,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
             let t0 = arrived;
             let mut detail = Value::Null;
             let mut look_images = Value::Null;
+            let mut research = Value::Null;
             let mut dest = None;
             let mut denial_reason = None;
             let admitted = if idle && !control {
@@ -1022,7 +1023,8 @@ async fn mcp_request(a: At, request: Request) -> Response {
                         }
                     }
                     // Answered now on another page (vision.rs), unless the real file was asked for.
-                    Ok(a) if tool == "screenshot" || tool == "generate_image" || tool == "generate_video" || (tool == "view_media" && args["attach"] != true) => crate::vision::call(&a, tool, &args).await,
+                    Ok(a) if matches!(tool, "screenshot" | "generate_image" | "generate_video" | "generate_music") || (tool == "view_media" && args["attach"] != true) => crate::vision::call(&a, tool, &args).await,
+                    Ok(a) if tool == "deep_research" => crate::research::call(&a, &args).await,
                     Ok(a) if tool == "view_media" && a.dest.worker.is_some() => Err(crate::chat::interaction::MEDIA_ROOT_ONLY.into()),
                     Ok(a) if tool == "view_media" => match tools::call_in(a.dest.chat.clone(), a.project, a.deadline, tool, &args).await {
                         Ok(file) => crate::chat::interaction::queue_media(&a.dest, &file),
@@ -1064,6 +1066,8 @@ async fn mcp_request(a: At, request: Request) -> Response {
                     let diff = v.as_object_mut().and_then(|o| o.remove("diff"));
                     // A look's previews are for the trace (vision/preview.rs); Gemini saw the file.
                     if let Some(images) = v.as_object_mut().and_then(|o| o.remove("images")) { look_images = images; }
+                    // A research job's record is the app's own (research.rs): it goes with the step, not to Gemini.
+                    if let Some(record) = v.as_object_mut().and_then(|o| o.remove("research")) { research = record; }
                     // A short, human summary for the trace.
                     let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
                     let shown = if external_error {
@@ -1153,10 +1157,11 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 event["recall_output"] = id;
             }
             if let Some(reason) = denial_reason { event["denialReason"] = json!(reason); }
+            if !research.is_null() { event["research"] = research; }
             // A write that made a new file reads "Created" in the trace (fresh-user test 2026-12-13).
             if tool == "write_file" && !is_error && result["created"] == json!(true) { event["created"] = json!(true); }
             // Where an image was saved, which can differ from the path asked for (format, a -2 sibling).
-            if matches!(tool, "save_image" | "generate_image" | "generate_video") && !is_error {
+            if matches!(tool, "save_image" | "generate_image" | "generate_video" | "generate_music") && !is_error {
                 if let Some(path) = result["path"].as_str() { event["saved"] = json!(path); }
             }
             crate::chat::tool_event_caller(caller, page, dest, event, &mut result, can_steer.then_some(&id), tokens).await;

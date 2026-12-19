@@ -668,7 +668,7 @@ pub fn first_message(
         .filter(|alias| store::valid_context_folder_name(alias))
         .map(|alias| format!("`{alias}`"))
         .collect();
-    let mut message = crate::prompt::system(&project.name, agents);
+    let mut message = crate::prompt::system_for(project, agents);
     if !aliases.is_empty() {
         message.push_str(&format!(
             "\nRead-only context folders: {}. Pass a folder alias as context_folder to list_files, read_file, glob, grep_search or read_many_files. Use list_context_folders to see the current aliases.\n",
@@ -907,7 +907,7 @@ mod tests {
         let root = fixture.0.join("project");
         let project = store::Project {
             id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(),
+            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false,
         };
         let (message, _) = first_message(&root, &project, false);
         assert!(!message.contains(crate::tools::FIRST_TREE_HEADING));
@@ -926,7 +926,7 @@ mod tests {
         let root = fixture.0.join("chat").join("checkout");
         let project = store::Project {
             id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(),
+            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false,
         };
         let (shipped, _) = harness_message(&root, &project).unwrap();
         assert!(shipped.starts_with(&crate::prompt::system("p", false)));

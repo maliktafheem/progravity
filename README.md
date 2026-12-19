@@ -61,7 +61,7 @@ flowchart LR
     D -. "until the task is done" .-> B
 ```
 
-Gemini decides what to do. Progravity does it on your computer, and only in the project folders you add. Every action goes through the app first, so you can see it, allow it or stop it.
+Gemini decides what to do. Progravity does it on your computer, and only in the project folders you add (a chat without a project gets an empty folder of its own). Every action goes through the app first, so you can see it, allow it or stop it.
 
 ## Get started
 
@@ -100,7 +100,7 @@ If the account has never used Gemini, Gemini's welcome steps appear in the same 
 
 ### 5. Add a project folder
 
-Choose a folder with your code. For a new project, click **New folder** in the folder picker.
+Choose a folder with your code. For a new project, click **New folder** in the folder picker. Just want to ask something? Skip this and start a chat under **Chats**, without a project.
 
 ### 6. Ask
 
@@ -118,7 +118,9 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - Read, search, change and create files anywhere in the project
 - Run builds, tests and scripts, with live output and a time limit
 - Attach files to a message: pictures, PDFs, Word and Excel files, code, audio and video. Large files, such as a long video, upload in small pieces with a progress line, so the app stays light
-- Ask Gemini for images and short videos for your project while it works, such as a logo or a hero clip, saved as new files (or type /imagine or /video). It makes them only when you ask
+- Ask Gemini for images, short videos and music for your project while it works, such as a logo, a hero clip or a game theme, saved as new files (or type `/imagine`, `/video` or `/music`). It makes them only when you ask
+- **Deep research:** type `/deepresearch` and a question. Gemini reads the web for 5 to 60 minutes while you keep working, and Progravity saves the report with its sources in your project
+- **Chats without a project:** ask anything under **Chats**, no folder needed. Files such a chat makes stay in a folder of its own, and **Move to project** takes them into a project later
 - Let Gemini take screenshots of your app to check its own work
 - Let Gemini read web pages, such as documentation or an error message
 - Add up to five read-only folders to a project, such as your docs or another project, for Gemini to read but not change
@@ -169,7 +171,7 @@ Choose a mode in the message box:
 - A terminal in the app
 - **Actions:** one-click buttons for commands you run often, such as build or test
 - **Schedules:** run a task at a set time
-- Project instructions: Progravity reads `AGENTS.md`, skills, slash commands and memory files, so Gemini follows your project's rules
+- Project instructions: Progravity reads `AGENTS.md`, skills, slash commands and memory files, so Gemini follows your project's rules. Skills you added to your Google account in Gemini apply too, and the reply says when one was used
 - Add more tools through MCP servers on your PC
 - **Hooks:** run your own scripts before or after Gemini's steps, or when it finishes
 - **Local bridge:** let other programs and coding agents on your PC work through Progravity, with the `progravity-cli` command-line tool. It is off until you turn it on under **Settings › Connection**
@@ -180,6 +182,7 @@ Choose a mode in the message box:
 - **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary and Gemini's own notes. Gemini can still look up anything from earlier. Type `/compact` to do it yourself, with notes of your own. A ring in the message box shows how full the chat is.
 - **Fork:** continue a chat in a fresh Gemini conversation from a summary you can read and change first.
 - **Several Google accounts:** switch with one click, or let Progravity switch when one account reaches its limit.
+- **Tidy Gemini history:** each project's chats sit in their own Gemini notebook ("Progravity: " and the project's name), so they don't crowd your other Gemini chats. Delete a chat or remove a project in Progravity, and Gemini deletes it too. You can turn the notebooks off in **Settings › General**.
 - **Usage meter:** see how much of your Gemini limit is used and when it resets.
 - **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task. Move waiting messages up or down, also ahead of another chat's.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
@@ -197,7 +200,7 @@ Choose a mode in the message box:
 - **Your code stays on your PC.** Gemini sees only what it reads during a chat, as if you had pasted it into Gemini yourself.
 - **Your Google sign-in stays in Progravity's Gemini window.** It is not written to logs and not sent anywhere else.
 - **No account, no analytics, no tracking.** Progravity sends nothing about you. When it starts and once a day, it asks GitHub if there is an update. You can turn this off.
-- **Gemini works only in the folders you add.** Its commands run with your normal Windows rights, which is why *Ask first* is the default.
+- **Gemini works only in the folders you add**, and a chat without a project only in its own folder inside `.progravity`. Its commands run with your normal Windows rights, which is why *Ask first* is the default.
 - **One data folder.** Chats and settings are in `.progravity` in your user folder. To remove everything, uninstall from **Windows Settings › Apps** and tick **Delete the application data**.
 
 The full list is in the app under **Settings › Privacy**.
@@ -225,7 +228,13 @@ Windows warns about new apps that do not have a paid code signing certificate. P
 <details>
 <summary><b>Does it use my Gemini limits?</b></summary>
 <br>
-Yes, the same way chats on the Gemini website do. The meter in the bottom-left corner shows how much is used and when it resets. Images and videos also count toward your plan's own image and video allowance, and a video uses much more of the meter than a normal message. If you add more than one Google account, Progravity can move to the next one when a limit is reached.
+Yes, the same way chats on the Gemini website do. The meter in the bottom-left corner shows how much is used and when it resets. Images, videos, music and deep research also count toward your plan's own allowances for them, and a video uses much more of the meter than a normal message. If you add more than one Google account, Progravity can move to the next one when a limit is reached.
+</details>
+
+<details>
+<summary><b>What does Progravity do to my Gemini history?</b></summary>
+<br>
+Progravity's chats appear in Gemini like any other chat. To keep them apart from yours, it puts each project's chats in a Gemini notebook named "Progravity: " and the project, and chats without a project in "Progravity: Chats". Gemini notebooks also show up in NotebookLM. Progravity never uses a notebook's instructions, sources or memory, so answers stay the same. When you delete a chat or remove a project in Progravity, Gemini deletes it too, notebook included. Your other Gemini chats are never touched. To keep the normal history, turn the notebooks off in <b>Settings › General</b>; work, school and under-18 accounts have no notebooks.
 </details>
 
 <details>

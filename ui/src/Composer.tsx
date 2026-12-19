@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Popover } from '@base-ui/react/popover';
-import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Music, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, Telescope, X } from 'lucide-react';
 import type { Perm } from './tauri';
 import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount } from './logic';
 import { cancelMediaGen, confirmMediaGen, dismissUndoToast, goToRunning, loadModes, MAX_FILES, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
@@ -304,34 +304,39 @@ function UndoToast() {
   );
 }
 
-/** Explicit confirmation card for /imagine and /video showing current Gemini usage quota first. */
+/** Explicit confirmation card for /imagine, /video, /music and /deepresearch showing current Gemini usage quota first. */
 function MediaGenConfirm() {
   const { req, usage } = useApp(useShallow(s => ({ req: s.pendingMediaGen, usage: s.usage })));
   if (!req) return null;
-  const Icon = req.kind === 'video' ? Film : ImageIcon;
-  const label = req.kind === 'video' ? 'video' : 'image';
+  const research = req.kind === 'research';
+  const Icon = req.kind === 'video' ? Film : req.kind === 'music' ? Music : research ? Telescope : ImageIcon;
+  const label = req.kind;
+  const what = research ? 'deep research' : `${label} generation`;
+  const cost = research
+    ? 'Deep research counts toward your Gemini quota. It runs 5 to 60 minutes, and the report is saved in the project.'
+    : 'Media generation counts toward your Gemini quota.';
   const reset = hasUsage(usage) ? resetText(usage.current.resets) : null;
   const week = hasUsage(usage) && usage.weekly && usage.weekly.used >= 0 ? usage.weekly.used : null;
   return (
     <section
-      aria-label={`Confirm ${label} generation`}
+      aria-label={`Confirm ${what}`}
       onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); cancelMediaGen(); } }}
       className="pointer-events-auto flex flex-col gap-2 rounded-xl border border-auto/40 bg-surface p-3.5 text-sm shadow-[var(--pop-shadow)]"
     >
       <div className="flex items-center gap-2">
         <Icon size={15} className="shrink-0 text-auto" aria-hidden="true" />
-        <h3 className="font-medium text-text">Confirm Gemini {label} generation</h3>
+        <h3 className="font-medium text-text">Confirm Gemini {what}</h3>
       </div>
       <p className="line-clamp-3 rounded-lg bg-fill px-2.5 py-1.5 text-xs leading-relaxed text-text-2">{req.prompt}</p>
       <p className="text-xs text-muted tabular-nums">
         {hasUsage(usage)
-          ? `Current Gemini usage: ${usage.current.used}%${reset ? ` (${reset})` : ''}${week != null ? `, this week ${week}%` : ''}. Media generation counts toward your Gemini quota.`
-          : 'Usage not read yet. Media generation counts toward your Gemini quota.'}
+          ? `Current Gemini usage: ${usage.current.used}%${reset ? ` (${reset})` : ''}${week != null ? `, this week ${week}%` : ''}. ${cost}`
+          : `Usage not read yet. ${cost}`}
       </p>
       <div className="flex items-center justify-end gap-2">
         <Button variant="ghost" className="h-7 px-2.5 text-xs" onClick={cancelMediaGen}>Cancel</Button>
         <Button variant="primary" autoFocus className="h-7 px-3 text-xs" onClick={() => void confirmMediaGen()}>
-          Generate {label}
+          {research ? 'Start research' : `Generate ${label}`}
         </Button>
       </div>
     </section>
@@ -544,7 +549,9 @@ export function Composer() {
   // Gemini works in another chat, or messages already wait: this one joins the queue.
   const queues = !bangMode && ((isRunning && !here) || queued > 0);
   const canSend = !sending && !bangBusy && (here || (!attaching && !switching && !pendingSend && !!project && (bangMode ? !!draft.trim().slice(1).trim() : (!!draft.trim() || files > 0 || comments > 0))));
-  const name = projects.find(p => p.id === project)?.name;
+  const proj = projects.find(p => p.id === project);
+  // A chat without a project is not about a project.
+  const name = proj?.plain ? null : proj?.name;
   // Ctrl+Enter always sends; Enter too unless turned off in Settings. While Gemini works, the keys
   // never stop it (only the Stop button does): Enter steers it with the typed message, Tab queues it.
   const onKey = (e: KeyboardEvent) => {
@@ -627,7 +634,7 @@ export function Composer() {
             const pasted = [...e.clipboardData.files];
             if (pasteAttaches([...e.clipboardData.types], pasted.length)) { e.preventDefault(); void pasteFiles(pasted); }
           }}
-          placeholder={here ? 'Queue a message, or steer Gemini now' : queues ? 'Queue a message for when Gemini is free' : name ? `Ask Gemini to work on ${name}` : 'Ask Gemini about this project'}
+          placeholder={here ? 'Queue a message, or steer Gemini now' : queues ? 'Queue a message for when Gemini is free' : name ? `Ask Gemini to work on ${name}` : proj?.plain ? 'Ask Gemini anything' : 'Ask Gemini about this project'}
           className={cx('block max-h-[min(260px,30vh)] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 leading-relaxed outline-none placeholder:text-muted',
             bangMode ? 'font-mono text-[13.5px]' : 'text-[14.5px]')}
         />

@@ -88,7 +88,8 @@ export function SchedulesSettings() {
     activeProject: s.project,
     schedules: s.schedules,
   })));
-  const projectMap = new Map(projects.map(p => [p.id, p.name]));
+  // A schedule without a project starts its chats under Chats, each in a folder of its own.
+  const projectMap = new Map(projects.map(p => [p.id, p.plain ? 'No project' : p.name]));
 
   const [form, setForm] = useState<DraftForm | null>(null);
   // The core counts bytes, not characters (4,096 at most, schedules.rs). A harness task started by hand
@@ -186,7 +187,7 @@ export function SchedulesSettings() {
                   <MenuPopup label="Project" side="bottom">
                     <Menu.RadioGroup value={form.project} onValueChange={v => setForm({ ...form, project: v })}>
                       {projects.map(p => (
-                        <Choice key={p.id} value={p.id} label={p.name} />
+                        <Choice key={p.id} value={p.id} label={projectMap.get(p.id) ?? p.name} />
                       ))}
                     </Menu.RadioGroup>
                   </MenuPopup>

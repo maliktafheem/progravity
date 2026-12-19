@@ -863,8 +863,8 @@ pub(super) fn change_request_mode(r: &mut Run, permission: Permission) -> Result
 
 pub(crate) fn check_queued_text(text: &str) -> Result<(), String> {
     let command = text.split_whitespace().next().unwrap_or_default();
-    if command.eq_ignore_ascii_case("/imagine") || command.eq_ignore_ascii_case("/video") {
-        return Err("Send /imagine or /video from the composer to confirm media generation.".into());
+    if ["/imagine", "/video", "/music", "/deepresearch"].iter().any(|c| command.eq_ignore_ascii_case(c)) {
+        return Err("Send /imagine, /video, /music or /deepresearch from the composer to confirm media generation or research.".into());
     }
     Ok(())
 }
@@ -1285,8 +1285,11 @@ pub(super) fn enqueue_with_title(
     let existing = t.chat.as_deref().map(|id| store::chat(id).ok_or("That chat no longer exists.")).transpose()?;
     let project = existing.as_ref().map_or(t.project.as_str(), |c| c.project.as_str());
     if workspace_mutating(project) { return Err(WORKSPACE_BUSY.into()); }
-    let p = store::workspace_project(project, t.chat.as_deref())?;
-    let root = crate::files::workspace_root(project, t.chat.as_deref())?;
+    // A new chat without a project gets its id and folder now (as in `start_turn`).
+    let reserved = (existing.is_none() && project == store::PLAIN).then(store::reserve_plain_chat).transpose()?;
+    let chat_id = t.chat.as_deref().or(reserved.as_deref());
+    let p = store::workspace_project(project, chat_id)?;
+    let root = crate::files::workspace_root(project, chat_id)?;
     crate::files::validate_mentions(&root, &mentions)?;
     let mut item = Queued::new(t.text, Kind::Message, Config { mode: t.mode, level: t.level, permission: Some(t.permission) });
     item.background = background;
@@ -1301,7 +1304,7 @@ pub(super) fn enqueue_with_title(
             else { files.first().map_or("Mentioned files", |a| a.name.as_str()) };
         let title = title(name);
         item.attachments = files.iter().map(attach::QueuedFile::save).collect::<Result<_, _>>()?;
-        store::enqueue_message(t.chat.as_deref(), &active, &p, &title, &account, |c| {
+        store::enqueue_message(chat_id, &active, &p, &title, &account, |c| {
             if c.parent.is_some() || c.harness_run.is_some() || c.archived { return Err("Open a regular, unarchived chat to queue a message.".into()); }
             if c.input.queue.len() + c.input.steering.len() >= QUEUE_LIMIT {
                 return Err("The message queue is full. Edit or remove a queued message first.".into());
@@ -1742,11 +1745,11 @@ mod tests {
 
     #[test]
     fn queued_user_text_requires_media_commands_to_use_confirmation() {
-        for text in ["/imagine", "  /IMAGINE\tline", "/Video\nscene", "/video\u{00a0}scene"] {
+        for text in ["/imagine", "  /IMAGINE\tline", "/Video\nscene", "/video\u{00a0}scene", "/Music lo-fi", "/DeepResearch toml crates"] {
             assert!(check_queued_text(text).unwrap_err().contains("confirm media generation"));
             assert!(enqueue(0, Some(text.into()), Kind::Message, None).unwrap_err().contains("confirm media generation"));
         }
-        for text in ["", "/imagined", "/video-edit scene", "Explain /video"] {
+        for text in ["", "/imagined", "/video-edit scene", "Explain /video", "/musical", "/deepresearcher"] {
             check_queued_text(text).unwrap();
         }
         let dispatch = Dispatch {

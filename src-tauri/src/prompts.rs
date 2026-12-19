@@ -42,7 +42,7 @@ fn validate(name: &str) -> Result<(), String> {
     if name.len() > 32 {
         return Err("Command names must be 32 characters or shorter.".into());
     }
-    if matches!(name, "compact" | "imagine" | "video") {
+    if matches!(name, "compact" | "imagine" | "video" | "music" | "deepresearch") {
         return Err(format!("The /{name} command is reserved."));
     }
     Ok(())

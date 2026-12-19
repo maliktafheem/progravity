@@ -33,12 +33,15 @@ const projects = pick([
   { id: 'p1', name: 'benachrichtigungseinstellungen-migrationswerkzeug', path: 'C:\\Users\\Aleksandra Wiśniewska-Kowalczyk\\OneDrive - Northwind Industries Holdings\\Documents\\GitHub\\benachrichtigungseinstellungen-migrationswerkzeug' },
   { id: 'p2', name: 'jo', path: 'D:\\jo' },
 ]);
+// The built-in home of chats without a project (store.rs PLAIN), always there.
+const plainProject = { id: 'chats', name: 'Chats', path: 'C:\\Users\\dev\\.progravity\\chats', plain: true };
 const chats: ChatSummary[] = [
   { id: 'c1', project: 'p1', title: pick('Add a --json flag to the export command', 'Fix bartholomew.fitzgerald@northwind-industries-holdings.example.com getting duplicate invoices after the Q3 migration'), updated: now - 3 * MIN },
   { id: 'c2', project: 'p1', title: pick('Why does the date parser fail on 29 Feb?', 'Hi'), updated: now - 5 * 60 * MIN, interrupted: params.has('interrupted') },
   { id: 'c3', project: 'p1', title: pick('Explain the tax rounding rules', '为什么二月二十九日的发票导出会失败'), updated: now - 2 * 24 * 60 * MIN, pinned: params.has('organize') },
   { id: 'c4', project: 'p2', title: pick('Make the gallery load lazily', '<script>alert(1)</script> shows up in the PDF preview'), updated: now - 9 * 24 * 60 * MIN, waiting: params.has('waiting'), interrupted: params.has('interrupted'), unread: params.has('unread') },
   { id: 'c5', project: 'p2', title: pick('Fix the dark mode contrast on buttons', ''), updated: now - 40 * 24 * 60 * MIN },
+  { id: 'c6', project: 'chats', title: pick('Best way to store passwords in 2026?', 'Сравнение библиотек для работы с часовыми поясами в Rust, Go и Python с учётом високосных секунд'), updated: now - 20 * MIN },
   ...(worst ? Array.from({ length: 30 }, (_, i) => ({ id: `cw${i}`, project: 'p2', title: `Spike ${i + 1}: 👩🏽‍💻 try the ${['canvas', 'WebGL', 'SVG'][i % 3]} renderer`, updated: now - (60 + i) * 24 * 60 * MIN })) : []),
 ];
 
@@ -182,7 +185,7 @@ const inputs: Record<string, Input> = {
 
 export async function mockBridge(): Promise<Bridge> {
   const state: AppState = {
-    projects: scene === 'welcome' ? [] : projects,
+    projects: scene === 'welcome' ? [plainProject] : [...projects, plainProject],
     chats: scene === 'welcome' ? [] : chats,
     connection: params.get('conn') ?? 'connected',
     relay: params.has('norelay') || params.has('cloudflare') ? null : 'https://progravity-relay.example.workers.dev',

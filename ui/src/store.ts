@@ -1,7 +1,7 @@
 // App state and every call to the core. Components read from here and call the actions.
 import { create } from 'zustand';
 import { bridge, type Added, type AgentInfo, type Ask, type Attachment, type BangEntry, type CoreSettings, type CheckResult, type CheckState, type CheckSummary, type Block, type ChatSummary, type CommandOutput, type QueueSnapshot, type RemovedFile, type CommandSummary, type Context, type Events, type Accounts, type FileScope, type LimitOffer, type GitDiffScope, type GitScope, type GitStatus, type HookRunEvent, type HooksStatus, type Input, type LocalBridgeStatus, type McpServerInfo, type ProjectConfigName, type McpServersStatus, type PermissionRulesSnapshot, type PromptInfo, type RewindMode, type RewindResult, type RuleEffect, type RuleKind, type Schedule, type ScheduleInput, type StorageReport, type StartupState, type Message, type Modes, type Perm, type Project, type QuestionAnswer, type RelayInfo, type TerminalSnapshot, type Theme, type ToolEvent, type UndoFile, type UpdateStatus, type Usage, type WorktreeHandoff, type HarnessResult, type HarnessRun } from './tauri';
-import { bulkPlan, fileSize, chatAtSlot, initialPerm, inputWaits, nextWaitingChat, ownComment, PERMS, sendChoice, stepChat, waitingChats, withComments, type DiffComment, type ModeChoice } from './logic';
+import { bulkPlan, COMMAND_ASKS, fileSize, chatAtSlot, initialPerm, PLAIN, inputWaits, nextWaitingChat, ownComment, PERMS, sendChoice, stepChat, waitingChats, withComments, type DiffComment, type ModeChoice } from './logic';
 import { buildFixPrompt, buildReviewPrompt, snapshotCheckBaseline, type ReviewFinding } from './review';
 import { buildGoalContinuePrompt, buildGoalStartPrompt, clampGoalTurns, evaluateGoalTurn, hydrateGoals, waitForRunningCheck, type GoalRun } from './goal';
 import { chooseContextFolder, chooseFiles, chooseFolder } from './Browse';
@@ -179,7 +179,7 @@ export interface State {
   worktreeDialog: { mode: 'create'; project: string } | { mode: 'handoff'; chat: string } | null;
   worktreeBusy: boolean;
   /** Explicit /imagine or /video confirmation awaiting user sign-off after viewing quota. */
-  pendingMediaGen: { kind: 'image' | 'video'; prompt: string; chat: string | null; project: string; rawDraft: string } | null;
+  pendingMediaGen: { kind: MediaKind; prompt: string; chat: string | null; project: string; rawDraft: string } | null;
   /** Inline Goal mode setup card (null when closed). */
   goalSetup: { objective: string } | null;
   /** Persisted receipt-backed Goal runs, keyed by chat ID. */
@@ -436,17 +436,19 @@ async function loadContext(id: string) {
 }
 
 /** Returns the active chat ID when it owns a Git worktree inside `project`, else undefined. */
+/** The open chat when it works in a folder of its own (a worktree, or a chat without a project), so
+ *  the files, Git and commands calls name it; undefined when the chat uses the project's folder. */
 export function activeWorktreeChat(s = get(), project = s.project): string | undefined {
   if (!project || !s.chat) return undefined;
   const found = s.chats.find(c => c.id === s.chat) ?? s.archived?.find(c => c.id === s.chat);
-  return found && found.project === project && found.worktree ? found.id : undefined;
+  return found && found.project === project && (found.worktree || found.project === PLAIN) ? found.id : undefined;
 }
 
 export async function selectChat(id: string | null) {
   const prev = get();
   const prevWt = activeWorktreeChat(prev);
   const nextChat = id ? (prev.chats.find(c => c.id === id) ?? prev.archived?.find(c => c.id === id)) : undefined;
-  const nextWt = nextChat && nextChat.project === prev.project && nextChat.worktree ? nextChat.id : undefined;
+  const nextWt = nextChat && nextChat.project === prev.project && (nextChat.worktree || nextChat.project === PLAIN) ? nextChat.id : undefined;
   const workspaceChanged = prevWt !== nextWt;
   prefs.set('progravity.chat', id);
   set({ chat: id, messages: [], pendingBangs: [], context: null, input: null, checkpoints: [], removed: [], compactNotes: null, forkPreamble: null, view: 'chat', agents: [], panelAgent: null, agentChat: null, commands: [], panelCommand: null, find: null,
@@ -638,6 +640,17 @@ export function toggleWrap() { const wrap = !get().wrap; prefs.set('progravity.w
 
 export function cancelMediaGen() { set({ pendingMediaGen: null }); }
 
+/** What a /imagine, /video, /music or /deepresearch command asks for. */
+export type MediaKind = 'image' | 'video' | 'music' | 'research';
+const mediaKind = (command: string): MediaKind => {
+  const c = command.toLowerCase();
+  return c === 'video' ? 'video' : c === 'music' ? 'music' : c === 'deepresearch' ? 'research' : 'image';
+};
+/** The app's commands that confirm first: generation, and Deep research (research.rs). */
+const MEDIA_COMMAND = /^\/(imagine|video|music|deepresearch)(?:\s+([\s\S]*))?$/i;
+const askFor = (command: string) => command.toLowerCase() === 'deepresearch'
+  ? 'Say what to research after /deepresearch.' : `Describe what you want to generate after /${command.toLowerCase()}.`;
+
 export async function confirmMediaGen() {
   const req = get().pendingMediaGen;
   if (!req) return;
@@ -650,9 +663,7 @@ export async function confirmMediaGen() {
   set({ pendingMediaGen: null, sending: true });
   // An image goes through generate_image and a video through generate_video, as Codex's image tool
   // works inside a turn: Gemini saves it into the project when the work needs it, and carries on.
-  const explicit = req.kind === 'image'
-    ? `Generate an image with generate_image (with a path if the project needs it):\n\n${req.prompt}`
-    : `Generate a video with generate_video (with a path if the project needs it):\n\n${req.prompt}`;
+  const explicit = `${COMMAND_ASKS[req.kind][1]}${req.prompt}`;
   const { mode, level } = sendChoice(s.modes, s.choice);
   const pending: (() => void)[] = (queued = []);
   try {
@@ -1043,13 +1054,13 @@ export async function send(overrideText?: string) {
       set({ draft: '' });
       return;
     }
-    const media = /^\/(imagine|video)(?:\s+([\s\S]*))?$/i.exec(text);
+    const media = MEDIA_COMMAND.exec(text);
     if (media) {
       if (!s.project) return;
-      const kind = media[1].toLowerCase() === 'video' ? 'video' : 'image';
+      const kind = mediaKind(media[1]);
       const prompt = (media[2] ?? '').trim();
       if (!prompt) {
-        showNotice(`Describe what you want to generate after /${media[1].toLowerCase()}.`);
+        showNotice(askFor(media[1]));
         return;
       }
       set({ pendingMediaGen: { kind, prompt, chat: s.chat, project: s.project, rawDraft: text } });
@@ -1508,13 +1519,13 @@ export async function sendWhileRunning(how: 'steer' | 'queue') {
   // /compact is the app's own command: it applies to the next message, never goes to Gemini as text.
   const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(text);
   if (compact) return void compactChat(compact[1]?.trim() || null);
-  // /imagine and /video confirm first, then wait in the queue like any message sent during a turn.
-  const media = /^\/(imagine|video)(?:\s+([\s\S]*))?$/i.exec(text);
+  // /imagine, /video, /music and /deepresearch confirm first, then wait in the queue like any message sent during a turn.
+  const media = MEDIA_COMMAND.exec(text);
   if (media) {
     const prompt = (media[2] ?? '').trim();
     if (!s.project) return;
-    if (!prompt) { showNotice(`Describe what you want to generate after /${media[1].toLowerCase()}.`); return; }
-    set({ pendingMediaGen: { kind: media[1].toLowerCase() === 'video' ? 'video' : 'image', prompt, chat: s.chat, project: s.project, rawDraft: text } });
+    if (!prompt) { showNotice(askFor(media[1])); return; }
+    set({ pendingMediaGen: { kind: mediaKind(media[1]), prompt, chat: s.chat, project: s.project, rawDraft: text } });
     return;
   }
   if (/^\/goal(?:\s|$)/i.test(text)) {
@@ -1535,8 +1546,8 @@ export async function sendWhileRunning(how: 'steer' | 'queue') {
  *  text item from the open chat offers Undo (never restoring truncated previews or dropped attachments). */
 export async function editQueued(id: string, text: string | null, chat = get().chat) {
   if (!chat) return;
-  if (text != null && /^\/(imagine|video)(?:\s|$)/i.test(text.trim())) {
-    showNotice('Image and video generation requires explicit confirmation in the composer.');
+  if (text != null && /^\/(imagine|video|music|deepresearch)(?:\s|$)/i.test(text.trim())) {
+    showNotice('Image, video and music generation and Deep research need confirmation in the composer.');
     return;
   }
   let removed: { kind: 'message' | 'steer'; text: string; chat: string } | null = null;
@@ -1710,6 +1721,7 @@ export const setNotifications = (change: Partial<NotificationChoices>) =>
 export const setKeepAwake = (on: boolean) => saveCore({ keepAwake: on });
 export const setCompactAt = (n: number | null) => saveCore({ compactAt: n });
 export const setCompactSnapshot = (on: boolean) => saveCore({ compactSnapshot: on });
+export const setNotebooks = (on: boolean) => saveCore({ notebooks: on });
 export const setUpdateCheck = (on: boolean) => saveCore({ updateCheck: on });
 export const setCloseToTray = (on: boolean) => saveCore({ closeToTray: on });
 export async function acceptPrivacy(): Promise<string | null> {
@@ -2225,7 +2237,8 @@ export async function loadGit() {
   const project = get().project;
   const chat = activeWorktreeChat();
   const read = ++gitRead;
-  if (!project) { set({ git: null, gitError: '', gitSuggest: '' }); return; }
+  // A new chat without a project has no folder yet.
+  if (!project || (project === PLAIN && !chat)) { set({ git: null, gitError: '', gitSuggest: '' }); return; }
   try {
     const git = await bridge.invoke('git_status', { project, ...(chat ? { chat } : {}) });
     if (read !== gitRead || get().project !== project || activeWorktreeChat() !== chat) return;
@@ -2558,8 +2571,11 @@ export function listenToCore() {
   // Archived first, so refresh keeps an archived chat that is open on screen.
   bridge.listen('chat-organized', summary => {
     const prevWt = activeWorktreeChat();
+    // The open chat moved to another project: the view goes with it.
+    const moved = summary?.id === get().chat && !!summary.project && summary.project !== get().project;
+    if (moved) selectProject(summary.project);
     void loadArchived().then(refresh).then(() => {
-      if (summary?.id === get().chat && activeWorktreeChat() !== prevWt) void loadGit();
+      if (summary?.id === get().chat && (moved || activeWorktreeChat() !== prevWt)) void loadGit();
     });
   });
   bridge.listen('account-limit', offer => {
@@ -2662,6 +2678,17 @@ export function listenToCore() {
   });
   bridge.listen('permission-rules-changed', () => {
     if (get().permissionRules) void loadPermissionRules();
+  });
+  bridge.listen('chat-tool-updated', p => {
+    const id = p.tool.research?.id;
+    if (!id || get().chat !== p.chat) return;
+    const swap = (tools: ToolEvent[]) => tools.map(t => t.research?.id === id ? p.tool : t);
+    set(s => ({
+      messages: s.messages.map(m => m.id === p.reply && m.tools ? { ...m, tools: swap(m.tools) } : m),
+      live: s.live && { ...s.live, tools: swap(s.live.tools) },
+    }));
+    // The saved report can be undone with its reply, and Git sees a new file.
+    if (p.tool.saved) { void loadCheckpoints(p.chat); void loadGit(); }
   });
   bridge.listen('chat-rewound', p => {
     if (get().chat === p.chat) {

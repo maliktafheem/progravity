@@ -141,11 +141,13 @@ pub enum Event<'a> {
     Step,
     Failed(&'a str),
     AccountLimit,
+    /// A deep_research report came in (true) or the research ended without one (false).
+    Research(bool),
 }
 
 fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, viewed: bool) -> bool {
     match event {
-        Event::Finished | Event::Failed(_) => match settings.replies {
+        Event::Finished | Event::Failed(_) | Event::Research(_) => match settings.replies {
             ReplyNotifications::Never => false,
             ReplyNotifications::Background => !foreground,
             ReplyNotifications::Always => !foreground || !viewed,
@@ -158,7 +160,7 @@ fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, view
 
 fn attention(event: &Event<'_>) -> UserAttentionType {
     match event {
-        Event::Finished | Event::Failed(_) => UserAttentionType::Informational,
+        Event::Finished | Event::Failed(_) | Event::Research(_) => UserAttentionType::Informational,
         _ => UserAttentionType::Critical,
     }
 }
@@ -191,6 +193,8 @@ fn body(event: Event<'_>) -> Option<&'static str> {
             "Gemini stopped: no answer."
         }
         Event::Failed(_) => "Gemini stopped: the reply failed.",
+        Event::Research(true) => "Deep research finished. The report is in the project.",
+        Event::Research(false) => "Deep research ended without a report.",
         Event::AccountLimit => return None,
     })
 }
@@ -211,6 +215,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
             Event::Plan => Event::Plan,
             Event::Step => Event::Step,
             Event::AccountLimit => Event::AccountLimit,
+            Event::Research(done) => Event::Research(done),
         };
         let handle = app.clone();
         let chat = chat.to_owned();

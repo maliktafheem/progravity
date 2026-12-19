@@ -2,7 +2,7 @@
 // in the trace, and a viewer for a closer look. The core keeps them with the chat (look_image).
 import { useEffect, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
-import { ChevronLeft, ChevronRight, ImageOff, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, ImageOff, Music, X } from 'lucide-react';
 import { bridge } from './tauri';
 import { cx, Tip } from './ui';
 
@@ -10,6 +10,9 @@ function sniffImageMime(bytes: ArrayBuffer): string {
   const b = new Uint8Array(bytes, 0, Math.min(12, bytes.byteLength));
   // A video generate_video made: an MP4 has "ftyp" at byte 4.
   if (b.length >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) return 'video/mp4';
+  // A track generate_music made: an ID3 tag, or a bare MPEG audio frame (vision/preview.rs format).
+  if (b.length >= 3 && b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33) return 'audio/mpeg';
+  if (b.length >= 2 && b[0] === 0xff && (b[1] & 0xe0) === 0xe0 && b[1] !== 0xd8) return 'audio/mpeg';
   if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
   if (b.length >= 12 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
   return 'image/jpeg';
@@ -19,12 +22,14 @@ function sniffImageMime(bytes: ArrayBuffer): string {
 // generated video is a few MB).
 const urls = new Map<string, Promise<string | null>>();
 const videos = new Set<string>();
+const tracks = new Set<string>();
 function load(image: string) {
   let url = urls.get(image);
   if (!url) {
     url = bridge.invoke('look_image', { image }).then(b => {
       const type = sniffImageMime(b);
       if (type === 'video/mp4') videos.add(image);
+      if (type === 'audio/mpeg') tracks.add(image);
       return URL.createObjectURL(new Blob([b], { type }));
     }, () => null);
     urls.set(image, url);
@@ -56,7 +61,8 @@ function Thumb({ image, label, onOpen }: { image: string; label: string; onOpen:
     <button type="button" onClick={onOpen} aria-label={`Show ${label}`}
       className="block shrink-0 self-start overflow-hidden rounded-md border border-line bg-raised transition-[border-color,box-shadow] hover:border-line-2 hover:shadow-[var(--shadow)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
       {/* The whole picture, never cropped: a wide page or window gets narrower, not cut. */}
-      {url && videos.has(image) ? <video src={url} muted preload="metadata" className="block max-h-24 w-auto max-w-[260px] object-contain" />
+      {url && tracks.has(image) ? <span className="flex h-24 w-24 items-center justify-center text-muted"><Music size={20} /></span>
+        : url && videos.has(image) ? <video src={url} muted preload="metadata" className="block max-h-24 w-auto max-w-[260px] object-contain" />
         : url ? <img src={url} alt="" className="block max-h-24 w-auto max-w-[260px] object-contain" draggable={false} />
         : <span className="block h-24 w-32 animate-pulse bg-fill" />}
     </button>
@@ -86,6 +92,13 @@ export function GeneratedImage({ id, alt = 'Generated image' }: { id: string; al
       <div className="my-2 inline-flex items-center gap-2 rounded-lg border border-line bg-raised px-3 py-2 text-xs text-muted">
         <ImageOff size={14} />
         <span>Generated image is no longer kept</span>
+      </div>
+    );
+  }
+  if (url && tracks.has(id)) {
+    return (
+      <div className="my-2">
+        <audio src={url} controls preload="metadata" aria-label="Generated music" className="block w-full max-w-[420px]" />
       </div>
     );
   }
@@ -126,7 +139,8 @@ function Viewer({ images, at, onAt, label }: { images: string[]; at: number | nu
           onKeyDown={e => { if (many && e.key === 'ArrowRight') go(1); if (many && e.key === 'ArrowLeft') go(-1); }}>
           <Dialog.Title className="sr-only">{label(i)}</Dialog.Title>
           <div className="relative flex min-h-0 items-center justify-center">
-            {url && videos.has(images[i]) ? <video src={url} controls autoPlay aria-label={label(i)} className="max-h-[calc(100vh-128px)] max-w-[calc(100vw-160px)] rounded-lg shadow-2xl" />
+            {url && tracks.has(images[i]) ? <audio src={url} controls autoPlay aria-label={label(i)} className="w-[min(480px,calc(100vw-160px))]" />
+              : url && videos.has(images[i]) ? <video src={url} controls autoPlay aria-label={label(i)} className="max-h-[calc(100vh-128px)] max-w-[calc(100vw-160px)] rounded-lg shadow-2xl" />
               : url ? <img src={url} alt={label(i)} className="max-h-[calc(100vh-128px)] max-w-[calc(100vw-160px)] rounded-lg object-contain shadow-2xl" />
               : <span className="text-sm text-white/80">{url === null ? 'This preview is no longer kept.' : 'Loading'}</span>}
           </div>

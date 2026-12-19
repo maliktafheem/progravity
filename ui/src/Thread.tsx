@@ -14,7 +14,7 @@ import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
 import { GeneratedImage, LookStrip } from './Looks';
 import { FindingCards } from './Findings';
 import { extractFindings } from './review';
-import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, type Line } from './logic';
+import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, typedText, type Line } from './logic';
 import { addProject, approve, openCheck, openFile, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
@@ -692,6 +692,8 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
       {step && <div className={cx(hasWork && 'pl-[26px]')}><StepCard key={step.id} req={step} /></div>}
       {live && onStop && m.started != null && <QuietLine started={m.started} heard={m.heard ?? 0} waits={waiting} onStop={onStop} />}
       {live && m.note && <AppNote className="mt-2 pl-[26px]">{m.note}</AppNote>}
+      {/* Gemini's own skills apply to Progravity chats too (live 2026-12-19), so say when one did. */}
+      {!live && m.skills && <AppNote className={cx('mt-2', hasWork && 'pl-[26px]')}>Gemini also used a skill from your Google account for this reply. You can turn skills off in Gemini under Customize, Skills.</AppNote>}
       {/* Saved steps but no answer and no error: the app closed while Gemini was still working. */}
       {!live && !blocks.length && !m.error && (
         <AppNote className="mt-1 pl-[26px]" action={last && <Button variant="ghost" className="h-7 px-2 text-xs" onClick={continueReply}><Play size={12} />Continue</Button>}>
@@ -712,7 +714,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
             : prompt?.text && <Button variant="ghost" className="h-7 px-2 text-xs text-text" onClick={() => tryAgain(prompt)}><RotateCcw size={12} />Try again</Button>)}
         </div>
       )}
-      {uncertain && <div className={cx(hasWork && 'pl-[26px]')}><DeliveryCard m={m} prompt={prompt?.text ?? ''} files={prompt?.files?.length ?? 0} /></div>}
+      {uncertain && <div className={cx(hasWork && 'pl-[26px]')}><DeliveryCard m={m} prompt={typedText(prompt?.text ?? '')} files={prompt?.files?.length ?? 0} /></div>}
       {!live && delivery === 'marked_delivered' && <AppNote className="mt-1 pl-[26px]">You marked this message as delivered.</AppNote>}
       {!live && delivery === 'resent' && <AppNote className="mt-1 pl-[26px]">You sent this message again; the reply is below.</AppNote>}
       {!live && <div className={cx(hasWork && 'pl-[26px]')}><ReplyChanges m={m} /><ReplyChecks m={m} /></div>}
@@ -833,11 +835,11 @@ const UserMessage = memo(function UserMessage({ m }: { m: Message }) {
           })}
         </ul>
       )}
-      {m.text && <div className="max-w-[85%] rounded-[18px] rounded-br-md border border-line/80 bg-raised px-4 py-2.5 text-[14.5px] leading-relaxed break-words whitespace-pre-wrap shadow-[0_1px_2px_rgb(0_0_0/0.04)]">{m.text}</div>}
+      {m.text && <div className="max-w-[85%] rounded-[18px] rounded-br-md border border-line/80 bg-raised px-4 py-2.5 text-[14.5px] leading-relaxed break-words whitespace-pre-wrap shadow-[0_1px_2px_rgb(0_0_0/0.04)]">{typedText(m.text)}</div>}
       {m.text && (
         <div className={cx(HOVER_ACTIONS, '-mt-1 -mb-3')}>
-          <IconButton label="Edit as new message" onClick={() => editAsNew(m.text!)}><Pencil size={14} /></IconButton>
-          <CopyAction text={m.text} label="Copy message" />
+          <IconButton label="Edit as new message" onClick={() => editAsNew(typedText(m.text!))}><Pencil size={14} /></IconButton>
+          <CopyAction text={typedText(m.text)} label="Copy message" />
         </div>
       )}
       {!!m.instructions?.length && (

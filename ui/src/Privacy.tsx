@@ -44,7 +44,7 @@ export const PRIVACY_ITEMS: { title: string; text: string }[] = [
   },
   {
     title: 'Deleting and local data',
-    text: 'Deleting a chat in Progravity removes it from this computer only. Delete it in Gemini too to remove it there. Removing the custom app in Gemini is also separate from uninstalling Progravity.',
+    text: 'Deleting a chat in Progravity also deletes it in Gemini, and removing a project also deletes its Gemini notebook. Google may still keep a copy for a while, as for any chat you delete in Gemini. Removing the custom app in Gemini is separate from uninstalling Progravity.',
   },
   {
     title: 'Nothing else',

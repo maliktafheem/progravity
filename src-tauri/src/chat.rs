@@ -146,7 +146,7 @@ fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
     if tool == "screenshot" { return if p == Permission::FullAccess { Policy::Allow } else { Policy::Ask }; }
     if tool == "run_action" { return action_policy(p, false); }
     // Without a path generate_image only makes and shows an image, as a look only reads.
-    if matches!(tool, "generate_image" | "generate_video") && args.get("path").is_none() { return Policy::Allow; }
+    if matches!(tool, "generate_image" | "generate_video" | "generate_music") && args.get("path").is_none() { return Policy::Allow; }
     if matches!(tool, "mcp_list_tools" | "mcp_call") {
         return match p {
             Permission::Plan => Policy::Deny,
@@ -157,7 +157,7 @@ fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
     match p {
         Permission::Auto if shell_approval(tool, args) => Policy::Ask,
         Permission::Auto | Permission::FullAccess => Policy::Allow,
-        Permission::AcceptEdits if matches!(tool, "write_file" | "edit_file" | "save_image" | "generate_image" | "generate_video") => Policy::Allow,
+        Permission::AcceptEdits if matches!(tool, "write_file" | "edit_file" | "save_image" | "generate_image" | "generate_video" | "generate_music" | "deep_research") => Policy::Allow,
         // A subagent works in the parent's mode, so starting or waiting for one only looks.
         _ if tools::read_only(tool) || agents::TOOLS.contains(&tool) || matches!(tool, "exit_plan_mode" | "remember") => Policy::Allow,
         _ if tool == "web_fetch" => Policy::Ask,
@@ -206,7 +206,8 @@ fn harness_refusal(tool: &str, args: &Value) -> Option<&'static str> {
         "remember" => Some("Project memory is outside this run. Include the observation in your reply."),
         "list_context_folders" => Some("The run can read only its worktree."),
         _ if tools::MEDIA_EXPERIMENT_TOOLS.contains(&tool) => Some("Run tools cannot use experimental media."),
-        "view_media" | "generate_image" | "generate_video" => Some("Live media uses an extra page. Work from project text and report any missing evidence."),
+        "view_media" | "generate_image" | "generate_video" | "generate_music" => Some("Live media uses an extra page. Work from project text and report any missing evidence."),
+        "deep_research" => Some("Deep research runs for many minutes after the reply. Use web_fetch for what the run needs."),
         _ if agents::TOOLS.contains(&tool) => Some("Harness runs cannot start or manage subagents. Complete the work on this page."),
         _ if args.get("context_folder").is_some() => Some("Read paths relative to this run's worktree."),
         _ => None,
@@ -273,17 +274,17 @@ fn shell_approval(tool: &str, args: &Value) -> bool {
 }
 
 fn plan_refusal(tool: &str) -> String {
-    format!("Plan mode blocked {tool}. You can use {}, web_fetch or screenshot with approval, and generate_image or generate_video without path for an image or video the user asked for. Investigate with those, then submit the final plan with exit_plan_mode.", tools::READ_ONLY.join(", "))
+    format!("Plan mode blocked {tool}. You can use {}, web_fetch or screenshot with approval, and generate_image, generate_video or generate_music without path for an image, video or music the user asked for. Investigate with those, then submit the final plan with exit_plan_mode.", tools::READ_ONLY.join(", "))
 }
 
-const PLAN_NOTE: &str = "(Plan mode: investigate with read-only tools (list, search and read project files). If the task needs changes, submit your final plan using exit_plan_mode; if it is a question or a review, just answer. Web research with web_fetch and screen capture with screenshot require user approval for each request. An image or video the user asks for can still be made with generate_image or generate_video without path, to show only. Use ask_user if you need clarification. Do not try to change files or run commands while in Plan mode.)";
+const PLAN_NOTE: &str = "(Plan mode: investigate with read-only tools (list, search and read project files). If the task needs changes, submit your final plan using exit_plan_mode; if it is a question or a review, just answer. Web research with web_fetch and screen capture with screenshot require user approval for each request. An image, video or music the user asks for can still be made with generate_image, generate_video or generate_music without path, to show only. Use ask_user if you need clarification. Do not try to change files or run commands while in Plan mode.)";
 
 fn mode_note(permission: Permission, worker: bool) -> &'static str {
     match permission {
         Permission::Plan if worker => "(Plan mode: investigate with read-only tools and return your findings to the parent. Web fetches and screenshots require user approval.)",
         Permission::Plan => PLAN_NOTE,
         Permission::Ask => "(Ask first mode: read project files freely. The app asks before edits, shell commands, web fetches, screenshots and other MCP servers' tools. Project actions require a current grant or approval.)",
-        Permission::AcceptEdits => "(Accept edits mode: read project files and change or create them freely (edit_file, write_file, save_image, and generate_image or generate_video with path). The app asks before shell commands, web fetches, screenshots and other MCP servers' tools. Project actions require a current grant or approval.)",
+        Permission::AcceptEdits => "(Accept edits mode: read project files and change or create them freely (edit_file, write_file, save_image, deep_research, and generate_image, generate_video or generate_music with path). The app asks before shell commands, web fetches, screenshots and other MCP servers' tools. Project actions require a current grant or approval.)",
         Permission::Auto => "(Auto mode: the app asks before screenshots, other MCP servers' tools, and shell commands that may delete files, discard Git changes, push, install software, change Git settings, touch .env, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects. Command input also asks. Ask with ask_user before using exec_command for a script or program you know would do those things. Project actions require a current grant or approval.)",
         Permission::FullAccess => "(Full access mode: tool actions, screenshots included, run without app approval. Commit or push with Git only when the user asks.)",
     }
@@ -1903,7 +1904,10 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     let parent = t.worker.as_ref().map(|w| w.parent.as_str());
     let project = existing.as_ref().map_or(t.project.as_str(), |c| c.project.as_str());
     if workspace_mutating(project) { return Err(Wait(WORKSPACE_BUSY.into())); }
-    let workspace_chat = existing.as_ref().map(|c| c.id.as_str()).or(parent);
+    // A new chat without a project gets its id and folder now, so the turn has its root.
+    let reserved = (existing.is_none() && parent.is_none() && project == store::PLAIN)
+        .then(store::reserve_plain_chat).transpose().map_err(Fail)?;
+    let workspace_chat = existing.as_ref().map(|c| c.id.as_str()).or(parent).or(reserved.as_deref());
     let p = store::workspace_project(project, workspace_chat).map_err(Fail)?;
     let root = crate::files::workspace_root(project, workspace_chat).map_err(Fail)?;
     crate::files::validate_mentions(&root, &mentions).map_err(Fail)?;
@@ -1994,7 +1998,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         if harness { agent_files::harness_message(&root, &p).map_err(Fail)? }
         else { agent_files::first_message(&root, &p, agents::enabled()) }
     } else if stale_prompt {
-        (crate::prompt::system(&p.name, agents::enabled()), vec![])
+        (crate::prompt::system_for(&p, agents::enabled()), vec![])
     } else {
         Default::default()
     };
@@ -2017,7 +2021,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         let name = if !t.text.trim().is_empty() { t.text.as_str() }
             else { files.first().map_or("Mentioned files", |file| file.name.as_str()) };
         // The other running chats must not be evicted at the history limit.
-        store::start_turn_for_account(t.chat.as_deref(), &active, parent, &p.id, &title(name), [
+        store::start_turn_for_account(t.chat.as_deref().or(reserved.as_deref()), &active, parent, &p.id, &title(name), [
             store::Message { role: "user".into(), text: t.text.clone(), files: files.iter().chain(&media).map(attach::Attachment::record).collect(),
                              mentions: mentions.clone(), instructions: included, handoff, bang_context: bangs, ..Default::default() },
             store::Message { id: msg.clone(), role: "gemini".into(), mode: Some(label), tokens: Some(0),
@@ -2751,6 +2755,8 @@ async fn finish_run(page: Page, failed: bool) -> Option<FinishedRun> {
     if let Some(app) = app() {
         interaction::queue_changed(&app);
         attention_changed(&app);
+        // The turn's conversation, if new, goes into its project's Gemini notebook.
+        if !harness { crate::notebooks::kick(&app); }
     }
     Some(FinishedRun { worker: r.worker, stopped: r.stop && !r.page_failed, sent: r.ever_sent, seen: r.seen })
 }
@@ -2800,20 +2806,29 @@ impl Drop for WorkspaceMutation {
 }
 
 pub fn move_chat(id: &str, project: &str) -> Result<Value, String> {
-    while_idle(|chat, _| chat == id, "Stop this chat or wait for it to finish before moving it.", || {
+    if store::project(project).is_some_and(|p| p.plain) { return Err("A chat in a project cannot leave it for Chats.".into()); }
+    // A chat without a project takes the files it made along (owner, 2026-12-19: "Move to project").
+    let from_plain = store::chat_project(id).as_deref() == Some(store::PLAIN);
+    let copy = if from_plain { Some((store::chat_folder(id)?, crate::files::project_root(project)?)) } else { None };
+    let summary = while_idle(|chat, _| chat == id, "Stop this chat or wait for it to finish before moving it.", || {
         if store::project(project).is_none() { return Err("That project no longer exists.".into()); }
         store::organize_chat(id, |chat| {
             if chat.project != project {
                 if workspace_mutating(&chat.project) || workspace_mutating(project) { return Err(WORKSPACE_BUSY.into()); }
                 if chat.worktree.is_some() { return Err("Remove this chat's Git worktree before moving it.".into()); }
                 chat.input.check_move()?;
+                if let Some((dir, root)) = copy.as_ref().filter(|_| chat.project == store::PLAIN) { store::copy_plain_files(dir, root)?; }
                 chat.project = project.into();
                 chat.project_context_pending = true;
                 chat.agent_context.clear();
             }
             Ok(())
-        })
-    })?
+        }).and_then(|summary| store::move_subagents(id, project).map(|()| summary))
+    })??;
+    if from_plain { store::remove_chat_folder(id); }
+    // Its Gemini conversations follow it into the project's notebook.
+    if let Some(app) = app() { crate::notebooks::kick(&app); }
+    Ok(summary)
 }
 
 pub fn organize_archive(id: &str, archived: bool) -> Result<Value, String> {
@@ -3309,7 +3324,7 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
 
     fn tool_name(name: &str) -> bool {
         tools::READ_ONLY.contains(&name) || matches!(name,
-            "remember" | "exit_plan_mode" | "edit_file" | "write_file" | "save_image" | "generate_image" | "generate_video" | "exec_command" |
+            "remember" | "exit_plan_mode" | "edit_file" | "write_file" | "save_image" | "generate_image" | "generate_video" | "generate_music" | "deep_research" | "exec_command" |
             "write_stdin" | "run_action" | "web_fetch" | "screenshot" | "mcp_list_tools" | "mcp_call")
     }
 
@@ -3768,6 +3783,7 @@ async fn turn_hollow(
     let mut best_conv_id: Option<String> = None;
     let mut best_reply_id: Option<String> = None;
     let mut best_model_name: Option<String> = None;
+    let mut skills = false;
     let mut best_token: Option<String> = None;
     let mut live_text = String::new();
 
@@ -3881,6 +3897,7 @@ async fn turn_hollow(
                     chat_title: best_title.clone(),
                     linked_connectors: Vec::new(),
                     tool_calls: Vec::new(),
+                    skills: false,
                     announced_entries: Vec::new(),
                     status_error: None,
                     usage_limit: None,
@@ -3900,6 +3917,7 @@ async fn turn_hollow(
                 if let Some(ref cid) = turn_res.conversation_id { best_conv_id = Some(cid.clone()); }
                 if let Some(ref rid) = turn_res.reply_id { best_reply_id = Some(rid.clone()); }
                 if let Some(ref mn) = turn_res.model_name { best_model_name = Some(mn.clone()); }
+                skills |= turn_res.skills;
                 if let Some(ref tk) = turn_res.continuation_token { best_token = Some(tk.clone()); }
                 if turn_res.stopped {
                     last_res = Some(turn_res);
@@ -4036,7 +4054,7 @@ async fn turn_hollow(
     // The images generate_image made in this reply show in its answer too: the work fold closes
     // when the reply ends, and save_image finds them there.
     let made: Vec<String> = RUN.lock().unwrap()[slot].as_ref().filter(|r| r.turn == turn_id).map(|r| r.tools.iter()
-        .filter(|e| (e["name"] == "generate_image" || e["name"] == "generate_video") && e["ok"] == true)
+        .filter(|e| matches!(e["name"].as_str(), Some("generate_image" | "generate_video" | "generate_music")) && e["ok"] == true)
         .flat_map(|e| e["images"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_owned)))
         .collect()).unwrap_or_default();
     for url in res.generated_images.iter().take(if harness { 0 } else { 4 }) {
@@ -4146,6 +4164,9 @@ async fn turn_hollow(
             if let Ok(reply) = c.reply(&msg) {
                 reply.mode = Some(format!("{full_model} · {}", permission.label()));
             }
+        }
+        if skills {
+            if let Ok(reply) = c.reply(&msg) { reply.skills = true; }
         }
         Ok(())
     });
@@ -4551,17 +4572,17 @@ pub mod tests {
         }
         assert_eq!(policy(Auto, "write_stdin", &json!({ "chars": "", "session_id": 3 })), Policy::Allow);
         assert_eq!(policy(Auto, "write_stdin", &json!({ "chars": "anything", "kill": true })), Policy::Allow);
-        let all = ["list_context_folders", "list_files", "read_file", "view_media", "glob", "grep_search", "read_many_files", "recall", "update_plan", "ask_user", "step_for_you", "use_skill", "remember", "exit_plan_mode", "edit_file", "write_file", "save_image", "generate_image", "generate_video", "exec_command", "write_stdin", "list_actions", "run_action", "web_fetch", "screenshot", "mcp_list_tools", "mcp_call", "no_such_tool"];
+        let all = ["list_context_folders", "list_files", "read_file", "view_media", "glob", "grep_search", "read_many_files", "recall", "update_plan", "ask_user", "step_for_you", "use_skill", "remember", "exit_plan_mode", "edit_file", "write_file", "save_image", "generate_image", "generate_video", "generate_music", "deep_research", "exec_command", "write_stdin", "list_actions", "run_action", "web_fetch", "screenshot", "mcp_list_tools", "mcp_call", "no_such_tool"];
         let advertised: Vec<String> = tools::list().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         assert!(advertised.iter().all(|t| all.contains(&t.as_str())), "a new tool needs a row in this table");
         for t in all {
             let looks = tools::READ_ONLY.contains(&t);
             // `safe` has no path: generate_image then only makes and shows an image.
-            let allowed = looks || matches!(t, "exit_plan_mode" | "remember" | "generate_image" | "generate_video");
+            let allowed = looks || matches!(t, "exit_plan_mode" | "remember" | "generate_image" | "generate_video" | "generate_music");
             let plan = if allowed { Policy::Allow } else if matches!(t, "web_fetch" | "screenshot") { Policy::Ask } else { Policy::Deny };
             assert_eq!(policy(Plan, t, &safe), plan, "{t} in Plan");
             assert_eq!(policy(Ask, t, &safe), if allowed { Policy::Allow } else { Policy::Ask }, "{t} in Ask first");
-            assert_eq!(policy(AcceptEdits, t, &safe), if allowed || matches!(t, "edit_file" | "write_file" | "save_image" | "generate_image" | "generate_video") {
+            assert_eq!(policy(AcceptEdits, t, &safe), if allowed || matches!(t, "edit_file" | "write_file" | "save_image" | "generate_image" | "generate_video" | "generate_music" | "deep_research") {
                 Policy::Allow
             } else { Policy::Ask }, "{t} in Accept edits");
             assert_eq!(policy(Auto, t, &safe), if matches!(t, "run_action" | "screenshot" | "mcp_list_tools" | "mcp_call") { Policy::Ask } else { Policy::Allow }, "{t} in Auto");
@@ -4570,7 +4591,7 @@ pub mod tests {
         // With a path it writes a project file, so it follows write_file.
         let saved = json!({ "prompt": "a cube", "path": "assets/cube.png" });
         for mode in modes {
-            for tool in ["generate_image", "generate_video"] {
+            for tool in ["generate_image", "generate_video", "generate_music", "deep_research"] {
                 assert_eq!(policy(mode, tool, &saved), policy(mode, "write_file", &saved), "{tool} with a path in {mode:?}");
             }
         }

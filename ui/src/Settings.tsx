@@ -14,7 +14,7 @@ import { StorageSettings } from './Storage';
 import type { Perm, Theme } from './tauri';
 import { connView, hasUsage, keyRowsFor, PERM_ICON, PERM_TONE, PERMS, resetText, tokenCount } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
+import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
 import { Button, cx, IconButton, Link, Mark, Safe, Segmented, Toggle, type Segment } from './ui';
 import { REPORT_NOTE, ReportProblem } from './Launch';
 
@@ -115,6 +115,7 @@ function General() {
       </Group>
       <Notifications />
       <LongChats />
+      <GeminiNotebooks />
       <Subagents />
       <Performance />
     </>
@@ -159,6 +160,22 @@ function LongChats() {
       </Row>
       <Row label="Gemini's own notes" text="Before the switch, Gemini writes down in the old conversation what it knows: the goal, decisions, files and next steps. It runs while you read, takes a minute or two and counts toward your Gemini usage. A message you send meanwhile waits for it, or press Skip. The summary and Gemini's search of the chat history work without it.">
         <Toggle label="Gemini's own notes" checked={core.settings.compactSnapshot ?? true} onChange={v => void setCompactSnapshot(v)} />
+      </Row>
+    </Group>
+  );
+}
+
+/** Where Progravity's chats sit in Gemini's own history (notebooks.rs). */
+function GeminiNotebooks() {
+  const core = useApp(s => s.core);
+  if (!core) return null;
+  const on = core.settings.notebooks ?? true;
+  return (
+    <Group title="Gemini history" note="Notebooks are not offered on work, school or under-18 Google accounts. Their chats stay in the normal history.">
+      <Row label="Keep chats in Gemini notebooks" text={on
+        ? 'Each project gets its own notebook in Gemini, named “Progravity:” and the project, and chats without a project share “Progravity: Chats”. Your Gemini history stays tidy, and answers are the same. Deleting one of these notebooks in Gemini also deletes its chats there.'
+        : 'New chats stay in your normal Gemini history. Chats already in a notebook stay there.'}>
+        <Toggle label="Keep chats in Gemini notebooks" checked={on} onChange={v => void setNotebooks(v)} />
       </Row>
     </Group>
   );

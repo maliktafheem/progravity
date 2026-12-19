@@ -63,6 +63,8 @@ mod tools;
 mod tray;
 mod tunnel;
 mod update;
+mod notebooks;
+mod research;
 mod vision;
 mod web_fetch;
 mod winhttp;
@@ -470,6 +472,7 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     #[cfg(windows)]
     harness::init(app);
     schedules::init(app);
+    research::resume(app);
     mcp_client::init();
     #[cfg(windows)]
     local_bridge::init(app);
@@ -918,6 +921,7 @@ async fn run_tunnel(app: &AppHandle, conn: &server::Shared, port: u16) -> Result
                     startup::set(app, Step::Tools, Progress::Done);
                     connect::status(app, "connected");
                     chat::refresh_account(app).await;
+                    notebooks::kick(app);
                     let _ = (&mut exited).await;
                     break;
                 }
@@ -1060,6 +1064,7 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
             accounts::linked(app);
             report_relay_transport(app, i, up.borrow().as_ref().err().map(String::as_str), !*repair.borrow());
             chat::refresh_account(app).await;
+            notebooks::kick(app);
         }
         // Google does not refresh after a 401 (seen 2026-11-30). The server signals when its
         // latest access token is refused.

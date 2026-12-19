@@ -93,6 +93,11 @@ pub fn accounts_get(app: AppHandle, webview: Webview) -> Result<Snapshot, String
     Ok(snapshot(&app))
 }
 
+/// Every account's id, the active one included.
+pub fn ids(app: &AppHandle) -> Vec<String> {
+    app.state::<server::Shared>().lock().unwrap().saved.accounts().map(|a| a.id.clone()).collect()
+}
+
 pub fn active_id(app: &AppHandle) -> String {
     app.state::<server::Shared>().lock().unwrap().saved.account.id.clone()
 }

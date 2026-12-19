@@ -145,7 +145,9 @@ export interface LocalBridgeStatus {
   pipe_name: string;
   connected_clients: number;
 }
-export interface Project { id: string; name: string; path: string; instructions_enabled?: boolean; context_folders?: ContextFolder[]; permission_rules?: PermissionRule[] }
+/** `plain`: the built-in home of chats without a project (store.rs PLAIN); each of its chats works
+ *  in a folder of its own, `<path>\<chat id>`. The sidebar lists its chats as Chats. */
+export interface Project { id: string; name: string; path: string; instructions_enabled?: boolean; context_folders?: ContextFolder[]; permission_rules?: PermissionRule[]; plain?: boolean }
 export interface ChatWorktree { root: string; path: string; branch: string; base: string }
 export interface WorktreeHandoff { mode: 'apply' | 'merge'; branch: string; removed: boolean; summary: string }
 /** `waiting`: a question, plan or step in it waits for the user. */
@@ -199,8 +201,10 @@ export interface ToolEvent {
   steered?: { id?: string; text: string }[] | null;
   /** A write_file that made a new file (server.rs), so the trace says "Created". */
   created?: boolean;
-  /** save_image and generate_image: the project file the image went to. */
+  /** save_image, generate_image and deep_research: the project file the image or report went to. */
   saved?: string;
+  /** deep_research: its background job, which updates this step when the report is in (research.rs). */
+  research?: { id: string; state: 'starting' | 'running' | 'done' | 'failed' };
 }
 /** A file the user attached: picked, dropped or pasted. The core keeps its path. */
 export interface Attachment { id: string; name: string; size: number; image: boolean }
@@ -227,6 +231,8 @@ export interface Message {
   handoff?: Handoff;
   /** On a reply that continued on another Google account at a usage limit. */
   account_note?: string;
+  /** Gemini applied one of the Google account's own skills (Customize › Skills) in this reply. */
+  skills?: boolean;
   /** A reply's text between its steps: the work fold in order, and the answer after the last step (reply_trace.rs). */
   segments?: { work: ({ blocks: Block[] } | { tool: number })[]; answer: Block[] } | null;
 }
@@ -724,6 +730,8 @@ export interface CoreSettings {
   localBridgeAllowFullAccess?: boolean;
   /** A harness run pauses at or above this share of the 5-hour window (percent, default 90). */
   harnessWindow?: number;
+  /** Keep Progravity's chats in Gemini notebooks, one per project (notebooks.rs). Defaults to on. */
+  notebooks?: boolean;
   /** A harness run pauses at or above this share of the weekly limit (percent, default 95). */
   harnessWeekly?: number;
   /** The Gemini model and thinking level every harness run chat uses, by name (default Helium High). */
@@ -746,6 +754,8 @@ export interface Events {
   chat: { chat: string; turn: number; done: boolean; blocks?: Block[]; status?: string; segments?: Message['segments'] | null };
   'chat-approval': { chat: string; turn: number; ask: Ask | null };
   'chat-tool': { chat: string; turn: number; tool: ToolEvent; segments?: Message['segments'] };
+  /** A saved step changed after its turn (deep_research's progress and report). */
+  'chat-tool-updated': { chat: string; reply: string; tool: ToolEvent };
   'chat-receipt': { chat: string; reply: string };
   'chat-delivery': { chat: string; reply: string; delivery: Delivery };
   usage: Usage;

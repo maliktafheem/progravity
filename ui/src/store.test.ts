@@ -662,6 +662,30 @@ it('requires explicit quota confirmation for /imagine and /video and blocks them
   expect(useApp.getState().pendingMediaGen).toMatchObject({ kind: 'video', prompt: 'sunset timelapse', chat: 'c' });
   expect(calls.get('chat_send')).toBe(sends);
   store.cancelMediaGen();
+
+  // /music asks for generate_music the same way.
+  useApp.setState({ running: null, turn: null, sending: false, conn: 'connected', draft: '/Music a calm lo-fi loop', notice: '' });
+  await store.send();
+  expect(useApp.getState().pendingMediaGen).toMatchObject({ kind: 'music', prompt: 'a calm lo-fi loop' });
+  const music = store.confirmMediaGen();
+  expect((args.get('chat_send') as { text: string }).text).toContain('Generate music with generate_music (with a path if the project needs it):\n\na calm lo-fi loop');
+  pending.chat_send.resolve({ chat: 'c', queued: 'q-music' });
+  await music;
+
+  // /deepresearch asks for deep_research the same way; an empty one says what is missing.
+  useApp.setState({ running: null, turn: null, sending: false, conn: 'connected', draft: '/deepresearch', notice: '' });
+  await store.send();
+  expect(useApp.getState().pendingMediaGen).toBe(null);
+  expect(useApp.getState().notice).toBe('Say what to research after /deepresearch.');
+  useApp.setState({ draft: '/DeepResearch which TOML crate fits', notice: '' });
+  await store.send();
+  expect(useApp.getState().pendingMediaGen).toMatchObject({ kind: 'research', prompt: 'which TOML crate fits' });
+  // The /music send's refresh may have read the connection again meanwhile.
+  useApp.setState({ conn: 'connected', sending: false });
+  const research = store.confirmMediaGen();
+  expect((args.get('chat_send') as { text: string }).text).toBe('Run a deep research with deep_research and save its report as a new Markdown file in the project (a fitting path such as docs/research/<topic>.md):\n\nwhich TOML crate fits');
+  pending.chat_send.resolve({ chat: 'c', queued: 'q-research' });
+  await research;
   useApp.setState({ running: null, turn: null, draft: '' });
 });
 
@@ -1081,4 +1105,28 @@ it('a send that starts after the user left its chat never empties the chat they 
   await opening;
   expect(useApp.getState().chat).toBe('d');
   expect(useApp.getState().messages).toEqual([{ role: 'user', text: 'in d' }]);
+});
+
+it('a deep_research step that finishes after its turn is updated in place', () => {
+  const { useApp } = store;
+  const running = { name: 'deep_research', ok: true, summary: 'Research started', research: { id: 'r1', state: 'running' as const } };
+  const other = { name: 'read_file', ok: true, args: { path: 'a.md' } };
+  useApp.setState({ chat: 'c', live: null, messages: [{ role: 'user', text: 'research it' }, { role: 'gemini', id: 'm1', tools: [other, running] }] });
+  const done = { ...running, summary: 'Report saved, 3 sources', saved: 'docs/r.md', research: { id: 'r1', state: 'done' as const } };
+  emit('chat-tool-updated', { reply: 'm1', tool: done });
+  expect(useApp.getState().messages[1].tools).toEqual([other, done]);
+  // Another chat's step, or one without a job, changes nothing here.
+  emit('chat-tool-updated', { chat: 'd', reply: 'm1', tool: { ...done, summary: 'other chat' } });
+  emit('chat-tool-updated', { reply: 'm1', tool: { name: 'deep_research', ok: false } });
+  expect(useApp.getState().messages[1].tools).toEqual([other, done]);
+});
+
+it('the open chat moved to another project takes the view with it; another chat does not', async () => {
+  const { useApp } = store;
+  useApp.setState({ chat: 'c', project: 'chats' });
+  listeners.get('chat-organized')!({ payload: { id: 'x', project: 'p', title: 't', updated: 0 } });
+  expect(useApp.getState().project).toBe('chats');
+  listeners.get('chat-organized')!({ payload: { id: 'c', project: 'p', title: 't', updated: 0 } });
+  expect(useApp.getState().project).toBe('p');
+  await flush();
 });

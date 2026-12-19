@@ -12,7 +12,9 @@ const COMPACT: PromptInfo = { name: 'compact', description: 'Start a fresh Gemin
 const REWIND: PromptInfo = { name: 'rewind', description: 'Rewind code checkpoints and conversation history to an earlier turn', scope: 'builtin' };
 const GOAL: PromptInfo = { name: 'goal', description: 'Run a multi-turn objective with turn budget & verification', 'argument-hint': 'objective', scope: 'builtin' };
 const IMAGINE: PromptInfo = { name: 'imagine', description: 'Generate an image with Gemini (shows quota before confirming)', 'argument-hint': 'prompt', scope: 'builtin' };
+const MUSIC: PromptInfo = { name: 'music', description: 'Generate music with Gemini (shows quota before confirming)', 'argument-hint': 'prompt', scope: 'builtin' };
 const VIDEO: PromptInfo = { name: 'video', description: 'Generate a video with Gemini (shows quota before confirming)', 'argument-hint': 'prompt', scope: 'builtin' };
+const RESEARCH: PromptInfo = { name: 'deepresearch', description: 'Research a question in depth with Gemini Deep Research; the report is saved in the project (shows quota before confirming)', 'argument-hint': 'question', scope: 'builtin' };
 
 export function usePicker(box: RefObject<HTMLTextAreaElement | null>, draft: string) {
   const [at, setAt] = useState<PickAt | null>(null);
@@ -31,8 +33,8 @@ export function usePicker(box: RefObject<HTMLTextAreaElement | null>, draft: str
     if (kind === 'cmd') {
       if (!prompts) { void loadPrompts(); return; }
       const q = query ?? '';
-      // /compact, /rewind, /goal, /imagine and /video are app-owned commands, not saved prompts.
-      const builtins = useApp.getState().chat ? [COMPACT, REWIND, GOAL, IMAGINE, VIDEO] : [GOAL, IMAGINE, VIDEO];
+      // /compact, /rewind, /goal, /imagine, /video, /music and /deepresearch are app-owned commands, not saved prompts.
+      const builtins = useApp.getState().chat ? [COMPACT, REWIND, GOAL, IMAGINE, VIDEO, MUSIC, RESEARCH] : [GOAL, IMAGINE, VIDEO, MUSIC, RESEARCH];
       const all = [...builtins, ...prompts];
       const hits = all.filter(p => p.name.includes(q)).sort((a, b) => Number(!b.name.startsWith(q)) - Number(!a.name.startsWith(q)));
       setItems(hits.map(p => ({ value: p.name, label: `/${p.name}`, hint: p.description ?? undefined, extra: p['argument-hint'] ?? (p.scope === 'builtin' ? undefined : p.scope) })));

@@ -560,6 +560,8 @@ mod tests {
         let interval = ScheduleCadence::Interval { minutes: 15 };
         assert!(upsert(input("/imagine a sketch", interval)).is_err());
         assert!(upsert(input("/video a walk", interval)).is_err());
+        assert!(upsert(input("/music a calm loop", interval)).is_err());
+        assert!(upsert(input("/deepresearch toml crates", interval)).is_err());
         assert!(upsert(input("Review changes", ScheduleCadence::Interval { minutes: 14 })).is_err());
         let mut elevated = input("Review changes", interval);
         elevated.permission = Permission::FullAccess;

@@ -232,7 +232,8 @@ pub struct HollowTurnRequest {
     pub pre_request: Option<bool>,
     #[serde(default)]
     pub batch_ofs01: Option<bool>,
-    /// Gemini web's Video tool: 1 landscape, 2 portrait, 0 off (`hollow.js` `buildOfs0Payload`).
+    /// Gemini web's media tools: Video 1 landscape or 2 portrait, 3 Create music, 4 a Deep
+    /// Research plan and 5 its Start research turn, 0 off (`hollow.js` `buildOfs0Payload`).
     #[serde(default)]
     pub media_tool: u8,
 }
@@ -292,6 +293,9 @@ pub struct HollowTurnResult {
     pub chat_title: Option<String>,
     pub linked_connectors: Vec<String>,
     pub tool_calls: Vec<(String, String, i64)>,
+    /// Gemini applied one of the account's own skills (Customize › Skills) in this turn: its own
+    /// `expand_skills` call came in some frame (live 2026-12-19, docs/research/gemini-ideas-2026-12-19.md).
+    pub skills: bool,
     pub announced_entries: Vec<usize>,
     pub status_error: Option<String>,
     pub usage_limit: Option<String>,
@@ -996,10 +1000,19 @@ pub async fn delete_all_chats(app: &AppHandle) -> Result<usize, String> {
     Ok(deleted)
 }
 
-/// Delete one conversation in the active account (`GzXR5e` with `["c_<hex>"]`): a failed attempt
-/// Progravity made (owner-approved 2026-12-06), a video's own chat, or every chat in developer mode
-/// (`delete_all_chats`). Never call on a user's chat otherwise.
+/// Delete a failed attempt Progravity made (owner-approved 2026-12-06), a video's own chat, or every
+/// chat in developer mode (`delete_all_chats`). See [`delete_conversation`].
 pub async fn delete_failed_attempt(app: &AppHandle, path: &str) -> Result<(), String> {
+    delete_conversation(app, path).await?;
+    crate::log::add(format!("deleted failed attempt {path}"));
+    Ok(())
+}
+
+/// Delete one conversation in the active account (`GzXR5e` with `["c_<hex>"]`): one of the callers
+/// above, or a chat the user deleted in Progravity (owner, 2026-12-20, notebooks.rs). Never call on
+/// another of the user's chats. A conversation the account does not have answers the same as a
+/// deleted one.
+pub async fn delete_conversation(app: &AppHandle, path: &str) -> Result<(), String> {
     let hex = path
         .strip_prefix("/app/")
         .filter(|h| crate::binding::channel::is_hex_id(h))
@@ -1010,8 +1023,53 @@ pub async fn delete_failed_attempt(app: &AppHandle, path: &str) -> Result<(), St
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(format!("GzXR5e failed: {res}"));
     }
-    crate::log::add(format!("deleted failed attempt /app/{hex}"));
     Ok(())
+}
+
+/// Delete one of the active account's notebooks, with the chats in it (`Nwkn9`), when its project is
+/// removed in Progravity (owner, 2026-12-20: "Delete with its chats").
+pub async fn delete_notebook(app: &AppHandle, notebook: &str) -> Result<(), String> {
+    ensure_bootstrapped(app).await?;
+    let res = run_step(app, "delete_notebook", json!({ "notebookId": notebook })).await?;
+    if res["ok"].as_bool() != Some(true) {
+        return Err(format!("Gemini did not delete the notebook ({}, HTTP {}, error {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"], res["error"]));
+    }
+    Ok(())
+}
+
+/// The active account's notebooks whose name starts with `prefix`, as (id, name) (`CNgdBe`).
+pub async fn notebooks(app: &AppHandle, prefix: &str) -> Result<Vec<(String, String)>, String> {
+    ensure_bootstrapped(app).await?;
+    let res = run_step(app, "list_notebooks", json!({ "prefix": prefix })).await?;
+    if res["ok"].as_bool() != Some(true) {
+        return Err(format!("Gemini's notebooks could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
+    }
+    Ok(res["notebooks"].as_array().into_iter().flatten()
+        .filter_map(|n| Some((n["id"].as_str()?.to_string(), n["name"].as_str()?.to_string()))).collect())
+}
+
+/// Make a notebook named `name` in the active account (`oMH3Zd`, owner-approved 2026-12-19); its id.
+pub async fn create_notebook(app: &AppHandle, name: &str) -> Result<String, String> {
+    ensure_bootstrapped(app).await?;
+    let res = run_step(app, "create_notebook", json!({ "name": name })).await?;
+    match res["id"].as_str() {
+        Some(id) if res["ok"].as_bool() == Some(true) => Ok(id.to_string()),
+        _ => Err(format!("Gemini did not make the notebook ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"])),
+    }
+}
+
+/// Put the conversation at `path` (`/app/<hex>`) into a notebook of the active account (`MUAZcd`).
+/// `Ok(false)`: Gemini has no such conversation (deleted on its page).
+pub async fn move_to_notebook(app: &AppHandle, path: &str, notebook: &str) -> Result<bool, String> {
+    let hex = path.strip_prefix("/app/").filter(|h| crate::binding::channel::is_hex_id(h))
+        .ok_or_else(|| format!("invalid conversation path '{path}'"))?;
+    ensure_bootstrapped(app).await?;
+    let res = run_step(app, "move_to_notebook", json!({ "conversationId": format!("c_{hex}"), "notebookId": notebook })).await?;
+    match (res["ok"].as_bool(), res["stage"].as_str()) {
+        (Some(true), _) => Ok(true),
+        (_, Some("conversation_gone")) => Ok(false),
+        (_, stage) => Err(format!("Gemini did not move the chat ({}, HTTP {}, error {}).", stage.unwrap_or("unknown"), res["status"], res["error"])),
+    }
 }
 
 /// Read the active account's usage limits (`current` 5-hourly and `weekly` pools) via the
@@ -1249,6 +1307,43 @@ pub async fn fetch_video(app: &AppHandle, conversation_id: &str, reply_id: Optio
     })
 }
 
+/// Where a Deep Research run stands, from its chat as Gemini web reads it.
+pub enum ResearchState {
+    /// The chat has no turn with that reply (yet).
+    Missing,
+    /// Gemini's current step ("Researching websites...") and how many sites it has read.
+    Working { progress: String, sites: u64 },
+    /// The report as Markdown with "[cite: N]" marks, and each mark's source (number, URL, title).
+    Ready { markdown: String, sources: Vec<(u64, String, String)> },
+    /// Gemini's reason, if it gave one.
+    Stopped(String),
+}
+
+/// Read conversation `conversation_id` for reply `reply_id`'s Deep Research run (`hollow.js`).
+pub async fn fetch_research(app: &AppHandle, conversation_id: &str, reply_id: &str) -> Result<ResearchState, String> {
+    open(app).await?;
+    let res = run_step(app, "fetch_research", json!({ "conversationId": conversation_id, "replyId": reply_id })).await?;
+    let state = res["state"].as_str().unwrap_or("");
+    // Counts and flags only, for the log.
+    append_hollow_log(&format!("research: read {} {} {} {}", if state.is_empty() { res["stage"].as_str().unwrap_or("?") } else { state },
+        res["status"], res["shape"], res["sites"]));
+    if res["ok"].as_bool() != Some(true) {
+        return Err(format!("Gemini's research could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
+    }
+    let text = |k: &str| res[k].as_str().unwrap_or("").to_string();
+    Ok(match state {
+        "ready" => ResearchState::Ready {
+            markdown: text("markdown"),
+            sources: res["sources"].as_array().into_iter().flatten().filter_map(|s| Some((
+                s[0].as_u64()?, s[1].as_str()?.to_string(), s[2].as_str().unwrap_or("").to_string(),
+            ))).collect(),
+        },
+        "stopped" => ResearchState::Stopped(text("reason")),
+        "missing" => ResearchState::Missing,
+        _ => ResearchState::Working { progress: text("progress"), sites: res["sites"].as_u64().unwrap_or(0) },
+    })
+}
+
 /// Run one standalone `processSession` turn with its own isolated `HollowCapture` slot.
 #[cfg(debug_assertions)] // Used by the debug bridge hollow_turn and hollow_look actions.
 pub async fn run_turn(
@@ -1384,6 +1479,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                 chat_title: None,
                 linked_connectors: Vec::new(),
                 tool_calls: Vec::new(),
+                skills: false,
                 announced_entries: Vec::new(),
                 status_error: Some(UNCERTAIN_SEND.into()),
                 usage_limit: None,
@@ -1421,6 +1517,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut chat_title = None;
     let mut linked_connectors = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut skills = false;
     let mut announced_entries = Vec::new();
     let mut status_error = None;
     // The page's own error code (`hollow.js` `errCode`, `http_<status>`), kept for hollow.log; the
@@ -1596,6 +1693,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                             linked_connectors = frame.linked_connectors;
                         }
                         if !frame.tool_calls.is_empty() {
+                            skills |= frame.tool_calls.iter().any(|(_, name, _)| name == "expand_skills");
                             tool_calls = frame.tool_calls;
                         }
                         if frame.done && done_at.is_none() {
@@ -1690,6 +1788,7 @@ pub(crate) async fn run_turn_streaming_with_id(
         chat_title,
         linked_connectors,
         tool_calls,
+        skills,
         announced_entries,
         status_error,
         usage_limit,

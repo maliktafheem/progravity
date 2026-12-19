@@ -2,15 +2,16 @@
 // suggestions taken from what the app knows about the project instead of generic examples.
 import { useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { BookOpen, Bug, CircleX, FileSearch2, FileText, GitBranch, History, Zap, type LucideIcon } from 'lucide-react';
+import { BookOpen, Bug, CircleX, FileCode, FileSearch2, FileText, FolderPlus, GitBranch, History, Image, Telescope, Zap, type LucideIcon } from 'lucide-react';
 import { bridge } from './tauri';
 import { newChatSuggestions, type Suggestion } from './logic';
-import { openSettings, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
+import { addProject, openSettings, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
 import { Composer } from './Composer';
 import { Button, Mark } from './ui';
 
 const ICONS: Record<Suggestion['key'], LucideIcon> = {
   review: FileSearch2, check: CircleX, agents: FileText, continue: History, explore: BookOpen, bugs: Bug,
+  research: Telescope, image: Image, script: FileCode,
 };
 
 const FASTER_STARTS_HIDDEN = 'progravity.fasterStartsHidden';
@@ -49,8 +50,9 @@ function pick(s: Suggestion) {
 export function NewChat() {
   // Every value here must be a primitive or a store reference: a fresh object would never compare equal
   // and would re-render forever.
-  const { project, name, branch, uncommitted, failedCheck, lastChat, firstChat } = useApp(useShallow(s => ({
+  const { project, plain, name, branch, uncommitted, failedCheck, lastChat, firstChat } = useApp(useShallow(s => ({
     project: s.project,
+    plain: !!s.projects.find(p => p.id === s.project)?.plain,
     firstChat: s.chats.length === 0,
     name: s.projects.find(p => p.id === s.project)?.name ?? 'your project',
     branch: s.git?.repo ? s.git.branch : null,
@@ -63,15 +65,16 @@ export function NewChat() {
   const [noAgents, setNoAgents] = useState(false);
   useEffect(() => {
     setNoAgents(false);
-    if (!project) return;
+    // A chat without a project has no project instructions to offer.
+    if (!project || plain) return;
     let live = true;
     bridge.invoke('agent_files_status', { project })
       .then(st => { if (live) setNoAgents(!st.files.some(f => f.scope === 'project')); })
       .catch(() => {});
     return () => { live = false; };
-  }, [project]);
-  const suggestions = useMemo(() => newChatSuggestions({ uncommitted, failedCheck, noAgents, lastChat, now: Date.now() }),
-    [uncommitted, failedCheck, noAgents, lastChat]);
+  }, [project, plain]);
+  const suggestions = useMemo(() => newChatSuggestions({ uncommitted, failedCheck, noAgents, lastChat, now: Date.now(), plain }),
+    [uncommitted, failedCheck, noAgents, lastChat, plain]);
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <div className="m-auto w-full max-w-[780px] py-8 max-[559px]:py-4">
@@ -81,10 +84,19 @@ export function NewChat() {
             <Mark size={30} className="relative" />
           </div>
           <h1 className="mt-4 font-display text-[26px] font-semibold tracking-[-0.02em] text-text">What should Gemini work on?</h1>
-          <p className="mt-1.5 flex items-center gap-2 text-[13px] text-muted">
-            <span className="font-medium text-text-2">{name}</span>
-            {branch && <span className="inline-flex items-center gap-1 font-mono text-[12px]"><GitBranch size={12} aria-hidden="true" />{branch}</span>}
-          </p>
+          {plain ? (
+            <p className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[13px] text-muted">
+              <span>No project. Files this chat makes stay in a folder of its own.</span>
+              <button type="button" onClick={() => void addProject()} className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-text-2 hover:bg-fill hover:text-text">
+                <FolderPlus size={13} aria-hidden="true" />Add a project folder
+              </button>
+            </p>
+          ) : (
+            <p className="mt-1.5 flex items-center gap-2 text-[13px] text-muted">
+              <span className="font-medium text-text-2">{name}</span>
+              {branch && <span className="inline-flex items-center gap-1 font-mono text-[12px]"><GitBranch size={12} aria-hidden="true" />{branch}</span>}
+            </p>
+          )}
         </div>
         {/* Room above the box for its status lines (connecting, a queued message), which sit just over it. */}
         <div className="mt-10 max-[559px]:mt-5"><Composer /></div>

@@ -17,6 +17,33 @@ export const PERM_TONE: Record<Perm, string> = { plan: 'text-plan', ask: 'text-t
 export const isPerm = (v: unknown): v is Perm => typeof v === 'string' && Object.hasOwn(PERMS, v);
 
 /** A saved choice wins; otherwise the old Auto switch decides once (on means Auto, else Ask first). */
+/** The built-in project of chats without a project (store.rs PLAIN). */
+export const PLAIN = 'chats';
+
+/** What Gemini gets for /imagine, /video, /music and /deepresearch, by kind: the command and the
+ *  instruction that goes before the user's words. */
+export const COMMAND_ASKS = {
+  image: ['imagine', 'Generate an image with generate_image (with a path if the project needs it):\n\n'],
+  video: ['video', 'Generate a video with generate_video (with a path if the project needs it):\n\n'],
+  music: ['music', 'Generate music with generate_music (with a path if the project needs it):\n\n'],
+  research: ['deepresearch', 'Run a deep research with deep_research and save its report as a new Markdown file in the project (a fitting path such as docs/research/<topic>.md):\n\n'],
+} as const;
+/** A message as the user typed it: the chat shows `/imagine a cat`, not the instruction Gemini got
+ *  (owner, 2026-12-20: "Show what I typed"). Other text is unchanged. */
+export function typedText(text: string): string {
+  for (const [command, ask] of Object.values(COMMAND_ASKS)) {
+    if (text.startsWith(ask)) return `/${command} ${text.slice(ask.length)}`;
+  }
+  return text;
+}
+
+/** The folder a chat works in: its own for a chat without a project, else its worktree or project. */
+export function chatRoot(p: { path: string; plain?: boolean } | undefined, chat: { id: string; worktree?: { path: string } | null } | null | undefined): string | null {
+  if (!p) return null;
+  if (p.plain) return chat ? `${p.path}\\${chat.id}` : null;
+  return chat?.worktree?.path ?? p.path;
+}
+
 export function initialPerm(saved: unknown, oldAuto: unknown): Perm {
   return isPerm(saved) ? saved : oldAuto === true ? 'auto' : 'ask';
 }
@@ -46,7 +73,7 @@ const DONE: Record<string, string> = {
   list_files: 'Listed', read_file: 'Read', view_media: 'Asked to see', edit_file: 'Edited', write_file: 'Wrote', exec_command: 'Ran', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Found', grep_search: 'Searched', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Asked you', exit_plan_mode: 'Plan sent',
   start_agent: 'Started subagent', wait_agent: 'Waited for', cancel_agent: 'Stopped subagent', list_agents: 'Listed subagents',
-  use_skill: 'Used skill', remember: 'Remembered', screenshot: 'Looked at', generate_image: 'Generated image', generate_video: 'Generated video', save_image: 'Saved image',
+  use_skill: 'Used skill', remember: 'Remembered', screenshot: 'Looked at', generate_image: 'Generated image', generate_video: 'Generated video', generate_music: 'Generated music', deep_research: 'Deep research', save_image: 'Saved image',
   mcp_list_tools: 'Listed MCP tools', mcp_call: 'Called MCP tool',
 };
 const FAILED: Record<string, string> = {
@@ -54,7 +81,7 @@ const FAILED: Record<string, string> = {
   list_files: 'List', read_file: 'Read', view_media: 'Ask to see', edit_file: 'Edit', write_file: 'Write', exec_command: 'Run', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Find', grep_search: 'Search', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Ask you', exit_plan_mode: 'Send plan',
   start_agent: 'Start subagent', wait_agent: 'Wait for', cancel_agent: 'Stop subagent', list_agents: 'List subagents',
-  use_skill: 'Use skill', remember: 'Remember', screenshot: 'Look at', generate_image: 'Generate image', generate_video: 'Generate video', save_image: 'Save image',
+  use_skill: 'Use skill', remember: 'Remember', screenshot: 'Look at', generate_image: 'Generate image', generate_video: 'Generate video', generate_music: 'Generate music', deep_research: 'Deep research', save_image: 'Save image',
   mcp_list_tools: 'List MCP tools', mcp_call: 'Call MCP tool',
 };
 /** view_media answers now (a look), unless Gemini asked for the real file with the next message. */
@@ -93,7 +120,8 @@ export function stepArg(t: ToolEvent): string {
     case 'use_skill': return s(a.name) + (s(a.file) ? ` / ${s(a.file)}` : '');
     case 'remember': return s(a.text);
     case 'screenshot': return s(a.window) || 'the screen';
-    case 'generate_image': case 'generate_video': return s(a.path) || s(a.prompt);
+    case 'generate_image': case 'generate_video': case 'generate_music': return s(a.path) || s(a.prompt);
+    case 'deep_research': return s(a.path) || s(a.question);
     case 'mcp_list_tools': return s(a.server) || 'configured servers';
     case 'mcp_call': return [s(a.server), s(a.tool)].filter(Boolean).join('/');
   }
@@ -141,7 +169,7 @@ export function detailLines(t: ToolEvent): Line[] {
   });
 }
 
-const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image into a file', generate_video: 'generate a video into a file', save_image: 'save an image into a file',
+const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image into a file', generate_video: 'generate a video into a file', generate_music: 'generate music into a file', deep_research: 'run a deep research and save its report into a file', save_image: 'save an image into a file',
   // Listing may start the local MCP servers (programs on this computer), so the card says so.
   mcp_list_tools: 'start your local MCP servers and list their tools' };
 
@@ -598,8 +626,8 @@ export const STOPPED_BY_USER = 'The user stopped this reply, so this call was no
 export const stoppedStep = (t: ToolEvent) => !t.ok && !!t.summary && STOPPED_BY_USER.startsWith(t.summary.replace(/\.$/, ''));
 
 export interface Changed { path: string; add: number; del: number; image?: boolean }
-/** The Changed list's word for a saved image or video. */
-export const mediaLabel = (path: string) => /\.mp4$/i.test(path) ? 'new video' : 'new image';
+/** The Changed list's word for a file a tool made: an image, video, track or deep_research report. */
+export const mediaLabel = (path: string) => /\.mp4$/i.test(path) ? 'new video' : /\.mp3$/i.test(path) ? 'new track' : /\.md$/i.test(path) ? 'new report' : 'new image';
 /** Files this chat changed, in the order first changed, with their +/− from each edit's summary ("+9 −2").
  *  An image or video Gemini saved (save_image, generate_image, generate_video) has no lines: it is marked as one. */
 export function changedFiles(messages: Message[], liveTools: ToolEvent[] = []): Changed[] {
@@ -1040,7 +1068,7 @@ export function rankPalette<T extends PaletteMatchable>(items: T[], query: strin
 
 /** One suggestion on the new-chat screen: what the app knows about the project, most useful first. */
 export interface Suggestion {
-  key: 'review' | 'check' | 'agents' | 'continue' | 'explore' | 'bugs';
+  key: 'review' | 'check' | 'agents' | 'continue' | 'explore' | 'bugs' | 'research' | 'image' | 'script';
   label: string;
   /** Short fact on the right: "3 files", "2h ago". */
   meta?: string;
@@ -1053,8 +1081,17 @@ export interface Suggestion {
 export function newChatSuggestions(p: {
   uncommitted: number; failedCheck: string | null; noAgents: boolean;
   lastChat: { id: string; title: string; updated: number } | null; now: number;
+  /** A chat without a project: starters for one-off work instead of the project's. */
+  plain?: boolean;
 }): Suggestion[] {
   const out: Suggestion[] = [];
+  if (p.plain) {
+    if (p.lastChat) out.push({ key: 'continue', label: `Continue “${p.lastChat.title}”`, meta: ago(p.lastChat.updated, p.now), chat: p.lastChat.id });
+    out.push({ key: 'research', label: 'Research a topic in depth', meta: 'Deep research', text: '/deepresearch ' });
+    out.push({ key: 'image', label: 'Make an image', text: '/imagine ' });
+    out.push({ key: 'script', label: 'Write a small script', text: 'Write a small script that ' });
+    return out;
+  }
   if (p.uncommitted > 0) out.push({ key: 'review', label: 'Review my uncommitted changes', meta: `${p.uncommitted} ${p.uncommitted === 1 ? 'file' : 'files'}` });
   if (p.failedCheck) out.push({ key: 'check', label: `Fix the failing ${p.failedCheck} check`, text: `The ${p.failedCheck} check fails. Run it, find the cause and fix it.` });
   if (p.noAgents) out.push({ key: 'agents', label: 'Create AGENTS.md', meta: 'Gemini reads it in every chat', text: 'Write an AGENTS.md for this project: how to build, test and run it, and the rules to follow.' });

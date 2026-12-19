@@ -1,7 +1,7 @@
 [package]
 name = "progravity"
 default-run = "progravity"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 license = "MIT"
 publish = false

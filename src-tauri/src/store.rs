@@ -31,9 +31,42 @@ pub struct Project {
     /// SHA-256 of the exact `.agents/hooks.json` / `.agents/mcp.json` text the owner approved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub approved_configs: std::collections::BTreeMap<String, String>,
+    /// The built-in home of chats without a project ([`PLAIN`]): each of its chats works in a
+    /// folder of its own, `<path>/<chat id>`, deleted with the chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plain: bool,
 }
 
 fn instructions_enabled() -> bool { true }
+
+/// The id of the built-in project that holds chats without a project (owner, 2026-12-19: "a user
+/// can have a chat without a project as well"). The sidebar lists its chats as Chats.
+pub const PLAIN: &str = "chats";
+/// Where chats without a project keep their folders, in the app's data folder.
+const PLAIN_DIR: &str = "chats";
+
+/// Ids of new chats without a project whose first turn is being prepared: the folder exists before
+/// the chat is saved, so the turn has its root. The first save under the id makes the chat
+/// ([`prepare_chat`]). Locked after DATA, never before.
+static RESERVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// An id and folder for a new chat without a project.
+pub(crate) fn reserve_plain_chat() -> Result<String, String> {
+    let id = new_id();
+    std::fs::create_dir_all(plain_folder(&folder()?, &id)).map_err(|e| format!("The chat's folder could not be made: {e}"))?;
+    RESERVED.lock().unwrap().push(id.clone());
+    Ok(id)
+}
+
+fn reserved(id: &str) -> bool {
+    RESERVED.lock().unwrap().iter().any(|r| r == id)
+}
+
+/// The folder the store was loaded from: the app's data folder (a test's own folder in tests).
+pub(crate) fn folder() -> Result<PathBuf, String> {
+    let g = DATA.lock().unwrap();
+    g.as_ref().and_then(|(path, _)| path.parent().map(Path::to_path_buf)).ok_or_else(|| "The app's data folder is unavailable.".into())
+}
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Message {
@@ -61,6 +94,9 @@ pub struct Message {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_note: Option<String>,
+    /// Gemini applied one of the account's own skills (Customize › Skills) in this reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skills: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// The user's attachments: name, size and whether it is an image (attach.rs `record`).
@@ -167,6 +203,9 @@ pub struct Chat {
     pub account_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_urls: Vec<String>,
+    /// The Gemini notebook this chat's conversations were moved into (notebooks.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notebook: Option<NotebookPlace>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_notes: Option<String>,
     /// Reviewed handoff preamble carried by a forked chat until its first turn starts.
@@ -213,6 +252,24 @@ pub struct Chat {
     /// An interrupted reply the user chose to keep paused, so the next start does not list it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept_paused: Option<String>,
+}
+
+/// Where a chat's Gemini conversations are: notebook `id`, with every conversation up to `url`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct NotebookPlace {
+    pub id: String,
+    pub url: String,
+}
+
+/// A chat whose Gemini conversations are not yet all in its project's notebook (notebooks.rs).
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotebookWork {
+    pub chat: String,
+    pub project: String,
+    /// The current conversation, then any earlier ones still to move.
+    pub urls: Vec<String>,
+    /// The notebook the chat's conversations went to before (another project's, or a deleted one).
+    pub moved_to: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,8 +319,115 @@ pub fn load(path: PathBuf) -> Result<(), String> {
     }
     data.queue_pause = data.chats.iter().any(|c| c.input.has_queue())
         .then(|| "The app restarted. Resume the queue when ready.".into());
+    if let Some(dir) = path.parent() { ensure_plain(&mut data, dir); }
     *DATA.lock().unwrap() = Some((path, data));
     Ok(())
+}
+
+/// Add the built-in project for chats without a project, or bring its folder up to date.
+fn ensure_plain(data: &mut Data, data_dir: &Path) {
+    let dir = data_dir.join(PLAIN_DIR);
+    if let Err(e) = std::fs::create_dir_all(&dir) { crate::log::add(format!("chats: could not make the folder for chats without a project ({e})")); }
+    // An empty folder of no chat: a new chat whose first turn never started.
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let known = name.to_str().is_some_and(|id| data.chats.iter().any(|c| c.id == id));
+        if !known && entry.file_type().is_ok_and(|t| t.is_dir()) { let _ = std::fs::remove_dir(entry.path()); }
+    }
+    let path = dir.to_string_lossy().into_owned();
+    match data.projects.iter_mut().find(|p| p.plain) {
+        Some(p) => p.path = path,
+        None => data.projects.push(Project { id: PLAIN.into(), name: "Chats".into(), path, instructions_enabled: false,
+            context_folders: Vec::new(), permission_rules: Vec::new(), approved_configs: Default::default(), plain: true }),
+    }
+}
+
+/// The folder of a chat without a project; `id` is the top-level chat's.
+fn plain_folder(data_dir: &Path, id: &str) -> PathBuf {
+    data_dir.join(PLAIN_DIR).join(id)
+}
+
+/// Delete a chat's own folder (chats without a project). A chat moved into a project took its
+/// files along, so most have none.
+fn remove_plain_folder(data_dir: &Path, id: &str) {
+    let dir = plain_folder(data_dir, id);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.is_dir() && crate::tools::check_link(&dir, &meta).is_ok() => {
+            if let Err(e) = std::fs::remove_dir_all(&dir) { crate::log::add(format!("chats: could not delete a chat's folder ({e})")); }
+        }
+        _ => {}
+    }
+}
+
+/// The folder of chat `id` if it has no project ([`copy_plain_files`] copies from it).
+pub(crate) fn chat_folder(id: &str) -> Result<PathBuf, String> {
+    Ok(plain_folder(&folder()?, id))
+}
+
+/// Copy the files in `dir`, a chat's own folder ([`chat_folder`]), into `root`, the project the
+/// chat moves to, at the same paths. Nothing is copied when one would replace a file there, and a
+/// failed copy takes back what it copied. Touches no store data, so it can run inside an update.
+pub(crate) fn copy_plain_files(dir: &Path, root: &Path) -> Result<(), String> {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else { return Ok(()) };
+    crate::tools::check_link(dir, &meta).map_err(|_| "The chat's folder is a link.")?;
+    let mut files = vec![];
+    let mut folders = vec![PathBuf::new()];
+    while let Some(rel) = folders.pop() {
+        for entry in std::fs::read_dir(dir.join(&rel)).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let rel = rel.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            crate::tools::check_link(&entry.path(), &meta).map_err(|_| format!("{} in the chat's folder is a link.", rel.display()))?;
+            if meta.is_dir() { folders.push(rel); } else { files.push(rel); }
+        }
+    }
+    let taken: Vec<String> = files.iter().filter(|rel| std::fs::symlink_metadata(root.join(rel)).is_ok())
+        .map(|rel| rel.display().to_string()).collect();
+    if !taken.is_empty() {
+        let more = if taken.len() > 3 { format!(" and {} more", taken.len() - 3) } else { String::new() };
+        return Err(format!("The project already has {}{more}, which this chat also made. Rename or remove it there first.",
+            taken[..taken.len().min(3)].join(", ")));
+    }
+    let mut copied = vec![];
+    for rel in &files {
+        match crate::tools::copy_new_into(root, rel, &dir.join(rel)) {
+            Ok(to) => copied.push(to),
+            Err(e) => {
+                for to in copied { let _ = std::fs::remove_file(to); }
+                return Err(format!("The chat's files could not be moved: {e}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A subagent's chat follows its parent chat into another project.
+pub(crate) fn move_subagents(parent: &str, project: &str) -> Result<(), String> {
+    let mut g = DATA.lock().unwrap();
+    let (path, data) = g.as_mut().expect("store not loaded");
+    let mut moved = false;
+    for c in data.chats.iter_mut().filter(|c| c.parent.as_deref() == Some(parent) && c.project != project) {
+        c.project = project.into();
+        moved = true;
+    }
+    if moved { save_data(path, data)?; }
+    Ok(())
+}
+
+/// Delete the folder of chat `id` (a chat without a project, or one that just left it).
+pub(crate) fn remove_chat_folder(id: &str) {
+    if let Ok(dir) = folder() { remove_plain_folder(&dir, id); }
+}
+
+/// Whether `root` is the folder of a chat without a project (it lives in the data folder, which
+/// is never a project, as worktrees do).
+pub(crate) fn is_plain_workspace(root: &Path) -> bool {
+    let g = DATA.lock().unwrap();
+    let Some((path, data)) = g.as_ref() else { return false };
+    let Some(dir) = path.parent().and_then(|d| d.join(PLAIN_DIR).canonicalize().ok()) else { return false };
+    root.parent() == Some(dir.as_path()) && root.file_name().and_then(|n| n.to_str()).is_some_and(|id| {
+        data.chats.iter().any(|c| c.id == id && c.parent.is_none() && c.project == PLAIN) || reserved(id)
+    })
 }
 
 fn with<R>(f: impl FnOnce(&mut Data) -> R, save: bool) -> R {
@@ -563,7 +727,7 @@ pub fn add_project(path: String) -> Project {
         }
         let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone());
         let p = Project { id: new_id(), name, path, instructions_enabled: true, context_folders: Vec::new(),
-            permission_rules: Vec::new(), approved_configs: Default::default() };
+            permission_rules: Vec::new(), approved_configs: Default::default(), plain: false };
         d.projects.push(p.clone());
         p
     }, true)
@@ -711,6 +875,7 @@ pub fn set_project_config_approval(id: &str, name: &str, sha256: Option<String>)
 /// Forget a project and its chats (files on disk are untouched). Returns the queued messages that
 /// went with them, as `delete_chat` does.
 pub fn remove_project(id: &str, after_commit: impl FnOnce()) -> Result<Vec<(String, String)>, String> {
+    if id == PLAIN { return Err("Chats without a project cannot be removed as a whole. Delete them one by one.".into()); }
     let dropped = remove(Some(id), |c| c.project == id)?;
     // Scheduled starts hold the schedule mutex while acquiring harness control.
     // Once the project is gone no new run can start, so release control first.
@@ -791,10 +956,19 @@ pub fn chat_project_effective(chat_id: &str) -> Option<Project> {
 fn effective_workspace(chat_id: &str) -> Option<(Project, Option<String>)> {
     let g = DATA.lock().unwrap();
     let (path, data) = g.as_ref()?;
-    let chat = data.chats.iter().find(|c| c.id == chat_id)?;
+    let Some(chat) = data.chats.iter().find(|c| c.id == chat_id) else {
+        // A new chat without a project, before its first save.
+        if !reserved(chat_id) { return None; }
+        let mut project = data.projects.iter().find(|p| p.plain)?.clone();
+        project.path = plain_folder(path.parent()?, chat_id).to_string_lossy().into_owned();
+        return Some((project, Some(chat_id.into())));
+    };
     let owner = worktree_owner(data, chat)?;
     let mut project = data.projects.iter().find(|p| p.id == chat.project)?.clone();
-    let workspace_chat = if let Some(worktree) = &owner.worktree {
+    let workspace_chat = if project.plain {
+        project.path = plain_folder(path.parent()?, &owner.id).to_string_lossy().into_owned();
+        Some(owner.id.clone())
+    } else if let Some(worktree) = &owner.worktree {
         checked_worktree_path(path.parent()?, owner, worktree)?;
         project.path.clone_from(&worktree.path);
         Some(owner.id.clone())
@@ -813,6 +987,8 @@ pub(crate) fn workspace(project_id: &str, chat_id: Option<&str>) -> Result<(Proj
         let (project, workspace_chat) = effective_workspace(id).ok_or("That chat or its project no longer exists.")?;
         if project.id != project_id { return Err("That chat belongs to a different project.".into()); }
         Ok((project, workspace_chat))
+    } else if project_id == PLAIN {
+        Err("A chat without a project has its own folder once it starts.".into())
     } else {
         project(project_id).map(|project| (project, None)).ok_or_else(|| "This project is no longer in the app.".into())
     }
@@ -1054,9 +1230,16 @@ fn prepare_chat(data: &Data, chat: Option<&str>, active: &[String], parent: Opti
     if parent.is_some_and(|id| !data.chats.iter().any(|c| c.id == id && c.project == project && c.parent.is_none())) {
         return Err("The subagent's parent chat no longer exists in this project.".into());
     }
+    let mut fresh = None;
     if let Some(id) = chat {
-        let i = data.chats.iter().position(|c| c.id == id && c.project == project).ok_or("That chat no longer exists.")?;
-        return Ok((Some(i), data.chats[i].clone()));
+        match data.chats.iter().position(|c| c.id == id && c.project == project) {
+            Some(i) => return Ok((Some(i), data.chats[i].clone())),
+            None if project == PLAIN && parent.is_none() && !data.chats.iter().any(|c| c.id == id) && reserved(id) => {
+                RESERVED.lock().unwrap().retain(|r| r != id);
+                fresh = Some(id.to_string());
+            }
+            None => return Err("That chat no longer exists.".into()),
+        }
     }
     let oldest = if data.chats.len() >= MAX_CHATS {
         data.chats.iter().enumerate().filter(|(_, c)| !active.contains(&c.id) && Some(c.id.as_str()) != parent && !c.input.has_pending() &&
@@ -1067,9 +1250,9 @@ fn prepare_chat(data: &Data, chat: Option<&str>, active: &[String], parent: Opti
         return Err("Chat history is full. Finish or remove a chat first.".into());
     }
     Ok((oldest, Chat {
-        id: new_id(), project: project.into(), title: title.into(), title_source: TitleSource::Prompt,
+        id: fresh.unwrap_or_else(new_id), project: project.into(), title: title.into(), title_source: TitleSource::Prompt,
         pinned: false, archived: false, project_context_pending: false, prompt_version: 0, parent: parent.map(str::to_string), harness_run: None, worktree: None,
-        url: None, hollow_token: None, hollow_reply_id: None, hollow_turn_index: 0, turn_choice: None, updated: now(), last_seen_at: None, reply_finished_at: None, messages: vec![], pending_bangs: vec![], agent_context: vec![], input: Default::default(), previous_urls: vec![],
+        url: None, hollow_token: None, hollow_reply_id: None, hollow_turn_index: 0, turn_choice: None, updated: now(), last_seen_at: None, reply_finished_at: None, messages: vec![], pending_bangs: vec![], agent_context: vec![], input: Default::default(), previous_urls: vec![], notebook: None,
         account_id: account.into(), compact_notes: None, fork_preamble: None, fork_reason: None, fork_from_url: None, fork_tokens: 0, compact_snapshot: None, snapshot_attempted: None, last_page: None, recall_archived: 0,
         goal: None, tokens_trimmed: 0, tokens_trimmed_estimated: false, interrupted: None, kept_paused: None,
     }))
@@ -1110,6 +1293,12 @@ pub(crate) fn toggle_bang(chat: &str, id: &str, included: bool) -> Result<Vec<Ba
 
 fn save_chat(path: &std::path::Path, data: &mut Data, index: Option<usize>, next: Chat) -> Result<String, String> {
     let id = next.id.clone();
+    // A new chat without a project gets its folder before anything can work in it.
+    let new = index.is_none_or(|i| data.chats[i].id != id);
+    if new && next.project == PLAIN && next.parent.is_none() {
+        let dir = plain_folder(path.parent().ok_or("The app data folder is unavailable.")?, &id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("The chat's folder could not be made: {e}"))?;
+    }
     let replaced = if let Some(i) = index {
         Some((i, std::mem::replace(&mut data.chats[i], next)))
     } else {
@@ -1123,7 +1312,10 @@ fn save_chat(path: &std::path::Path, data: &mut Data, index: Option<usize>, next
         return Err(e.to_string());
     }
     if let Some((_, old)) = replaced.filter(|(_, old)| old.id != id) {
-        if let Some(root) = path.parent() { crate::chat::recall::remove(root, &old.id); }
+        if let Some(root) = path.parent() {
+            crate::chat::recall::remove(root, &old.id);
+            if old.parent.is_none() { remove_plain_folder(root, &old.id); }
+        }
     }
     Ok(id)
 }
@@ -1156,6 +1348,13 @@ pub fn fork_chat(
     next.fork_tokens = from_tokens;
     let summary = next.summary_data();
     save_chat(path, data, index, next)?;
+    // A chat without a project works in its own folder: the fork starts with a copy of it.
+    if project == PLAIN {
+        let dir = path.parent().ok_or("The app data folder is unavailable.")?;
+        let copied = plain_folder(dir, &summary.id).canonicalize().map_err(|e| e.to_string())
+            .and_then(|to| copy_plain_files(&plain_folder(dir, source_id), &to));
+        if let Err(e) = copied { crate::log::add(format!("chats: a fork's files could not be copied ({e})")); }
+    }
     Ok(summary)
 }
 
@@ -1344,6 +1543,26 @@ pub fn add_tool(chat: &str, msg: &str, ev: Value, tokens: u64) -> Result<(), Str
     })
 }
 
+/// Change the saved tool event of reply `msg` that `find` picks, and return it as saved. The chat's
+/// place in the list stays: this is a step finishing late (deep_research), not a new message.
+pub fn update_tool(chat: &str, msg: &str, find: impl Fn(&Value) -> bool, change: impl FnOnce(&mut Value)) -> Result<Value, String> {
+    update_chat_atomic(chat, |c| {
+        let ev = c.reply(msg)?.tools.iter_mut().find(|t| find(t)).ok_or("That step is no longer in the reply.")?;
+        change(ev);
+        Ok(ev.clone())
+    })
+}
+
+/// The saved deep_research steps whose report is still to come (starting or running): chat, reply and event.
+pub fn running_research() -> Vec<(String, String, Value)> {
+    let data = DATA.lock().unwrap();
+    let Some((_, d)) = data.as_ref() else { return vec![] };
+    d.chats.iter().flat_map(|c| c.messages.iter().filter(|m| m.role == "gemini").flat_map(move |m| m.tools.iter()
+        .filter(|t| t["name"] == "deep_research" && matches!(t["research"]["state"].as_str(), Some("starting" | "running")))
+        .map(move |t| (c.id.clone(), m.id.clone(), t.clone()))))
+        .collect()
+}
+
 /// Add to a reply's share of the conversation.
 pub fn add_tokens(chat: &str, msg: &str, tokens: u64) -> Result<u64, String> {
     let mut previous = 0;
@@ -1387,6 +1606,43 @@ impl Message {
 
 }
 
+/// The active account's chats with a conversation not yet in the notebook of `notebook(project)`
+/// (None: the project has no notebook yet, so all of it is to move). A subagent's chat goes with its
+/// parent's project; harness runs delete their own chats.
+pub fn notebook_work(account: &str, notebook: impl Fn(&str) -> Option<String>) -> Vec<NotebookWork> {
+    with(|d| d.chats.iter().filter(|c| c.account_id == account && c.harness_run.is_none()).filter_map(|c| {
+        let url = c.url.clone()?;
+        let project = c.parent.as_ref().and_then(|p| d.chats.iter().find(|o| o.id == *p)).map_or(&c.project, |o| &o.project).clone();
+        let want = notebook(&project);
+        let place = c.notebook.as_ref();
+        let urls = match place {
+            Some(p) if want.as_deref() == Some(p.id.as_str()) && p.url == url => return None,
+            // The same notebook: only conversations started since (a context handoff).
+            Some(p) if want.as_deref() == Some(p.id.as_str()) => {
+                let since = c.previous_urls.iter().position(|u| *u == p.url).map_or(0, |i| i + 1);
+                std::iter::once(url.clone()).chain(c.previous_urls[since..].iter().rev().cloned()).collect()
+            }
+            _ => std::iter::once(url.clone()).chain(c.previous_urls.iter().rev().cloned()).collect(),
+        };
+        Some(NotebookWork { chat: c.id.clone(), project, urls, moved_to: place.map(|p| p.id.clone()) })
+    }).collect(), false)
+}
+
+/// The Gemini conversations of the chats that match, current and earlier (harness runs delete their
+/// own): what Gemini deletes when they are deleted here (notebooks.rs `forget`).
+pub fn conversations(matches: impl Fn(&Chat) -> bool) -> Vec<String> {
+    with(|d| d.chats.iter().filter(|c| c.harness_run.is_none() && matches(c))
+        .flat_map(|c| c.url.iter().chain(&c.previous_urls).cloned()).collect(), false)
+}
+
+/// Record that the chat's conversations up to `url` are in `notebook`, without moving it in the list.
+pub fn set_notebook(chat: &str, notebook: &str, url: &str) -> Result<(), String> {
+    update_chat_atomic(chat, |c| {
+        c.notebook = Some(NotebookPlace { id: notebook.into(), url: url.into() });
+        Ok(())
+    })
+}
+
 /// Delete a chat and its subagents' chats. Returns the queued messages that went with them, as
 /// (chat, queued ID), for `chat::interaction::withdrawn`.
 pub fn delete_chat(id: &str) -> Result<Vec<(String, String)>, String> {
@@ -1419,7 +1675,10 @@ fn remove(project: Option<&str>, matches: impl Fn(&Chat) -> bool) -> Result<Vec<
     let mut dropped = vec![];
     for (_, c) in removed {
         crate::shell::forget_owned(&c.id);
-        if let Some(root) = &root { crate::chat::recall::remove(root, &c.id); }
+        if let Some(root) = &root {
+            crate::chat::recall::remove(root, &c.id);
+            if c.parent.is_none() { remove_plain_folder(root, &c.id); }
+        }
         // Check runs of a worktree chat are kept per chat; a project removal drops the whole store.
         if project.is_none() && c.worktree.is_some() {
             if let Err(error) = crate::checks::forget_chat(&c.project, &c.id) {
@@ -1718,6 +1977,49 @@ mod tests {
         assert_eq!(chat("Temperature -5 Check"), "Temperature -5 Check");
         assert_eq!(chat("HR2mVKMUcDhm-1"), "First prompt");
         assert_eq!(chat("@Progravity (For ask_user, step_for_you and exit_plan_mode: set key to JLtCK4hmZ88x followed by a da"), "First prompt");
+    }
+
+    #[test]
+    fn notebook_work_lists_each_conversation_not_yet_in_its_projects_notebook() {
+        use super::*;
+        let _store = TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join("chats.json");
+        let chat = |id: &str, project: &str, extra: serde_json::Value| {
+            let mut c = serde_json::json!({ "id": id, "project": project, "title": id, "updated": 0, "messages": [], "account_id": "a" });
+            c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            c
+        };
+        let place = |id: &str, url: &str| serde_json::json!({ "id": id, "url": url });
+        let chats = serde_json::json!({ "projects": [], "chats": [
+            chat("new", "p", serde_json::json!({ "url": "/app/aa" })),
+            chat("handoff", "p", serde_json::json!({ "url": "/app/b3", "previous_urls": ["/app/b1", "/app/b2"], "notebook": place("N", "/app/b1") })),
+            chat("done", "p", serde_json::json!({ "url": "/app/cc", "notebook": place("N", "/app/cc") })),
+            chat("moved", "q", serde_json::json!({ "url": "/app/d2", "previous_urls": ["/app/d1"], "notebook": place("N", "/app/d2") })),
+            chat("unsent", "p", serde_json::json!({})),
+            chat("other-account", "p", serde_json::json!({ "url": "/app/ee", "account_id": "b" })),
+            chat("harness", "p", serde_json::json!({ "url": "/app/ff", "harness_run": "r" })),
+            chat("subagent", "x", serde_json::json!({ "url": "/app/gg", "parent": "moved" })),
+        ]});
+        std::fs::write(&path, chats.to_string()).unwrap();
+        load(path).unwrap();
+        let ids = |p: &str| match p { "p" => Some("N".to_string()), "q" => Some("M".to_string()), _ => None };
+        let work = notebook_work("a", ids);
+        let found: Vec<(&str, &str, Vec<&str>, Option<&str>)> = work.iter()
+            .map(|w| (w.chat.as_str(), w.project.as_str(), w.urls.iter().map(String::as_str).collect(), w.moved_to.as_deref())).collect();
+        assert_eq!(found, [
+            ("new", "p", vec!["/app/aa"], None),
+            // Only what started after the last move, newest first.
+            ("handoff", "p", vec!["/app/b3", "/app/b2"], Some("N")),
+            // Moved to another project: all of it goes to that project's notebook.
+            ("moved", "q", vec!["/app/d2", "/app/d1"], Some("N")),
+            // A subagent's chat goes with its parent's project.
+            ("subagent", "q", vec!["/app/gg"], None),
+        ]);
+        // A project without a notebook yet moves everything.
+        assert_eq!(notebook_work("a", |_| None).len(), 5);
+        set_notebook("new", "N", "/app/aa").unwrap();
+        assert!(notebook_work("a", ids).iter().all(|w| w.chat != "new"));
     }
 
     #[test]

@@ -684,6 +684,12 @@ async (step, a) => {
       inner[54] = [];
       inner[55] = [[opts.mediaTool === 2 ? 17 : 16]];
     }
+    // Gemini web's Create music tool (Lyria), as its page sent it on 2026-12-19: the message's field 10
+    // holds tool 3 in its field 7.11, field 50 is 21, and the header and field 23 name feature 5.
+    // Unlike Video it works as a chat's first turn. The page's newer feature list goes with it.
+    if (opts.mediaTool === 3) {
+      inner[0].push(null, null, [null, null, null, null, null, null, [null, null, null, null, null, null, null, null, null, null, 3]]);
+    }
     inner[1] = [locale];
     inner[3] = bgToken || ''; // Field 4 (.1.8.5.1.4): BotGuard attestation token (qh = SHA-256(queryText + salt))
     inner[4] = salt;          // Field 5 (.1.8.5.1.5): 16-byte hex salt
@@ -700,7 +706,8 @@ async (step, a) => {
       // Field 46 (0-based index 45): temporary chat flag (stays out of Gemini history).
       inner[45] = 1;
     }
-    inner[49] = 0; // .1.8.5.1.50
+    // .1.8.5.1.50: 21 for music, 1 for Deep Research.
+    inner[49] = opts.mediaTool === 3 ? 21 : opts.mediaTool === 4 || opts.mediaTool === 5 ? 1 : 0;
     inner[53] = 0; // .1.8.5.1.54
     inner[59] = uuid;
     inner[61] = []; // .1.8.5.1.62 (GeminiInChromeMetadata)
@@ -724,8 +731,24 @@ async (step, a) => {
     inner[91] = 1;   // .1.8.5.1.92 int 1
     inner[96] = 0;   // .1.8.5.1.97 int 0
     inner[98] = 1;   // .1.8.5.1.99 int 1
+    // Gemini web's Deep research tool, as its page sent it on 2026-12-19: 4 asks for the research plan
+    // (Gemini answers with a plan and a Start research button), 5 is the button's turn, which starts
+    // the research on Google's side. Both name feature 1 and set fields 55 and 56; the start also
+    // sets field 98.
+    if (opts.mediaTool === 4 || opts.mediaTool === 5) {
+      inner[54] = [[[[1]]]];
+      inner[55] = [[1]];
+      if (opts.mediaTool === 5) inner[97] = [0, 1];
+    }
+    const feature = opts.mediaTool === 3 ? 5 : opts.mediaTool === 4 || opts.mediaTool === 5 ? 1 : 0;
+    if (feature) {
+      inner[22] = [null, null, null, null, null, null, null, [1, null, [feature], null, 1]];
+      inner[30] = [4, 52, 27, 28, 48, 54, 16, 19, 12, 41];
+    }
+    const head = [1, modelHexId, locale, uuid];
+    if (feature) head[4] = [1, null, [feature], null, 1];
     return [[
-      [1, modelHexId, locale, uuid],
+      head,
       0,
       null,
       null,
@@ -735,6 +758,74 @@ async (step, a) => {
       [null, null, null, null, [inner, null, null, 1]],
     ]];
   };
+
+  // Read-only: the newest turns of conversation `cid` as Gemini web reads a chat (hNvQHb). Returns
+  // { turns } or { error } with the reply's shape in types and sizes only, for the log.
+  const readTurns = async cid => {
+    const qs = new URLSearchParams({ rpcids: 'hNvQHb', 'source-path': `/app/${cid.slice(2)}`, hl: 'en-GB',
+      _reqid: String((state.reqId += 100000)), rt: 'c' });
+    if (tokens.cfb2h) qs.set('bl', tokens.cfb2h);
+    if (tokens.FdrFJe) qs.set('f.sid', tokens.FdrFJe);
+    const freq = JSON.stringify([[['hNvQHb', JSON.stringify([cid, 4, null, 1, [1], [4], null, 1]), null, 'generic']]]);
+    const res = await fetch(`${BATCH_ENDPOINT}?${qs.toString()}`, {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.SNlM0e)}&`,
+    });
+    if (!res.ok) return { error: { ok: false, stage: 'read_failed', status: res.status } };
+    const txt = await res.text();
+    let turns = null;
+    const kind = v => Array.isArray(v) ? `a${v.length}` : v === null ? 'n' : typeof v === 'string' ? `s${v.length}` : typeof v;
+    let seen = 'no_row';
+    for (const line of txt.split('\n')) {
+      if (!line.startsWith('[')) continue;
+      let rows; try { rows = JSON.parse(line); } catch { continue; }
+      for (const row of rows) {
+        if (Array.isArray(row) && row[0] === 'wrb.fr' && row[1] === 'hNvQHb') {
+          seen = row.map(kind).join(',') + (Array.isArray(row[5]) ? ` err=${JSON.stringify(row[5]).slice(0, 40)}` : '');
+          if (typeof row[2] !== 'string') continue;
+          try { const body = JSON.parse(row[2]); seen += ` body=${Array.isArray(body) ? body.map(kind).join(',') : kind(body)}`; turns = body[0]; } catch {}
+        }
+      }
+    }
+    if (!Array.isArray(turns)) return { error: { ok: false, stage: 'no_turns', status: res.status, shape: seen } };
+    return { turns };
+  };
+
+  // One batchexecute call strictly in-page: Gemini's parsed reply to `rpc`, or null. Callers return
+  // only what they checked in it, never the reply itself.
+  const callRpc = async (rpc, payload) => {
+    const qs = new URLSearchParams({ rpcids: rpc, 'source-path': '/app', hl: 'en-GB',
+      _reqid: String((state.reqId += 100000)), rt: 'c' });
+    if (tokens.cfb2h) qs.set('bl', tokens.cfb2h);
+    if (tokens.FdrFJe) qs.set('f.sid', tokens.FdrFJe);
+    const freq = JSON.stringify([[[rpc, JSON.stringify(payload), null, 'generic']]]);
+    const res = await fetch(`${BATCH_ENDPOINT}?${qs.toString()}`, {
+      method: 'POST', credentials: 'include',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+      body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.SNlM0e)}&`,
+    });
+    if (!res.ok) return { status: res.status, body: null };
+    // Gemini's error, numbers only: `[5, null, [[<type>, [1201, …]]]]` is "Couldn't find
+    // conversation." (code 5, reason 1201).
+    let body = null, error = null, reason = null;
+    for (const line of (await res.text()).split('\n')) {
+      if (!line.startsWith('[')) continue;
+      let rows; try { rows = JSON.parse(line); } catch { continue; }
+      for (const row of rows) {
+        if (!Array.isArray(row) || row[0] !== 'wrb.fr' || row[1] !== rpc) continue;
+        if (typeof row[2] === 'string') { try { body = JSON.parse(row[2]); } catch {} }
+        if (Array.isArray(row[5]) && typeof row[5][0] === 'number') {
+          error = row[5][0];
+          const r = row[5][2] && row[5][2][0] && row[5][2][0][1] && row[5][2][0][1][0];
+          if (typeof r === 'number') reason = r;
+        }
+      }
+    }
+    return { status: res.status, body, error, reason };
+  };
+  const NOTEBOOK_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  const notebookId = v => typeof v === 'string' && NOTEBOOK_ID.test(v.replace(/^notebooks\//, '')) ? v.replace(/^notebooks\//, '') : null;
 
   switch (step) {
     case 'ping':
@@ -1127,34 +1218,9 @@ async (step, a) => {
       // The opening turn's reply: never the video's, when the video turn's own id is not known.
       const skip = String((a && a.skipReplyId) || '');
       if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) return { ok: false, stage: 'invalid_conversation_id', status: 0 };
-      const qs = new URLSearchParams({ rpcids: 'hNvQHb', 'source-path': `/app/${cid.slice(2)}`, hl: 'en-GB',
-        _reqid: String((state.reqId += 100000)), rt: 'c' });
-      if (tokens.cfb2h) qs.set('bl', tokens.cfb2h);
-      if (tokens.FdrFJe) qs.set('f.sid', tokens.FdrFJe);
-      const freq = JSON.stringify([[['hNvQHb', JSON.stringify([cid, 4, null, 1, [1], [4], null, 1]), null, 'generic']]]);
-      const res = await fetch(`${BATCH_ENDPOINT}?${qs.toString()}`, {
-        method: 'POST', credentials: 'include',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-        body: `f.req=${encodeURIComponent(freq)}&at=${encodeURIComponent(tokens.SNlM0e)}&`,
-      });
-      if (!res.ok) return { ok: false, stage: 'read_failed', status: res.status };
-      const txt = await res.text();
-      let turns = null;
-      // Types and sizes only, for the log when no turns come back.
-      const kind = v => Array.isArray(v) ? `a${v.length}` : v === null ? 'n' : typeof v === 'string' ? `s${v.length}` : typeof v;
-      let seen = 'no_row';
-      for (const line of txt.split('\n')) {
-        if (!line.startsWith('[')) continue;
-        let rows; try { rows = JSON.parse(line); } catch { continue; }
-        for (const row of rows) {
-          if (Array.isArray(row) && row[0] === 'wrb.fr' && row[1] === 'hNvQHb') {
-            seen = row.map(kind).join(',') + (Array.isArray(row[5]) ? ` err=${JSON.stringify(row[5]).slice(0, 40)}` : '');
-            if (typeof row[2] !== 'string') continue;
-            try { const body = JSON.parse(row[2]); seen += ` body=${Array.isArray(body) ? body.map(kind).join(',') : kind(body)}`; turns = body[0]; } catch {}
-          }
-        }
-      }
-      if (!Array.isArray(turns)) return { ok: false, stage: 'no_turns', status: res.status, shape: seen };
+      const read = await readTurns(cid);
+      if (!read.turns) return read.error;
+      const turns = read.turns;
       // Rich content is a list, or an object keyed by field number (index + 1).
       const rich = (cand, i) => { const r = cand && cand[12]; return Array.isArray(r) ? r[i] : r && r[String(i + 1)]; };
       const id = t => (t && t[0] && t[0][1]) || '';
@@ -1209,6 +1275,76 @@ async (step, a) => {
       return { ok: true, state: 'ready', mime: (got.headers.get('content-type') || '').trim(), bytes: buf.byteLength, base64: bytesToB64(buf), shape };
     }
 
+    case 'fetch_research': {
+      // Read-only: where a Deep Research run stands, from its chat as Gemini web reads it (live
+      // 2026-12-19). While it runs, the reply's rich content 8, field 59 holds the current step and the
+      // sites read so far; when done, candidate field 30 holds the report as Markdown with
+      // "[cite: N]" marks, and its field 6 the sources each mark stands for.
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const cid = String((a && a.conversationId) || '');
+      const rid = String((a && a.replyId) || '');
+      if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) return { ok: false, stage: 'invalid_conversation_id', status: 0 };
+      if (!/^r_[0-9a-f]{8,64}$/i.test(rid)) return { ok: false, stage: 'invalid_reply_id', status: 0 };
+      const read = await readTurns(cid);
+      if (!read.turns) return read.error;
+      const turn = read.turns.find(t => t && t[0] && t[0][1] === rid);
+      if (!turn) return { ok: true, state: 'missing', shape: { turns: read.turns.length } };
+      const cand = (turn[3] && turn[3][0] && turn[3][0][0]) || [];
+      const status = cand?.[8]?.[0] || 0;
+      const doc = Array.isArray(cand[30]) ? cand[30][0] : null;
+      const markdown = Array.isArray(doc) && typeof doc[4] === 'string' ? doc[4] : '';
+      const shape = { status, doc: Array.isArray(doc) ? doc.length : 0, chars: markdown.length };
+      if (markdown.trim()) {
+        // Each citation group: [[" [cite: 1, 2]"], [source, ...]] with the sources in the marks'
+        // order, a source's [3][0] being [favicon, url, title, ...]. Found wherever field 6 keeps them.
+        const sources = new Map();
+        const walk = (v, depth) => {
+          if (!v || typeof v !== 'object' || depth > 12) return;
+          if (Array.isArray(v) && Array.isArray(v[0]) && typeof v[0][0] === 'string' && Array.isArray(v[1])) {
+            const m = /^\s*\[cite:\s*([\d,\s]+)\]\s*$/.exec(v[0][0]);
+            if (m) {
+              const ns = m[1].split(',').map(x => parseInt(x, 10));
+              v[1].forEach((src, i) => {
+                const info = src && src[3] && src[3][0];
+                const url = info && info[1], title = info && info[2];
+                if (Number.isInteger(ns[i]) && typeof url === 'string' && /^https?:\/\//i.test(url) && !sources.has(ns[i])) {
+                  sources.set(ns[i], [ns[i], url.slice(0, 2000), typeof title === 'string' ? title.slice(0, 300) : '']);
+                }
+              });
+              return;
+            }
+          }
+          for (const x of Object.values(v)) walk(x, depth + 1);
+        };
+        walk(doc[5], 0);
+        return { ok: true, state: 'ready', markdown,
+          sources: [...sources.values()].sort((x, y) => x[0] - y[0]), shape };
+      }
+      // The run's current step ("Researching websites...") and how many different sites it has
+      // read: a step holds either a status line at [1] or one site as [favicon, url, title, ...] at [2]
+      // (live 2026-12-19: 149 steps, 141 sites, 120 of them different).
+      const rich = cand[12] && cand[12]['8'] && cand[12]['8'][58];
+      const steps = rich && rich[1] && rich[1][4] && rich[1][4][2];
+      let progress = '';
+      const sites = new Set();
+      if (Array.isArray(steps)) {
+        for (const step of steps) {
+          const s = step && step[4];
+          if (!s) continue;
+          if (typeof s[1] === 'string' && s[1].trim()) progress = s[1].trim();
+          if (Array.isArray(s[2]) && typeof s[2][1] === 'string' && /^https?:\/\//i.test(s[2][1])) sites.add(s[2][1]);
+        }
+      }
+      const read_sites = sites.size;
+      const reason = typeof cand?.[1]?.[0] === 'string' ? cand[1][0] : '';
+      // Status 1 is a reply still going and 2 a finished one; the research runs on after the
+      // reply that started it (live 2026-12-19). Any other status without a report has ended.
+      if (status === 1 || status === 2 || progress) {
+        return { ok: true, state: 'working', progress: progress.slice(0, 200), sites: read_sites, shape };
+      }
+      return { ok: true, state: 'stopped', reason: reason.slice(0, 600), shape };
+    }
+
     case 'list_chat_ids': {
       // Read-only (MaZiqc, as Gemini web lists its chats, pinned and not): the active account's chat
       // ids only, never their titles. For the developer-only "delete every chat" (owner 2026-12-15).
@@ -1239,13 +1375,85 @@ async (step, a) => {
           }
         }
       }
+      // Chats in a notebook are not in that list: each notebook lists its own (as its page does).
+      const nbs = await callRpc('CNgdBe', [2, ['en-GB'], 0, null, [2]]);
+      for (const nb of Array.isArray(nbs.body) && Array.isArray(nbs.body[2]) ? nbs.body[2] : []) {
+        const id = Array.isArray(nb) ? notebookId(nb[0]) : null;
+        if (!id) continue;
+        const r = await callRpc('MaZiqc', [100, null, [null, null, 1, `notebooks/${id}`, 1]]);
+        if (!Array.isArray(r.body)) return { ok: false, stage: 'list_failed', status: r.status };
+        for (const chat of Array.isArray(r.body[2]) ? r.body[2] : []) {
+          const cid = Array.isArray(chat) ? chat[0] : null;
+          if (typeof cid === 'string' && /^c_[0-9a-f]{8,64}$/i.test(cid)) ids.add(cid);
+        }
+      }
       return { ok: true, ids: [...ids] };
+    }
+
+    case 'list_notebooks': {
+      // Read-only (CNgdBe, as Gemini web lists its notebooks): the id and name of each of the
+      // account's notebooks whose name starts with `prefix`, nothing else (notebooks.rs).
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const prefix = String((a && a.prefix) || '');
+      if (!prefix) return { ok: false, stage: 'missing_prefix', status: 0 };
+      const r = await callRpc('CNgdBe', [2, ['en-GB'], 0, null, [2]]);
+      if (!Array.isArray(r.body)) return { ok: false, stage: 'list_failed', status: r.status };
+      const notebooks = [];
+      for (const nb of Array.isArray(r.body[2]) ? r.body[2] : []) {
+        const id = Array.isArray(nb) ? notebookId(nb[0]) : null;
+        const name = Array.isArray(nb) && Array.isArray(nb[1]) ? nb[1][0] : null;
+        if (id && typeof name === 'string' && name.startsWith(prefix)) notebooks.push({ id, name });
+      }
+      return { ok: true, notebooks };
+    }
+
+    case 'create_notebook': {
+      // Dedicated write (oMH3Zd, as Gemini web's New notebook with "Organise your ideas"): one
+      // notebook named `name`, no instructions; returns only its id (owner-approved 2026-12-19).
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const name = String((a && a.name) || '');
+      if (!name || name.length > 100 || /[\u0000-\u001f\u007f]/.test(name)) return { ok: false, stage: 'invalid_name', status: 0 };
+      const r = await callRpc('oMH3Zd', [[name, '', null, null, null, null, null, null, 0, null, 1,
+        null, null, null, null, null, [2, null, null, null, 1]]]);
+      const id = Array.isArray(r.body) ? notebookId(r.body[0]) : null;
+      return id && String(r.body[0]).startsWith('notebooks/') ? { ok: true, id } : { ok: false, stage: 'create_failed', status: r.status };
+    }
+
+    case 'move_to_notebook': {
+      // Dedicated write (MUAZcd with the bot_project_metadata mask, as Gemini web's "Move to
+      // notebook"): puts one conversation (c_<hex>) into one notebook. One per request: two in one
+      // batch are refused (400, 2026-12-19). Returns only whether Gemini confirmed it.
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const cid = String((a && a.conversationId) || '');
+      const nb = notebookId(String((a && a.notebookId) || ''));
+      if (!/^c_[0-9a-f]{8,64}$/i.test(cid) || !nb) return { ok: false, stage: 'invalid_arguments', status: 0 };
+      const r = await callRpc('MUAZcd', [null, [['bot_id', 'bot_project_metadata']],
+        [cid, null, null, null, null, null, null, `notebooks/${nb}`, null, null, null, null, null, [2]]]);
+      const ok = Array.isArray(r.body) && Array.isArray(r.body[1]) && r.body[1][0] === cid;
+      if (ok) return { ok: true };
+      // Deleted on Gemini's page (checked live 2026-12-20). A missing notebook says only [13], yet
+      // Gemini still files the chat under that id, out of every list, until it moves again.
+      if (r.error === 5 && r.reason === 1201) return { ok: false, stage: 'conversation_gone', status: r.status };
+      return { ok: false, stage: 'move_failed', status: r.status, error: r.error };
+    }
+
+    case 'delete_notebook': {
+      // Dedicated write (Nwkn9, as Gemini web's "Delete notebook everywhere"): deletes one notebook
+      // with its chats, when its project is removed in Progravity (owner, 2026-12-20). Gemini
+      // answers [] when deleted; a notebook already gone gets the same error as an outage (13, 1160).
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const nb = notebookId(String((a && a.notebookId) || ''));
+      if (!nb) return { ok: false, stage: 'invalid_arguments', status: 0 };
+      const r = await callRpc('Nwkn9', [`notebooks/${nb}`]);
+      if (r.error === null && Array.isArray(r.body)) return { ok: true };
+      return { ok: false, stage: 'delete_failed', status: r.status, error: r.error };
     }
 
     case 'delete_failed_chat': {
       // Dedicated narrow allowlist for GzXR5e: deletes one conversation ID (c_<hex>) in the active
       // account: a failed attempt Progravity made (owner-approved 2026-12-06), a video's own chat,
-      // or, in developer mode only, every chat (owner 2026-12-15).
+      // a chat the user deleted in Progravity (owner 2026-12-20), or, in developer mode only, every
+      // chat (owner 2026-12-15).
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
       const cid = String((a && a.conversationId) || '');
       if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) {

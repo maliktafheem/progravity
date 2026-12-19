@@ -662,15 +662,69 @@ test('hollow.js list_chat_ids returns only chat ids, pinned and not, never title
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
     document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
     fetch: async (url, init) => {
-      assert.ok(url.includes('rpcids=MaZiqc'));
-      const pinned = JSON.parse(JSON.parse(new URLSearchParams(init.body).get('f.req'))[0][0][1])[2][0];
-      const row = JSON.stringify([['wrb.fr', 'MaZiqc', JSON.stringify([null, null, pages[pinned]]), null, null, null, 'generic']]);
+      const rpc = new URL(url).searchParams.get('rpcids');
+      const payload = JSON.parse(JSON.parse(new URLSearchParams(init.body).get('f.req'))[0][0][1]);
+      // Chats in a notebook come only from that notebook's own list.
+      const body = rpc === 'CNgdBe' ? [null, null, [['notebooks/11111111-2222-4333-8444-555555555555', ['Secret notebook name']], ['../evil', ['x']]]]
+        : rpc === 'MaZiqc' && payload[2][3] === 'notebooks/11111111-2222-4333-8444-555555555555' ? [null, null, [['c_cccccccc55556666', 'Notebook chat title']]]
+        : rpc === 'MaZiqc' ? [null, null, pages[payload[2][0]]] : assert.fail(`unexpected ${rpc}`);
+      const row = JSON.stringify([['wrb.fr', rpc, JSON.stringify(body), null, null, null, 'generic']]);
       return { ok: true, status: 200, text: async () => `)]}'\n\n${row.length}\n${row}\n` };
     },
   });
   const res = await step('list_chat_ids', {});
-  assert.equal(JSON.stringify(res), JSON.stringify({ ok: true, ids: ['c_aaaaaaaa11112222', 'c_bbbbbbbb33334444'] }));
+  assert.equal(JSON.stringify(res), JSON.stringify({ ok: true, ids: ['c_aaaaaaaa11112222', 'c_bbbbbbbb33334444', 'c_cccccccc55556666'] }));
+  assert.equal(JSON.stringify(res).includes('notebook'), false);
   assert.equal(JSON.stringify(res).includes('title'), false);
+});
+
+test('hollow.js notebook steps check their arguments and return only ids and names', async () => {
+  const NB = '11111111-2222-4333-8444-555555555555';
+  const sent = [];
+  let reply = {}, error = {};
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: { tokens: { SNlM0e: 'tok:1' }, streams: new Map(), reqId: 100000 } },
+    location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    fetch: async (url, init) => {
+      const rpc = new URL(url).searchParams.get('rpcids');
+      sent.push([rpc, JSON.parse(JSON.parse(new URLSearchParams(init.body).get('f.req'))[0][0][1])]);
+      const row = JSON.stringify([error[rpc] ? ['wrb.fr', rpc, null, null, null, error[rpc]] : ['wrb.fr', rpc, JSON.stringify(reply[rpc]), null, null, null, 'generic']]);
+      return { ok: true, status: 200, text: async () => `)]}'\n\n${row.length}\n${row}\n` };
+    },
+  });
+  // Bad arguments never reach Gemini.
+  for (const [name, args, stage] of [['list_notebooks', {}, 'missing_prefix'], ['create_notebook', { name: '' }, 'invalid_name'],
+    ['create_notebook', { name: 'a\nb' }, 'invalid_name'], ['move_to_notebook', { conversationId: '../x', notebookId: NB }, 'invalid_arguments'],
+    ['move_to_notebook', { conversationId: 'c_0123456789abcdef', notebookId: 'notebooks/../x' }, 'invalid_arguments'],
+    ['delete_notebook', { notebookId: 'x' }, 'invalid_arguments']]) {
+    assert.equal((await step(name, args)).stage, stage);
+  }
+  assert.equal(sent.length, 0);
+  reply = { CNgdBe: [null, null, [[`notebooks/${NB}`, ['Progravity: app', 'secret description']], ['22222222-2222-4333-8444-555555555555', ['Holiday plans']], ['bad', ['Progravity: x']]]] };
+  assert.equal(JSON.stringify(await step('list_notebooks', { prefix: 'Progravity: ' })), JSON.stringify({ ok: true, notebooks: [{ id: NB, name: 'Progravity: app' }] }));
+  reply = { oMH3Zd: [`notebooks/${NB}`, true] };
+  assert.equal(JSON.stringify(await step('create_notebook', { name: 'Progravity: app' })), JSON.stringify({ ok: true, id: NB }));
+  assert.equal(sent.at(-1)[1][0][0], 'Progravity: app');
+  reply = { oMH3Zd: null };
+  assert.equal((await step('create_notebook', { name: 'Progravity: app' })).ok, false);
+  reply = { MUAZcd: [null, ['c_0123456789abcdef', 'A private title']] };
+  assert.equal(JSON.stringify(await step('move_to_notebook', { conversationId: 'c_0123456789abcdef', notebookId: NB })), JSON.stringify({ ok: true }));
+  assert.equal(JSON.stringify(sent.at(-1)[1]), JSON.stringify([null, [['bot_id', 'bot_project_metadata']], ['c_0123456789abcdef', null, null, null, null, null, null, `notebooks/${NB}`, null, null, null, null, null, [2]]]));
+  // A reply about another chat is not a confirmation.
+  reply = { MUAZcd: [null, ['c_ffffffffffffffff', 'x']] };
+  assert.equal((await step('move_to_notebook', { conversationId: 'c_0123456789abcdef', notebookId: NB })).ok, false);
+  // Gemini's errors as seen live 2026-12-20: a deleted conversation, then a missing notebook.
+  error = { MUAZcd: [5, null, [['type.googleapis.com/assistant.boq.bard.application.BardErrorInfo', [1201, null, "Couldn't find conversation. (1201)"]]]] };
+  assert.equal(JSON.stringify(await step('move_to_notebook', { conversationId: 'c_0123456789abcdef', notebookId: NB })), JSON.stringify({ ok: false, stage: 'conversation_gone', status: 200 }));
+  error = { MUAZcd: [13] };
+  assert.equal(JSON.stringify(await step('move_to_notebook', { conversationId: 'c_0123456789abcdef', notebookId: NB })), JSON.stringify({ ok: false, stage: 'move_failed', status: 200, error: 13 }));
+  // Deleting a notebook: Gemini answers [], or (gone, or an outage) 13 with reason 1160.
+  error = {}; reply = { Nwkn9: [] };
+  assert.equal(JSON.stringify(await step('delete_notebook', { notebookId: `notebooks/${NB}` })), JSON.stringify({ ok: true }));
+  assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify(['Nwkn9', [`notebooks/${NB}`]]));
+  error = { Nwkn9: [13, null, [['type.googleapis.com/assistant.boq.bard.application.BardErrorInfo', [1160, null, "Can't reach Gemini Notebook at the moment. Try again later. (1160)"]]]] };
+  assert.equal(JSON.stringify(await step('delete_notebook', { notebookId: NB })), JSON.stringify({ ok: false, stage: 'delete_failed', status: 200, error: 13 }));
 });
 
 test('hollow.js fetch_usage returns only parsed 5-hourly and weekly pools', async () => {

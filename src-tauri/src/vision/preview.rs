@@ -48,12 +48,13 @@ pub fn make(chat: &str, files: &[Attachment]) -> Vec<String> {
     out
 }
 
-/// Save a downloaded generated image or video for `chat`, returning `"<chat>/<id>"` for
-/// `look_image`. Rejects other payloads, images over 16 MB and videos over 100 MB; cleaned up
-/// automatically by `sweep()`.
+/// Save a downloaded generated image, video or track for `chat`, returning `"<chat>/<id>"` for
+/// `look_image`. Rejects other payloads, images over 16 MB and videos or tracks over 100 MB; cleaned
+/// up automatically by `sweep()`.
 pub fn save_generated(chat: &str, bytes: &[u8]) -> Option<String> {
-    let video = format(bytes)? == "mp4";
-    let max = if video { 100 } else { 16 } * 1024 * 1024;
+    let kind = format(bytes)?;
+    let media = matches!(kind, "mp4" | "mp3");
+    let max = if media { 100 } else { 16 } * 1024 * 1024;
     if !plain_id(chat) || bytes.len() > max {
         return None;
     }
@@ -61,23 +62,27 @@ pub fn save_generated(chat: &str, bytes: &[u8]) -> Option<String> {
     std::fs::create_dir_all(&folder).ok()?;
     let id = crate::store::new_id();
     // Images keep the .jpg name every preview has (the UI reads the type from the bytes).
-    std::fs::write(folder.join(format!("{id}.{}", if video { "mp4" } else { "jpg" })), bytes).ok()?;
+    std::fs::write(folder.join(format!("{id}.{}", if media { kind } else { "jpg" })), bytes).ok()?;
     Some(format!("{chat}/{id}"))
 }
 
-/// A generated file's type from its first bytes: "png", "jpg", "webp" or "mp4".
+/// A generated file's type from its first bytes: "png", "jpg", "webp", "mp4" or "mp3".
 pub fn format(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some("png"); }
     if bytes.starts_with(&[0xff, 0xd8, 0xff]) { return Some("jpg"); }
     if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" { return Some("mp4"); }
+    // Lyria's tracks start with an ID3 tag (live 2026-12-19); a bare MPEG audio frame starts with
+    // its 11-bit sync word.
+    if bytes.starts_with(b"ID3") || bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] & 0xe0 == 0xe0 { return Some("mp3"); }
     (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP").then_some("webp")
 }
 
-/// The kept file of `"<chat>/<id>"`: a preview or generated image (.jpg) or a generated video (.mp4).
+/// The kept file of `"<chat>/<id>"`: a preview or generated image (.jpg), or a generated video (.mp4)
+/// or track (.mp3).
 fn kept(image: &str) -> Option<PathBuf> {
     let (chat, id) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i))?;
     let folder = dir().ok()?.join(chat);
-    ["jpg", "mp4"].iter().map(|ext| folder.join(format!("{id}.{ext}"))).find(|p| p.is_file())
+    ["jpg", "mp4", "mp3"].iter().map(|ext| folder.join(format!("{id}.{ext}"))).find(|p| p.is_file())
 }
 
 /// A kept generated image's or video's bytes ("<chat>/<id>" as `save_generated` returned it).
@@ -300,6 +305,8 @@ mod tests {
         assert!(save_generated("validChat1", b"<html>not an image</html>").is_none());
         assert!(save_generated("validChat1", b"").is_none());
         assert_eq!(format(b"\0\0\0\x18ftypmp42\0\0\0\0"), Some("mp4"), "a video from Veo");
+        assert_eq!(format(b"ID3\x03\0\0\0\0\x3c\x50"), Some("mp3"), "a track from Lyria");
+        assert_eq!(format(&[0xff, 0xfb, 0x90, 0x64]), Some("mp3"), "an MPEG audio frame");
         assert_eq!(format(b"\0\0\0\x18ftyp"), None, "too short to tell");
     }
 }

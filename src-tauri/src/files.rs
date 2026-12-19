@@ -33,6 +33,8 @@ pub(crate) fn workspace_root(project: &str, chat: Option<&str>) -> Result<PathBu
             return Err("The chat's worktree folder changed.".into());
         }
         tools::check_workspace_root(&root)?;
+    } else if project.plain {
+        tools::check_workspace_root(&root)?;
     } else {
         tools::check_project_root(&root)?;
     }

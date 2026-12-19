@@ -98,6 +98,9 @@ struct State {
     calls: Vec<(String, Value)>,
     steps: Vec<String>,
     deleted: Vec<String>,
+    /// The account's notebooks as (id, name), and each `move_to_notebook` as (conversation, notebook).
+    notebooks: Vec<(String, String)>,
+    moves: Vec<(String, String)>,
     closed: Vec<String>,
     usage: Option<Value>,
     uploads: Vec<Upload>,
@@ -142,9 +145,24 @@ impl Sim {
     pub(crate) fn steps(&self) -> Vec<String> {
         with(|s| s.steps.clone())
     }
-    /// Conversations deleted with `delete_failed_chat`.
+    /// Conversations deleted with `delete_failed_chat`, or as a user would on Gemini's page.
     pub(crate) fn deleted(&self) -> Vec<String> {
         with(|s| s.deleted.clone())
+    }
+    pub(crate) fn delete_on_page(&self, conversation: &str) {
+        with(|s| s.deleted.push(conversation.into()));
+    }
+    /// The account's notebooks as (id, name), oldest first.
+    pub(crate) fn notebooks(&self) -> Vec<(String, String)> {
+        with(|s| s.notebooks.clone())
+    }
+    /// Delete a notebook as a user would on Gemini's page.
+    pub(crate) fn drop_notebook(&self, id: &str) {
+        with(|s| s.notebooks.retain(|(n, _)| n != id));
+    }
+    /// Conversations moved into a notebook, as (conversation, notebook), oldest first.
+    pub(crate) fn moves(&self) -> Vec<(String, String)> {
+        with(|s| s.moves.clone())
     }
     /// Streams the engine closed.
     pub(crate) fn closed(&self) -> Vec<String> {
@@ -283,6 +301,33 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             with(|s| s.deleted.push(args["conversationId"].as_str().unwrap_or_default().into()));
             Ok(json!({ "ok": true }))
         }
+        "list_notebooks" => {
+            let prefix = args["prefix"].as_str().unwrap_or_default();
+            Ok(json!({ "ok": true, "notebooks": with(|s| s.notebooks.iter().filter(|(_, name)| name.starts_with(prefix))
+                .map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>()) }))
+        }
+        "create_notebook" => Ok(with(|s| {
+            // Never an id a deleted notebook had: the step count only grows.
+            let id = format!("00000000-0000-4000-8000-{:012}", s.steps.len());
+            s.notebooks.push((id.clone(), args["name"].as_str().unwrap_or_default().into()));
+            json!({ "ok": true, "id": id })
+        })),
+        "delete_notebook" => Ok(with(|s| {
+            let nb = args["notebookId"].as_str().unwrap_or_default();
+            // As Gemini: a notebook already gone gets the outage error.
+            if !s.notebooks.iter().any(|(id, _)| id == nb) { return json!({ "ok": false, "stage": "delete_failed", "status": 200, "error": 13 }); }
+            s.notebooks.retain(|(id, _)| id != nb);
+            json!({ "ok": true })
+        })),
+        "move_to_notebook" => Ok(with(|s| {
+            let (cid, nb) = (args["conversationId"].as_str().unwrap_or_default(), args["notebookId"].as_str().unwrap_or_default());
+            // As Gemini: a deleted conversation is "not found", a move into a missing notebook fails (Gemini
+            // files the chat under the missing id all the same; the app's next move takes it out).
+            if s.deleted.iter().any(|d| d == cid) { return json!({ "ok": false, "stage": "conversation_gone", "status": 200 }); }
+            if !s.notebooks.iter().any(|(id, _)| id == nb) { return json!({ "ok": false, "stage": "move_failed", "status": 200, "error": 13 }); }
+            s.moves.push((cid.into(), nb.into()));
+            json!({ "ok": true })
+        })),
         other => Err(format!("the Gemini simulator has no step '{other}'")),
     }
 }

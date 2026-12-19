@@ -379,6 +379,28 @@ describe('text size', () => {
   });
 });
 
+describe('chats without a project (owner, 2026-12-19)', () => {
+  it('sit in their own Chats section with its own new chat, never among the projects or as a move target', async () => {
+    const store = await open('?s=chat');
+    const nav = document.querySelector('nav[aria-label="Projects"]')!;
+    expect(nav.querySelector('[data-chat-row="c6"]')).not.toBeNull();
+    expect(button('More for Chats')).toBeNull();
+    await click(button('New chat without a project'));
+    await settle();
+    expect(store.useApp.getState().project).toBe('chats');
+    expect(store.useApp.getState().chat).toBeNull();
+    expect(document.body.textContent).toContain('No project. Files this chat makes stay in a folder of its own.');
+    expect(button('Add a project folder')).not.toBeNull();
+  });
+
+  it('let a first start chat at once, with a way to add a folder', async () => {
+    const store = await open('?s=welcome');
+    expect(store.useApp.getState().project).toBe('chats');
+    expect(document.body.textContent).toContain('Add a folder to work on its files with Gemini.');
+    expect(document.getElementById('prompt')).not.toBeNull();
+  });
+});
+
 describe('startup screens', () => {
   // The core's reason already ends with a full stop; the screen read "Gemini's window.. Gemini's page
   // opens" on the fresh 1.0.1 install (2026-12-14).

@@ -9,7 +9,7 @@ import {
   GitCommitHorizontal, ListOrdered, ListTodo, MessageSquareText, Minus, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload, X,
 } from 'lucide-react';
 import type { AgentInfo, AgentStatus, CheckResult, CheckState, CheckSummary, CommandSummary, ContextFolder, DirEntry, GitDiffScope, GitFile, GitScope, GitStatus, Message } from './tauri';
-import { ago, mediaLabel, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
+import { ago, chatRoot, mediaLabel, PLAIN, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
 import { diffChecks } from './review';
 import {
   addComment, addContextFolder, editQueued, gitCommit, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand, openContextFolder, openDiff, openFile, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, removeContextFolder, resumeQueue,
@@ -238,15 +238,32 @@ function ProjectHead() {
   const { p, git, chatId, wt, running } = useApp(useShallow(s => {
     const c = s.chat ? (s.chats.find(x => x.id === s.chat) ?? s.archived?.find(x => x.id === s.chat)) : undefined;
     const wt = c && c.project === s.project ? (c.worktree ?? null) : null;
+    const p = s.projects.find(x => x.id === s.project);
     return {
-      p: s.projects.find(x => x.id === s.project),
+      p,
       git: s.git,
-      chatId: wt && c ? c.id : undefined,
+      // A worktree or a chat without a project works in a folder of the chat's own.
+      chatId: (wt || p?.plain) && c && c.project === s.project ? c.id : undefined,
       wt,
       running: !!c && s.running === c.id,
     };
   }));
   if (!p) return null;
+  if (p.plain) {
+    return (
+      <div className="flex items-start gap-2 border-b border-line px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-semibold">No project</p>
+          <p className="text-xs text-muted">Files this chat makes stay in a folder of its own. Move the chat to a project to work on its files.</p>
+        </div>
+        {chatId && (
+          <IconButton label="Open the chat's folder in File Explorer" tipSide="left" onClick={() => void openProjectFolder(p.id, chatId)}>
+            <FolderOpen size={15} />
+          </IconButton>
+        )}
+      </div>
+    );
+  }
   const branch = git?.repo ? gitBranchLine(git) : null;
   const shownPath = wt ? wt.path : p.path;
   // The folder it sits in: the name is on the line above, and the full path is the tooltip.
@@ -516,8 +533,11 @@ function FilesSection() {
   const workspaceKey = useApp(s => {
     const c = s.chat ? (s.chats.find(x => x.id === s.chat) ?? s.archived?.find(x => x.id === s.chat)) : undefined;
     const wt = c && c.project === s.project ? c.worktree?.path : undefined;
-    return `${s.project ?? ''}:${wt ?? ''}`;
+    return `${s.project ?? ''}:${wt ?? ''}:${s.project === PLAIN ? (c?.id ?? '') : ''}`;
   });
+  // A new chat without a project has no folder until its first message.
+  const none = useApp(s => s.project === PLAIN && !s.chat);
+  if (none) return null;
   return (
     <section className="border-t border-line px-4 pt-3 pb-3.5">
       <h2 className="flex items-center gap-2 text-sm font-semibold">
@@ -537,7 +557,8 @@ const EMPTY_CONTEXT_FOLDERS: ContextFolder[] = [];
 function ContextFoldersSection() {
   const { projectId, folders } = useApp(useShallow(s => {
     const p = s.projects.find(x => x.id === s.project);
-    return { projectId: p?.id ?? null, folders: p?.context_folders ?? EMPTY_CONTEXT_FOLDERS };
+    // Context folders belong to a project; chats without one have none.
+    return { projectId: p && !p.plain ? p.id : null, folders: p?.context_folders ?? EMPTY_CONTEXT_FOLDERS };
   }));
   if (!projectId) return null;
   const canAdd = folders.length < MAX_CONTEXT_FOLDERS;
@@ -819,7 +840,7 @@ function DiffView({ d }: { d: NonNullable<ReturnType<typeof useApp.getState>['pa
 
 /** One command in the widened panel: what ran where, how it stands, and the output the app kept. */
 function CommandView({ c }: { c: CommandSummary }) {
-  const { output, project } = useApp(useShallow(s => ({ output: s.panelCommand?.output ?? null, project: s.projects.find(p => p.id === s.project)?.path })));
+  const { output, project } = useApp(useShallow(s => ({ output: s.panelCommand?.output ?? null, project: chatRoot(s.projects.find(p => p.id === s.project), s.chats.find(x => x.id === s.chat)) ?? undefined })));
   const now = useNow(c.ended_at == null);
   const st = commandState(c);
   const folder = commandFolder(c.folder, project);
@@ -872,7 +893,7 @@ function CheckView({ c, result }: { c: CheckSummary; result: CheckResult | null 
   const ms = c.ended_at != null ? c.ended_at - c.started_at : null;
   const text = result ? cleanOutput(result.output_tail) : '';
   const lines = useMemo(() => text.split('\n'), [text]);
-  const root = useApp(s => s.projects.find(p => p.id === s.project)?.path);
+  const root = useApp(s => chatRoot(s.projects.find(p => p.id === s.project), s.chats.find(x => x.id === s.chat)) ?? undefined);
   const where = commandFolder(c.folder, root);
   // Relative output paths start in the action's folder (a folder outside the project links none);
   // absolute ones link when they are inside the project.

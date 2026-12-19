@@ -355,7 +355,7 @@ mod tests {
         ]}).to_string();
         fs::write(&project, &body).unwrap();
         let mut saved = store::Project { id: "p".into(), name: "p".into(), path: String::new(),
-            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], approved_configs: Default::default() };
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false };
         let config = |saved: &store::Project| agent_files::project_config(saved, fixture.path(), "hooks.json");
 
         // A file the owner never approved (e.g. shipped by a cloned repository) never runs.

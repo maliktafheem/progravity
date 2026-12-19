@@ -2,8 +2,8 @@
 //! a reply and gets its answer as the tool result. Tool results reach Gemini as text only, and its
 //! page takes no input during a reply (both measured, docs/research/token-counting.md), so a free
 //! extra page opens the file in a temporary chat, which stays out of the history, asks the
-//! question and reads the answer. generate_image and generate_video make media the same way on a
-//! lent page (a video's chat is saved, read back, then deleted). Measured 2026-12-04 on 4
+//! question and reads the answer. generate_image, generate_video and generate_music make media the
+//! same way on a lent page (a video's or track's chat is saved, read back, then deleted). Measured 2026-12-04 on 4
 //! Hydrogen Low: 9-11 s from a cold page, exact for a screenshot's text, a scanned two-page PDF
 //! and shapes with their colours and places.
 use crate::{attach::MediaUploads, chat::{self, Admit}, gemini::Page, log};
@@ -32,7 +32,7 @@ fn screenshot_window(args: &Value) -> Result<Option<String>, String> {
 }
 
 async fn stage(a: &Admit, tool: &str, args: &Value) -> Result<(MediaUploads, Value), String> {
-    if tool == "generate_image" || tool == "generate_video" {
+    if matches!(tool, "generate_image" | "generate_video" | "generate_music") {
         let refs: Vec<String> = match args.get("images") {
             None => vec![],
             Some(list) => list.as_array().filter(|l| l.len() <= 4)
@@ -124,8 +124,8 @@ fn look_key(chat: &str, tool: &str, args: &Value, question: &str) -> String {
     json!([chat, tool, args.get("path"), args.get("window"), args.get("portrait"), args.get("images"), question]).to_string()
 }
 
-/// What a look brings back: Gemini's answer, or the image or video generate_image or
-/// generate_video asked for.
+/// What a look brings back: Gemini's answer, or the image, video or track generate_image,
+/// generate_video or generate_music asked for.
 enum Got {
     Answer(String),
     Made(Vec<u8>),
@@ -138,13 +138,17 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
     let (field, missing) = match tool {
         "generate_image" => ("prompt", "prompt is missing. Describe the image to make."),
         "generate_video" => ("prompt", "prompt is missing. Describe the video to make."),
+        "generate_music" => ("prompt", "prompt is missing. Describe the music to make."),
         "screenshot" => ("question", "question is missing. Say what you need to know from the screenshot."),
         _ => ("question", "question is missing. Say what you need to know about the file, or set attach to true to get the file with the next message."),
     };
     let question = args[field].as_str().map(str::trim).filter(|q| !q.is_empty()).ok_or(missing)?.to_string();
     let path = args.get("path").map(|p| p.as_str().map(str::trim).filter(|p| !p.is_empty())
-        .ok_or(if tool == "generate_video" { "path must be a project-relative file such as assets/intro.mp4. Leave it out to only show the video." }
-               else { "path must be a project-relative file such as assets/hero.png. Leave it out to only show the image." })).transpose()?;
+        .ok_or(match tool {
+            "generate_video" => "path must be a project-relative file such as assets/intro.mp4. Leave it out to only show the video.",
+            "generate_music" => "path must be a project-relative file such as assets/theme.mp3. Leave it out to only play the track.",
+            _ => "path must be a project-relative file such as assets/hero.png. Leave it out to only show the image.",
+        })).transpose()?;
     if args.get("portrait").is_some_and(|p| !p.is_boolean()) { return Err("portrait must be true or false.".into()); }
     let end = a.deadline.checked_sub(MARGIN).unwrap_or(a.deadline);
     let key = look_key(&a.dest.chat, tool, args, &question);
@@ -207,6 +211,7 @@ fn generated_result(tool: &str, saved: Option<Value>, kept: Option<String>) -> R
         Some(file) => file,
         None if kept.is_none() => return Err("Gemini generated the media, but the app could not keep a preview. It was not shown or saved. Do not generate it again without asking.".into()),
         None if tool == "generate_video" => json!({ "shown": true, "note": "The user sees the video under your reply. To use it in the project, call save_image with an .mp4 path in a later reply." }),
+        None if tool == "generate_music" => json!({ "shown": true, "note": "The user can play the track under your reply. To use it in the project, call save_image with an .mp3 path in a later reply." }),
         None => json!({ "shown": true, "note": "The user sees the image under your reply. To use it in the project, call save_image in a later reply, or generate it again with path." }),
     };
     if let Some(image) = kept { result["images"] = json!([image]); }
@@ -247,6 +252,7 @@ async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Insta
         match make.as_str() {
             "generate_image" => imagine(&app, page, &files, &question, t0, live).await.map(Got::Made),
             "generate_video" => film(&app, page, &files, &question, portrait, t0, live).await.map(Got::Made),
+            "generate_music" => compose(&app, page, &question, t0, live).await.map(Got::Made),
             _ => ask(&app, page, &files, &question, t0, live).await.map(Got::Answer),
         }
     });
@@ -333,7 +339,7 @@ async fn imagine(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
 /// it is there (FarisHijazi/gemini-web-api, docs/devlog, 2026-07-08 and 2026-09-16).
 async fn film(app: &tauri::AppHandle, page: Page, files: &MediaUploads, prompt: &str, portrait: bool,
               t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
-    use crate::gemini::hollow::{self, HollowTurnRequest, VideoState};
+    use crate::gemini::hollow::{self, HollowTurnRequest};
 
     live()?;
     let catalog = hollow::models(app).await?;
@@ -350,7 +356,7 @@ async fn film(app: &tauri::AppHandle, page: Page, files: &MediaUploads, prompt: 
     };
     let first = hollow::run_turn_streaming(app, opening, None, |_| {}, || live().is_err()).await?;
     let conversation = first.conversation_id.clone().ok_or("Gemini opened no chat for the video.")?;
-    let made = async {
+    let result = async {
         check_reply(&first)?;
         let attachments = upload(app, &files.files, &live).await?;
         live()?;
@@ -378,35 +384,93 @@ async fn film(app: &tauri::AppHandle, page: Page, files: &MediaUploads, prompt: 
         hollow::append_hollow_log(&format!("video: asked on {} in {} ms, reply {} chars, error {}", page.label(), t0.elapsed().as_millis(),
             res.text.len(), res.status_error.is_some()));
         // Veo takes one to two minutes; ten is a guard against a turn that never ends.
-        let t1 = Instant::now();
-        loop {
-            live()?;
-            match hollow::fetch_video(app, &conversation, res.reply_id.as_deref(), first.reply_id.as_deref()).await? {
-                VideoState::Ready(bytes) => {
-                    if preview::format(&bytes) != Some("mp4") { return Err("Gemini's video download was not an MP4 file.".into()); }
-                    hollow::append_hollow_log(&format!("video: hollow {} in {} ms, {} bytes", page.label(), t0.elapsed().as_millis(), bytes.len()));
-                    return Ok(bytes);
-                }
-                VideoState::Stopped(reason) => {
-                    let why = if reason.trim().is_empty() { said } else { reason };
-                    return Err(if why.is_empty() { "Gemini made no video.".into() } else { format!("Gemini made no video. It said: {why}") });
-                }
-                VideoState::Missing if t1.elapsed() > Duration::from_secs(45) =>
-                    return Err(if said.is_empty() { "Gemini did not start the video.".into() } else { format!("Gemini did not start the video. It said: {said}") }),
-                VideoState::Working if t1.elapsed() > Duration::from_secs(600) => return Err("The video was not ready after 10 minutes.".into()),
-                VideoState::Missing | VideoState::Working => tokio::time::sleep(Duration::from_secs(6)).await,
-            }
-        }
+        made(app, &conversation, res.reply_id.as_deref(), first.reply_id.as_deref(), &said, Made::VIDEO, t0, live).await
     }.await;
-    // Gemini's copy is not needed once the video is here, or when it failed.
-    let path = format!("/app/{}", conversation.trim_start_matches("c_"));
-    if let Err(e) = hollow::delete_failed_attempt(app, &path).await {
-        hollow::append_hollow_log(&format!("video: its chat was not deleted ({})", e.chars().take(80).collect::<String>()));
-    }
-    made
+    forget(app, &conversation, "video").await;
+    result
 }
 
-fn check_reply(res: &crate::gemini::hollow::HollowTurnResult) -> Result<(), String> {
+/// Make the music `prompt` describes with Gemini web's Create music tool (Lyria) in its own chat on
+/// `page`. Unlike Video it works as the chat's first turn; the track (an MP3 of about a minute,
+/// live 2026-12-19) is then read from the chat like a video.
+async fn compose(app: &tauri::AppHandle, page: Page, prompt: &str, t0: Instant,
+                 live: impl Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
+    use crate::gemini::hollow::{self, HollowTurnRequest};
+
+    live()?;
+    let catalog = hollow::models(app).await?;
+    let (model_hex_id, mode, think) = crate::gemini::protocol::look_model_choice(&catalog)?;
+    let req = HollowTurnRequest {
+        prompt: format!("Generate music based on this prompt:\n\n{prompt}"),
+        model_hex_id,
+        mode,
+        think,
+        media_tool: 3,
+        timeout_secs: Some(240),
+        ..Default::default()
+    };
+    // A saved chat, as for a video: the track is read from the chat's history.
+    let res = hollow::run_turn_streaming(app, req, None, |_| {}, || live().is_err()).await?;
+    let Some(conversation) = res.conversation_id.clone() else {
+        check_reply(&res)?;
+        return Err("Gemini opened no chat for the music.".into());
+    };
+    let result = async {
+        check_reply(&res)?;
+        let said: String = res.text.trim().chars().take(400).collect();
+        hollow::append_hollow_log(&format!("music: asked on {} in {} ms, reply {} chars, model {}", page.label(), t0.elapsed().as_millis(),
+            res.text.len(), res.model_name.as_deref().unwrap_or("?")));
+        made(app, &conversation, res.reply_id.as_deref(), None, &said, Made::MUSIC, t0, live).await
+    }.await;
+    forget(app, &conversation, "music").await;
+    result
+}
+
+/// What `made` waits for: a video or a track.
+struct Made { what: &'static str, format: &'static str, file: &'static str }
+
+impl Made {
+    const VIDEO: Made = Made { what: "video", format: "mp4", file: "an MP4 file" };
+    const MUSIC: Made = Made { what: "music", format: "mp3", file: "an MP3 file" };
+}
+
+/// Read the chat every few seconds until Gemini's video or track is there, and download it.
+#[allow(clippy::too_many_arguments)]
+async fn made(app: &tauri::AppHandle, conversation: &str, reply: Option<&str>, skip: Option<&str>, said: &str, kind: Made,
+              t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
+    use crate::gemini::hollow::{self, VideoState};
+    let Made { what, format, file } = kind;
+    let t1 = Instant::now();
+    loop {
+        live()?;
+        match hollow::fetch_video(app, conversation, reply, skip).await? {
+            VideoState::Ready(bytes) => {
+                if preview::format(&bytes) != Some(format) { return Err(format!("Gemini's {what} download was not {file}.")); }
+                hollow::append_hollow_log(&format!("{what}: in {} ms, {} bytes", t0.elapsed().as_millis(), bytes.len()));
+                return Ok(bytes);
+            }
+            VideoState::Stopped(reason) => {
+                let why = if reason.trim().is_empty() { said.to_string() } else { reason };
+                return Err(if why.is_empty() { format!("Gemini made no {what}.") } else { format!("Gemini made no {what}. It said: {why}") });
+            }
+            VideoState::Missing if t1.elapsed() > Duration::from_secs(45) =>
+                return Err(if said.is_empty() { format!("Gemini did not start the {what}.") } else { format!("Gemini did not start the {what}. It said: {said}") }),
+            VideoState::Working if t1.elapsed() > Duration::from_secs(600) => return Err(format!("The {what} was not ready after 10 minutes.")),
+            VideoState::Missing | VideoState::Working => tokio::time::sleep(Duration::from_secs(6)).await,
+        }
+    }
+}
+
+/// Delete the chat a video or track was made in: Gemini's copy is not needed once it is here, or
+/// when it failed.
+pub(crate) async fn forget(app: &tauri::AppHandle, conversation: &str, what: &str) {
+    let path = format!("/app/{}", conversation.trim_start_matches("c_"));
+    if let Err(e) = crate::gemini::hollow::delete_failed_attempt(app, &path).await {
+        crate::gemini::hollow::append_hollow_log(&format!("{what}: its chat was not deleted ({})", e.chars().take(80).collect::<String>()));
+    }
+}
+
+pub(crate) fn check_reply(res: &crate::gemini::hollow::HollowTurnResult) -> Result<(), String> {
     if res.stopped {
         return Err("Stopped.".into());
     }

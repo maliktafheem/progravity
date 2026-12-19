@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { announcement, blocksMarkdown, changedFiles, diffLines, ownComment, replyDiff, withComments, cleanOutput, commandFolder, commandState, inputWaits, liveSegments, shownChat, spokenOf, waitingChats, type Spoken } from './logic';
+import { announcement, blocksMarkdown, changedFiles, diffLines, mediaLabel, ownComment, replyDiff, withComments, cleanOutput, commandFolder, commandState, inputWaits, liveSegments, shownChat, spokenOf, waitingChats, type Spoken } from './logic';
 import type { ChatSummary, CommandSummary, Input, Message } from './tauri';
 
 const cmd = (c: Partial<CommandSummary>): CommandSummary =>
@@ -155,6 +155,16 @@ describe('replyDiff', () => {
       { name: 'save_image', ok: false, args: { path: 'x.png' } },
     ] };
     expect(changedFiles([m])).toEqual([{ path: 'assets/cube-2.jpg', add: 0, del: 0, image: true }]);
+  });
+
+  it('lists a deep_research report where it was saved, as a new report', () => {
+    const m = { role: 'gemini' as const, tools: [
+      { name: 'deep_research', ok: true, args: { question: 'q', path: 'docs/r.md' }, saved: 'docs/r-2.md' },
+      { name: 'deep_research', ok: true, args: { question: 'still running', path: 'docs/s.md' } },
+    ] };
+    expect(changedFiles([m])).toEqual([{ path: 'docs/r-2.md', add: 0, del: 0, image: true }]);
+    expect(mediaLabel('docs/r-2.md')).toBe('new report');
+    expect(mediaLabel('assets/theme.mp3')).toBe('new track');
   });
 });
 
