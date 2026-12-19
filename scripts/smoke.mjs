@@ -234,7 +234,8 @@ if (turnCmd) {
       project: progravity.state().projects.find(p => p.id === progravity.state().project)?.path,
       plain: (() => { const p = t?.querySelector('.prose'); return !!p && p.children.length <= 2 &&
         [...p.children].every(b => b.tagName === 'P') && !p.querySelector('code,a'); })(),
-      answer: t?.querySelector('.prose')?.innerText, error: t?.querySelector('[data-error]')?.textContent,
+      // A reply with headings or code renders as several .prose blocks: read them all.
+      answer: t && [...t.querySelectorAll('.prose')].map(p => p.innerText).join('\\n').trim(), error: t?.querySelector('[data-error]')?.textContent,
       notice: document.querySelector('[role=alert]')?.textContent ?? null }; })()`);
   if (!turn.answer || turn.error || turn.notice) throw new Error(JSON.stringify(turn));
   // Gemini's generic failure, shown as its answer, is not an answer (seen after successful tool

@@ -21,12 +21,12 @@ and you see each step in the app. All you need is your Google account: no API ke
 <tr>
 <td align="center">
 
-### Google AI Pro from Jio or a student offer?<br>Get the models Antigravity locks.
+### A Google AI plan from Jio or a student offer?<br>Get the models Antigravity locks.
 
 Google Antigravity treats Jio, student and other trial plans as trials and locks Gemini's best coding models.<br>
 The Gemini website gives your plan every model it includes, and Progravity works through the Gemini website.
 
-**Gemini Neon with Google AI Pro, and Gemini Carbon with Ultra, whether you pay for the plan or got it free.**
+**Gemini Helium with Google AI Plus, Gemini Neon with Pro, and Gemini Carbon with Ultra, whether you pay for the plan or got it free.**
 
 </td>
 </tr>
@@ -121,6 +121,9 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - Ask Gemini for images and short videos for your project while it works, such as a logo or a hero clip, saved as new files (or type /imagine or /video). It makes them only when you ask
 - Let Gemini take screenshots of your app to check its own work
 - Let Gemini read web pages, such as documentation or an error message
+- Add up to five read-only folders to a project, such as your docs or another project, for Gemini to read but not change
+- Gemini asks you a question with choices when it needs a decision from you
+- Run a command yourself: start a message with `!`, such as `!git status`
 - Split a big task: Gemini hands parts to helpers, and up to three work at the same time (you choose how many in Settings)
 - **Goal mode:** set a goal, and Gemini keeps working until it is met
 
@@ -153,29 +156,34 @@ Choose a mode in the message box:
 </table>
 
 - **Rules:** always allow a command such as `npm test`, or always block something, for one project or for all of them.
-- **Undo:** put back every file change from a reply with one click.
+- **Undo:** put back every file change from a reply with one click. If an undo deletes a file the reply made, a copy is kept for 30 days and you can put it back.
+- **Rewind:** go back to an earlier message. Take back the chat, the files or both, or start a new chat from that point (`/rewind`, or press Esc twice).
 - **Protected files:** in every mode, Gemini cannot open `.env` files, SSH keys, cloud logins, certificates, your Git folder or Progravity's own folder. In Auto mode, a command that touches them asks you first.
 
 ### Fit it into how you work
 
 - A live checklist of the plan: what is done and what is next
 - A list of changed files, with the exact lines, where you can leave comments for Gemini
+- **Review my changes:** Gemini checks the changes and lists what it finds. Click **Fix this one** on any finding
 - Git in the app: see changes, stage only the parts you want, and give a chat its own copy of the project
 - A terminal in the app
 - **Actions:** one-click buttons for commands you run often, such as build or test
 - **Schedules:** run a task at a set time
 - Project instructions: Progravity reads `AGENTS.md`, skills, slash commands and memory files, so Gemini follows your project's rules
 - Add more tools through MCP servers on your PC
+- **Hooks:** run your own scripts before or after Gemini's steps, or when it finishes
+- **Local bridge:** let other programs and coding agents on your PC work through Progravity, with the `progravity-cli` command-line tool. It is off until you turn it on under **Settings › Connection**
 
 ### Long sessions
 
 - **Models:** choose Gemini's model and how hard it thinks in the message box. Progravity starts with the best model your account has.
-- **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary and Gemini's own notes. Gemini can still look up anything from earlier. Type `/compact` to do it yourself, with notes of your own.
+- **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary and Gemini's own notes. Gemini can still look up anything from earlier. Type `/compact` to do it yourself, with notes of your own. A ring in the message box shows how full the chat is.
+- **Fork:** continue a chat in a fresh Gemini conversation from a summary you can read and change first.
 - **Several Google accounts:** switch with one click, or let Progravity switch when one account reaches its limit.
 - **Usage meter:** see how much of your Gemini limit is used and when it resets.
 - **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task. Move waiting messages up or down, also ahead of another chat's.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
-- Light and dark themes that follow Windows, text size, find in chat (Ctrl+F), and a list of keyboard shortcuts (Ctrl+/).
+- Light and dark themes that follow Windows, text size, find in chat (Ctrl+F), a command menu (Ctrl+K), and a list of keyboard shortcuts (Ctrl+/).
 - Every part of the app works from the keyboard, and it follows Windows contrast themes.
 - **Updates:** Progravity updates itself and checks each update's signature before it installs it.
 
@@ -203,9 +211,9 @@ Yes. Progravity is free and open source. It uses your Google account and the nor
 </details>
 
 <details>
-<summary><b>I got Google AI Pro through Jio or a student offer. Do I get the Pro models?</b></summary>
+<summary><b>I got a Google AI plan through Jio or a student offer. Do I get its best models?</b></summary>
 <br>
-Yes. Progravity uses the Gemini website, which gives your plan the same models as the Gemini app: Gemini Neon with Google AI Pro, and Gemini Carbon as well with Ultra. Google Antigravity treats these plans as trials and locks those models, but the Gemini website does not.
+Yes. Progravity uses the Gemini website, which gives your plan the same models as the Gemini app: Gemini Helium with Google AI Plus, Gemini Neon with Pro, and Gemini Carbon as well with Ultra. Google Antigravity treats these plans as trials and locks those models, but the Gemini website does not.
 </details>
 
 <details>
