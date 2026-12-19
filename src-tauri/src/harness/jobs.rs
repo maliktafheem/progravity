@@ -10,6 +10,8 @@ use super::*;
 use validate::Files;
 
 const LIBRARY_CONTEXT: usize = 64 * 1024;
+/// A task run's prompt template, in the run chat's folder next to `checkout/`.
+pub(crate) const PROMPT_BESIDE_CHECKOUT: &str = "system-prompt.md";
 /// How a turn's error starts when Gemini's usage limit cut it off (`chat.rs` writes it).
 pub(super) const USAGE_LIMIT: &str = "Gemini usage limit: ";
 /// Tools an editor may use: read and write inside its own folder.
@@ -287,11 +289,9 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn read_text(path: &Path) -> Result<Option<String>, String> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).into_owned())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
-    }
+    let parent = path.parent().ok_or("Missing library folder.")?.canonicalize().map_err(|e| e.to_string())?;
+    let name = Path::new(path.file_name().ok_or("Missing library file name.")?);
+    Ok(crate::agent_files::read_at(&parent, name, usize::MAX - 1, false)?.map(|file| file.text))
 }
 
 fn library_dir(project: &str) -> Result<PathBuf, String> {
@@ -303,6 +303,26 @@ fn library_dir(project: &str) -> Result<PathBuf, String> {
     let path = path.join("library");
     directory(&path)?;
     Ok(path)
+}
+
+/// The library shared by every project, for lessons about Progravity's own prompt, and the
+/// proposals adopted prompt edits become (`~/.progravity/harness/_progravity/`). Its name is never
+/// a project id, so run listing and project removal skip it.
+pub(super) fn shared_library() -> Result<PathBuf, String> {
+    let path = root()?.join("_progravity");
+    directory(&path)?;
+    Ok(path)
+}
+
+/// Progravity's tool descriptions, for editors to read: they reach every project too, but a run
+/// cannot test an edit to them yet (research/harness2-2026-12-10.md, section 8.2).
+fn tool_reference() -> String {
+    let mut text = String::from("# Progravity's tool descriptions (read only)\n\nGemini reads these with every conversation, in every project. A run cannot test an edit to them yet, so they are not on the harness surface: put an idea for one in your notes, marked \"not tested\".\n");
+    for tool in crate::tools::advertised().as_array().into_iter().flatten() {
+        let name = tool["name"].as_str().unwrap_or("");
+        text.push_str(&format!("\n## {name}\n\n{}\n", tool["description"].as_str().unwrap_or("").trim()));
+    }
+    text
 }
 
 pub(super) fn library(project: &str) -> Result<(String, String), String> {
@@ -358,7 +378,13 @@ fn context(run: &Run, dir: &Path, root: &Path, working: bool) -> Result<(), Stri
             )?;
         }
     }
+    // Lessons about Progravity's own prompt, from runs on every project (section 8.2).
+    if let Some(shared) = read_text(&shared_library()?.join("EXPERIENCE.md"))?.filter(|t| !t.trim().is_empty()) {
+        write(&context.join("library").join("progravity").join("EXPERIENCE.md"), tail(&shared, LIBRARY_CONTEXT).as_bytes())?;
+    }
+    write(&context.join("progravity").join("tools.md"), tool_reference().as_bytes())?;
     fs::create_dir_all(context.join("library")).map_err(|e| e.to_string())?;
+    library_entries(&run.project, &context.join("library"))?;
     let base = harness_files(dir, Label::Base)?;
     if working {
         write_files(&context.join("harness"), &base)?;
@@ -406,10 +432,30 @@ fn candidates(run: &Run, dir: &Path, root: &Path, labels: &[Label]) -> Result<()
         );
         write(&target.join("notes.md"), notes.as_bytes())?;
         if run.record.changed(label) {
-            write_files(&target.join("harness"), &harness_files(dir, label)?)?;
+            let files = harness_files(dir, label)?;
+            write_files(&target.join("harness"), &files)?;
+            stage_evidence(&target.join("harness.diff"), harness_diff(&harness_files(dir, Label::Base)?, &files, label).as_bytes())?;
         }
     }
     Ok(())
+}
+
+/// A candidate harness against the base, as one unified diff (Harness²'s `pool/<label>/harness.diff`),
+/// so a composer or reflector sees each edit without comparing folders file by file.
+pub(super) fn harness_diff(base: &Files, candidate: &Files, label: Label) -> String {
+    let paths: std::collections::BTreeSet<&String> = base.keys().chain(candidate.keys()).collect();
+    let text = |files: &Files, path: &str| files.get(path).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+    let mut out = String::new();
+    for path in paths {
+        let (old, new) = (text(base, path), text(candidate, path));
+        if old == new {
+            continue;
+        }
+        let from = if base.contains_key(path) { format!("base/{path}") } else { "/dev/null".into() };
+        let to = if candidate.contains_key(path) { format!("{}/{path}", label.name()) } else { "/dev/null".into() };
+        out.push_str(&similar::TextDiff::from_lines(&old, &new).unified_diff().context_radius(3).header(&from, &to).to_string());
+    }
+    out
 }
 
 fn selection_note(run: &Run) -> String {
@@ -507,6 +553,18 @@ fn messages(chat: &str) -> Result<Vec<Value>, String> {
     }
 }
 
+fn repair_sent(messages: &[store::Message]) -> bool {
+    messages.iter().any(|m| m.role == "user" && m.text.starts_with(prompts::REJECTION_HEADER))
+}
+
+#[test]
+fn resuming_an_editor_preserves_its_repair_budget() {
+    let mut message = store::Message { role: "gemini".into(), text: prompts::rejected(&[]), ..Default::default() };
+    assert!(!repair_sent(std::slice::from_ref(&message)));
+    message.role = "user".into();
+    assert!(repair_sent(&[message]));
+}
+
 fn reply_text(chat: &str) -> Result<String, String> {
     let saved = store::chat(chat).ok_or("The session has no local transcript.")?;
     saved
@@ -527,6 +585,14 @@ async fn turn(
     text: String,
     note: String,
 ) -> Result<(), String> {
+    // Whatever ends the wait below, the panel stops showing its reason.
+    struct Waited<'a>(&'a AppHandle, &'a str);
+    impl Drop for Waited<'_> {
+        fn drop(&mut self) {
+            super::note_waiting(self.0, self.1, None);
+        }
+    }
+    let waited = Waited(app, &run.id);
     let started = loop {
         let _guard = CONTROL.lock().await;
         if get(&run.id)?.stage != *stage {
@@ -543,8 +609,14 @@ async fn turn(
             return Err("The active Gemini account changed.".into());
         }
         let menu = chat::models();
-        let (mode, level) =
-            neon_high(&menu).ok_or("Check that the run account offers 4 Neon High.")?;
+        let wanted = run.model();
+        let Some((mode, level)) = run_model(&menu, &wanted) else {
+            let mut current = get(&run.id)?;
+            current.resume = Some(stage.clone());
+            current.stage = Stage::Paused { reason: wanted.missing(), resume_at: None };
+            save(app, &current)?;
+            return Err(wanted.missing());
+        };
         let turn = chat::NewTurn {
             chat: Some(chat.to_owned()),
             project: run.project.clone(),
@@ -563,14 +635,16 @@ async fn turn(
             chat::Pick::Harness(usize::from(crate::api::MAX_SUBAGENTS)),
         ) {
             Ok(started) => break started,
-            Err(chat::Refused::Wait(_)) => {}
+            Err(chat::Refused::Wait(why)) => super::note_waiting(app, &run.id, Some(why)),
             Err(chat::Refused::Fail(e)) => return Err(e),
         }
         drop(_guard);
         tokio::time::sleep(Duration::from_secs(2)).await;
     };
+    drop(waited);
     chat::drive(app.clone(), started, Some(note)).await;
     crate::shell::stop_owned(chat);
+    super::note_turn_usage(app, run).await;
     if let Some(error) = LAUNCH_FAILURES.lock().unwrap().remove(chat) {
         return Err(error);
     }
@@ -678,6 +752,11 @@ async fn work(
             } else {
                 directory(&snapshot)?;
                 directory(&attempt.join("temp"))?;
+                // The prompt this run's first message uses (`agent_files::harness_message` reads it
+                // beside the checkout, where the run's sandboxed commands cannot write).
+                if let Some(template) = harness_files(&dir, label)?.get(validate::PROMPT_FILE) {
+                    write(&attempt.join(PROMPT_BESIDE_CHECKOUT), template)?;
+                }
                 let title = format!("Harness {} run", label.name());
                 let (root, base, source_git) = run_snapshot::worktree(
                     &run.project,
@@ -741,14 +820,20 @@ async fn work(
                 (root, mission)
             };
             turn(app, run, chat, stage, mission, prompts::REVIEW_NOTE.into()).await?;
-            let reply = reply_text(chat)?;
-            harvest(
-                &dir,
-                chat,
-                label,
-                &root.join("context").join("harness"),
-                &reply,
-            )
+            let harness = root.join("context").join("harness");
+            let done = harvest(&dir, chat, label, &harness, &reply_text(chat)?)?;
+            // A candidate that broke a rule gets one more try in the same session, with its edits
+            // still on disk (Harness² `recursion.STAGE_ATTEMPTS = 2`), instead of being dropped.
+            let Done::Edit(Edit { outcome: EditOutcome::Invalid { problems }, .. }) = &done else {
+                return Ok(done);
+            };
+            if resume && repair_sent(&store::chat(chat).ok_or("Missing editor transcript.")?.messages)
+            {
+                return Ok(done);
+            }
+            let fix = evidence::scrub(&prompts::rejected(problems), &private_paths(run, &dir, &root));
+            turn(app, run, chat, stage, fix, prompts::REVIEW_NOTE.into()).await?;
+            harvest(&dir, chat, label, &harness, &reply_text(chat)?)
         }
         Job::Select => {
             let mut ids = Vec::new();
@@ -873,21 +958,31 @@ fn harvest(
     reply: &str,
 ) -> Result<Done, String> {
     let base = harness_files(dir, Label::Base)?;
-    let notes = reply::notes(reply);
+    let mut notes = reply::notes(reply);
     let outcome = match validate::collect(harness) {
         Err(error) => EditOutcome::Invalid {
             problems: vec![error],
         },
         Ok((files, stray)) if files == base && stray.is_empty() => EditOutcome::KeepBase,
-        Ok((files, stray)) => match validate::check(&files, &base, &stray) {
-            Err(problems) => EditOutcome::Invalid { problems },
-            Ok(()) => {
-                write_files(&candidate(dir, label), &files)?;
-                EditOutcome::Changed {
-                    changes: validate::changes(&base, &files),
+        Ok((mut files, stray)) => {
+            let named = validate::autotrigger(&mut files, &base);
+            if !named.is_empty() {
+                notes.push_str(&format!(
+                    "\n\n(The app added a trigger line to AGENTS.md for the skill{} {}, which AGENTS.md never named.)",
+                    if named.len() == 1 { "" } else { "s" },
+                    named.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ")
+                ));
+            }
+            match validate::check(&files, &base, &stray) {
+                Err(problems) => EditOutcome::Invalid { problems },
+                Ok(()) => {
+                    write_files(&candidate(dir, label), &files)?;
+                    EditOutcome::Changed {
+                        changes: validate::changes(&base, &files),
+                    }
                 }
             }
-        },
+        }
     };
     Ok(Done::Edit(Edit {
         chat: Some(chat.into()),
@@ -912,6 +1007,9 @@ pub(super) fn date(ms: u64) -> String {
 
 fn append(path: &Path, text: &str) -> Result<(), String> {
     let mut existing = read_text(path)?.unwrap_or_default();
+    if existing.contains(text) {
+        return Ok(());
+    }
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
     }
@@ -939,17 +1037,19 @@ fn select_candidate(dir: &Path, folder: &Path, source: Label) -> Result<(), Stri
     Ok(())
 }
 
-/// Stage one evidence file for a reading session: the exact bytes, and for a diff over one part
-/// also `<name>.index.md` and `<name>.parts/` (usage study #10).
+/// Stage one evidence file for a reading session: the exact bytes, and for a diff or a rollout
+/// (a `.md` in a `rollouts` folder) over one part also `<name>.index.md` and `<name>.parts/`
+/// (usage study #10). A reply is never split: it is cut at 48 KiB when saved.
 fn stage_evidence(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write(path, bytes)?;
     let name = path.file_name().and_then(|n| n.to_str()).ok_or("Missing evidence name.")?;
-    let Some(stem) = name.strip_suffix(".diff") else { return Ok(()) };
-    let Some((index, parts)) = evidence::diff_parts(name, bytes) else { return Ok(()) };
+    let rollout = path.parent().and_then(Path::file_name).is_some_and(|f| f == "rollouts");
+    let Some((stem, extension)) = name.rsplit_once('.').filter(|(_, e)| *e == "diff" || (rollout && *e == "md")) else { return Ok(()) };
+    let Some((index, parts)) = evidence::split_parts(name, bytes) else { return Ok(()) };
     let folder = path.with_file_name(format!("{stem}.parts"));
     let width = parts.len().to_string().len().max(2);
     for (i, part) in parts.iter().enumerate() {
-        write(&folder.join(format!("{:0width$}.diff", i + 1)), part)?;
+        write(&folder.join(format!("{:0width$}.{extension}", i + 1)), part)?;
     }
     write(&path.with_file_name(format!("{stem}.index.md")), index.as_bytes())
 }
@@ -1001,21 +1101,26 @@ pub(super) fn finish(run: &mut Run) -> Result<(), String> {
     write_files(&result.join("harness"), &chosen)?;
 
     let library = library_dir(&run.project)?;
-    let day = date(store::now());
+    let day = date(run.created_at);
     let reflection = run.record.reflection.clone();
+    let private = private_paths(run, &dir, &dir);
+    let clean = |s: &str| evidence::scrub(s, &private);
     let lesson = reflection.as_ref().and_then(|r| r.experience.as_ref());
     if let Some(lesson) = lesson {
-        append(
-            &library.join("EXPERIENCE.md"),
-            &format!(
-                "\n## {day} run {}\n\ncue: {}\nlesson: {}\nevidence: {}\nconfidence: {}\n",
-                run.id,
-                lesson.cue.trim(),
-                lesson.lesson.trim(),
-                lesson.evidence.trim(),
-                lesson.confidence.trim()
-            ),
-        )?;
+        let entry = format!(
+            "\n## {day} run {}\n\ncue: {}\nlesson: {}\nevidence: {}\nconfidence: {}\n",
+            run.id,
+            lesson.cue.trim(),
+            lesson.lesson.trim(),
+            lesson.evidence.trim(),
+            lesson.confidence.trim()
+        );
+        let entry = clean(&entry);
+        append(&library.join("EXPERIENCE.md"), &entry)?;
+        // A lesson about Progravity's own prompt also goes to the library every project reads.
+        if [&lesson.cue, &lesson.lesson].iter().any(|t| t.contains(validate::PROMPT_FILE)) {
+            append(&shared_library()?.join("EXPERIENCE.md"), &entry)?;
+        }
     }
     let changes = validate::changes(&base, &chosen);
     append(
@@ -1026,14 +1131,96 @@ pub(super) fn finish(run: &mut Run) -> Result<(), String> {
             selection.choice.name(),
             changes.len(),
             match (lesson, reflection.as_ref().and_then(|r| r.error.as_deref())) {
-                (Some(lesson), _) => lesson.cue.trim().lines().next().unwrap_or("").to_owned(),
+                (Some(lesson), _) => clean(lesson.cue.trim().lines().next().unwrap_or("")),
                 (None, Some(_)) => "reflection failed".into(),
                 (None, None) => "none".into(),
             }
         ),
     )?;
-    if !changes.is_empty() {
-        write_files(&library.join("harnesses").join(&run.id), &chosen)?;
+    if lesson.is_some() || !changes.is_empty() {
+        let harnesses = library.join("harnesses");
+        directory(&harnesses)?;
+        let entry = harnesses.join(&run.id);
+        directory(&entry)?;
+        write_files(&entry.join("harness"), &chosen)?;
+        let task = clean(&run.task);
+        let record = clean(&entry_text(run, &day, &selection, &changes, &task));
+        write(&entry.join("EXPERIENCE.md"), record.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// One library entry's record, as Harness²'s `library.add` keeps it: the task, the harness the run
+/// offered, why its output was chosen, what each edit did, and the lesson. Later editors read it
+/// next to the full harness in `harness/`.
+fn entry_text(run: &Run, day: &str, selection: &Selection, changes: &[validate::FileChange], task: &str) -> String {
+    let task = task.trim().lines().next().unwrap_or("");
+    let task: String = task.chars().take(200).collect();
+    let mut text = format!(
+        "# Run {} ({day})\n\n- task: {task}\n- chosen output: `{}`; harness offered: `{}`\n- harness changes: {}\n",
+        run.id,
+        selection.choice.name(),
+        selection.harness.name(),
+        if changes.is_empty() {
+            "none".to_owned()
+        } else {
+            changes.iter().map(|c| format!("{} `{}`", c.status, c.path)).collect::<Vec<_>>().join(", ")
+        }
+    );
+    if !selection.why.trim().is_empty() {
+        text.push_str(&format!("\n## Why this was chosen\n\n{}\n", selection.why.trim()));
+    }
+    let reflection = run.record.reflection.as_ref();
+    if let Some(edits) = reflection.map(|r| r.edits.trim()).filter(|e| !e.is_empty()) {
+        text.push_str(&format!("\n## What each edit did\n\n{edits}\n"));
+    }
+    if let Some(lesson) = reflection.and_then(|r| r.experience.as_ref()) {
+        text.push_str(&format!(
+            "\n## Transferable lesson\n\n- cue: {}\n- lesson: {}\n- evidence: {}\n- confidence: {}\n",
+            lesson.cue.trim(),
+            lesson.lesson.trim(),
+            lesson.evidence.trim(),
+            lesson.confidence.trim()
+        ));
+    }
+    text
+}
+
+/// The newest library entries an editor can open, each with its full harness.
+const LIBRARY_ENTRIES: usize = 5;
+
+/// Copy the newest library entries (record and harness) into a session's `context/library/`.
+fn library_entries(project: &str, to: &Path) -> Result<(), String> {
+    let from = library_dir(project)?.join("harnesses");
+    match from.symlink_metadata() {
+        Ok(meta) => crate::tools::check_link(&from, &meta).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    }
+    let from = from.canonicalize().map_err(|e| e.to_string())?;
+    let items = fs::read_dir(&from).map_err(|e| e.to_string())?;
+    let mut entries = Vec::new();
+    for item in items {
+        let item = item.map_err(|e| e.to_string())?;
+        let name = item.file_name().to_string_lossy().into_owned();
+        let record = item.path().join("EXPERIENCE.md");
+        if id(&name) && crate::tools::entry_metadata(&item.path())?.is_dir() && record.is_file() {
+            let meta = crate::tools::entry_metadata(&record)?;
+            if meta.len() > validate::FILE_LIMIT as u64 {
+                return Err("The saved library record exceeds 256 KiB.".into());
+            }
+            let modified = meta.modified().map_err(|e| e.to_string())?;
+            entries.push((modified, name));
+        }
+    }
+    entries.sort_by(|a, b| b.cmp(a));
+    for (_, name) in entries.into_iter().take(LIBRARY_ENTRIES) {
+        let entry = from.join(&name);
+        let target = to.join("harnesses").join(&name);
+        let record = crate::agent_files::read_at(&entry, Path::new("EXPERIENCE.md"), validate::FILE_LIMIT, false)?
+            .ok_or("The library entry disappeared.")?;
+        write(&target.join("EXPERIENCE.md"), record.text.as_bytes())?;
+        write_files(&target.join("harness"), &validate::collect(&entry.join("harness"))?.0)?;
     }
     Ok(())
 }
@@ -1229,7 +1416,7 @@ fn an_oversized_diff_is_staged_with_an_index_and_exact_parts_and_its_last_defect
 fn one_overlong_line_is_split_inside_the_part_limit() {
     assert_eq!(evidence::DIFF_PART, 64 * 1024, "the prompts name 64 KiB");
     let line = format!("diff --git a/min.js b/min.js\n+{}\n", "é".repeat(evidence::DIFF_PART));
-    let (index, parts) = evidence::diff_parts("final.diff", line.as_bytes()).unwrap();
+    let (index, parts) = evidence::split_parts("final.diff", line.as_bytes()).unwrap();
     assert!(parts.len() >= 2 && parts.iter().all(|p| p.len() <= evidence::DIFF_PART));
     assert!(parts.iter().all(|p| std::str::from_utf8(p).is_ok()), "never split inside a character");
     assert_eq!(parts.concat(), line.as_bytes());
@@ -1315,6 +1502,92 @@ mod format_repair {
         let index = String::from_utf8(fs::read(library.join("INDEX.md")).unwrap()).unwrap();
         assert!(index.ends_with(&format!("run {}: chose `base`; 0 harness file(s) offered; lesson: reflection failed\n", run.id)), "{index}");
         assert_eq!(fs::read(dir.join("result").join("attempt.diff")).unwrap(), b"patch", "the owner still gets the result");
+    }
+
+    /// The library keeps what Harness²'s `library.add` keeps: the chosen harness in full, why it
+    /// was chosen, what each edit did and the lesson; later editors open the newest entries, a
+    /// lesson about Progravity's own prompt reaches every project's editors, and the composer
+    /// gets each candidate as one diff.
+    #[test]
+    fn a_finished_run_leaves_a_full_library_entry_that_later_editors_read() {
+        let _root = test_root();
+        let mut run = test_run();
+        delivered_base(&mut run);
+        let dir = run_dir(&run.project, &run.id).unwrap();
+        save_output(&dir, Label::Base, b"patch", "Done.");
+        write(&candidate(&dir, Label::Base).join("AGENTS.md"), b"# Base\n").unwrap();
+        write(&candidate(&dir, Label::Base).join(validate::PROMPT_FILE), crate::prompt::TEMPLATE.as_bytes()).unwrap();
+        save_candidate(&dir, Label::Inv);
+        write(&candidate(&dir, Label::Inv).join(validate::PROMPT_FILE), crate::prompt::TEMPLATE.as_bytes()).unwrap();
+        let changes = validate::changes(&harness_files(&dir, Label::Base).unwrap(), &harness_files(&dir, Label::Inv).unwrap());
+        run.record.edits.insert(Label::Inv, Edit { chat: None, outcome: EditOutcome::Changed { changes }, notes: "kept -> AGENTS.md".into() });
+        run.record.attempts.insert(Label::Inv, Attempt { same_as: Some(Label::Base), ..Attempt::default() });
+        run.record.selection = Some(Selection { choice: Label::Base, why: "A did all of it.".into(), harness: Label::Inv, chat: None });
+        run.record.reflection = Some(Reflected {
+            edits: "component: AGENTS.md\nverdict: confounded".into(),
+            experience: Some(reply::Experience {
+                cue: "a run that never ran the tests".into(),
+                lesson: "add a test line to progravity/system-prompt.md".into(),
+                evidence: format!("edit record 1 in {}", dir.display()),
+                confidence: "low".into(),
+            }),
+            error: None,
+        });
+        finish(&mut run).unwrap();
+        let entry = library_dir(&run.project).unwrap().join("harnesses").join(&run.id);
+        finish(&mut run).unwrap();
+        let index = fs::read_to_string(library_dir(&run.project).unwrap().join("INDEX.md")).unwrap();
+        assert_eq!(index.matches(&run.id).count(), 1);
+        let record = fs::read_to_string(entry.join("EXPERIENCE.md")).unwrap();
+        for part in ["- task: task", "harness offered: `inv`", "changed `AGENTS.md`", "## Why this was chosen\n\nA did all of it.", "## What each edit did\n\ncomponent: AGENTS.md", "- lesson: add a test line"] {
+            assert!(record.contains(part), "{part}: {record}");
+        }
+        assert_eq!(fs::read(entry.join("harness").join("AGENTS.md")).unwrap(), b"# Changed");
+        let shared = fs::read_to_string(shared_library().unwrap().join("EXPERIENCE.md")).unwrap();
+        assert!(!shared.contains(&dir.display().to_string()));
+        assert!(!record.contains(&dir.display().to_string()));
+        assert!(shared.contains("lesson: add a test line to progravity/system-prompt.md"), "{shared}");
+
+        // The next run's editor sees the entry with its harness, the shared lesson and the tools.
+        let mut next = test_run();
+        next.id = "Run000000002".into();
+        delivered_base(&mut next);
+        let next_dir = run_dir(&next.project, &next.id).unwrap();
+        write(&candidate(&next_dir, Label::Base).join("AGENTS.md"), b"# Base\n").unwrap();
+        let session = crate::test_dir::test_dir();
+        context(&next, &next_dir, session.path(), true).unwrap();
+        let library = session.path().join("context").join("library");
+        assert!(fs::read_to_string(library.join("harnesses").join(&run.id).join("EXPERIENCE.md")).unwrap().contains("Why this was chosen"));
+        assert_eq!(fs::read(library.join("harnesses").join(&run.id).join("harness").join("AGENTS.md")).unwrap(), b"# Changed");
+        assert!(fs::read_to_string(library.join("progravity").join("EXPERIENCE.md")).unwrap().contains("add a test line"));
+        write(&entry.join("EXPERIENCE.md"), &vec![b'x'; validate::FILE_LIMIT + 1]).unwrap();
+        assert!(library_entries(&run.project, &library).unwrap_err().contains("256 KiB"));
+        let tools = fs::read_to_string(session.path().join("context").join("progravity").join("tools.md")).unwrap();
+        assert!(tools.contains("## exec_command") && tools.contains("not tested"), "{tools}");
+
+        // The composer's candidate folder holds the diff against the base.
+        let composer = crate::test_dir::test_dir();
+        candidates(&run, &dir, composer.path(), &[Label::Inv]).unwrap();
+        let diff = fs::read_to_string(composer.path().join("context/candidates/inv/harness.diff")).unwrap();
+        assert!(diff.contains("--- base/AGENTS.md") && diff.contains("+++ inv/AGENTS.md") && diff.contains("-# Base") && diff.contains("+# Changed"), "{diff}");
+        assert!(!diff.contains("system-prompt"), "an unchanged file is not in the diff");
+    }
+
+    /// A rollout over one part is staged with an index and parts, like a large diff.
+    #[test]
+    fn a_long_rollout_is_staged_in_parts() {
+        let dir = crate::test_dir::test_dir();
+        let text = format!("# Run `base`\n\n## Gemini turn 1\n{}\n## Gemini turn 2\nEND\n", "line\n".repeat(30_000));
+        stage_evidence(&dir.path().join("rollouts").join("base.md"), text.as_bytes()).unwrap();
+        let index = fs::read_to_string(dir.path().join("rollouts/base.index.md")).unwrap();
+        assert!(index.contains("base.parts/01.md") && index.contains("Gemini turn 2"), "{index}");
+        let mut joined = Vec::new();
+        for part in 1..=3 {
+            if let Ok(bytes) = fs::read(dir.path().join(format!("rollouts/base.parts/{part:02}.md"))) { joined.extend(bytes); }
+        }
+        assert_eq!(joined, text.as_bytes());
+        stage_evidence(&dir.path().join("replies").join("short.md"), b"short").unwrap();
+        assert!(!dir.path().join("replies/short.index.md").exists());
     }
 }
 

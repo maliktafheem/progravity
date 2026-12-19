@@ -139,25 +139,29 @@ mod render {
         Ok(out)
     }
 
-    /// An image scaled to fit `max_side`, as a JPEG. EXIF rotation is ignored: screenshots and
-    /// scans have none (ponytail: respect it if phone photos come out sideways).
+    /// An image scaled to fit `max_side`, upright per its EXIF orientation, as a JPEG.
     pub fn image(path: &Path, max_side: u32) -> Result<Vec<u8>, String> {
         let stream: IRandomAccessStream = file(path)?.OpenAsync(FileAccessMode::Read).map_err(err)?.join().map_err(err)?;
         let decoder = BitmapDecoder::CreateAsync(&stream).map_err(err)?.join().map_err(err)?;
         let (w, h) = (decoder.PixelWidth().map_err(err)?, decoder.PixelHeight().map_err(err)?);
-        if w == 0 || h == 0 { return Err("The image has no size.".into()); }
-        let scale = (f64::from(max_side) / f64::from(w.max(h))).min(1.0);
-        let (sw, sh) = (((f64::from(w) * scale).round() as u32).max(1), ((f64::from(h) * scale).round() as u32).max(1));
+        let (ow, oh) = (decoder.OrientedPixelWidth().map_err(err)?, decoder.OrientedPixelHeight().map_err(err)?);
+        if w == 0 || h == 0 || ow == 0 || oh == 0 { return Err("The image has no size.".into()); }
+        let scale = (f64::from(max_side) / f64::from(ow.max(oh))).min(1.0);
+        let scaled = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+        // BitmapTransform scales before applying EXIF orientation, so it takes the stored size
+        // while the encoder receives the oriented output size.
+        let (sw, sh) = (scaled(w), scaled(h));
+        let (ew, eh) = (scaled(ow), scaled(oh));
         let transform = BitmapTransform::new().map_err(err)?;
         transform.SetScaledWidth(sw).map_err(err)?;
         transform.SetScaledHeight(sh).map_err(err)?;
         transform.SetInterpolationMode(BitmapInterpolationMode::Fant).map_err(err)?;
         let pixels = decoder.GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, &transform,
-            ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage)
+            ExifOrientationMode::RespectExifOrientation, ColorManagementMode::DoNotColorManage)
             .map_err(err)?.join().map_err(err)?.DetachPixelData().map_err(err)?;
         let out = InMemoryRandomAccessStream::new().map_err(err)?;
         let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId().map_err(err)?, &out).map_err(err)?.join().map_err(err)?;
-        encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, sw, sh, 96.0, 96.0, &pixels).map_err(err)?;
+        encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, ew, eh, 96.0, 96.0, &pixels).map_err(err)?;
         encoder.FlushAsync().map_err(err)?.join().map_err(err)?;
         bytes(&out)
     }
@@ -207,6 +211,86 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         for bad in ["", "..", "a/b", "a\\b", "x.y", "ab cd"] { assert!(!plain_id(bad), "{bad}"); }
         assert!(plain_id("X8PhsoJv51XR"));
+    }
+
+    #[test]
+    fn previews_a_jpeg_upright_and_scaled_by_exif_orientation() {
+        use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapEncoder, BitmapPixelFormat,
+                                         BitmapTransform, ColorManagementMode, ExifOrientationMode};
+        use windows::Storage::{FileAccessMode, StorageFile, Streams::IRandomAccessStream};
+
+        let open = |path: &std::path::Path, mode| -> IRandomAccessStream {
+            let f = StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(path.as_os_str())).unwrap().join().unwrap();
+            f.OpenAsync(mode).unwrap().join().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (64u32, 32u32);
+        // Stored pixels: left half red, right half blue. Orientation 6 (90 deg CW) places red on top.
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for _y in 0..h {
+            for x in 0..w {
+                bgra.extend_from_slice(if x < w / 2 { &[0, 0, 255, 255] } else { &[255, 0, 0, 255] });
+            }
+        }
+        let raw = dir.path().join("raw.jpg");
+        std::fs::write(&raw, []).unwrap();
+        {
+            let stream = open(&raw, FileAccessMode::ReadWrite);
+            let enc = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId().unwrap(), &stream).unwrap().join().unwrap();
+            enc.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, w, h, 96.0, 96.0, &bgra).unwrap();
+            enc.FlushAsync().unwrap().join().unwrap();
+        }
+        let base = std::fs::read(&raw).unwrap();
+        let o = 6u16.to_le_bytes();
+        let app1 = [
+            0xFF, 0xE1, 0x00, 0x22,
+            b'E', b'x', b'i', b'f', 0, 0,
+            b'I', b'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x01, 0x00,
+            0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, o[0], o[1], 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        // Insert after APP0 if present so JFIF stays first, otherwise right after SOI.
+        assert!(base.starts_with(&[0xFF, 0xD8]));
+        let at = if base.len() >= 6 && base[2..4] == [0xFF, 0xE0] {
+            4 + usize::from(u16::from_be_bytes([base[4], base[5]]))
+        } else { 2 };
+        assert!(at <= base.len());
+        let mut tagged = Vec::with_capacity(base.len() + app1.len());
+        tagged.extend_from_slice(&base[..at]);
+        tagged.extend_from_slice(&app1);
+        tagged.extend_from_slice(&base[at..]);
+        let src = dir.path().join("oriented.jpg");
+        std::fs::write(&src, tagged).unwrap();
+
+        let in_stream = open(&src, FileAccessMode::Read);
+        let in_dec = BitmapDecoder::CreateAsync(&in_stream).unwrap().join().unwrap();
+        assert_eq!((in_dec.PixelWidth().unwrap(), in_dec.PixelHeight().unwrap()), (w, h));
+        assert_eq!((in_dec.OrientedPixelWidth().unwrap(), in_dec.OrientedPixelHeight().unwrap()), (h, w));
+
+        // Unscaled (MAX_SIDE) and downscaled (31 -> 16x31, testing fractional rounding on both pairs).
+        for (max_side, ew, eh) in [(MAX_SIDE, h, w), (31, 16, 31)] {
+            let preview = render::image(&src, max_side).unwrap();
+            let out_path = dir.path().join(format!("preview-{max_side}.jpg"));
+            std::fs::write(&out_path, preview).unwrap();
+            let out_stream = open(&out_path, FileAccessMode::Read);
+            let out_dec = BitmapDecoder::CreateAsync(&out_stream).unwrap().join().unwrap();
+            assert_eq!((out_dec.PixelWidth().unwrap(), out_dec.PixelHeight().unwrap()), (ew, eh));
+            assert_eq!((out_dec.OrientedPixelWidth().unwrap(), out_dec.OrientedPixelHeight().unwrap()), (ew, eh));
+            let transform = BitmapTransform::new().unwrap();
+            let pixels = out_dec.GetPixelDataTransformedAsync(
+                BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore, &transform,
+                ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage,
+            ).unwrap().join().unwrap().DetachPixelData().unwrap();
+            let px = |x: u32, y: u32| {
+                let i = ((y * ew + x) * 4) as usize;
+                (pixels[i + 2], pixels[i]) // (R, B)
+            };
+            let (tr, tb) = px(ew / 2, eh / 4);
+            let (br, bb) = px(ew / 2, eh * 3 / 4);
+            assert!(tr > 200 && tb < 60, "top should be red, got R={tr} B={tb}");
+            assert!(bb > 200 && br < 60, "bottom should be blue, got R={br} B={bb}");
+        }
     }
 
     #[test]

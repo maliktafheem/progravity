@@ -8,16 +8,29 @@ async (step, a) => {
     throw new Error('timed out waiting for ' + what);
   };
   const center = e => { const r = e.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; };
-  const btn = (root, text) => [...root.querySelectorAll('button')].find(b => b.innerText.trim() === text);
+  // A control's words without its leading icon name: since 2026-12-19 Gemini writes the Material
+  // icon as text before the label ("delete Delete", "add_2 Custom").
+  const label = e => { const s = (e.innerText || '').trim(); return /^[a-z][a-z0-9_]*\s+(\S[\s\S]*)$/.exec(s)?.[1] ?? s; };
+  const btn = (root, text) => [...root.querySelectorAll('button')].find(b => b.innerText.trim() === text || label(b) === text);
   const scrollDown = root => [document.scrollingElement, ...root.querySelectorAll('*')].forEach(e => {
     if (e && e.scrollHeight > e.clientHeight + 10) e.scrollTop = e.scrollHeight;
   });
   const type = (input, v) => { input.focus(); input.select(); document.execCommand('insertText', false, v); return input.value === v; };
-  const ours = () => [...document.querySelectorAll('customize-card')]
-    .filter(c => c.querySelector('.title-text')?.textContent.trim() === a.name);
+  // Our entries, as each card's menu button: the old cards (`customize-card`, until 2026-12) and the
+  // rebuilt page's (an h3 title and "More options for <name>", 2026-12-19).
+  const ours = () => [
+    ...[...document.querySelectorAll('customize-card')]
+      .filter(c => c.querySelector('.title-text')?.textContent.trim() === a.name)
+      .map(c => c.querySelector('button[aria-label="More options"]')),
+    ...[...document.querySelectorAll('button[aria-label]')].filter(b => b.getAttribute('aria-label') === `More options for ${a.name}`),
+  ].filter(Boolean);
   const riskDialog = () => [...document.querySelectorAll('[role=dialog]')].reverse()
     .find(d => d.querySelector('input[type=checkbox]') && btn(d, 'Connect'));
-  const review = () => document.querySelector('custom-mcp-app-review-dialog');
+  // The review before saving: its own element until 2026-12, a plain dialog headed "Save your
+  // custom app" (with the tool list and Connect) on the rebuilt page, 2026-12-19.
+  const review = () => document.querySelector('custom-mcp-app-review-dialog')
+    || [...document.querySelectorAll('[role=dialog]')].find(d => d.getClientRects().length
+      && [...d.querySelectorAll('h1,h2,h3')].some(h => h.innerText.trim() === 'Save your custom app'));
   // Seen 2026-11-30: a click on a button that is not enabled yet does nothing.
   const live = b => b && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && b;
   const connectorRefused = () => location.origin === 'https://gemini.google.com'
@@ -65,7 +78,7 @@ async (step, a) => {
           if (create) return create;
           // Existing cards prove the catalog rendered; an empty or broken document proves nothing.
           if (location.origin === 'https://gemini.google.com' && location.pathname === '/customize/connectors'
-              && document.querySelector('customize-card .title-text')) return null;
+              && document.querySelector('customize-card .title-text, button[aria-label^="More options for "]')) return null;
           throw error;
         });
       if (!create) return { problem: 'custom_apps_unavailable' };
@@ -74,16 +87,16 @@ async (step, a) => {
     }
     case 'remove_old': {
       let n = 0;
-      for (let card; (card = ours()[0]); n++) {
+      for (let more; (more = ours()[0]); n++) {
         if (n >= 5) throw new Error('old entries keep coming back');
-        card.scrollIntoView({ block: 'center' });
+        more.scrollIntoView({ block: 'center' });
         await sleep(300);
-        const more = card.querySelector('button[aria-label="More options"]');
         if (more.closest('[aria-expanded]')?.getAttribute('aria-expanded') !== 'true') more.click();
-        (await until('Delete item', () => [...document.querySelectorAll('[role=menuitem]')].find(e => e.innerText.trim() === 'Delete'))).click();
-        const d = await until('remove dialog', () => [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].find(x => btn(x, 'Remove')));
-        btn(d, 'Remove').click();
-        await until('entry to disappear', () => !document.contains(card), 15000);
+        (await until('Delete item', () => [...document.querySelectorAll('[role=menuitem]')].find(e => label(e) === 'Delete'))).click();
+        const confirm = x => btn(x, 'Remove') || btn(x, 'Delete');
+        const d = await until('remove dialog', () => [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].find(confirm));
+        confirm(d).click();
+        await until('entry to disappear', () => !document.contains(more), 15000);
         await until('dialog to close', () => !document.contains(d), 5000).catch(() => {});
       }
       return { removed: n };
@@ -91,12 +104,25 @@ async (step, a) => {
     case 'fill_form': {
       document.querySelector('[aria-label="Create custom app"]').click();
       const d = await until('custom app form', () => document.querySelector('input[name=url]')?.closest('[role=dialog]'));
-      if (!d.querySelector('input[name=clientSecret]')) [...d.querySelectorAll('div,button')].find(e => e.innerText?.trim() === 'Show more')?.click();
-      await until('credential fields', () => d.querySelector('input[name=clientSecret]'));
-      const ok = type(d.querySelector('input[name=url]'), a.url)
-        && type(d.querySelector('input[name=clientId]'), a.clientId)
-        && type(d.querySelector('input[name=clientSecret]'), a.clientSecret);
-      if (!ok) throw new Error('Gemini did not accept the typed values');
+      // Each credential field by its name (until 2026-12), its placeholder or its label's `for`
+      // (2026-12-19: no names, "OAuth client ID" and "OAuth client secret", under "Additional settings").
+      const field = (name, placeholder, label) => d.querySelector(`input[name=${name}]`)
+        || [...d.querySelectorAll('input')].find(i => i.getAttribute('placeholder') === placeholder)
+        || [...d.querySelectorAll('label')].filter(l => l.innerText.trim() === label && l.htmlFor)
+          .map(l => d.querySelector(`input[id="${l.htmlFor}"]`)).find(Boolean) || null;
+      const id = () => field('clientId', 'OAuth client ID', 'Client ID');
+      const secret = () => field('clientSecret', 'OAuth client secret', 'Client secret');
+      // A folded section keeps its fields in the page with no height, where they take no typing
+      // (2026-12-19), so open it whenever it is folded, then wait for the fields to have a size.
+      const shown = e => e && e.getBoundingClientRect().height > 0;
+      ([...d.querySelectorAll('button[aria-expanded="false"]')].find(b => /Show more|Additional settings/.test(b.innerText))
+        || (!shown(secret()) && [...d.querySelectorAll('div,button')].find(e => e.innerText?.trim() === 'Show more')))?.click?.();
+      await until('credential fields', () => shown(id()) && shown(secret()));
+      const url = d.querySelector('input[name=url]');
+      if (new Set([url, id(), secret()]).size !== 3) throw new Error('step failed: the credential fields are not separate fields');
+      if (!type(url, a.url)) throw new Error('step failed: Gemini did not accept the typed address');
+      if (!type(id(), a.clientId)) throw new Error('step failed: Gemini did not accept the typed client ID');
+      if (!type(secret(), a.clientSecret)) throw new Error('step failed: Gemini did not accept the typed client secret');
       return { click: center(btn(d, 'Next')) };
     }
     case 'next': { // after clicking Next: the risk dialog, or Next again (a click can land before the form is ready)

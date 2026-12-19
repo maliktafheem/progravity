@@ -346,6 +346,12 @@ export interface HarnessRun {
   resume?: HarnessStage | null;
   jobs?: Record<string, unknown>;
   record?: HarnessRecord;
+  /** The model and level the run's chats use, fixed when it started. */
+  model?: { model: string; level: string } | null;
+  /** Gemini's usage readings (percent) before and after each of the run's prompts. */
+  usage?: { at: number; current: number; weekly: number }[];
+  /** Why the step's prompt has not started yet (no free page, a page still connecting); live only, never saved. */
+  waiting?: string | null;
 }
 export interface HarnessFileView { path: string; status: 'added' | 'changed' | 'removed'; before: string | null; after: string | null; adopted: boolean }
 /** `attempt_diff` is part 1 of `attempt_parts` (512 KiB each, cut at line ends); `harness_attempt_part` reads the rest. */
@@ -716,10 +722,13 @@ export interface CoreSettings {
   permissionRules?: PermissionRule[];
   localBridgeEnabled?: boolean;
   localBridgeAllowFullAccess?: boolean;
-  /** A harness run pauses at or above this share of the 5-hour window (percent, default 70). */
+  /** A harness run pauses at or above this share of the 5-hour window (percent, default 90). */
   harnessWindow?: number;
-  /** A harness run pauses at or above this share of the weekly limit (percent, default 80). */
+  /** A harness run pauses at or above this share of the weekly limit (percent, default 95). */
   harnessWeekly?: number;
+  /** The Gemini model and thinking level every harness run chat uses, by name (default Helium High). */
+  harnessModel?: string;
+  harnessLevel?: string;
 }
 
 /** update.rs: where the app's own update stands. */

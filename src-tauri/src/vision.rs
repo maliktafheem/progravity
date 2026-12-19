@@ -101,11 +101,19 @@ struct Pending {
 
 static PENDING: std::sync::Mutex<Vec<Pending>> = std::sync::Mutex::new(Vec::new());
 
-/// The look waiting under `key` for this turn, after dropping those of finished turns.
+/// Release unclaimed media as soon as its turn ends, even if nobody calls another tool.
+pub(crate) fn turn_ended(turn: u64) {
+    let mut pending = PENDING.lock().unwrap();
+    for stale in pending.extract_if(.., |p| p.turn == turn) {
+        tokio::spawn(async move { if let Ok(images) = stale.previews.await { preview::remove(&images); } });
+    }
+}
+
+/// The look waiting under `key` for this turn, after dropping those of turns that ended on a
+/// path that did not call `turn_ended`.
 fn take_pending(key: &str, turn: u64) -> Option<Pending> {
     let mut pending = PENDING.lock().unwrap();
     for stale in pending.extract_if(.., |p| !chat::turn_active(p.turn)).collect::<Vec<_>>() {
-        // Its cancel flag drops here; the previews nobody will show are removed once drawn.
         tokio::spawn(async move { if let Ok(images) = stale.previews.await { preview::remove(&images); } });
     }
     let i = pending.iter().position(|p| p.key == key && p.turn == turn)?;
@@ -113,7 +121,7 @@ fn take_pending(key: &str, turn: u64) -> Option<Pending> {
 }
 
 fn look_key(chat: &str, tool: &str, args: &Value, question: &str) -> String {
-    json!([chat, tool, args.get("path"), args.get("window"), args.get("portrait"), question]).to_string()
+    json!([chat, tool, args.get("path"), args.get("window"), args.get("portrait"), args.get("images"), question]).to_string()
 }
 
 /// What a look brings back: Gemini's answer, or the image or video generate_image or
@@ -157,6 +165,11 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
                 result["note"] = json!(format!("Gemini has been looking for {secs} s and is not done yet. Call {tool} again with exactly the same arguments to get the answer."));
                 log::add(format!("look: {} still looking after {secs} s", p.page.label()));
                 PENDING.lock().unwrap().push(p);
+                // The turn could have ended between the timeout and insertion.
+                if !chat::turn_active(a.dest.turn) {
+                    turn_ended(a.dest.turn);
+                    return Err(chat::STOPPED.into());
+                }
                 return Ok(result);
             }
         },
@@ -173,13 +186,11 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
             preview::remove(&images);
             // Kept by the app either way: the reply shows it, and save_image can save it later.
             let kept = preview::save_generated(&a.dest.chat, &bytes);
-            let mut result = match path {
-                Some(path) => crate::tools::save_generated(a, path, bytes).await?,
-                None if tool == "generate_video" => json!({ "shown": true, "note": "The user sees the video under your reply. To use it in the project, call save_image with an .mp4 path in a later reply." }),
-                None => json!({ "shown": true, "note": "The user sees the image under your reply. To use it in the project, call save_image in a later reply, or generate it again with path." }),
+            let saved = match path {
+                Some(path) => Some(crate::tools::save_generated(a, path, bytes).await?),
+                None => None,
             };
-            if let Some(image) = kept { result["images"] = json!([image]); }
-            return Ok(result);
+            return generated_result(tool, saved, kept);
         }
         Err(e) => {
             preview::remove(&images);
@@ -188,6 +199,17 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
     };
     result["answer"] = json!(answer);
     if !images.is_empty() { result["images"] = json!(images); }
+    Ok(result)
+}
+
+fn generated_result(tool: &str, saved: Option<Value>, kept: Option<String>) -> Result<Value, String> {
+    let mut result = match saved {
+        Some(file) => file,
+        None if kept.is_none() => return Err("Gemini generated the media, but the app could not keep a preview. It was not shown or saved. Do not generate it again without asking.".into()),
+        None if tool == "generate_video" => json!({ "shown": true, "note": "The user sees the video under your reply. To use it in the project, call save_image with an .mp4 path in a later reply." }),
+        None => json!({ "shown": true, "note": "The user sees the image under your reply. To use it in the project, call save_image in a later reply, or generate it again with path." }),
+    };
+    if let Some(image) = kept { result["images"] = json!([image]); }
     Ok(result)
 }
 
@@ -240,7 +262,7 @@ async fn ask(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
     live()?;
     let catalog = hollow::models(app).await?;
     let (model_hex_id, mode, think) = crate::gemini::protocol::look_model_choice(&catalog)?;
-    let attachments = upload(app, files, &live).await?;
+    let attachments = upload(app, &files.files, &live).await?;
     live()?;
     let req = HollowTurnRequest {
         prompt: question.to_string(),
@@ -276,7 +298,7 @@ async fn imagine(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
     live()?;
     let catalog = hollow::models(app).await?;
     let (model_hex_id, mode, think) = crate::gemini::protocol::look_model_choice(&catalog)?;
-    let attachments = upload(app, files, &live).await?;
+    let attachments = upload(app, &files.files, &live).await?;
     live()?;
     let from = if attachments.is_empty() { "" } else { ", using the attached images as it says" };
     let req = HollowTurnRequest {
@@ -330,7 +352,7 @@ async fn film(app: &tauri::AppHandle, page: Page, files: &MediaUploads, prompt: 
     let conversation = first.conversation_id.clone().ok_or("Gemini opened no chat for the video.")?;
     let made = async {
         check_reply(&first)?;
-        let attachments = upload(app, files, &live).await?;
+        let attachments = upload(app, &files.files, &live).await?;
         live()?;
         let from = if attachments.is_empty() { "" } else { ", using the attached images as it says" };
         let req = HollowTurnRequest {
@@ -398,22 +420,15 @@ fn check_reply(res: &crate::gemini::hollow::HollowTurnResult) -> Result<(), Stri
 }
 
 /// The staged files, uploaded for a temporary chat.
-async fn upload(app: &tauri::AppHandle, files: &MediaUploads, live: &impl Fn() -> Result<(), String>)
+async fn upload(app: &tauri::AppHandle, files: &[crate::attach::Attachment], live: &impl Fn() -> Result<(), String>)
                 -> Result<Vec<crate::gemini::hollow::HollowAttachment>, String> {
     use crate::gemini::hollow;
     let mut attachments = Vec::new();
-    for f in &files.files {
+    for f in files {
         live()?;
-        let bytes = std::fs::read(&f.path)
-            .map_err(|e| format!("Could not read media file '{}': {e}", f.name))?;
-        let lower = f.name.to_lowercase();
-        let mime = if lower.ends_with(".png") { "image/png" }
-            else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
-            else if lower.ends_with(".webp") { "image/webp" }
-            else if lower.ends_with(".pdf") { "application/pdf" }
-            else if f.image { "image/png" }
-            else { "application/octet-stream" };
-        attachments.push(hollow::upload_bytes(app, &f.name, mime, &bytes).await?);
+        let mut file = crate::attach::open_for_upload(f)?;
+        let mime = chat::mime_for_attachment(&f.name, f.image);
+        attachments.push(hollow::upload_from(app, &f.name, mime, f.size, &mut file, |_| {}, || live().is_err()).await?);
     }
     Ok(attachments)
 }
@@ -655,6 +670,52 @@ async fn a_dropped_capture_keeps_its_slot_until_the_native_call_returns() {
     assert!(capture_on_thread(&SLOT, None, |_| panic!("second capture started")).is_err());
     finish.send(()).unwrap();
     let _available = tokio::time::timeout(Duration::from_secs(2), SLOT.acquire()).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_pending_generation_matches_its_references_and_is_released_with_its_turn() {
+    let key = |image: &str| look_key("chat", "generate_image", &json!({ "images": [image] }), "edit");
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let turn = u64::MAX;
+    PENDING.lock().unwrap().push(Pending {
+        key: key("first.png"), turn, look: tokio::spawn(async { Ok(Got::Made(vec![1])) }),
+        cancel: Cancel(cancelled.clone()), previews: tokio::spawn(async { vec![] }),
+        result: Value::Null, page: Page::EXTRA, t0: Instant::now(),
+    });
+    // Another reference image is another request (take_pending would also sweep this inactive turn).
+    assert_ne!(key("first.png"), key("other.png"));
+    turn_ended(turn - 1);
+    assert!(!cancelled.load(Ordering::SeqCst));
+    turn_ended(turn);
+    assert!(cancelled.load(Ordering::SeqCst));
+    assert!(take_pending(&key("first.png"), turn).is_none());
+}
+
+#[test]
+fn generation_needs_a_preview_or_a_saved_file() {
+    let tool = "generate_video";
+    assert!(generated_result(tool, None, None).is_err());
+    let saved = json!({ "path": "clip.mp4" });
+    assert_eq!(generated_result(tool, Some(saved.clone()), None).unwrap(), saved);
+    let shown = generated_result(tool, None, Some("chat/id".into())).unwrap();
+    assert_eq!(shown["shown"], true);
+    assert_eq!(shown["images"], json!(["chat/id"]));
+}
+
+#[tokio::test]
+async fn a_look_uploads_the_actual_image_type_and_checks_for_stop_between_parts() {
+    use crate::gemini::{hollow, sim};
+    let _scenario = sim::SCENARIO.lock().await;
+    let sim = sim::Sim::install(vec![]);
+    let app = sim::app();
+    let dir = crate::agent_files::tests::Fixture::new();
+    dir.write("sample.GIF", &"x".repeat(hollow::UPLOAD_PART_BYTES + 1));
+    let files = [crate::attach::media(&dir.0, dir.0.join("sample.GIF")).unwrap()];
+    let stopped = || if sim.steps().iter().any(|s| s == "upload_part") { Err("stop".into()) } else { Ok(()) };
+    assert!(matches!(upload(&app, &files, &stopped).await, Err(e) if e == hollow::UPLOAD_STOPPED));
+    assert!(sim.uploads().is_empty());
+    assert_eq!(upload(&app, &files, &|| Ok(())).await.unwrap()[0].mime, "image/gif");
+    assert_eq!(sim.uploads()[0].parts, 2);
 }
 
 #[test]

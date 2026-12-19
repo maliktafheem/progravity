@@ -144,7 +144,9 @@ export function harnessStatus(run: HarnessRun, time: (ms: number) => string): st
     case 'paused': return s.resume_at ? `${s.reason.replace(/\.?$/, '.')} Resumes at ${time(s.resume_at)}.` : s.reason;
     default: {
       const step = harnessSteps(run).find(x => x.state === 'current');
-      return step ? `Working: ${step.title.toLowerCase()}.` : 'Working.';
+      const working = step ? `Working: ${step.title.toLowerCase()}.` : 'Working.';
+      // The core says why the step's prompt has not started yet (no free page, a page connecting).
+      return run.waiting ? `${working} ${run.waiting.replace(/\.?$/, '.')}` : working;
     }
   }
 }
@@ -166,10 +168,34 @@ export function harnessChats(run: HarnessRun): string {
   return done.size === opened || run.stage.kind === 'done' ? chats(opened) : `${done.size} of ${chats(opened)} finished`;
 }
 
+/** The points of the 5-hour window (or the week) a run's usage readings add up to: a reading below
+ *  the one before means the window reset, so it counts from zero (the core only records them). Other chats
+ *  running at the same time count too, so it is an upper bound for the run alone. */
+export function harnessUsed(points: { current: number; weekly: number }[] | undefined, weekly = false): number {
+  let sum = 0;
+  for (let i = 1; i < (points?.length ?? 0); i++) {
+    const a = weekly ? points![i - 1].weekly : points![i - 1].current;
+    const b = weekly ? points![i].weekly : points![i].current;
+    sum += b >= a ? b - a : b;
+  }
+  return sum;
+}
+
+/** The run's own usage, for the panel: nothing until it has two readings. */
+export function harnessUsage(run: HarnessRun): string {
+  if ((run.usage?.length ?? 0) < 2) return '';
+  const on = run.model ? ` on ${run.model.model} ${run.model.level}` : '';
+  return `Gemini usage rose about ${harnessUsed(run.usage)}% of the 5-hour window and ${harnessUsed(run.usage, true)}% of the week during this run${on}. Other chats at the same time count too.`;
+}
+
+/** Progravity's own prompt in a run's harness (harness/validate.rs `PROMPT_FILE`). */
+export const PROMPT_FILE = 'progravity/system-prompt.md';
+
 /** The cost note on the start dialog, from Gemini's last usage reading and the run's pause limits. */
-export function harnessEstimate(usage: Usage | null, window = 90, weekly = 95): { text: string; waits: boolean } {
-  // Measured 2026-12-12 on both accounts (status.md): about 0.9 point per small prompt, about 4 per coding task.
-  const cost = 'A full run sends 4 to 9 Neon High prompts. A coding prompt uses about 4% of the 5-hour window and a short one about 1%, so a full run can use up to about a third of the window; a run that stops early uses less.';
+export function harnessEstimate(usage: Usage | null, window = 90, weekly = 95, model = 'Helium High'): { text: string; waits: boolean } {
+  // Measured 2026-12-12 on 4 Neon High, both accounts (status.md): about 0.9 point per small prompt,
+  // about 4 per coding task. Each run now records what it really used (harnessUsage).
+  const cost = `A full run usually sends 4 to 9 ${model} prompts, and one more each time an answer is sent back to be fixed or an unfinished turn is continued. The runs measured so far each used about a quarter to a half of the 5-hour window; the run shows the usage it saw.`;
   const now = usage?.current?.used;
   const week = usage?.weekly?.used;
   if (now == null || now < 0) return { text: `${cost} Usage has not been read yet, so the run checks it before its first step.`, waits: false };

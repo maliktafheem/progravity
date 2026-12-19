@@ -104,7 +104,9 @@ export class Relay extends DurableObject {
         status: 101, webSocket: client, headers: { 'X-Progravity-Relay-Version': this.env.RELAY_VERSION },
       });
     }
-    const credential = authorization ? await digest(authorization) : null;
+    // Only the MCP handler validates the forwarded bearer credential.
+    const credential = url.pathname === '/mcp' && req.method === 'POST' && authorization
+      ? await digest(authorization) : null;
     if (!(credential && this.accepted.has(credential))) {
       const limited = this.limited(address);
       if (limited) return limited;
@@ -139,7 +141,10 @@ export class Relay extends DurableObject {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ id, method: req.method, path: target, headers: forwarded(req.headers), body }));
           const res = this.response(await answer);
-          if (failedAuth(url.pathname, res.status)) return this.failed(address, res);
+          if (failedAuth(url.pathname, res.status)) {
+            if (credential) this.accepted.delete(credential);
+            return this.failed(address, res);
+          }
           if (credential && res.status < 400) this.accept(credential);
           return res;
         }

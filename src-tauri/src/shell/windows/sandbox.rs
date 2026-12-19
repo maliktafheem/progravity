@@ -50,7 +50,10 @@ pub(in crate::shell) fn launch(chat: &str, root: &Path) -> Result<Option<Launch>
     let home =
         PathBuf::from(std::env::var_os("USERPROFILE").ok_or("Windows user profile unavailable.")?);
     let rust = home.join(".rustup");
-    let cargo_bin = home.join(".cargo/bin");
+    // Cargo runs offline on the user's own Cargo folder, read-only: only the toolchain, the
+    // downloaded crates and the MSVC linker are readable, so its config and credentials are not.
+    let cargo_home = home.join(".cargo");
+    let cargo_bin = cargo_home.join("bin");
     let mut readable = vec![system.clone(), snapshot.clone()];
     let mut shell = system.join("System32/WindowsPowerShell/v1.0/powershell.exe");
     let mut paths = vec![system.join("System32"), system.clone()];
@@ -70,28 +73,28 @@ pub(in crate::shell) fn launch(chat: &str, root: &Path) -> Result<Option<Launch>
             }
         }
     }
-    for path in [
+    let mut tools = vec![
         rust.join("settings.toml"),
         rust.join("toolchains"),
         cargo_bin.clone(),
-    ] {
-        if path.exists() {
-            readable.push(path);
+        cargo_home.join("registry"),
+        cargo_home.join("git"),
+    ];
+    for name in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(directory) = std::env::var_os(name) {
+            let directory = PathBuf::from(directory);
+            tools.extend([directory.join("Microsoft Visual Studio"), directory.join("Windows Kits")]);
         }
     }
+    if let Some(data) = std::env::var_os("ProgramData") {
+        // Visual Studio's install list, which Rust reads to find link.exe.
+        tools.push(PathBuf::from(data).join("Microsoft/VisualStudio"));
+    }
+    readable.extend(tools.into_iter().filter(|path| path.exists()));
     if cargo_bin.is_dir() {
         paths.push(cargo_bin);
     }
     let path = std::env::join_paths(paths).map_err(|e| e.to_string())?;
-    let cargo_home = temp.join("cargo");
-    match std::fs::create_dir(&cargo_home) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.to_string()),
-    }
-    if !crate::tools::entry_metadata(&cargo_home)?.is_dir() {
-        return Err("The harness Cargo scratch folder changed.".into());
-    }
     let display = |path: &Path| OsString::from(crate::browse::display_path(path));
     let env = vec![
         ("PATH".into(), path),

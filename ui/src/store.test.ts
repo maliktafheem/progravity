@@ -1035,3 +1035,50 @@ it('never allocates inline empty arrays or objects inside useApp(useShallow(...)
   expect(Object.keys(sources).length).toBeGreaterThan(10);
   expect(offenders).toEqual([]);
 });
+
+it('a message held until Gemini connects goes out only while it is the same message in the same chat', async () => {
+  const { useApp } = store;
+  const before = calls.get('chat_send') ?? 0;
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connecting', draft: 'first', sending: false, running: null, turn: null, switching: false, attaching: 0, notice: '' });
+  await store.send();
+  expect(useApp.getState().pendingSend).toEqual({ chat: 'c', project: 'p', text: 'first', override: false });
+  // Edited before Gemini was ready: the edited draft is not sent in its place.
+  useApp.setState({ draft: 'edited' });
+  listeners.get('connection')!({ payload: 'connected' });
+  expect(calls.get('chat_send') ?? 0).toBe(before);
+  expect(useApp.getState().pendingSend).toBeNull();
+  expect(useApp.getState().notice).toContain('was not sent');
+  // Another chat opened meanwhile: nothing goes out either.
+  useApp.setState({ conn: 'connecting', draft: 'first' });
+  await store.send();
+  useApp.setState({ chat: 'other' });
+  listeners.get('connection')!({ payload: 'connected' });
+  expect(calls.get('chat_send') ?? 0).toBe(before);
+  // Unchanged: it goes out once connected.
+  useApp.setState({ conn: 'connecting', chat: 'c', draft: 'first' });
+  await store.send();
+  listeners.get('connection')!({ payload: 'connected' });
+  expect(calls.get('chat_send')).toBe(before + 1);
+  expect(args.get('chat_send')).toMatchObject({ chat: 'c', text: 'first' });
+  pending.chat_send.reject('stopped for the test');
+  await flush();
+  expect(useApp.getState().sending).toBe(false);
+});
+
+it('a send that starts after the user left its chat never empties the chat they opened', async () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', draft: 'hello', sending: false, running: null, turn: null, pendingSend: null });
+  const sending = store.send();
+  await flush();
+  // The user opens another chat while the send waits; its read is still on its way.
+  let answer!: (v: unknown) => void;
+  holdChat = new Promise(r => { answer = r; });
+  const opening = store.selectChat('d');
+  holdChat = null;
+  pending.chat_send.resolve({ chat: 'c', turn: 31 });
+  await sending;
+  answer({ messages: [{ role: 'user', text: 'in d' }] });
+  await opening;
+  expect(useApp.getState().chat).toBe('d');
+  expect(useApp.getState().messages).toEqual([{ role: 'user', text: 'in d' }]);
+});

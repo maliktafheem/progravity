@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { harnessEstimate, harnessChats, harnessFileDiff, harnessOffered, harnessPanelRuns, harnessShown, harnessStatus, harnessSteps, harnessTask, libraryRuns } from './harness';
+import { harnessEstimate, harnessChats, harnessUsage, harnessUsed, harnessFileDiff, harnessOffered, harnessPanelRuns, harnessShown, harnessStatus, harnessSteps, harnessTask, libraryRuns } from './harness';
 import { diffLines } from './logic';
 import type { HarnessRecord, HarnessRun, HarnessStage } from './tauri';
 
@@ -18,6 +18,9 @@ describe('harness run stages', () => {
     expect(states(r)).toEqual(['done', 'done', 'current', 'todo', 'todo', 'todo', 'todo']);
     expect(harnessSteps(r)[1].detail).toBe('How-it-works edit changed 1 file; Codebase-knowledge edit kept your harness');
     expect(harnessStatus(r, String)).toBe('Working: try the edits.');
+    // A step whose prompt cannot start yet says why, in the core's words.
+    expect(harnessStatus({ ...r, waiting: 'Waiting for Progravity 2 to connect (Settings → Connection)' }, String))
+      .toBe('Working: try the edits. Waiting for Progravity 2 to connect (Settings → Connection).');
   });
 
   it('shows a paused run at the stage it left, with when it resumes', () => {
@@ -84,8 +87,9 @@ describe('starting a run', () => {
   it('states the cost and the current usage, and warns when the run will wait', () => {
     const calm = harnessEstimate({ current: { used: 22 }, weekly: { used: 40 } });
     expect(calm.waits).toBe(false);
-    expect(calm.text).toContain('A full run sends 4 to 9 Neon High prompts.');
-    expect(calm.text).toContain('a run that stops early uses less');
+    expect(calm.text).toContain('A full run usually sends 4 to 9 Helium High prompts, and one more each time an answer is sent back to be fixed or an unfinished turn is continued.');
+    expect(calm.text).toContain('the run shows the usage it saw');
+    expect(harnessEstimate(null, 90, 95, 'Neon Medium').text).toContain('4 to 9 Neon Medium prompts');
     expect(calm.text).toContain('Your 5-hour window is at 22% and this week at 40%.');
     // Defaults (owner, 2026-12-12): 90 % of the window, 95 % of the week.
     expect(harnessEstimate({ current: { used: 89 } }).waits).toBe(false);
@@ -135,6 +139,20 @@ describe('libraryRuns', () => {
     ]);
   });
   it('reads an empty library as no runs', () => expect(libraryRuns('', d => d)).toEqual([]));
+});
+
+describe('harness usage', () => {
+  it('adds up the readings across a reset', () => {
+    const p = (current: number, weekly: number) => ({ at: 0, current, weekly });
+    // 20 → 31 → 35, a reset, then 4 → 9: 11 + 4 + 4 + 5 points; the week only grows.
+    const points = [p(20, 40), p(31, 42), p(35, 43), p(4, 43), p(9, 44)];
+    expect(harnessUsed(points)).toBe(24);
+    expect(harnessUsed(points, true)).toBe(4);
+    expect(harnessUsed(undefined)).toBe(0);
+    expect(harnessUsage(run({ kind: 'select' }, {}, { usage: points }))).toBe('Gemini usage rose about 24% of the 5-hour window and 4% of the week during this run. Other chats at the same time count too.');
+    expect(harnessUsage(run({ kind: 'select' }, {}, { usage: points, model: { model: 'Helium', level: 'High' } }))).toContain('during this run on Helium High.');
+    expect(harnessUsage(run({ kind: 'base' }, {}, { usage: [p(20, 40)] }))).toBe('');
+  });
 });
 
 describe('harnessChats', () => {

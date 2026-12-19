@@ -213,7 +213,7 @@ fn io_error(e: io::Error) -> String {
     e.to_string()
 }
 
-fn read_at(root: &Path, rel: &Path, limit: usize, truncate: bool) -> Result<Option<Text>, String> {
+pub(crate) fn read_at(root: &Path, rel: &Path, limit: usize, truncate: bool) -> Result<Option<Text>, String> {
     let Some(path) = tools::resolve_existing(root, rel)? else {
         return Ok(None);
     };

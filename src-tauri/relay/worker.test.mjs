@@ -136,6 +136,23 @@ test('relay limits failed sign-ins per address, never accepted credentials, and 
   assert.equal(JSON.stringify([...relay.accepted]).includes('good'), false);
 });
 
+test('only current MCP credentials qualify for the sign-in limit exemption', async () => {
+  let status = 200;
+  const { relay, ws } = fixture(msg => {
+    relay.webSocketMessage(ws, JSON.stringify({ id: JSON.parse(msg).id, status }));
+  });
+  const send = path => relay.fetch(new Request(`https://relay.test${path}`, {
+    method: path === '/mcp' ? 'POST' : 'GET', headers: { authorization: 'Bearer example' },
+  }));
+  await send('/.well-known/oauth-protected-resource');
+  assert.equal(relay.accepted.size, 0);
+  await send('/mcp');
+  assert.equal(relay.accepted.size, 1);
+  status = 401;
+  await send('/mcp');
+  assert.equal(relay.accepted.size, 0);
+});
+
 test('relay counts refused token requests as failed sign-ins, but not other errors', async () => {
   const statuses = [];
   const { relay, ws } = fixture(msg => {

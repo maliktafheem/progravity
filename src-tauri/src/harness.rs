@@ -11,7 +11,7 @@ mod reply;
 mod validate;
 
 use crate::{chat, git::run_snapshot, store};
-pub(crate) use jobs::role_refusal;
+pub(crate) use jobs::{role_refusal, PROMPT_BESIDE_CHECKOUT};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -33,6 +33,9 @@ const FILES: [&str; 4] = [
 ];
 static CONTROL: Mutex<()> = Mutex::const_new(());
 static CHANGED: Notify = Notify::const_new();
+/// Why a run's prompt is waiting to start (no free page, a page still connecting, the app
+/// restarting), by run. Not saved: it lasts only while the step waits, and the panel shows it.
+static WAITING: std::sync::Mutex<BTreeMap<String, String>> = std::sync::Mutex::new(BTreeMap::new());
 static LAUNCH_FAILURES: SyncMutex<BTreeMap<String, String>> = SyncMutex::new(BTreeMap::new());
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -227,11 +230,84 @@ pub(crate) struct Run {
     /// resumes, each continues in its own chat instead of starting over (usage audit finding 8).
     #[serde(default)]
     limited: BTreeMap<String, Job>,
+    /// The model and level every chat of the run uses, from Settings when the run starts, so one
+    /// run never mixes models. Runs saved before this field use the current setting: no model name
+    /// is written in the code, and the old fixed one ("4 Neon") no longer exists in Gemini's list.
+    #[serde(default)]
+    model: Option<RunModel>,
+    /// Gemini's usage readings before and after each of the run's prompts, so the run can show
+    /// what it used (the shares of the 5-hour window and the week, in percent).
+    #[serde(default)]
+    usage: Vec<UsagePoint>,
+    /// Why the step's prompt has not started yet, for the panel. Never saved (`WAITING`).
+    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+    waiting: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UsagePoint {
+    pub at: u64,
+    pub current: u8,
+    pub weekly: u8,
+}
+
+/// The most usage readings a run keeps: two per prompt, for far more prompts than a run sends.
+const USAGE_POINTS: usize = 200;
+
+/// Keep one usage reading on the run, unless it repeats the last one.
+async fn note_usage(app: &AppHandle, id: &str, usage: &Value) {
+    let read = |pool: &str| usage[pool]["used"].as_u64().filter(|v| *v <= 100).map(|v| v as u8);
+    let (Some(current), Some(weekly)) = (read("current"), read("weekly")) else { return };
+    let _guard = CONTROL.lock().await;
+    let Ok(mut run) = get(id) else { return };
+    let point = UsagePoint { at: store::now(), current, weekly };
+    if run.usage.last().is_some_and(|last| (last.current, last.weekly) == (current, weekly)) {
+        return;
+    }
+    if run.usage.len() >= USAGE_POINTS {
+        run.usage.remove(0);
+    }
+    run.usage.push(point);
+    if let Err(error) = save(app, &run) {
+        crate::log::add(format!("harness: could not save run {id}'s usage reading: {error}"));
+    }
+}
+
+/// Read Gemini's usage after a run's turn and keep it on the run.
+pub(crate) async fn note_turn_usage(app: &AppHandle, run: &Run) {
+    let _profile = crate::accounts::PROFILE_OPERATION.read().await;
+    if crate::accounts::active_id(app) != run.account {
+        return;
+    }
+    if let Ok(usage) = crate::gemini::hollow::usage(app).await {
+        note_usage(app, &run.id, &usage).await;
+    }
+}
+
+/// A Gemini model and thinking level by name, as the owner chose them in Settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RunModel {
+    pub model: String,
+    pub level: String,
+}
+
+impl RunModel {
+    fn from_settings() -> Self {
+        let settings = crate::api::settings();
+        RunModel { model: settings.harness_model, level: settings.harness_level }
+    }
+    /// Why a step cannot start when the account does not offer this model.
+    pub(crate) fn missing(&self) -> String {
+        format!("Check that the run account offers {} {}.", self.model, self.level)
+    }
 }
 
 impl Run {
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+    pub(crate) fn model(&self) -> RunModel {
+        self.model.clone().unwrap_or_else(RunModel::from_settings)
     }
     fn terminal(&self) -> bool {
         matches!(
@@ -498,10 +574,34 @@ pub(crate) async fn reserve_account_removal(
 
 fn save(app: &AppHandle, run: &Run) -> Result<(), String> {
     let path = run_dir(&run.project, &run.id)?.join("run.json");
-    store::save_critical_with_backup(&path, run, |r| valid(r, &run.project, &run.id), true)?;
-    let _ = app.emit_to("main", "harness-run", run);
+    let mut run = run.clone();
+    run.waiting = None;
+    store::save_critical_with_backup(&path, &run, |r| valid(r, &run.project, &run.id), true)?;
+    let _ = app.emit_to("main", "harness-run", with_waiting(run));
     CHANGED.notify_one();
     Ok(())
+}
+
+/// The run as the UI sees it: with why its step is waiting, if it is.
+fn with_waiting(mut run: Run) -> Run {
+    run.waiting = WAITING.lock().unwrap().get(&run.id).cloned();
+    run
+}
+
+/// Record (or clear, with `None`) why a run's prompt waits, and tell the UI when it changes.
+pub(crate) fn note_waiting(app: &AppHandle, id: &str, reason: Option<String>) {
+    let changed = {
+        let mut waiting = WAITING.lock().unwrap();
+        match reason {
+            Some(reason) => waiting.insert(id.to_owned(), reason.clone()).as_ref() != Some(&reason),
+            None => waiting.remove(id).is_some(),
+        }
+    };
+    if changed {
+        if let Ok(run) = get(id) {
+            let _ = app.emit_to("main", "harness-run", with_waiting(run));
+        }
+    }
 }
 
 fn copy_harness(from: &Path, to: &Path, relative: &Path) -> Result<(), String> {
@@ -663,6 +763,9 @@ pub(crate) async fn start(
         record: Record::default(),
         gemini_retries: 0,
         limited: BTreeMap::new(),
+        model: Some(RunModel::from_settings()),
+        usage: vec![],
+        waiting: None,
     };
     save(app, &run)?;
     let result = (|| {
@@ -671,6 +774,10 @@ pub(crate) async fn start(
         for relative in FILES {
             copy_harness(&root, &source, Path::new(relative))?;
         }
+        // Progravity's own prompt as shipped, beside the project's files: runs may edit it too.
+        let prompt = source.join(validate::PROMPT_FILE);
+        directory(prompt.parent().ok_or("Missing prompt folder.")?)?;
+        store::write_atomic(&prompt, crate::prompt::TEMPLATE.as_bytes()).map_err(|e| e.to_string())?;
         Ok::<_, String>(())
     })();
     run.in_flight = false;
@@ -688,7 +795,7 @@ pub(crate) async fn start(
 pub(crate) async fn harness_run_get(webview: Webview, run: String) -> Result<Run, String> {
     crate::attach::main_only(&webview)?;
     crate::api::developer_only()?;
-    get(&run)
+    get(&run).map(with_waiting)
 }
 
 #[tauri::command]
@@ -701,7 +808,7 @@ pub(crate) async fn harness_run_list(
     if !id(&project) {
         return Err("Invalid project identifier.".into());
     }
-    read_runs(Some(&project))
+    Ok(read_runs(Some(&project))?.into_iter().map(with_waiting).collect())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -989,7 +1096,7 @@ fn advance(run: &mut Run, stage: &Stage) -> Result<Stage, String> {
             if nothing_to_reflect(record) {
                 // Both editors kept the base harness: the edit table is "none" and a lesson needs
                 // a contrast, so a reflection turn has nothing to say (live 2026-12-12: "lesson:
-                // none"). Record that here and save the Neon High turn. Failed or invalid edits
+                // none"). Record that here and save the turn. Failed or invalid edits
                 // still get a reflection.
                 record.reflection.get_or_insert(Reflected {
                     edits: "None: both editors kept the base harness.".into(),
@@ -1106,14 +1213,8 @@ async fn step(app: &AppHandle, mut run: Run) -> Result<(), String> {
     let model = if needed.is_empty() {
         None
     } else {
-        if neon_high(&chat::models()).is_none() {
-            return pause_current(
-                app,
-                &run.id,
-                "Check that the run account offers 4 Neon High.".into(),
-                None,
-            )
-            .await;
+        if run_model(&chat::models(), &run.model()).is_none() {
+            return pause_current(app, &run.id, run.model().missing(), None).await;
         }
         Some(())
     };
@@ -1358,6 +1459,7 @@ pub(crate) async fn check_turn_usage(app: &AppHandle, chat: &str) -> Result<(), 
         let settings = crate::api::settings();
         match crate::gemini::hollow::usage(app).await {
             Ok(usage) => {
+                note_usage(app, &id, &usage).await;
                 let now = store::now();
                 usage_pause(
                     usage_gate(&usage, now, settings.harness_window, settings.harness_weekly),
@@ -1418,19 +1520,13 @@ fn paths(chat: &store::Chat) -> impl Iterator<Item = &str> {
         )
 }
 
-fn neon_high(menu: &Value) -> Option<(&str, &str)> {
-    let model = menu["modes"].as_array()?.iter().find(|m| {
-        m["label"]
-            .as_str()
-            .is_some_and(|label| label.eq_ignore_ascii_case("4 Neon"))
-            // The menu marks an unavailable model with a reason string (`limited`), not `true`.
-            && !limited(m)
-    })?;
-    let level = model["levels"].as_array()?.iter().find(|l| {
-        l["label"]
-            .as_str()
-            .is_some_and(|label| label.eq_ignore_ascii_case("High"))
-    })?;
+/// The run's model and level as Gemini's live menu spells them, when the account offers both.
+/// Matched by name, ignoring case; the names come from the owner's setting, never from code.
+pub(crate) fn run_model<'a>(menu: &'a Value, wanted: &RunModel) -> Option<(&'a str, &'a str)> {
+    let same = |v: &Value, name: &str| v["label"].as_str().is_some_and(|l| l.trim().eq_ignore_ascii_case(name.trim()));
+    // The menu marks an unavailable model with a reason string (`limited`), not `true`.
+    let model = menu["modes"].as_array()?.iter().find(|m| same(m, &wanted.model) && !limited(m))?;
+    let level = model["levels"].as_array()?.iter().find(|l| same(l, &wanted.level))?;
     Some((model["label"].as_str()?, level["label"].as_str()?))
 }
 
@@ -1440,21 +1536,38 @@ fn limited(model: &Value) -> bool {
 }
 
 #[test]
-fn an_unavailable_neon_fails_the_run_preflight() {
-    let menu = |limited: Value| serde_json::json!({ "modes": [{ "label": "4 Neon", "limited": limited, "levels": [{ "label": "High" }] }] });
-    assert_eq!(neon_high(&menu(Value::Null)), Some(("4 Neon", "High")));
-    assert_eq!(neon_high(&menu(serde_json::json!("Not available on this account"))), None, "the menu's reason string, as protocol.rs writes it");
-    assert_eq!(neon_high(&menu(serde_json::json!(true))), None);
+fn the_run_model_comes_from_the_setting_and_an_unavailable_one_fails_the_preflight() {
+    let helium = RunModel { model: "Helium".into(), level: "High".into() };
+    let menu = |limited: Value| serde_json::json!({ "modes": [
+        { "label": "Neon", "levels": [{ "label": "High" }] },
+        { "label": "Helium", "limited": limited, "levels": [{ "label": "Low" }, { "label": "High" }] },
+    ] });
+    assert_eq!(run_model(&menu(Value::Null), &helium), Some(("Helium", "High")));
+    let spelled = RunModel { model: " helium ".into(), level: "HIGH".into() };
+    assert_eq!(run_model(&menu(Value::Null), &spelled), Some(("Helium", "High")), "Gemini's spelling is sent");
+    assert_eq!(run_model(&menu(serde_json::json!("Not available on this account")), &helium), None, "the menu's reason string, as protocol.rs writes it");
+    assert_eq!(run_model(&menu(serde_json::json!(true)), &helium), None);
+    assert_eq!(run_model(&menu(Value::Null), &RunModel { model: "Helium".into(), level: "Medium".into() }), None, "no other level instead");
+    assert_eq!(run_model(&menu(Value::Null), &RunModel { model: "4 Neon".into(), level: "High".into() }), None, "a renamed model is not guessed");
+    assert_eq!(helium.missing(), "Check that the run account offers Helium High.");
     use crate::gemini::protocol::{models_menu, ModelOption, ThinkingLevel};
     let option = |available| ModelOption {
         hex_id: "1".into(),
-        name: "4 Neon".into(),
+        name: "Helium".into(),
         subtitle: String::new(),
         mode: 3,
         available,
         thinking_levels: vec![ThinkingLevel { id: 2, label: "High".into(), subtitle: String::new() }],
     };
-    assert_eq!(neon_high(&models_menu(&[option(false)], None)), None, "the real menu for an unavailable model");
+    assert_eq!(run_model(&models_menu(&[option(false)], None), &helium), None, "the real menu for an unavailable model");
+    assert_eq!(run_model(&models_menu(&[option(true)], None), &helium), Some(("Helium", "High")));
+    // A run keeps the model it started with; one saved before the field uses the setting.
+    let mut run = test_run();
+    run.model = Some(RunModel { model: "Neon".into(), level: "High".into() });
+    assert_eq!(run.model().model, "Neon");
+    let mut saved = serde_json::to_value(test_run()).unwrap();
+    saved.as_object_mut().unwrap().remove("model");
+    assert!(serde_json::from_value::<Run>(saved).unwrap().model.is_none());
 }
 
 fn owned_conversations(run: &Run, chats: &[store::Chat]) -> Vec<String> {
@@ -1654,9 +1767,6 @@ fn guard_respects_both_limits_and_requires_a_reset() {
     assert_eq!(resume, Some(60_005));
     assert_eq!(usage_pause(Ok(Some(40)), 5), Some(("Gemini usage is above the run limit.".into(), Some(40))));
     assert_eq!(usage_pause(Ok(None), 5), None);
-    assert!(neon_high(&json!({"modes":[{"label":"4 Neon","levels":[]}]})).is_none());
-    let menu = json!({"modes":[{"label":"4 Neon","levels":[{"label":"High"}]}]});
-    assert_eq!(neon_high(&menu), Some(("4 Neon", "High")));
 }
 
 #[test]
@@ -1703,6 +1813,9 @@ fn test_run() -> Run {
         record: Record::default(),
         gemini_retries: 0,
         limited: BTreeMap::new(),
+        model: None,
+        usage: vec![],
+        waiting: None,
     }
 }
 

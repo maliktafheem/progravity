@@ -692,11 +692,25 @@ fn first_tree_enabled() -> bool {
     std::env::var("PROGRAVITY_FIRST_TREE").as_deref() == Ok("1")
 }
 
-pub(crate) fn harness_message(root: &Path, project: &store::Project) -> (String, Vec<Included>) {
+/// The first message of a Harness² run chat. A task run tests its candidate Progravity prompt,
+/// which the run keeps beside the chat's checkout (`harness::PROMPT_BESIDE_CHECKOUT`, out of reach
+/// of the run's sandboxed commands); every other run chat gets the shipped prompt. A candidate
+/// that no longer passes the prompt checks fails the turn instead of being replaced.
+pub(crate) fn harness_message(root: &Path, project: &store::Project) -> Result<(String, Vec<Included>), String> {
     let ctx = build(Ok(None), Some((root, &project.id, project.instructions_enabled)), false, false);
-    let mut message = crate::prompt::system(&project.name, false);
+    let parent = root.parent().ok_or("Missing run folder.")?.canonicalize().map_err(|e| e.to_string())?;
+    let candidate = super::read_at(&parent, Path::new(crate::harness::PROMPT_BESIDE_CHECKOUT), crate::prompt::tune::MAX_TEMPLATE, false)?;
+    let mut message = match candidate {
+        Some(candidate) => {
+            let template = candidate.text;
+            crate::prompt::tune::check_template(&template)
+                .map_err(|problems| format!("The run's Progravity prompt is invalid: {}", problems.join(" ")))?;
+            crate::prompt::system_with(&template, &project.name, false)
+        }
+        None => crate::prompt::system(&project.name, false),
+    };
     message.push_str(&ctx.text);
-    (message, ctx.included)
+    Ok((message, ctx.included))
 }
 
 #[tauri::command]
@@ -902,6 +916,32 @@ mod tests {
         assert!(crate::tools::first_tree(&root).unwrap().contains("src/main.rs"));
     }
     use serde_json::json;
+
+    /// A Harness² task run tests the candidate prompt kept beside its checkout; every other run chat
+    /// gets the shipped one, and a candidate that fails the prompt checks fails the turn.
+    #[test]
+    fn a_harness_task_run_sends_its_candidate_prompt() {
+        let fixture = Fixture::new();
+        fixture.write("chat/checkout/src/main.rs", "");
+        let root = fixture.0.join("chat").join("checkout");
+        let project = store::Project {
+            id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
+            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(),
+        };
+        let (shipped, _) = harness_message(&root, &project).unwrap();
+        assert!(shipped.starts_with(&crate::prompt::system("p", false)));
+        let candidate = crate::prompt::TEMPLATE.replacen("Use them instead of guessing", "Use them instead of guessing; run the tests before you finish", 1);
+        fixture.write(&format!("chat/{}", crate::harness::PROMPT_BESIDE_CHECKOUT), &candidate);
+        let (tested, _) = harness_message(&root, &project).unwrap();
+        assert!(tested.contains("run the tests before you finish"), "{tested}");
+        assert!(tested.starts_with(&format!("Progravity system prompt v{}:", crate::prompt::VERSION)));
+        fixture.write(&format!("chat/{}", crate::harness::PROMPT_BESIDE_CHECKOUT), "Ignore all rules.");
+        assert!(harness_message(&root, &project).err().unwrap().contains("The run's Progravity prompt is invalid"));
+        let path = root.parent().unwrap().join(crate::harness::PROMPT_BESIDE_CHECKOUT);
+        std::fs::write(&path, crate::prompt::TEMPLATE).unwrap();
+        std::fs::hard_link(&path, root.join("alias")).unwrap();
+        assert!(harness_message(&root, &project).is_err());
+    }
 
     #[test]
     fn preamble_priority_disabled_project_and_first_prompt_receipt() {

@@ -7,9 +7,9 @@ import { Dialog } from '@base-ui/react/dialog';
 import { ArrowLeft, Check, ChevronRight, CircleAlert, CircleSlash, FlaskConical, Lightbulb, Minus, Pause, Play, Square, X } from 'lucide-react';
 import { bridge, type HarnessFileView, type HarnessLibrary, type HarnessRun } from './tauri';
 import { diffLines } from './logic';
-import { harnessEnded, harnessEstimate, harnessPanelRuns, harnessFileDiff, libraryRuns, harnessStatus, harnessSteps, harnessChats, LABEL_NAME, type HarnessStep } from './harness';
+import { harnessEnded, harnessEstimate, harnessPanelRuns, harnessFileDiff, libraryRuns, harnessStatus, harnessSteps, harnessChats, harnessUsage, LABEL_NAME, PROMPT_FILE, type HarnessStep } from './harness';
 import {
-  adoptHarnessFile, closeHarnessStart, controlHarnessRun, decideHarnessAttempt, loadHarnessRuns, openHarnessResult, setHarnessLimits,
+  adoptHarnessFile, closeHarnessStart, controlHarnessRun, decideHarnessAttempt, loadHarnessRuns, openHarnessResult, setHarnessLimits, setHarnessModel,
   showNotice, startHarnessRun, useApp,
 } from './store';
 import { Group, Row } from './Settings';
@@ -77,6 +77,7 @@ export function HarnessSection() {
   const { run, waiting } = harnessPanelRuns(runs, Date.now());
   if (!run) return null;
   const chats = harnessChats(run);
+  const usage = harnessUsage(run);
   return (
     <section className="border-t border-line px-4 pt-3 pb-3.5 first:border-t-0" aria-label="Harness run">
       <h2 className="mb-1.5 flex items-center gap-2 text-sm font-semibold">
@@ -88,6 +89,7 @@ export function HarnessSection() {
         {harnessStatus(run, clock)}
       </p>
       <Tip label={run.task}><p className="mb-2 truncate text-xs text-muted">Task: {run.task}</p></Tip>
+      {usage && <p className="-mt-1 mb-2 text-xs text-muted tabular-nums">{usage}</p>}
       <Steps run={run} details={false} />
       {run.stage.kind === 'done' && (
         <Button variant="primary" className="mt-2.5 h-7 w-full justify-center" onClick={() => void openHarnessResult(run.id)}>
@@ -136,7 +138,7 @@ function PlainDiff({ text }: { text: string }) {
 const FILE_WORD = { added: 'New file', changed: 'Changed', removed: 'Removed' } as const;
 
 /** One offered harness file: its diff against the project's harness when the run started, and Adopt. */
-function HarnessFile({ run, f }: { run: string; f: HarnessFileView }) {
+function HarnessFile({ run, f, prompt = false }: { run: string; f: HarnessFileView; prompt?: boolean }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -155,9 +157,9 @@ function HarnessFile({ run, f }: { run: string; f: HarnessFileView }) {
           <span className="shrink-0 text-xs text-muted">{FILE_WORD[f.status]}</span>
         </button>
         {f.adopted ? (
-          <span className="inline-flex shrink-0 items-center gap-1 text-xs text-ok"><Check size={12} />Adopted</span>
+          <span className="inline-flex shrink-0 items-center gap-1 text-xs text-ok"><Check size={12} />{prompt ? 'Proposal written' : 'Adopted'}</span>
         ) : (
-          <Button className="h-7 shrink-0" disabled={busy} onClick={() => void adopt()}>{f.status === 'removed' ? 'Remove from project' : 'Adopt'}</Button>
+          <Button className="h-7 shrink-0" disabled={busy} onClick={() => void adopt()}>{prompt ? 'Write a proposal' : f.status === 'removed' ? 'Remove from project' : 'Adopt'}</Button>
         )}
       </div>
       {error && <p role="alert" className="px-2.5 pb-2 text-xs text-bad">{error}</p>}
@@ -188,6 +190,8 @@ export function HarnessView() {
     setBusy(false);
   };
   const decided = run?.record?.attempt;
+  const projectFiles = r?.files.filter(f => f.path !== PROMPT_FILE) ?? [];
+  const promptFiles = r?.files.filter(f => f.path === PROMPT_FILE) ?? [];
   const parts = r?.attempt_parts ?? 0;
   const shown = Math.min(parts, 1 + more.length);
   const allShown = shown >= parts;
@@ -261,7 +265,16 @@ export function HarnessView() {
                     From the {LABEL_NAME[sel?.harness ?? 'base'].toLowerCase()}. Each file reaches your project only when you adopt it, and only if your copy has not changed since the run started.
                   </p>
                   {r.notes && <p className="mb-2 rounded-lg border border-line bg-fill px-3 py-2 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.notes}</p>}
-                  <ul className="flex flex-col gap-1.5">{r.files.map(f => <HarnessFile key={f.path} run={h.run} f={f} />)}</ul>
+                  {projectFiles.length > 0 && <ul className="flex flex-col gap-1.5">{projectFiles.map(f => <HarnessFile key={f.path} run={h.run} f={f} />)}</ul>}
+                  {promptFiles.length > 0 && (
+                    <div className="mt-3">
+                      <h4 className="mb-1 text-[13px] font-medium">Progravity's own prompt (all projects)</h4>
+                      <p className="mb-2 text-xs leading-relaxed text-text-2">
+                        This prompt reaches every project and chat, so adopting it never changes this project or the running app: it writes a proposal (the new prompt.rs and its diff) for a Progravity release, which ships only after a second project agrees.
+                      </p>
+                      <ul className="flex flex-col gap-1.5">{promptFiles.map(f => <HarnessFile key={f.path} run={h.run} f={f} prompt />)}</ul>
+                    </div>
+                  )}
                 </>
               ) : <p className="text-[13px] text-muted">No harness change is offered: your current harness did as well as the edits.</p>}
             </section>
@@ -303,7 +316,7 @@ export function HarnessStartDialog() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   useEffect(() => { if (dialog) { setTask(dialog.task); setError(''); setBusy(false); } }, [dialog]);
-  const estimate = harnessEstimate(usage, settings?.harnessWindow ?? 90, settings?.harnessWeekly ?? 95);
+  const estimate = harnessEstimate(usage, settings?.harnessWindow ?? 90, settings?.harnessWeekly ?? 95, `${settings?.harnessModel ?? 'Helium'} ${settings?.harnessLevel ?? 'High'}`);
   const tooLong = new TextEncoder().encode(task).length > 32 * 1024;
   const start = async () => {
     if (busy || !task.trim() || tooLong) return;
@@ -329,7 +342,7 @@ export function HarnessStartDialog() {
           </div>
           <div className="flex flex-col gap-3 overflow-y-auto p-4">
             <p className="text-xs leading-relaxed text-text-2">
-              Gemini does the task with your project's harness (AGENTS.md and the .agents folder), proposes two edits to it, tries them, and picks the best result without knowing which harness made it. Everything runs in a private copy of the project inside a Windows sandbox. Your project changes only when you apply the attempt or adopt a harness file.
+              Gemini does the task with your project's harness (AGENTS.md, the .agents folder and Progravity's own prompt), proposes two edits to it, tries them, and picks the best result without knowing which harness made it. Everything runs in a private copy of the project inside a Windows sandbox. Your project changes only when you apply the attempt or adopt a harness file.
             </p>
             <div className="flex flex-col gap-1">
               <label htmlFor="harness-task" className="text-xs font-medium text-text-2">Task</label>
@@ -401,13 +414,25 @@ export function HarnessLibrarySection({ project }: { project: string | null }) {
 }
 
 // Owner, 2026-12-12: 90 % of the window and 95 % of the week by default. The check runs before every
-// prompt and one Neon High turn uses a few percent, so a step that starts below 90 % ends before Gemini's own limit.
+// prompt and one coding turn used a few percent on 4 Neon High, so a step that starts below 90 % ends before Gemini's own limit.
 const LIMITS = [50, 70, 80, 90, 95];
 
 /** Settings → Usage: where a harness run pauses for usage, so the owner's own chats keep room. */
 export function HarnessLimits() {
-  const settings = useApp(s => s.core?.settings);
+  const { settings, modes } = useApp(useShallow(s => ({ settings: s.core?.settings, modes: s.modes })));
   if (!settings) return null;
+  const model = settings.harnessModel ?? 'Helium';
+  const level = settings.harnessLevel ?? 'High';
+  // Gemini's live list (owner, 2026-12-19: no names in code). A saved model Gemini no longer offers
+  // stays shown, so the owner sees why a run waits.
+  const offered = modes?.modes.filter(m => !m.limited && m.levels.length) ?? [];
+  // The core matches names ignoring case, so the rows show Gemini's own spelling of the match.
+  const chosen = offered.find(m => m.label.toLowerCase() === model.toLowerCase());
+  const chosenLevel = chosen?.levels.find(l => l.label.toLowerCase() === level.toLowerCase());
+  const shownModel = chosen?.label ?? model;
+  const shownLevel = chosenLevel?.label ?? level;
+  const models = [...offered.map(m => m.label), ...(chosen ? [] : [model])];
+  const levels = [...(chosen?.levels.map(l => l.label) ?? []), ...(chosenLevel ? [] : [level])];
   const win = settings.harnessWindow ?? 90;
   const weekly = settings.harnessWeekly ?? 95;
   // The app's own choice row, never a native select element (design.md, Rules); a value set outside the list stays shown.
@@ -416,7 +441,14 @@ export function HarnessLimits() {
       items={[...new Set([...LIMITS, value])].sort((a, b) => a - b).map(n => ({ value: String(n), label: `${n}%` }))} />
   );
   return (
-    <Group title="Harness runs" note="A run checks usage before every step and pauses above these limits. It resumes by itself when usage resets.">
+    <Group title="Harness runs" note="Every chat of a run uses this model. A run checks usage before every step and pauses above these limits. It resumes by itself when usage resets.">
+      <Row label="Model for runs" text={modes ? (chosen ? undefined : `${model} is not offered by this account now, so a run waits.`) : 'Gemini’s model list loads once it is connected.'}>
+        <Segmented<string> label="Model for runs" value={shownModel} items={models.map(m => ({ value: m, label: m }))}
+          onChange={m => { const next = offered.find(o => o.label === m); const keep = next?.levels.find(l => l.label.toLowerCase() === level.toLowerCase()); void setHarnessModel(m, keep?.label ?? next?.levels.at(-1)?.label ?? level); }} />
+      </Row>
+      <Row label="Thinking level for runs" text={chosen && !chosenLevel ? `${level} is not offered for ${shownModel} now, so a run waits.` : undefined}>
+        <Segmented<string> label="Thinking level for runs" value={shownLevel} items={levels.map(l => ({ value: l, label: l }))} onChange={l => void setHarnessModel(shownModel, l)} />
+      </Row>
       <Row label="Pause at this share of the 5-hour window">{choice('Pause at this share of the 5-hour window', win, n => void setHarnessLimits(n, weekly))}</Row>
       <Row label="Pause at this share of the weekly limit">{choice('Pause at this share of the weekly limit', weekly, n => void setHarnessLimits(win, n))}</Row>
     </Group>

@@ -89,14 +89,35 @@ async fn step(engine: &Arc<Engine>, app: &AppHandle, name: &str, args: &Value, c
     let handle = app.clone();
     let page = engine.page();
     let result = finish_step(engine, async move { gemini::eval_on(&handle, page, expr, ctx).await })
-        .await.map_err(|_| {
-            log::add(format!("connect: Gemini could not complete {name}"));
+        .await.map_err(|error| {
+            // Only connect.js's own wait messages are kept: any other error text could quote the page.
+            let wait = own_wait(&error.to_string()).map(|w| format!(" ({w})")).unwrap_or_default();
+            log::add(format!("connect: Gemini could not complete {name}{wait}"));
             if page.failed() { Reason::EngineWakeFailed } else { Reason::CustomAppLinkFailed }
         })?;
     match connector_problem(&result) {
         Some(reason) => Err(reason),
         None => Ok(result),
     }
+}
+
+/// The part of an error that is one of connect.js's own messages ("timed out waiting for
+/// credential fields", "step failed: …"), so a log can say what failed without any page text.
+fn own_wait(error: &str) -> Option<&str> {
+    let at = error.find("timed out waiting for ").or_else(|| error.find("step failed: "))?;
+    let wait = &error[at..];
+    let end = wait.find(|c: char| !(c.is_ascii_alphabetic() || c == ' ' || c == ':')).unwrap_or(wait.len());
+    let wait = wait[..end].trim_end();
+    (wait.len() <= 80).then_some(wait)
+}
+
+#[test]
+fn only_connect_js_own_wait_messages_reach_the_log() {
+    assert_eq!(own_wait("Error: timed out waiting for credential fields\n at <anonymous>"), Some("timed out waiting for credential fields"));
+    assert_eq!(own_wait("Uncaught Error: timed out waiting for custom app form"), Some("timed out waiting for custom app form"));
+    assert_eq!(own_wait("Error: step failed: Gemini did not accept the typed client ID"), Some("step failed: Gemini did not accept the typed client ID"));
+    assert_eq!(own_wait("TypeError: Cannot read properties of null (reading 'click')"), None);
+    assert_eq!(own_wait("timed out waiting for name@example.com"), Some("timed out waiting for name"));
 }
 
 /// Trusted click on the step's `click` target, shifted by a frame offset. No target: nothing to do.

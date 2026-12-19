@@ -797,6 +797,57 @@ test('hollow.js standalone BotGuard decodes Waa/Create challenge, passes JRb fla
   assert.equal(injected, false);
 });
 
+test('hollow reconnects from the last complete sequence in a batch and drops partial frames', async () => {
+  const streams = new Map();
+  const polls = [];
+  const frame = items => {
+    const body = JSON.stringify(items);
+    return `${body.length}\n${body}`;
+  };
+  const first = frame([[1, [[[99, 'nested']]]], [2, ['noop']]]);
+  const last = frame([[3, ['close']]]);
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: { streams, tokens: { d2zJAe: 'test' } } },
+    document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    setTimeout: fn => queueMicrotask(fn),
+    fetch: async (url, opts) => {
+      if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+      polls.push(new URL(url).searchParams.get('AID'));
+      if (polls.length > 2) return { status: 500 };
+      return new Response(polls.length === 1 ? first + last.slice(0, 6) : last);
+    },
+  });
+  assert.ok((await step('open_stream', { id: 'test' })).ok);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(polls, ['0', '2']);
+  assert.equal((await step('drain_stream', { id: 'test' })).data, first + last);
+});
+
+test('hollow ends the stream on a frame over the core\'s 2 MiB limit instead of buffering it', async () => {
+  for (const body of [`${3 * 1024 * 1024}\n[[1,`, '9'.repeat(40)]) {
+    const streams = new Map();
+    let polls = 0;
+    const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+      window: { __pgHollow: { streams, tokens: { d2zJAe: 'test' } } },
+      document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+      setTimeout: fn => queueMicrotask(fn),
+      fetch: async (url, opts) => {
+        if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+        polls++;
+        return new Response(body);
+      },
+    });
+    assert.ok((await step('open_stream', { id: 'test' })).ok);
+    await new Promise(resolve => setImmediate(resolve));
+    const drained = await step('drain_stream', { id: 'test' });
+    assert.equal(drained.error, 'frame_too_large');
+    assert.equal(drained.data, '');
+    assert.equal(polls, 1, 'no reconnect after the stream is refused');
+  }
+});
+
 test('failed hollow starts release the downlink, successful starts keep it for draining', async () => {
   const streams = new Map();
   const state = { streams, tokens: { d2zJAe: 'test', PI9WOb: 'test' }, bgMgrKey: 'stub' };
@@ -1162,7 +1213,7 @@ test('custom app availability needs a rendered catalog, and a Google refusal nee
     location: new URL('https://gemini.google.com/customize/connectors'),
     document: {
       querySelector: selector => selector === '[aria-label="Create custom app"]' ? create
-        : selector === 'customize-card .title-text' ? card : null,
+        : selector.startsWith('customize-card .title-text') ? card : null,
       querySelectorAll: selector => selector.includes('mat-snack-bar-container') ? refusal : [],
     },
     Date: { now: () => { clock += 5_000; return clock; } },
@@ -1178,6 +1229,80 @@ test('custom app availability needs a rendered catalog, and a Google refusal nee
   await assert.rejects(connect('link_or_save', { name: 'Progravity' }), /timed out waiting for Google account linking/);
   refusal[0].getClientRects = () => [{}];
   assert.equal((await connect('link_or_save', { name: 'Progravity' })).problem, 'custom_app_refused');
+});
+
+test('the custom app form is filled whether its credential fields have names (old) or only placeholders (2026-12-19)', async () => {
+  for (const shape of ['old', 'new']) {
+    let focused = null;
+    let expanded = false;
+    const rect = { x: 10, y: 20, width: 30, height: 40 };
+    const input = (name, placeholder, collapsed) => ({
+      value: '', getAttribute: k => (k === 'placeholder' ? placeholder : null),
+      name, collapsed, focus() { focused = this; }, select() {},
+      // A folded field keeps its place in the page but has no height (2026-12-19).
+      getBoundingClientRect() { return this.collapsed && !expanded ? { ...rect, height: 0 } : rect; },
+    });
+    const url = input('url', 'https://your-app-link.com/mcp', false);
+    const id = shape === 'old' ? input('clientId', null, true) : input(null, 'OAuth client ID', true);
+    const secret = shape === 'old' ? input('clientSecret', null, true) : input(null, 'OAuth client secret', true);
+    const inputs = [url, id, secret];
+    const next = { innerText: 'Next', disabled: false, getAttribute: () => null, getBoundingClientRect: () => rect };
+    const more = shape === 'old'
+      ? { innerText: 'Show more', click() { expanded = true; } }
+      : { innerText: 'Additional settings Show more unfold_more', click() { expanded = true; } };
+    const dialog = {
+      querySelector: s => {
+        const m = /^input\[name=(\w+)\]$/.exec(s);
+        return m ? (shape === 'old' || m[1] === 'url' ? inputs.find(i => i.name === m[1]) ?? null : null) : null;
+      },
+      querySelectorAll: s => s === 'input' ? inputs : s === 'label' ? []
+        : s === 'button[aria-expanded="false"]' ? (shape === 'new' && !expanded ? [more] : [])
+        : s === 'div,button' ? (shape === 'old' ? [more] : []) : s === 'button' ? [next] : [],
+    };
+    url.closest = () => dialog;
+    const context = vm.createContext({
+      document: {
+        querySelector: s => s === '[aria-label="Create custom app"]' ? { click() {} } : s === 'input[name=url]' ? url : null,
+        querySelectorAll: () => [],
+        execCommand: (_, __, v) => { focused.value = v; return true; },
+      },
+      location: new URL('https://gemini.google.com/customize/connectors'),
+      Date, setTimeout: resolve => resolve(),
+    });
+    const connect = vm.runInContext(source('../src-tauri/src/connect.js'), context);
+    const result = await connect('fill_form', { url: 'https://relay/mcp', clientId: 'id-1', clientSecret: 'secret-1' });
+    assert.equal(JSON.stringify(result), '{"click":[25,40]}', shape); // another realm's objects: compare as JSON
+    assert.deepEqual([url.value, id.value, secret.value], ['https://relay/mcp', 'id-1', 'secret-1'], shape);
+    assert.ok(expanded, `${shape}: the folded fields were opened`);
+  }
+});
+
+test('an old entry is removed from the rebuilt connectors page, whose labels carry their icon names', async () => {
+  const present = new Set();
+  const menu = { innerText: 'delete Delete', click() { dialog.open = true; } };
+  const dialog = { open: false, querySelectorAll: s => s === 'button' ? [{ innerText: 'Delete', click() { present.delete(more); dialog.open = false; } }] : [] };
+  const more = {
+    getAttribute: k => (k === 'aria-label' ? 'More options for Progravity 2' : k === 'aria-expanded' ? 'false' : null),
+    closest() { return this; }, scrollIntoView() {}, click() { menu.shown = true; },
+  };
+  const other = { getAttribute: k => (k === 'aria-label' ? 'More options for Progravity 3' : null) };
+  present.add(more);
+  const context = vm.createContext({
+    document: {
+      querySelector: () => null,
+      querySelectorAll: s => s === 'customize-card' ? []
+        : s === 'button[aria-label]' ? [...present, other]
+        : s === '[role=menuitem]' ? (menu.shown ? [menu] : [])
+        : s === '[role=dialog],[role=alertdialog]' ? (dialog.open ? [dialog] : []) : [],
+      contains: e => e === dialog ? dialog.open : present.has(e),
+    },
+    location: new URL('https://gemini.google.com/customize/connectors'),
+    Date, setTimeout: resolve => resolve(),
+  });
+  const connect = vm.runInContext(source('../src-tauri/src/connect.js'), context);
+  assert.equal((await connect('remove_old', { name: 'Progravity 2' })).removed, 1);
+  assert.ok(!present.has(more));
+  assert.equal((await connect('remove_old', { name: 'Progravity 2' })).removed, 0, 'Progravity 3 is never touched');
 });
 
 test('debug captures are written only when the leak scan is clean', async t => {
@@ -1201,6 +1326,28 @@ test('debug captures are written only when the leak scan is clean', async t => {
   await writeFile(input, 'ya29.secret-token');
   assert.throws(() => execFileSync(process.execPath, [join(import.meta.dirname, 'scrub-frames.mjs'), input, shared], { stdio: 'pipe' }));
   await assert.rejects(readFile(shared));
+});
+
+test('publish-public refuses a different checkout, branch or local files before replacing anything', async () => {
+  const { checkTarget } = await import('./publish-public.mjs');
+  const remote = 'https://github.com/maliktafheem/progravity.git';
+  checkTarget(remote, 'main', '');
+  checkTarget('git@github.com:maliktafheem/progravity.git', 'main', '');
+  for (const url of [remote + '\n' + remote, remote.replace('.git', '-dev.git')]) {
+    assert.throws(() => checkTarget(url, 'main', ''), /repository/);
+  }
+  assert.throws(() => checkTarget(remote, 'master', ''), /main/);
+  for (const status of [' M README.md', '?? draft', '!! local']) {
+    assert.throws(() => checkTarget(remote, 'main', status), /clean/);
+  }
+});
+
+test('publish-public stops if the privacy scan fails', async () => {
+  const { personalFiles } = await import('./publish-public.mjs');
+  const failure = status => () => { throw Object.assign(new Error('grep failed'), { status }); };
+  assert.deepEqual(personalFiles(failure(1)), []);
+  assert.throws(() => personalFiles(failure(128)), /grep failed/);
+  assert.deepEqual(personalFiles(() => 'file.txt\n'), ['file.txt']);
 });
 
 test('publish-public keeps notes, docs and agent files private', async () => {

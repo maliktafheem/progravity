@@ -550,30 +550,17 @@ pub fn parse_cyrikd_connectors(raw_body: &str) -> Vec<ConnectedApp> {
     out
 }
 
-fn model_rank(name: &str) -> u8 {
-    let lower = name.to_lowercase();
-    if lower.contains("carbon") {
-        0
-    } else if lower.contains("neon") {
-        1
-    } else if lower.contains("hydrogen") {
-        2
-    } else if lower == "auto" {
-        3
-    } else {
-        4
-    }
-}
-
-/// Sort models in owner-specified order: Carbon, then Neon, then Hydrogen, then Auto.
+/// The menu order: strongest first, from Gemini's own list. `otAQ7b` lists the router first and
+/// then its models from lightest to strongest (Auto, 4 Hydrogen, Neon, Carbon in the 2026-12
+/// capture), so the menu is that list reversed: Carbon, Neon, Hydrogen, Auto. No model name is
+/// known to the app, so a renamed, added or removed model takes its place by itself (owner,
+/// 2026-12-06 for the order, 2026-12-19: "no hardcoded things").
 pub fn sort_models(options: &[ModelOption]) -> Vec<ModelOption> {
-    let mut sorted = options.to_vec();
-    sorted.sort_by_key(|m| model_rank(&m.name));
-    sorted
+    options.iter().rev().cloned().collect()
 }
 
 /// Format `otAQ7b` model options into the exact `{ "modes": [...] }` JSON schema the UI model
-/// picker expects (matching `chat.js::readModes()`), ordered Carbon → Neon → Hydrogen → Auto.
+/// picker expects (matching `chat.js::readModes()`), in `sort_models` order.
 pub fn models_menu(options: &[ModelOption], selected_label: Option<&str>) -> Value {
     let sorted = sort_models(options);
     let default_on = selected_label
@@ -639,8 +626,7 @@ pub fn resolve_model_choice(
         }
         None => sorted
             .iter()
-            .find(|m| m.available && !m.name.eq_ignore_ascii_case("Auto"))
-            .or_else(|| sorted.iter().find(|m| m.available))
+            .find(|m| m.available)
             .ok_or_else(|| "No available Gemini models found.".to_string())?,
     };
     let think = match level_label.map(str::trim).filter(|s| !s.is_empty()) {
@@ -655,16 +641,16 @@ pub fn resolve_model_choice(
     Ok((model.hex_id.clone(), model.mode, think))
 }
 
-/// The quickest model and level for a look (vision.rs): the last available model before Auto in
-/// Gemini's order (4 Hydrogen in 2026-12) at its first level (Low). Chosen by place, not name, so a
+/// The quickest model and level for a look (vision.rs): the lightest available model in Gemini's
+/// own list that has thinking levels (4 Hydrogen in the 2026-12 capture), at its first level (Low).
+/// The router (Auto) offers no levels, so it is never the one. Chosen by place, not name, so a
 /// renamed model still works; fixed, because a look must finish in the 55 s a tool call gets
 /// (owner, 2026-12-14).
 pub fn look_model_choice(options: &[ModelOption]) -> Result<(String, u32, u32), String> {
-    let sorted = sort_models(options);
-    let model = sorted.iter().rev()
-        .find(|m| m.available && !m.name.eq_ignore_ascii_case("Auto"))
+    let model = options.iter()
+        .find(|m| m.available && !m.thinking_levels.is_empty())
         .ok_or("No Gemini model is available for looks.")?;
-    Ok((model.hex_id.clone(), model.mode, model.thinking_levels.first().map_or(0, |l| l.id)))
+    Ok((model.hex_id.clone(), model.mode, model.thinking_levels[0].id))
 }
 
 /// Detect a Gemini usage-limit signal from a WebChannel status error or reply text.
@@ -1534,6 +1520,13 @@ mod tests {
         assert_eq!(models[2].thinking_levels.len(), 3);
         assert_eq!(models[3].hex_id, "95a4c0abcba24364");
         assert_eq!(models[3].name, "4 Carbon");
+        // The real list makes the owner's order (Carbon, Neon, Hydrogen, Auto) with no name known,
+        // and looks take Hydrogen: Auto has no thinking levels.
+        let menu = models_menu(&models, None);
+        let labels: Vec<&str> = menu["modes"].as_array().unwrap().iter().map(|m| m["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["4 Carbon", "4 Neon", "4 Hydrogen", "Auto"]);
+        assert!(models[0].thinking_levels.is_empty());
+        assert_eq!(look_model_choice(&models).unwrap().0, "56fdd199312815e2");
     }
 
 
@@ -1590,7 +1583,7 @@ mod tests {
     }
 
     #[test]
-    fn a_look_takes_the_last_model_before_auto_at_its_first_level_whatever_its_name() {
+    fn the_menu_and_the_look_model_follow_geminis_own_list_whatever_the_names() {
         let model = |hex: &str, name: &str, available: bool| ModelOption {
             hex_id: hex.into(), name: name.into(), subtitle: String::new(), mode: 1, available,
             thinking_levels: vec![
@@ -1598,12 +1591,27 @@ mod tests {
                 ThinkingLevel { id: 9, label: "High".into(), subtitle: String::new() },
             ],
         };
-        let live = [model("a", "Auto", true), model("h", "4 Hydrogen", true), model("c", "4 Carbon", false), model("n", "4 Neon", true)];
+        // The router offers no thinking levels (mode 6 has no policy entry in the real capture).
+        let router = |hex: &str, name: &str| ModelOption { thinking_levels: vec![], ..model(hex, name, true) };
+        let names = |list: &[ModelOption]| sort_models(list).into_iter().map(|m| m.name).collect::<Vec<_>>();
+        // Gemini's own order, as captured in 2026-12: router, then lightest to strongest.
+        let live = [router("a", "Auto"), model("h", "4 Hydrogen", true), model("n", "Neon", true), model("c", "Carbon", false)];
+        assert_eq!(names(&live), ["Carbon", "Neon", "4 Hydrogen", "Auto"]);
         assert_eq!(look_model_choice(&live).unwrap(), ("h".into(), 1, 7));
-        // Renamed models keep Gemini's own order.
-        let renamed = [model("x", "5 Xenon", true), model("k", "5 Krypton", true), model("a", "Auto", true)];
-        assert_eq!(look_model_choice(&renamed).unwrap().0, "k");
-        assert!(look_model_choice(&[model("a", "Auto", true), model("n", "4 Neon", false)]).is_err());
+        // Helium in Hydrogen's place (2026-12-19): the same place in the menu and for looks, by itself.
+        let helium = [router("a", "Auto"), model("he", "Helium", true), model("n", "Neon", true), model("c", "Carbon", false)];
+        assert_eq!(names(&helium), ["Carbon", "Neon", "Helium", "Auto"]);
+        assert_eq!(look_model_choice(&helium).unwrap().0, "he");
+        let live = [model("other", "Renamed", true), model("preferred", "Auto", true)];
+        assert_eq!(resolve_model_choice(&live, None, None).unwrap().0, "preferred");
+        // Names the app has never seen keep Gemini's order too.
+        let renamed = [router("r", "Smart"), model("x", "5 Xenon", true), model("k", "5 Krypton", true)];
+        assert_eq!(names(&renamed), ["5 Krypton", "5 Xenon", "Smart"]);
+        assert_eq!(look_model_choice(&renamed).unwrap().0, "x");
+        // An unavailable lightest model hands looks to the next one; none at all is an error.
+        let limited = [router("a", "Auto"), model("h", "4 Hydrogen", false), model("n", "Neon", true)];
+        assert_eq!(look_model_choice(&limited).unwrap().0, "n");
+        assert!(look_model_choice(&[router("a", "Auto"), model("n", "Neon", false)]).is_err());
     }
 
     #[test]
@@ -1621,14 +1629,6 @@ mod tests {
                 ],
             },
             ModelOption {
-                hex_id: "c4rb0n".into(),
-                name: "4 Carbon".into(),
-                subtitle: "Ultra".into(),
-                mode: 8,
-                available: false,
-                thinking_levels: vec![],
-            },
-            ModelOption {
                 hex_id: "a1b2c3d4".into(),
                 name: "4 Neon".into(),
                 subtitle: "Deeper analysis".into(),
@@ -1638,8 +1638,17 @@ mod tests {
                     ThinkingLevel { id: 3, label: "Medium".into(), subtitle: "".into() },
                 ],
             },
+            ModelOption {
+                hex_id: "c4rb0n".into(),
+                name: "4 Carbon".into(),
+                subtitle: "Ultra".into(),
+                mode: 8,
+                available: false,
+                thinking_levels: vec![],
+            },
         ];
-        // Owner order: Carbon (greyed out), then Neon (first available -> on: true), then Hydrogen.
+        // Gemini lists Hydrogen, Neon, Carbon; the menu is strongest first: Carbon (greyed out), Neon
+        // (first available -> on: true), then Hydrogen.
         let menu = models_menu(&options, None);
         assert_eq!(menu["modes"][0]["label"], "4 Carbon");
         assert_eq!(menu["modes"][0]["on"], false);

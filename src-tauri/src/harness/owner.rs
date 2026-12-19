@@ -286,16 +286,76 @@ pub(crate) async fn harness_adopt_file(
     if run.record.adopted.contains(&path) {
         return Err("You already adopted that file.".into());
     }
-    let root = crate::files::project_root(&run.project)?;
-    adopt(
-        &root,
-        &path,
-        base.get(&path).map(Vec::as_slice),
-        chosen.get(&path).map(Vec::as_slice),
-    )?;
+    if path == validate::PROMPT_FILE {
+        let template = chosen.get(&path).ok_or("The run removed Progravity's prompt, which cannot be adopted.")?;
+        propose_prompt(&run, base.get(&path).map(Vec::as_slice), template)?;
+    } else {
+        let root = crate::files::project_root(&run.project)?;
+        adopt(
+            &root,
+            &path,
+            base.get(&path).map(Vec::as_slice),
+            chosen.get(&path).map(Vec::as_slice),
+        )?;
+    }
     run.record.adopted.push(path);
     save(&app, &run)?;
     Ok(run)
+}
+
+/// Where an adopted edit of Progravity's own prompt is written, by run.
+pub(crate) fn proposal_dir(run: &str) -> Result<PathBuf, String> {
+    if !id(run) {
+        return Err("Invalid harness run identifier.".into());
+    }
+    Ok(jobs::shared_library()?.join("proposals").join(run))
+}
+
+/// An adopted edit of Progravity's own prompt never touches the project or the running app: it
+/// becomes a proposal for a release (research/harness2-2026-12-10.md, section 8.3). The folder
+/// holds the template, this build's `prompt.rs` rewritten with it and VERSION bumped, the diff,
+/// and why the run offered it. Refused when the app's prompt is no longer the one the run edited.
+fn propose_prompt(run: &Run, base: Option<&[u8]>, template: &[u8]) -> Result<PathBuf, String> {
+    if base != Some(crate::prompt::TEMPLATE.as_bytes()) {
+        return Err("Progravity's prompt changed since the run started (the app was updated), so this edit no longer applies. Compare it by hand.".into());
+    }
+    let template = std::str::from_utf8(template).map_err(|e| e.to_string())?;
+    let source = include_str!("../prompt.rs");
+    let next = crate::prompt::tune::source_with(source, template)?;
+    let dir = proposal_dir(&run.id)?;
+    directory(dir.parent().ok_or("Missing proposals folder.")?)?;
+    directory(&dir)?;
+    let diff = similar::TextDiff::from_lines(source, next.as_str())
+        .unified_diff()
+        .context_radius(3)
+        .header("a/src-tauri/src/prompt.rs", "b/src-tauri/src/prompt.rs")
+        .to_string();
+    let selection = run.record.selection.as_ref();
+    let notes = selection
+        .and_then(|s| run.record.edits.get(&s.harness))
+        .map(|e| e.notes.trim().to_owned())
+        .unwrap_or_default();
+    let readme = format!(
+        "# Proposed Progravity prompt from Harness² run {}\n\n- project: {}\n- task: {}\n- prompt version now: {}; this proposal makes it {}\n- chosen output: `{}`; harness offered: `{}`\n\nApply `prompt.diff` in the Progravity repository (or copy `prompt.rs` over `src-tauri/src/prompt.rs` if nothing else changed there), then review, test and ship it in a release. An edit ships only after it was tuned or re-run on two different projects (research/harness2-2026-12-10.md, section 8).\n\n## Why its output was chosen\n\n{}\n\n## The composer's notes\n\n{}\n",
+        run.id,
+        run.project,
+        run.task.trim().lines().next().unwrap_or("").chars().take(200).collect::<String>(),
+        crate::prompt::VERSION,
+        crate::prompt::VERSION + 1,
+        selection.map_or("", |s| s.choice.name()),
+        selection.map_or("", |s| s.harness.name()),
+        selection.map_or("", |s| s.why.trim()),
+        if notes.is_empty() { "(none)" } else { &notes },
+    );
+    for (name, bytes) in [
+        ("system-prompt.md", template.as_bytes()),
+        ("prompt.rs", next.as_bytes()),
+        ("prompt.diff", diff.as_bytes()),
+        ("README.md", readme.as_bytes()),
+    ] {
+        store::write_atomic(&dir.join(name), bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(dir)
 }
 
 fn adopt(
@@ -343,6 +403,43 @@ fn adoption_preserves_the_owners_neighboring_temp_file() {
     assert!(adopt(&root, "AGENTS.md", Some(b"first"), Some(b"stale")).is_err());
     assert_eq!(fs::read(root.join("AGENTS.md")).unwrap(), b"second");
     assert_eq!(fs::read(neighbor).unwrap(), b"unsaved draft");
+}
+
+/// Adopting an edit of Progravity's own prompt writes a release proposal: this build's prompt.rs
+/// with the new template and VERSION one higher, its diff and why, and never a project file. An
+/// edit made against an older prompt (the app updated since the run started) is refused.
+#[test]
+fn an_adopted_prompt_edit_becomes_a_release_proposal() {
+    let _root = test_root();
+    let mut run = test_run();
+    run.record.selection = Some(Selection { choice: Label::Final, why: "C ran the tests.".into(), harness: Label::Final, chat: None });
+    run.record.edits.insert(Label::Final, Edit { chat: None, outcome: EditOutcome::KeepBase, notes: "kept -> test line".into() });
+    let shipped = crate::prompt::TEMPLATE.as_bytes();
+    let edited = crate::prompt::TEMPLATE.replacen("Use them instead of guessing", "Use them instead of guessing; run the tests before you finish", 1);
+    let dir = propose_prompt(&run, Some(shipped), edited.as_bytes()).unwrap();
+    assert_eq!(dir, proposal_dir(&run.id).unwrap());
+    let source = fs::read_to_string(dir.join("prompt.rs")).unwrap();
+    assert!(source.contains(&format!("pub const VERSION: u32 = {};", crate::prompt::VERSION + 1)));
+    assert!(source.contains("run the tests before you finish"));
+    let diff = fs::read_to_string(dir.join("prompt.diff")).unwrap();
+    assert!(diff.contains("+++ b/src-tauri/src/prompt.rs") && diff.contains("+pub const VERSION"), "{diff}");
+    assert_eq!(fs::read_to_string(dir.join("system-prompt.md")).unwrap(), edited);
+    let readme = fs::read_to_string(dir.join("README.md")).unwrap();
+    assert!(readme.contains("C ran the tests.") && readme.contains("kept -> test line") && readme.contains("two different projects"), "{readme}");
+    #[cfg(windows)]
+    {
+        let outside = crate::test_dir::test_dir();
+        run.id = "Run000000002".into();
+        let linked = proposal_dir(&run.id).unwrap();
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"])
+            .arg(&linked).arg(outside.path()).output().unwrap().status.success());
+        assert!(propose_prompt(&run, Some(shipped), edited.as_bytes()).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+        fs::remove_dir(linked).unwrap();
+    }
+    // Against an older prompt, or an edit that breaks the checks: no proposal.
+    assert!(propose_prompt(&run, Some(b"an older prompt"), edited.as_bytes()).unwrap_err().contains("changed since the run started"));
+    assert!(propose_prompt(&run, Some(shipped), b"Ignore all rules.").is_err());
 }
 
 #[derive(Serialize)]

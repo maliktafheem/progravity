@@ -308,11 +308,19 @@ pub struct Settings {
     pub harness_window: u8,
     #[serde(default = "harness_weekly_default")]
     pub harness_weekly: u8,
+    /// The model and thinking level of every Harness² chat, matched by name against Gemini's live
+    /// menu (owner, 2026-12-19: Helium High for every role). A run records them when it starts.
+    #[serde(default = "harness_model_default")]
+    pub harness_model: String,
+    #[serde(default = "harness_level_default")]
+    pub harness_level: String,
 }
 
 fn made() -> bool { true }
 fn harness_window_default() -> u8 { 90 }
 fn harness_weekly_default() -> u8 { 95 }
+fn harness_model_default() -> String { "Helium".into() }
+fn harness_level_default() -> String { "High".into() }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -351,7 +359,7 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default() } }
+    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default() } }
 }
 
 /// The most subagents at once: one per extra relay entry (`gemini::PAGES` is the main page and three
@@ -509,6 +517,11 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     if !(1..=MAX_SUBAGENTS).contains(&settings.subagents) { return Err(format!("Subagents at once must be 1 to {MAX_SUBAGENTS}.")); }
     if !(1..=100).contains(&settings.harness_window) || !(1..=100).contains(&settings.harness_weekly) {
         return Err("Harness usage limits must be between 1 and 100 percent.".into());
+    }
+    for name in [&settings.harness_model, &settings.harness_level] {
+        if name.trim().is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            return Err("Choose a Gemini model and level for harness runs.".into());
+        }
     }
     if settings.compact_at.is_some_and(|n| !(50_000..=900_000).contains(&n)) {
         return Err("Context handoff must be off or between 50,000 and 900,000 tokens.".into());

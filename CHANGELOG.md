@@ -2,6 +2,17 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.7
+
+- Progravity can connect to Gemini again on a first setup, after an update that adds tools, and for subagents' extra pages. Google rebuilt Gemini's Connectors page in December 2026 (new card menus, a new "Additional settings" section, a new save dialog, and no second app with the same address), and Progravity's automatic setup waited there for ever.
+- The model menu follows Gemini's own list. When Gemini adds, renames or removes a model, such as the new Helium, Progravity shows it in Gemini's order by itself, strongest first.
+- A message you send before Gemini is ready goes out only if you have not changed it or switched chats meanwhile; otherwise Progravity tells you and you send it again. Before, the edited text or another chat's draft could go out instead.
+- Switching chats right after sending no longer leaves the chat you opened empty.
+- An image Gemini makes from your reference pictures is never mixed up with an earlier request that used other pictures, and an image or video Progravity could not keep is reported as failed instead of as shown.
+- Images and videos you give Gemini to look at are sent in pieces from disk with their real file type, and Stop works while they upload.
+- If the connection to Gemini drops partway through a long reply, the reply picks up from the right place.
+- A phone photo Gemini looks at shows upright in its preview, following the photo's rotation tag.
+
 ## 1.0.6
 
 - A question or a step Gemini asks you about is always shown to you. If Gemini named the tool differently on its card, Progravity could answer the card by itself, and Gemini then said the question went unanswered.

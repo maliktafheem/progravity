@@ -9,12 +9,15 @@ use serde_json::Value;
 
 /// Where a rollout's task is, instead of a copy per run.
 pub(crate) const TASK_NOTE: &str = "The task for this run is the owner's request in `context/task.md`, the same for every run.";
-/// Total size of one rendered rollout.
-pub(crate) const ROLLOUT_LIMIT: usize = 192 * 1024;
-const ARGS_LIMIT: usize = 2 * 1024;
-const DETAIL_LIMIT: usize = 6 * 1024;
+/// A rollout is written in full and read in parts (`split_parts`); this only bounds the disk.
+/// Harness² serves whole trajectories and cuts each observation at 50,000 characters, warning that
+/// cuts below about 10,000 make editors see faults that are not there (`spec.obs_trunc`).
+pub(crate) const ROLLOUT_LIMIT: usize = 4 * 1024 * 1024;
+/// A write's arguments carry the file it wrote, so they get the room an output gets.
+const ARGS_LIMIT: usize = 16 * 1024;
+/// Above the 32,000 characters `server.rs` keeps per call in a run chat, so it never cuts more.
+const DETAIL_LIMIT: usize = 128 * 1024;
 const REPLY_LIMIT: usize = 48 * 1024;
-
 fn cut(text: &str, limit: usize) -> String {
     if text.len() <= limit {
         return text.to_owned();
@@ -32,6 +35,9 @@ pub(crate) fn scrub(text: &str, private: &[(String, String)]) -> String {
     let mut text = text.to_owned();
     for (from, to) in private.iter().filter(|(from, _)| !from.is_empty()) {
         text = text.replace(from.as_str(), to);
+        if from.contains('\\') {
+            text = text.replace(&from.replace('\\', "\\\\"), to);
+        }
         let slashed = from.replace('\\', "/");
         if slashed != *from {
             text = text.replace(&slashed, to);
@@ -41,10 +47,8 @@ pub(crate) fn scrub(text: &str, private: &[(String, String)]) -> String {
 }
 
 fn fence(text: &str) -> String {
-    let mut ticks = "```".to_owned();
-    while text.contains(&ticks) {
-        ticks.push('`');
-    }
+    let longest = text.as_bytes().split(|&b| b != b'`').map(|run| run.len()).max().unwrap_or(0);
+    let ticks = "`".repeat((longest + 1).max(3));
     format!("{ticks}\n{text}\n{ticks}")
 }
 
@@ -133,28 +137,37 @@ pub(crate) fn last_reply(messages: &[Value], private: &[(String, String)]) -> St
     cut(&scrub(text.trim(), private), REPLY_LIMIT)
 }
 
-/// The largest part of an oversized diff, well inside one `read_file` (256 KiB).
+/// The largest part of an oversized diff or rollout, well inside one `read_file` (256 KiB).
 pub(crate) const DIFF_PART: usize = 64 * 1024;
-/// The most files one diff index names.
+/// The most files or sections one index names.
 const INDEX_FILES: usize = 400;
 
-/// A diff over `DIFF_PART` as bounded parts plus a small line index (usage study #10). The parts
-/// are cut at line ends, at a file's first line where one is near, and joined they are the exact
-/// diff. `name` is the diff's file name, for the index. `None` when the diff fits one part.
-pub(crate) fn diff_parts(name: &str, diff: &[u8]) -> Option<(String, Vec<Vec<u8>>)> {
+/// A diff (`.diff`) or a rollout (`.md`) over `DIFF_PART` as bounded parts plus a small line index
+/// (usage study #10). The parts are cut at line ends, at a file's or a turn's first line where
+/// one is near, and joined they are the exact file. `name` is the file's name, for the index.
+/// `None` when it fits one part.
+pub(crate) fn split_parts(name: &str, diff: &[u8]) -> Option<(String, Vec<Vec<u8>>)> {
     if diff.len() <= DIFF_PART {
         return None;
     }
-    let lines: Vec<&[u8]> = diff.split_inclusive(|&b| b == b'\n').collect();
-    // Each part with the first and last diff line it holds.
+    let (extension, marker, what, list) = if name.ends_with(".md") {
+        ("md", &b"## "[..], "the run's full trajectory", "Sections")
+    } else {
+        ("diff", &b"diff --git "[..], "the exact change", "Files")
+    };
+    let lines = diff.split_inclusive(|&b| b == b'\n');
+    let mut number = 0;
+    let mut headers = 0;
+    // Each part with the first and last line it holds.
     let mut parts: Vec<(Vec<u8>, usize, usize)> = Vec::new();
     let mut files: Vec<(usize, String)> = Vec::new();
     let mut part: (Vec<u8>, usize, usize) = (Vec::new(), 1, 1);
-    for (i, line) in lines.iter().enumerate() {
-        let number = i + 1;
-        let header = line.starts_with(b"diff --git ");
-        if header {
-            let text = String::from_utf8_lossy(&line[11..]);
+    for line in lines {
+        number += 1;
+        let header = line.starts_with(marker);
+        headers += usize::from(header);
+        if header && files.len() <= INDEX_FILES {
+            let text = String::from_utf8_lossy(&line[marker.len()..]);
             files.push((number, cut(text.trim_end(), 200).replace('\n', " ")));
         }
         let full = part.0.len() + line.len() > DIFF_PART;
@@ -180,33 +193,34 @@ pub(crate) fn diff_parts(name: &str, diff: &[u8]) -> Option<(String, Vec<Vec<u8>
     }
     let ranges: Vec<(usize, usize)> = parts.iter().map(|p| (p.1, p.2)).collect();
     let width = parts.len().to_string().len().max(2);
-    let file = |n: usize| format!("{n:0width$}.diff");
+    let file = |n: usize| format!("{n:0width$}.{extension}");
     let part_of = |line: usize| ranges.iter().position(|&(a, b)| a <= line && line <= b).unwrap_or(0) + 1;
-    let stem = name.strip_suffix(".diff").unwrap_or(name);
+    let stem = name.strip_suffix(&format!(".{extension}")).unwrap_or(name);
     let mut index = format!(
-        "# Index of `{name}`\n\n`{name}` is the exact change, {} bytes in {} lines: too large for one \
+        "# Index of `{name}`\n\n`{name}` is {what}, {} bytes in {} lines: too large for one \
 read_file, so read it in these parts (each at most {} KiB, cut at line ends except inside one overlong line; joined they \
-are the exact file) or search it with grep_search. Read every part you need: the end of a change matters \
-as much as its start.\n\n## Parts\n\n",
+are the exact file) or search it with grep_search. Read every part you need: the end matters \
+as much as the start.\n\n## Parts\n\n",
         diff.len(),
-        lines.len(),
+        number,
         DIFF_PART / 1024
     );
     for (i, (a, b)) in ranges.iter().enumerate() {
         index.push_str(&format!("- `{stem}.parts/{}`: lines {a}–{b}\n", file(i + 1)));
     }
-    index.push_str(&format!("\n## Files ({})\n\n", files.len()));
+    index.push_str(&format!("\n## {list} ({headers})\n\n"));
     for (n, (line, header)) in files.iter().enumerate().take(INDEX_FILES) {
-        let end = files.get(n + 1).map_or(lines.len(), |(next, _)| next - 1);
+        let end = files.get(n + 1).map_or(number, |(next, _)| next - 1);
         index.push_str(&format!(
             "- lines {line}–{end} (part {}): {header}\n",
-            file(part_of(*line)).trim_end_matches(".diff")
+            file(part_of(*line)).trim_end_matches(&format!(".{extension}"))
         ));
     }
-    if files.len() > INDEX_FILES {
+    if headers > INDEX_FILES {
         index.push_str(&format!(
-            "- … {} more files: search the parts for `^diff --git`\n",
-            files.len() - INDEX_FILES
+            "- … {} more: search the parts for `^{}`\n",
+            headers - INDEX_FILES,
+            String::from_utf8_lossy(marker).trim_end()
         ));
     }
     Some((index, parts.into_iter().map(|p| p.0).collect()))
@@ -246,6 +260,7 @@ mod tests {
         ];
         let private = vec![("C:\\Users\\me\\run\\checkout".to_owned(), ".".to_owned())];
         let text = rollout("base", &messages, &private);
+        assert_eq!(fence(&"`".repeat(32_000)).lines().next().unwrap().len(), 32_001);
         let read = text.find("`read_file` → ok").unwrap();
         let exec = text.find("`exec_command` → error").unwrap();
         assert!(read < exec);
@@ -264,7 +279,24 @@ mod tests {
             json!({"role":"gemini","text":huge,"tools":[{"name":"read_file","args":{},"detail":huge}]}),
         ];
         assert!(rollout("inv", &messages, &[]).len() < ROLLOUT_LIMIT + 64);
+        // A long run is kept whole: 40 calls of 30,000 characters (run chats keep 32,000) and the
+        // final reply, well past the old 192 KiB cut, arrive in full, the end included.
+        let output = "y".repeat(30_000);
+        let calls: Vec<_> = (0..40).map(|_| json!({"name":"exec_command","args":{"cmd":"cargo test"},"detail":output})).collect();
+        let long = vec![json!({"role":"gemini","text":"FINAL REPLY","tools":calls})];
+        let text = rollout("base", &long, &[]);
+        assert!(text.len() > 1_200_000 && text.contains("FINAL REPLY") && !text.contains("[... "));
+        let (index, parts) = split_parts("base.md", text.as_bytes()).unwrap();
+        assert_eq!(parts.concat(), text.as_bytes(), "the parts join to the exact rollout");
+        assert!(parts.iter().all(|p| p.len() <= DIFF_PART));
+        assert!(index.contains("the run's full trajectory") && index.contains("base.parts/01.md") && index.contains("## Sections"));
+        let many = "## heading\n".repeat(10_000);
+        let (index, parts) = split_parts("many.md", many.as_bytes()).unwrap();
+        assert!(index.contains("## Sections (10000)") && index.contains("9600 more"));
+        assert!(index.contains("lines 400–400"));
+        assert_eq!(parts.concat(), many.as_bytes());
         assert!(rollout("dom", &[], &[]).contains("Gemini never answered."));
+        assert_eq!(scrub(r"a\\b\\c", &[(r"a\b".into(), "R".into())]), r"R\\c");
         assert_eq!(scrub("a/b/c", &[("a\\b".into(), "R".into())]), "R/c");
     }
 }

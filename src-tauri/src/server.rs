@@ -1090,11 +1090,15 @@ async fn mcp_request(a: At, request: Request) -> Response {
                     } else {
                         "done".into()
                     };
-                    // Kept with the chat, so keep it small.
+                    // Kept with the chat, so keep it small. A Harness² run chat keeps more: its
+                    // saved calls are the evidence its editors read, and Harness² warns that
+                    // outputs cut below about 10,000 characters make editors see faults that are
+                    // not there (`spec.obs_trunc`). Run chats exist only in developer mode.
                     // A look's answer (vision.rs) shows what Gemini saw.
+                    let cap = if dest.as_ref().is_some_and(|d| crate::store::chat_harness(&d.chat).is_some()) { 32_000 } else { 8000 };
                     detail = diff.or_else(|| v.get("output").or_else(|| v.get("answer")).cloned()).and_then(|d| d.as_str().map(|s| {
                         let n = s.chars().count();
-                        if n > 8000 { format!("{}\n[... {} more characters]", s.chars().take(8000).collect::<String>(), n - 8000) } else { s.to_string() }
+                        if n > cap { format!("{}\n[... {} more characters]", s.chars().take(cap).collect::<String>(), n - cap) } else { s.to_string() }
                     })).map_or(Value::Null, Value::from);
                     (v, external_error, shown)
                 }

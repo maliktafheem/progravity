@@ -26,7 +26,7 @@ and you see each step in the app. All you need is your Google account: no API ke
 Google Antigravity treats Jio, student and other trial plans as trials and locks Gemini's best coding models.<br>
 The Gemini website gives your plan every model it includes, and Progravity works through the Gemini website.
 
-**Gemini 4 Neon with Google AI Pro, and 4 Carbon with Ultra, whether you pay for the plan or got it free.**
+**Gemini Neon with Google AI Pro, and Gemini Carbon with Ultra, whether you pay for the plan or got it free.**
 
 </td>
 </tr>
@@ -205,7 +205,7 @@ Yes. Progravity is free and open source. It uses your Google account and the nor
 <details>
 <summary><b>I got Google AI Pro through Jio or a student offer. Do I get the Pro models?</b></summary>
 <br>
-Yes. Progravity uses the Gemini website, which gives your plan the same models as the Gemini app: 4 Neon with Google AI Pro, and 4 Carbon as well with Ultra. Google Antigravity treats these plans as trials and locks those models, but the Gemini website does not.
+Yes. Progravity uses the Gemini website, which gives your plan the same models as the Gemini app: Gemini Neon with Google AI Pro, and Gemini Carbon as well with Ultra. Google Antigravity treats these plans as trials and locks those models, but the Gemini website does not.
 </details>
 
 <details>

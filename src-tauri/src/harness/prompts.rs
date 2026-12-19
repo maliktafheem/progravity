@@ -61,6 +61,7 @@ The harness is in `context/harness/`. It is a tree of components with different 
 | `.agents/skills/<name>/SKILL.md` | a reusable workflow | name and description advertised; the BODY is read ON DEMAND with `use_skill` |
 | `.agents/skills/<name>/scripts/*` | a helper carried with its skill | run with `exec_command` |
 | `.agents/agents/<name>.md` | a subagent definition | only when the agent starts one; harness runs cannot start subagents, so avoid them |
+| `progravity/system-prompt.md` | Progravity's OWN first-message prompt, the same for every project and every chat | ALWAYS ON, in every conversation of EVERY project |
 
 Memory, hooks (`.agents/hooks.json`) and MCP servers (`.agents/mcp.json`) are NOT on the \
 surface. A candidate that touches them is rejected. If you think a hook would help, describe \
@@ -76,6 +77,17 @@ rejected as dead weight. A helper script must ship at \
 carry is rejected.
 
 `.agents/rules/` frontmatter is optional. `paths:` takes a list of glob patterns.
+
+`progravity/system-prompt.md` is the app's own prompt, not this project's: it reaches every \
+user's projects, of every kind and language. Only a lesson that is NOT about this project \
+belongs there (how the agent should use the app's tools, plan, check its work or report); a \
+fact or convention of this project goes to `AGENTS.md`, a rule or a skill. Its checks: keep \
+`{project}`, `{shell}`, `{chain}` and `{agents}` exactly once each; keep the app's pinned lines \
+(the modes, approvals, secrets, Git and safety rules) word for word, because the app enforces \
+them; keep its last line last; no first header line; at most 6 KiB. The tool descriptions in \
+`context/progravity/tools.md` reach every chat too but cannot be tested in a run yet: put an \
+idea for one in your notes, marked \"not tested\". `context/library/progravity/` holds earlier \
+runs' lessons about this prompt, from every project.
 
 Change only what a trajectory shows needs changing, but WHERE you change something matters as \
 much as the content.
@@ -124,9 +136,32 @@ Procedure should be written for the project, not for this one task: procedure th
 wrong for the next task in this project is scoped too narrowly. Facts about this task alone \
 (this bug, this file's current contents) do not belong in the harness.
 
-`context/library/` holds lessons and summaries from earlier runs in this project. They are \
-examples, not part of the harness you are editing. An earlier lesson is a hypothesis here, \
-not a fact: re-check it against the evidence in front of you.";
+`context/library/` holds earlier runs in this project: `INDEX.md` and `EXPERIENCE.md` list \
+them and their lessons, and `harnesses/<run>/` holds the newest runs' full harnesses with why \
+each was chosen and what each edit did. They are examples, not part of the harness you are \
+editing, and their files are not where your harness runs. To reuse a component, COPY it into \
+`context/harness/` and re-check its facts against the evidence in front of you: an earlier \
+lesson is a hypothesis here, not a fact. A skill that names a file you saw only in the library \
+fails validation.
+
+A named component usually beats prose. A skill or a script is a reusable thing the next task \
+can invoke or copy; a paragraph buried in always-on text is paid for on every run and travels \
+badly.";
+
+/// How to read the evidence (Harness² `context.mission`), for every session that reads runs.
+const READ_IT: &str = "# READ THE EVIDENCE
+
+It is on disk, in `context/`. Read it; do not answer from this message alone. Read `task.md` \
+and the current harness first. Inventory every run and candidate there and open each at least \
+once before you decide. For a candidate, compare what changed from the base, what behaviour \
+changed in its run, what improved, and what regressed or stayed unresolved. Then read closely \
+whatever any edit rests on, and cite the trajectory moment behind every change.
+
+Every event of a run is in its trajectory; nothing was left out to fit. A long output inside \
+it may end with a `[... N more bytes]` or `[... N more characters]` marker: that cut is the \
+app's, made when the run was saved, not something the agent did, so never diagnose it as a \
+failure of the run. A trajectory or change over 64 KiB also has `<label>.index.md` and parts \
+in `<label>.parts/`: read every part you need, the end of a run matters as much as its start.";
 
 const KEEP_BASE: &str = "KEEP_BASE is a real answer, not a failure. Adaptation that the \
 evidence does not argue for is a regression: it costs context and buys nothing.";
@@ -211,6 +246,7 @@ defensible version of your dimension. A later stage compares and merges.";
         ANSWER_FREE,
         EVIDENCE_BOUNDARY,
         SURFACE,
+        READ_IT,
         "# WHAT YOU ARE LOOKING AT
 
     context/task.md                  the owner's request, verbatim
@@ -218,7 +254,7 @@ defensible version of your dimension. A later stage compares and merges.";
     context/deliverables/base.diff   the change that run made (harness files excluded)
     context/deliverables/base.index.md  only for a change over 64 KiB: its files by line, and parts in base.parts/
     context/harness/                 the harness to edit
-    context/library/                 earlier runs' lessons in this project, if any",
+    context/library/                 earlier runs in this project, if any: lessons, and the newest runs' harnesses",
     ])
 }
 
@@ -247,8 +283,9 @@ trajectories, not to vote.
     context/deliverables/<label>.index.md  only for a change over 64 KiB: its files by line, and parts in <label>.parts/
     context/candidates/<label>/notes.md the editor's notes, or why the candidate was dropped
     context/candidates/<label>/harness/ each candidate harness that passed validation
+    context/candidates/<label>/harness.diff  that candidate against the base, as one diff
     context/harness/                    YOUR working copy, starting from the base harness
-    context/library/                    earlier runs' lessons in this project, if any
+    context/library/                    earlier runs in this project, if any: lessons, and the newest runs' harnesses
 
 A candidate marked KEEP_BASE or dropped was not run; its label has no rollout of its own.",
         "# HOW TO WEIGH THE EVIDENCE
@@ -260,7 +297,10 @@ good practice\" is not evidence; name the moment.
 nothing; an edit that helps one run and risks emptiness elsewhere is a bad edit.
 - IF ANY RUN ASSOCIATED WITH AN EDIT DELIVERED NOTHING, say so explicitly in your notes and \
 treat that edit as UNSAFE unless the rest of the evidence is overwhelming. Never merge an edit \
-from a non-delivering run without stating why.",
+from a non-delivering run without stating why.
+- An edit to `progravity/system-prompt.md` reaches every project, while this run tested it on \
+one. Keep it only for a failure the trajectories show that is not about this project, and say \
+in your notes why it would hold elsewhere.",
         &format!(
             "# YOUR JOB
 
@@ -276,6 +316,7 @@ place. Resolve the overlaps rather than concatenating.
         ANSWER_FREE,
         EVIDENCE_BOUNDARY,
         SURFACE,
+        READ_IT,
         "# NOTES FORMAT
 
 In your single `<notes>` block, one line per decision, in this exact shape:
@@ -316,7 +357,8 @@ one. Several may look nearly identical; then decide on the small differences tha
     everything else                          the repository as it was before any run (the base)
 
 You are choosing between CHANGES. You cannot see the runs that made them, so judge each on what \
-it is, against the request and the repository, never on how impressive or thorough it sounds.",
+it is, against the request and the repository, never on how impressive or thorough it sounds. \
+Open every candidate's change and reply before choosing; do not answer from this message alone.",
         "# HOW TO DECIDE, IN THIS ORDER
 
 1. DELIVERY. Does the change do everything the request asks? A candidate with an empty diff \
@@ -368,6 +410,7 @@ own edits.",
     context/task.md                     the owner's request, verbatim
     context/base_harness/               the unmodified harness
     context/candidates/<label>/harness/ each candidate harness (inv, dom, final) that passed validation
+    context/candidates/<label>/harness.diff  that candidate against the base, as one diff
     context/candidates/<label>/notes.md each editor's notes, or why it was dropped
     context/rollouts/<label>.md         each run's trajectory
     context/deliverables/<label>.diff   each run's change
@@ -410,6 +453,7 @@ contrast, write the single line NO_ENTRY in place of the <experience> block; the
 are still worth writing.",
         ANSWER_FREE,
         EVIDENCE_BOUNDARY,
+        READ_IT,
         "# OUTPUT FORMAT
 
 <edits>
@@ -458,6 +502,30 @@ not read more files. Reply with only the OUTPUT FORMAT: the <edits> block, then 
     )
 }
 
+/// The one follow-up for an edited harness that failed validation (Harness² sends the rejection
+/// back once). `problems` are the app's own validation messages.
+pub(crate) const REJECTION_HEADER: &str = "# YOUR PREVIOUS ATTEMPT WAS REJECTED";
+
+pub(crate) fn rejected(problems: &[String]) -> String {
+    let mut reasons = String::new();
+    for problem in problems {
+        if reasons.len() + problem.len() + 3 > 16 * 1024 {
+            let room = (16 * 1024usize).saturating_sub(reasons.len() + 3);
+            reasons.push_str(&problem[..problem.floor_char_boundary(room.min(problem.len()))]);
+            reasons.push_str("\n(Additional diagnostics omitted.)");
+            break;
+        }
+        reasons.push_str(problem);
+        reasons.push_str("\n- ");
+    }
+    format!(
+        "{REJECTION_HEADER}\n\nThe app could not accept the harness in \
+`context/harness/`:\n\n- {}\n\nFix these in place, keeping the edits you meant to make. To \
+remove a file, overwrite it with empty content. Then reply again with your full `<notes>` block.\n",
+        reasons.trim_end_matches("\n- ")
+    )
+}
+
 /// The note sent with a task run (Base, probes and Final).
 pub(crate) fn task_note(commit: &str) -> String {
     format!("This unattended run uses an isolated worktree with private Git base {commit}. Commands cannot reach other files or the network. Use web_fetch for public reading. Choose and state any assumptions in your reply.")
@@ -480,6 +548,23 @@ fn tidy(parts: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rejected_edit_is_told_every_problem_and_how_to_remove_a_file() {
+        let text = rejected(&["Skill `x` is never named in AGENTS.md.".into(), "`.agents/hooks.json` is outside the editable surface.".into()]);
+        assert!(rejected(&["⚙".repeat(32_000)]).len() < 17 * 1024);
+        assert!(text.starts_with("# YOUR PREVIOUS ATTEMPT WAS REJECTED"));
+        assert!(text.contains("- Skill `x` is never named") && text.contains("- `.agents/hooks.json`"));
+        assert!(text.contains("overwrite it with empty content") && text.contains("full `<notes>` block"));
+        // Every reading session is told the cut markers are the app's and to open every run.
+        for mission in [propose(Dimension::Inv), propose(Dimension::Dom), compose(), reflect()] {
+            assert!(mission.contains("# READ THE EVIDENCE") && mission.contains("more bytes]` or `[... N more characters]"));
+            assert!(mission.contains("progravity/system-prompt.md") || mission == reflect());
+        }
+        assert!(propose(Dimension::Inv).contains("A named component usually beats prose"));
+        assert!(compose().contains("not about this project"));
+        assert!(select(&['A', 'B']).contains("Open every candidate"));
+    }
 
     #[test]
     fn prompts_carry_the_boundaries_and_never_name_a_grader_as_a_goal() {

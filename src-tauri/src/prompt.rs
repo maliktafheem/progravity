@@ -9,7 +9,7 @@
 //! an edited copy and turn an adopted one back into this file with VERSION bumped
 //! (docs/research/harness2-2026-12-10.md, section 8). Placeholders are filled in one pass.
 
-pub const VERSION: u32 = 12;
+pub const VERSION: u32 = 13;
 
 /// The prompt after its first line (`Progravity system prompt v{VERSION}:`, which the app adds).
 /// `{project}`, `{shell}`, `{chain}` and `{agents}` are filled in by [`system`].
@@ -24,7 +24,7 @@ Modes (the user picks one, and it can change between messages; each message says
 - mcp_list_tools and mcp_call (the user's other MCP servers) wait for approval in every mode except Full access; Plan blocks them.
 If a call is denied, the user said no. Do not retry it; change your approach or ask.
 - Read a file before editing it, and again if time has passed: edit_file needs the exact current text.
-- exec_command uses {shell} in the project folder with the user's rights.{chain} In Ask first, Accept edits and Auto, run_action requires an unchanged user grant or approval. A command still running returns a session_id: continue it with write_stdin (poll or stop only for a project action). A tool call has about 55 seconds, including approval. Output is cut at 20,000 characters.
+- exec_command uses {shell} in the project folder with the user's rights.{chain} In Ask first, Accept edits and Auto, run_action requires an unchanged user grant or approval. A command still running returns a session_id: continue it with write_stdin (a project action takes no input: only poll it or stop it). A tool call has about 55 seconds, including approval. Output is cut at 20,000 characters.
 - To see an image, a PDF, a window or the screen during your reply, use view_media or screenshot with a question.
 - Never generate images or videos on your own; only generate them when the user explicitly requests it (such as via /imagine or /video).
 - For an image or video the user asked for, use generate_image or generate_video during your work. Without path it is only shown and runs at once in every mode; with path it is saved as a new project file under the file-change rules above. save_image saves an image from an earlier reply into the project.
@@ -46,17 +46,22 @@ The user's own instructions follow, if there are any. They decide style and work
 /// The prompt for a conversation in `project` (its name only: the absolute path holds the
 /// Windows user name). `subagents`: the subagent tools are offered.
 pub fn system(project: &str, subagents: bool) -> String {
+    system_with(TEMPLATE, project, subagents)
+}
+
+/// [`system`] from another template: a Harness² task run tests its candidate prompt with it.
+pub fn system_with(template: &str, project: &str, subagents: bool) -> String {
     #[cfg(windows)]
-    return render(TEMPLATE, project, crate::shell::is_pwsh(), subagents);
+    return render(template, project, crate::shell::is_pwsh(), subagents);
     #[cfg(not(windows))]
-    return unix(project, crate::shell::unix_shell_name(), subagents);
+    return unix(template, project, crate::shell::unix_shell_name(), subagents);
 }
 
 /// Off Windows (plan-mac-linux.md section 4): the same text naming the system and its shell, so the
 /// Windows prompt and VERSION stay as they are.
 #[cfg(not(windows))]
-fn unix(project: &str, shell: &str, subagents: bool) -> String {
-    fill(TEMPLATE, project, shell, "", subagents).replacen(
+fn unix(template: &str, project: &str, shell: &str, subagents: bool) -> String {
+    fill(template, project, shell, "", subagents).replacen(
         "on the user's Windows computer",
         &format!("on the user's {} computer", crate::shell::SYSTEM),
         1,
@@ -113,8 +118,7 @@ fn fill(template: &str, project: &str, shell: &str, chain: &str, subagents: bool
 }
 
 /// What a Harness² run needs to tune the template: the checks an edited copy must pass and the
-/// change to this file that an adopted copy becomes. Not yet called by the harness (design in
-/// docs/research/harness2-2026-12-10.md, section 8), so only the tests use it for now.
+/// source change included in an adopted release proposal.
 #[cfg_attr(not(test), allow(dead_code))]
 pub mod tune {
     /// The placeholders [`super::TEMPLATE`] must hold, each exactly once.
@@ -280,7 +284,7 @@ fn an_adopted_template_becomes_this_file_with_version_bumped() {
 #[test]
 fn off_windows_the_prompt_names_the_system_and_its_shell_and_nothing_else_changes() {
     let system = crate::shell::SYSTEM;
-    let p = unix("x", "bash", true);
+    let p = unix(TEMPLATE, "x", "bash", true);
     assert!(p.contains(&format!("on the user's {system} computer")), "{p}");
     assert!(p.contains("exec_command uses bash in the project folder with the user's rights. In Ask first"));
     assert!(!p.contains("Windows") && !p.contains("PowerShell") && !p.contains("if ($?)"));

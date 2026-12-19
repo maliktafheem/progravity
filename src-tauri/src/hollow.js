@@ -498,6 +498,9 @@ async (step, a) => {
 
   // Scan incoming WebChannel chunks to keep entry.aid current for ~60s long-poll
   // reconnects and detect ack/terminal frames without exposing session IDs.
+  // The core refuses a frame over 2 MiB (`protocol.rs` MAX_WC_FRAME), so the page never holds
+  // more than that for one: a bigger length, or a length line that never ends, ends the stream.
+  const MAX_FRAME = 2 * 1024 * 1024;
   const observeChunk = (entry, chunk) => {
     // Only advance entry.aid on complete length-prefixed WebChannel frames (<len>\n<body>),
     // so a mid-frame network drop never resumes past a half-received frame.
@@ -506,9 +509,13 @@ async (step, a) => {
       const trimmedStart = entry.frameBuf.replace(/^\s+/, '');
       if (trimmedStart.length !== entry.frameBuf.length) entry.frameBuf = trimmedStart;
       const nl = entry.frameBuf.indexOf('\n');
-      if (nl === -1) break;
+      if (nl === -1) {
+        if (entry.frameBuf.length > 32) { entry.error = 'frame_too_large'; entry.frameBuf = ''; }
+        break;
+      }
       const lenStr = entry.frameBuf.slice(0, nl).trim();
       const len = Number(lenStr);
+      if (Number.isInteger(len) && len > MAX_FRAME) { entry.error = 'frame_too_large'; entry.frameBuf = ''; break; }
       if (!Number.isInteger(len) || len <= 0) {
         // Fallback: discard malformed header line.
         entry.frameBuf = entry.frameBuf.slice(nl + 1);
@@ -518,15 +525,21 @@ async (step, a) => {
       const frame = entry.frameBuf.slice(nl + 1, nl + 1 + len);
       entry.frameBuf = entry.frameBuf.slice(nl + 1 + len);
       entry.chunks.push(`${len}\n${frame}`);
-      const re = /\[\[(\d+),/g;
-      let m;
-      while ((m = re.exec(frame)) !== null) {
-        const id = Number(m[1]);
-        if (Number.isFinite(id) && id > entry.aid) entry.aid = id;
-      }
-      if (frame.includes('[[[]]]')) entry.acked = true;
-      if (frame.includes('["close"]') || frame.includes('[[null,null,null,[]]]')) {
-        entry.terminal = true;
+      // Only batch entries carry sequence numbers. Nested arrays belong to the reply.
+      let batch;
+      try { batch = JSON.parse(frame); } catch { continue; } // Rust reports malformed frames.
+      if (!Array.isArray(batch)) continue;
+      for (const pair of batch) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const [id, payload] = pair;
+        if (Number.isSafeInteger(id) && id > entry.aid) entry.aid = id;
+        if (!Array.isArray(payload)) continue;
+        const msg = payload[0];
+        if (msg === 'close') entry.terminal = true;
+        if (!Array.isArray(msg)) continue;
+        if (msg.length === 1 && Array.isArray(msg[0]) && !msg[0].length) entry.acked = true;
+        if (msg.length === 4 && msg[0] === null && msg[1] === null && msg[2] === null &&
+            Array.isArray(msg[3]) && !msg[3].length) entry.terminal = true;
       }
     }
   };
@@ -590,7 +603,7 @@ async (step, a) => {
       let reconnects = 0;
       let consecutiveErrors = 0;
       try {
-        while (!entry.closed && !entry.terminal && !controller.signal.aborted && reconnects < 40) {
+        while (!entry.closed && !entry.terminal && !entry.error && !controller.signal.aborted && reconnects < 40) {
           try {
             const dlUrl = `${ENDPOINT}?${sess}&VER=8&RID=rpc&AID=${entry.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
             const res = await fetch(dlUrl, {
@@ -603,6 +616,8 @@ async (step, a) => {
               entry.error = `http_${Number(res.status) || 0}`;
               break;
             }
+            // A new poll replays from the last complete frame, including after a clean EOF.
+            entry.frameBuf = '';
             const reader = res.body.getReader();
             const dec = new TextDecoder();
             while (true) {
@@ -612,6 +627,7 @@ async (step, a) => {
                 consecutiveErrors = 0;
                 const txt = dec.decode(value, { stream: true });
                 observeChunk(entry, txt);
+                if (entry.error) { await reader.cancel().catch(() => {}); break; }
               }
             }
             const tail = dec.decode();
@@ -619,7 +635,7 @@ async (step, a) => {
               consecutiveErrors = 0;
               observeChunk(entry, tail);
             }
-            if (entry.closed || entry.terminal || controller.signal.aborted) break;
+            if (entry.closed || entry.terminal || entry.error || controller.signal.aborted) break;
             reconnects++;
             await sleep(100);
           } catch (err) {
@@ -629,7 +645,6 @@ async (step, a) => {
               entry.error = errCode(err, true);
               break;
             }
-            entry.frameBuf = '';
             reconnects++;
             await sleep(300 * consecutiveErrors);
           }

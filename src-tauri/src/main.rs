@@ -37,6 +37,7 @@ mod harness {
     pub(crate) fn role_refusal(_chat: &str, _tool: &str) -> Option<&'static str> {
         Some("Harness² runs need Windows.")
     }
+    pub(crate) const PROMPT_BESIDE_CHECKOUT: &str = "system-prompt.md";
 }
 mod lean_context;
 mod log;

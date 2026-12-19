@@ -160,8 +160,9 @@ export interface State {
   firstRun: boolean;
   /** Restarted after a stable-address setup in Settings: the workspace waits until Gemini is linked there (owner, 2026-12-14). */
   relinking: boolean;
-  /** A message sent before Gemini was ready: it goes out by itself once connected. */
-  pendingSend: boolean;
+  /** A message sent before Gemini was ready, with where it was written: it goes out by itself once
+   *  connected, and only if it is still the same message in the same chat. */
+  pendingSend: { chat: string | null; project: string; text: string; override: boolean } | null;
   /** The Google accounts Gemini can run on (null until read). */
   accounts: Accounts | null;
   /** An account being added ("add"), switched to or removed (its id). */
@@ -274,7 +275,7 @@ export const useApp = create<State>(() => ({
   agents: [], panelAgent: null, agentChat: null, queue: null, commands: [], panelCommand: null, input: null, checkpoints: [], removed: [],
   git: null, gitError: '', gitSuggest: '', gitBusy: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, checks: null,
   checkBaselines: prefs.get<Record<string, Record<string, CheckState>>>('progravity.checkBaselines', {}), reviewBusy: false, panelCheck: null,
-  startup: null, launched: false, firstRun: false, relinking: prefs.get<boolean>('progravity.relinking', false), pendingSend: false,
+  startup: null, launched: false, firstRun: false, relinking: prefs.get<boolean>('progravity.relinking', false), pendingSend: null,
   accounts: null, accountBusy: '', accountNote: '', compactNotes: null, forkPreamble: null, handoffDialog: null, worktreeDialog: null, worktreeBusy: false, pendingMediaGen: null,
   goalSetup: null, goals: hydrateGoals(prefs.get<Record<string, GoalRun>>('progravity.goals', {})),
   snapshots: {}, archived: null,
@@ -1059,8 +1060,8 @@ export async function send(overrideText?: string) {
   const notes = ownComments(s);
   if ((!text && !files.length && !notes.length) || !s.project) return;
   // Not connected yet: "Send when ready" holds the message and sends it once Gemini is connected.
-  if (s.conn !== 'connected') { set({ pendingSend: true }); return; }
-  if (s.pendingSend) set({ pendingSend: false });
+  if (s.conn !== 'connected') { set({ pendingSend: { chat: s.chat, project: s.project, text, override: overrideText !== undefined } }); return; }
+  if (s.pendingSend) set({ pendingSend: null });
   const { mode, level } = sendChoice(s.modes, s.choice);
   const pending: (() => void)[] = (queued = []);
   const originalChat = s.chat, project = s.project;
@@ -1108,14 +1109,17 @@ async function showStarted(id: string, turn: number, originalChat: string | null
   clearSentAttachments(files);
   // Read the saved chat first, so the new messages and the live reply appear together (the
   // previous reply never shows as the live one). Turn events keep waiting in the queue meanwhile.
-  const read = ++messageRead;
+  // Only when this chat is on screen: the read counter is shared, so a read for a chat the user
+  // left would cancel the read of the chat they opened, leaving its thread empty.
+  const showing = (get().chat === originalChat && get().project === project) || get().chat === id;
+  const read = showing ? ++messageRead : -1;
   const inputAtStart = inputEvent;
-  const saved = await bridge.invoke('chat_get', { id }).catch(() => null);
+  const saved = showing ? await bridge.invoke('chat_get', { id }).catch(() => null) : null;
   const follow = get().chat === originalChat && get().project === project;
   const fresh = saved && read === messageRead && (follow || get().chat === id);
   set({
     running: id, turn, live: { blocks: [], status: 'Sending', tools: [], segments: null, started: Date.now(), heard: Date.now() },
-    ...(follow ? { chat: id } : {}), ...(fresh ? { messages: saved.messages, compactNotes: saved.compact_notes ?? null, forkPreamble: saved.fork_preamble ?? null, ...(inputAtStart === inputEvent ? { input: saved.input ?? null } : {}) } : {}),
+    ...(follow ? { chat: id } : {}), ...(fresh ? { messages: saved.messages, pendingBangs: saved.pending_bangs ?? [], compactNotes: saved.compact_notes ?? null, forkPreamble: saved.fork_preamble ?? null, ...(inputAtStart === inputEvent ? { input: saved.input ?? null } : {}) } : {}),
   });
   if (follow) prefs.set('progravity.chat', id);
   queued = null;
@@ -2465,7 +2469,19 @@ function applyStartup(startup: StartupState) {
   launchTimer ??= setTimeout(() => set({ launched: true }), Math.max(0, startup.started_ms + 2500 - Date.now()));
 }
 
-export function cancelPendingSend() { set({ pendingSend: false }); }
+export function cancelPendingSend() { set({ pendingSend: null }); }
+
+/** Gemini is connected: send the held message, but only the one the user asked for. A draft
+ *  edited or a chat switched since then is not sent in its place; the user is told instead. */
+function sendHeld() {
+  const held = get().pendingSend;
+  if (!held) return;
+  const s = get();
+  const same = s.chat === held.chat && s.project === held.project && (held.override || s.draft.trim() === held.text);
+  if (same) { void send(held.override ? held.text : undefined); return; }
+  set({ pendingSend: null });
+  showNotice('Gemini is ready. Your held message was not sent, because the chat or the message changed. Send it again when ready.');
+}
 
 export function listenToCore() {
   bridge.listen('startup', applyStartup);
@@ -2494,7 +2510,7 @@ export function listenToCore() {
   bridge.listen('connection', conn => {
     set({ conn });
     if (conn === 'connected' && !get().modes) void loadModes();
-    if (conn === 'connected' && get().pendingSend) void send();
+    if (conn === 'connected') sendHeld();
   });
   onTurn('chat', async p => {
     if (agentTurn(p.chat)) {
@@ -2793,3 +2809,4 @@ export async function adoptHarnessFile(run: string, path: string): Promise<strin
 }
 
 export const setHarnessLimits = (window: number, weekly: number) => saveCore({ harnessWindow: window, harnessWeekly: weekly });
+export const setHarnessModel = (model: string, level: string) => saveCore({ harnessModel: model, harnessLevel: level });

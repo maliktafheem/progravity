@@ -934,7 +934,7 @@ pub async fn models(app: &AppHandle) -> Result<Vec<ModelOption>, String> {
 }
 
 /// Fetch the signed-in account's model menu formatted for the UI model picker (`{ "modes": [...] }`),
-/// sorted Carbon → Neon → Hydrogen → Auto with unavailable models greyed out.
+/// strongest first (Gemini's own list reversed, `protocol::sort_models`), unavailable models greyed out.
 pub async fn models_menu(app: &AppHandle, selected_label: Option<&str>) -> Result<Value, String> {
     let options = models_fresh(app).await?;
     Ok(super::protocol::models_menu(&options, selected_label))
@@ -1140,7 +1140,9 @@ fn a_file_goes_in_full_parts_and_one_short_last_part() {
     assert!(a.len() <= 64 && a.bytes().all(|c| c.is_ascii_alphanumeric()), "the page accepts the ID: {a}");
 }
 
-/// Upload bytes already in memory (images, screenshots, small inline attachments).
+/// Upload bytes already in memory. Only the debug bridge and the debug experiment use it now:
+/// every release path streams from disk (`upload_from`).
+#[cfg(debug_assertions)]
 pub async fn upload_bytes(
     app: &AppHandle,
     filename: &str,
@@ -1705,6 +1707,7 @@ pub(crate) fn page_error_text(code: &str) -> String {
     match code {
         "fetch_failed" => "The connection to Gemini dropped. Check your internet connection, then press Try again.".into(),
         "timeout" | "aborted" => "Gemini stopped answering partway. Press Try again.".into(),
+        "frame_too_large" => "Gemini sent a reply part too large to read (over 2 MiB). Press Try again.".into(),
         _ => match code.strip_prefix("http_").and_then(|n| n.parse::<u16>().ok()) {
             Some(429) => "Gemini is getting too many requests right now. Wait a minute, then press Try again.".into(),
             Some(n @ 500..=599) => format!("Gemini's server had a problem (error {n}). Press Try again in a moment."),
@@ -1727,7 +1730,8 @@ fn page_error_codes_read_as_plain_words() {
     assert!(page_error_text("http_429").contains("too many requests"));
     assert!(page_error_text("http_403").contains("error 403"));
     assert_eq!(page_error_text("timeout"), page_error_text("aborted"));
-    for code in ["fetch_failed", "http_500", "timeout", "unexpected", "something_new"] {
+    assert!(page_error_text("frame_too_large").contains("too large"));
+    for code in ["fetch_failed", "http_500", "timeout", "unexpected", "something_new", "frame_too_large"] {
         let text = page_error_text(code);
         assert!(!text.contains('_') && text.ends_with('.'), "{code}: {text}");
     }

@@ -608,6 +608,7 @@ fn recheck_hook_admission(run: &mut Run, admit: &Admit, tool: &str, args: &Value
 #[cfg(debug_assertions)]
 fn finish_hollow_run(stream: u64) {
     if let Some(run) = HOLLOW_RUNS.lock().unwrap().remove(&stream) {
+        crate::vision::turn_ended(run.turn);
         if !run.snapshot && run.worker.is_none() && !run.harness { crate::hooks::stop(run.hook_scope()); }
     }
     STOP_SIGNAL.notify_waiters();
@@ -1990,7 +1991,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     // current one with its next message.
     let stale_prompt = existing.as_ref().is_some_and(|c| c.prompt_version < crate::prompt::VERSION);
     let (mut preamble, included) = if existing.as_ref().is_none_or(|c| !c.has_conversation()) || handoff.is_some() || moved {
-        if harness { agent_files::harness_message(&root, &p) }
+        if harness { agent_files::harness_message(&root, &p).map_err(Fail)? }
         else { agent_files::first_message(&root, &p, agents::enabled()) }
     } else if stale_prompt {
         (crate::prompt::system(&p.name, agents::enabled()), vec![])
@@ -2726,6 +2727,7 @@ async fn finish_run(page: Page, failed: bool) -> Option<FinishedRun> {
     let r = g[page.i()].take()?;
     let harness = r.harness;
     crate::shell::turn_ended(r.turn);
+    crate::vision::turn_ended(r.turn);
     log::record(log::Event::Turn { mode: r.permission, main: page.is_main(), failed });
     refresh_awake(&g);
     STOP_SIGNAL.notify_waiters(); // Outstanding web requests belong only to this turn.
@@ -4165,7 +4167,7 @@ fn save_continuation(chat: &str, what: &str, f: impl FnOnce(&mut store::Chat) ->
 /// sent as `application/octet-stream` reaches Gemini but cannot be opened ("could not be opened
 /// in this message", a 269 MB MP4 on 2026-12-14), so every kind Gemini takes is named here:
 /// images, video, audio, documents, spreadsheets, and text and code.
-fn mime_for_attachment(name: &str, image: bool) -> &'static str {
+pub(crate) fn mime_for_attachment(name: &str, image: bool) -> &'static str {
     let ext = std::path::Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     match ext.as_str() {
         "png" => "image/png",

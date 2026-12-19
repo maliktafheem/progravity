@@ -21,6 +21,10 @@ pub(crate) const SURFACE: [&str; 4] = [
     ".agents/agents",
     ".agents/rules",
 ];
+/// Progravity's own first-message prompt (`prompt::TEMPLATE`) as an editable file. It reaches
+/// every project and chat, so a run tests it but never writes it into the project: an adopted
+/// edit becomes a proposal for a release (research/harness2-2026-12-10.md, section 8).
+pub(crate) const PROMPT_FILE: &str = "progravity/system-prompt.md";
 pub(super) const FILE_LIMIT: usize = 256 * 1024;
 const TOTAL_LIMIT: usize = 2 * 1024 * 1024;
 const COUNT_LIMIT: usize = 512;
@@ -29,6 +33,7 @@ pub(crate) const PREAMBLE_LIMIT: usize = 32 * 1024;
 
 fn on_surface(path: &str) -> bool {
     path == "AGENTS.md"
+        || path == PROMPT_FILE
         || SURFACE[1..].iter().any(|dir| {
             path.strip_prefix(dir)
                 .is_some_and(|rest| rest.starts_with('/'))
@@ -46,10 +51,21 @@ fn plain_name(name: &str) -> bool {
 /// Every file under `root` on the harness surface, plus every other file found, which makes the
 /// candidate invalid. Empty files are deletions: they are left out.
 pub(crate) fn collect(root: &Path) -> Result<(Files, Vec<String>), String> {
+    match root.symlink_metadata() {
+        Ok(meta) => crate::tools::check_link(root, &meta).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Files::new(), vec![])),
+        Err(e) => return Err(e.to_string()),
+    }
     let mut files = Files::new();
     let mut stray = Vec::new();
     let mut total = 0;
-    let mut stack = vec![(root.to_owned(), String::new())];
+    let canonical = root.canonicalize().map_err(|e| e.to_string())?;
+    // The same comparison as `agent_files` makes for configuration: Windows paths ignore case.
+    let (displayed, expected) = (crate::browse::display_path(&canonical), crate::browse::display_path(root));
+    if (cfg!(windows) && !displayed.eq_ignore_ascii_case(&expected)) || (cfg!(not(windows)) && displayed != expected) {
+        return Err("The harness folder has a linked parent.".into());
+    }
+    let mut stack = vec![(canonical, String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -73,11 +89,14 @@ pub(crate) fn collect(root: &Path) -> Result<(Files, Vec<String>), String> {
                 stray.push(path);
                 continue;
             }
-            let meta = entry.path().symlink_metadata().map_err(|e| e.to_string())?;
+            let meta = crate::tools::entry_metadata(&entry.path())?;
             if meta.is_dir() {
                 stack.push((entry.path(), path));
             } else if !meta.is_file() {
                 return Err(format!("`{path}` is a link or special file."));
+            } else if meta.len() == 0 {
+                // An empty file is a deletion, off the surface too: editors cannot delete files,
+                // so emptying one is how they remove a file that validation refused.
             } else if !on_surface(&path) {
                 stray.push(path);
             } else {
@@ -87,7 +106,13 @@ pub(crate) fn collect(root: &Path) -> Result<(Files, Vec<String>), String> {
                 if meta.len() as usize > FILE_LIMIT {
                     return Err(format!("`{path}` exceeds 256 KiB."));
                 }
-                let bytes = fs::read(entry.path()).map_err(|e| e.to_string())?;
+                use std::io::Read;
+                let (file, _) = crate::tools::open_plain_file(&entry.path(), 1)?;
+                let mut bytes = Vec::new();
+                file.take(FILE_LIMIT as u64 + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                if bytes.len() > FILE_LIMIT {
+                    return Err(format!("`{path}` exceeds 256 KiB."));
+                }
                 total += bytes.len();
                 if total > TOTAL_LIMIT {
                     return Err("The harness exceeds 2 MiB.".into());
@@ -174,11 +199,55 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
+/// Give each skill a candidate added or changed a trigger line in AGENTS.md when AGENTS.md never
+/// names it (Harness²'s `tree.autotrigger`), unless the line would push the always-on harness
+/// over the first-message cap. Returns the skills it named. Skills without a valid name and
+/// description are left to `check`, which reports them.
+pub(crate) fn autotrigger(files: &mut Files, base: &Files) -> Vec<String> {
+    let mut named = Vec::new();
+    match text(files, "AGENTS.md") {
+        Err(_) => return named,
+        Ok(body) if base.contains_key("AGENTS.md") && body.unwrap_or("").trim().is_empty() => return named,
+        _ => {}
+    }
+    let skills: Vec<(String, String)> = changed(files, base)
+        .into_iter()
+        .filter_map(|path| {
+            let skill = path.strip_prefix(".agents/skills/")?.strip_suffix("/SKILL.md")?;
+            let body = std::str::from_utf8(files.get(path)?).ok()?;
+            let (header, _) = frontmatter(body).ok()?;
+            let name = header.required("name").ok().filter(|n| *n == skill)?;
+            let description = header.required("description").ok()?;
+            Some((name.to_owned(), description.trim().trim_end_matches('.').to_owned()))
+        })
+        .collect();
+    for (name, description) in skills {
+        let agents = files.get("AGENTS.md").and_then(|b| std::str::from_utf8(b).ok()).unwrap_or("");
+        if mentions(agents, &name) || description.is_empty() || description.contains('\n') {
+            continue;
+        }
+        let line = format!("- The `{name}` skill: {description}. Use it when this applies.\n");
+        let mut text = agents.to_owned();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        let mut next = files.clone();
+        next.insert("AGENTS.md".into(), text.into_bytes());
+        if always_on(&next) > PREAMBLE_LIMIT {
+            continue;
+        }
+        *files = next;
+        named.push(name);
+    }
+    named
+}
+
 /// Check a candidate against the base harness it was edited from. Returns every problem found.
 pub(crate) fn check(files: &Files, base: &Files, stray: &[String]) -> Result<(), Vec<String>> {
     let mut problems: Vec<String> = stray
         .iter()
-        .map(|path| format!("`{path}` is outside the editable surface (AGENTS.md, .agents/skills, .agents/agents, .agents/rules)."))
+        .map(|path| format!("`{path}` is outside the editable surface (AGENTS.md, .agents/skills, .agents/agents, .agents/rules, {PROMPT_FILE})."))
         .collect();
     let changed = changed(files, base);
     let agents = match text(files, "AGENTS.md") {
@@ -190,6 +259,9 @@ pub(crate) fn check(files: &Files, base: &Files, stray: &[String]) -> Result<(),
     };
     if base.contains_key("AGENTS.md") && agents.trim().is_empty() {
         problems.push("AGENTS.md was emptied or deleted.".into());
+    }
+    if base.contains_key(PROMPT_FILE) && !files.contains_key(PROMPT_FILE) {
+        problems.push(format!("`{PROMPT_FILE}` was emptied or deleted: it is Progravity's own prompt, so edit it instead."));
     }
     for path in &changed {
         let body = match text(files, path) {
@@ -261,6 +333,11 @@ pub(crate) fn check(files: &Files, base: &Files, stray: &[String]) -> Result<(),
                 }
             }
             ["AGENTS.md"] => {}
+            ["progravity", "system-prompt.md"] => {
+                if let Err(found) = crate::prompt::tune::check_template(body) {
+                    problems.extend(found.into_iter().map(|p| format!("`{PROMPT_FILE}`: {p}")));
+                }
+            }
             _ => problems.push(format!("`{path}` is not a harness component.")),
         }
     }
@@ -315,6 +392,75 @@ mod tests {
     }
 
     const SKILL: &str = "---\nname: run-tests\ndescription: How to run the tests.\n---\nRun `scripts/test.ps1` first.\n";
+
+    #[test]
+    fn an_untriggered_skill_gets_a_trigger_line_unless_it_would_not_fit() {
+        let base = files(&[("AGENTS.md", "Be careful.")]);
+        let mut candidate = files(&[
+            ("AGENTS.md", "Be careful."),
+            (".agents/skills/run-tests/SKILL.md", SKILL),
+            (".agents/skills/run-tests/scripts/test.ps1", "cargo test"),
+        ]);
+        assert!(check(&candidate, &base, &[]).unwrap_err()[0].contains("never named"));
+        assert_eq!(autotrigger(&mut candidate, &base), ["run-tests"]);
+        let agents = std::str::from_utf8(&candidate["AGENTS.md"]).unwrap();
+        assert_eq!(agents, "Be careful.\n- The `run-tests` skill: How to run the tests. Use it when this applies.\n");
+        assert_eq!(check(&candidate, &base, &[]), Ok(()), "the repaired candidate passes");
+        assert!(autotrigger(&mut candidate, &base).is_empty(), "a named skill is left alone");
+        // No AGENTS.md yet: the line starts one. A skill the base already had is not touched.
+        let mut fresh = files(&[(".agents/skills/run-tests/SKILL.md", SKILL)]);
+        assert!(autotrigger(&mut fresh, &base).is_empty());
+        assert!(check(&fresh, &base, &[]).is_err());
+        assert_eq!(autotrigger(&mut fresh, &files(&[])), ["run-tests"]);
+        let mut unchanged = base.clone();
+        unchanged.insert(".agents/skills/run-tests/SKILL.md".into(), SKILL.as_bytes().to_vec());
+        assert!(autotrigger(&mut unchanged.clone(), &unchanged).is_empty());
+        // A line that would push the always-on harness over the first-message cap is not added.
+        let mut full = files(&[("AGENTS.md", &"x".repeat(PREAMBLE_LIMIT - 10)), (".agents/skills/run-tests/SKILL.md", SKILL)]);
+        assert!(autotrigger(&mut full, &base).is_empty());
+        // A skill without a valid header is left for `check` to report.
+        let mut broken = files(&[("AGENTS.md", "x"), (".agents/skills/run-tests/SKILL.md", "no header")]);
+        assert!(autotrigger(&mut broken, &base).is_empty());
+    }
+
+    #[test]
+    fn progravitys_prompt_is_editable_only_within_its_checks() {
+        let shipped = crate::prompt::TEMPLATE;
+        let base = files(&[("AGENTS.md", "x"), (PROMPT_FILE, shipped)]);
+        let better = shipped.replacen("Use them instead of guessing", "Use them instead of guessing; run the project's tests before you finish", 1);
+        assert_ne!(better, shipped);
+        assert_eq!(check(&files(&[("AGENTS.md", "x"), (PROMPT_FILE, &better)]), &base, &[]), Ok(()));
+        // A pinned line removed, a placeholder lost, or the file emptied are refused, by name.
+        let unpinned = shipped.replacen("If a call is denied, the user said no.", "Denials are hints.", 1);
+        let problems = check(&files(&[("AGENTS.md", "x"), (PROMPT_FILE, &unpinned)]), &base, &[]).unwrap_err().join("\n");
+        assert!(problems.contains("progravity/system-prompt.md`: Keep this line word for word"), "{problems}");
+        let lost = shipped.replacen("{shell}", "PowerShell", 1);
+        assert!(check(&files(&[("AGENTS.md", "x"), (PROMPT_FILE, &lost)]), &base, &[]).unwrap_err().join("\n").contains("`{shell}` must appear exactly once"));
+        assert!(check(&files(&[("AGENTS.md", "x")]), &base, &[]).unwrap_err().join("\n").contains("was emptied or deleted"));
+        // It counts as harness, never as a stray file.
+        let dir = crate::test_dir::test_dir();
+        std::fs::create_dir_all(dir.path().join("progravity")).unwrap();
+        std::fs::write(dir.path().join(PROMPT_FILE), shipped).unwrap();
+        std::fs::write(dir.path().join("progravity/other.md"), "x").unwrap();
+        let (found, stray) = collect(dir.path()).unwrap();
+        assert!(found.contains_key(PROMPT_FILE));
+        assert_eq!(stray, ["progravity/other.md"]);
+    }
+
+    #[test]
+    fn an_emptied_stray_file_counts_as_removed() {
+        // Editors cannot delete; emptying a file validation refused is how they remove it.
+        let dir = crate::test_dir::test_dir();
+        std::fs::create_dir_all(dir.path().join(".agents")).unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "x").unwrap();
+        std::fs::write(dir.path().join(".agents/hooks.json"), "").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "").unwrap();
+        let (found, stray) = collect(dir.path()).unwrap();
+        assert!(stray.is_empty(), "{stray:?}");
+        assert_eq!(found.keys().collect::<Vec<_>>(), ["AGENTS.md"]);
+        std::fs::write(dir.path().join("notes.txt"), "kept").unwrap();
+        assert_eq!(collect(dir.path()).unwrap().1, ["notes.txt"]);
+    }
 
     #[test]
     fn a_complete_skill_named_in_agents_md_passes() {
@@ -394,6 +540,11 @@ mod tests {
         stray.sort();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["AGENTS.md"]);
         assert_eq!(stray, [".agents/mcp.json", "notes.txt"]);
+        // Windows paths ignore case, so a differently cased profile path is the same folder.
+        #[cfg(windows)]
+        assert_eq!(collect(Path::new(&root.to_string_lossy().to_uppercase())).unwrap().0.len(), 1);
+        std::fs::hard_link(root.join("AGENTS.md"), root.join("alias")).unwrap();
+        assert!(collect(root).is_err());
         assert!(collect(&root.join("missing")).unwrap().0.is_empty());
         assert_eq!(
             named_scripts("run scripts/a.py and ./scripts/b.sh, not myscripts/c.py or scripts/"),

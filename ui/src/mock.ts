@@ -65,7 +65,7 @@ const tools: ToolEvent[] = [
 ];
 
 const answer: Chat['messages'][number] = {
-  id: 'r1', role: 'gemini', mode: '4 Neon High', tools, time: Date.now() - 180_000, done: Date.now() - 77_000,
+  id: 'r1', role: 'gemini', mode: 'Neon High', tools, time: Date.now() - 180_000, done: Date.now() - 77_000,
   blocks: [
     { t: 'p', c: [{ s: 'The export command now takes ' }, { s: '--json', code: true }, { s: '. With the flag it writes the loaded rows as indented JSON and skips the CSV writer; without it nothing changes.' }] },
     { t: 'h', l: 3, c: [{ s: 'What changed' }] },
@@ -80,7 +80,7 @@ const messages: Record<string, Chat['messages']> = {
     'Customers get two invoices since the migration, see https://example.com/workspaces/northwind/projects/q3-launch/issues/9f8e7d6c-5b4a-4c3d-8e2f-1a0b9c8d7e6f?tab=comments&filter=unresolved') }, answer],
   c2: [{ role: 'user', text: 'Why does the date parser fail on 29 Feb?' }, { id: 'r2', role: 'gemini', blocks: [{ t: 'p', c: [{ s: 'It builds the date from the year of the previous invoice.' }] }] }],
   // Every reply format chat.js extracts: maths, coloured code, a nested list and a table with formatted cells.
-  c3: [{ role: 'user', text: 'Explain the tax rounding rules' }, { id: 'r3', role: 'gemini', mode: '4 Neon', blocks: [
+  c3: [{ role: 'user', text: 'Explain the tax rounding rules' }, { id: 'r3', role: 'gemini', mode: 'Neon', blocks: [
     { t: 'p', c: [{ s: 'Tax is rounded half up to the cent, once per invoice. For an amount ' }, { s: 'a', m: ['math', {}, ['mi', {}, 'a']] }, { s: ' in euros:' }] },
     { t: 'math', s: 'r = \\frac{\\lfloor 100a + 0.5 \\rfloor}{100}', m: ['math', { display: 'block' }, ['mrow', {}, ['mi', {}, 'r'], ['mo', {}, '='],
       ['mfrac', {}, ['mrow', {}, ['mo', {}, '⌊'], ['mn', {}, '100'], ['mi', {}, 'a'], ['mo', {}, '+'], ['mn', {}, '0.5'], ['mo', {}, '⌋']], ['mn', {}, '100']]]] },
@@ -100,7 +100,7 @@ messages.c2 = [
   { role: 'user', text: 'Now fix it and add a regression test for 29 Feb 2028.',
     handoff: { reason: 'auto', tokens: 402_118, preamble_tokens: 6_240, previous: '/app/0f3c9a1b2d4e5f60',
       preamble: 'You are continuing a coding chat in a fresh conversation. Summary so far:\n- The user asked why the date parser fails on 29 Feb.\n- Cause: parseDate builds the date from the previous invoice year.\n\nFiles read: src/dates.ts, test/dates.test.ts.' } },
-  { id: 'r5', role: 'gemini', mode: '4 Neon High · Ask first', tools: [tools[2], tools[4], tools[9]],
+  { id: 'r5', role: 'gemini', mode: 'Neon High · Ask first', tools: [tools[2], tools[4], tools[9]],
     account_note: params.has('moved') ? 'Continued on Sam (work). The limit on Sam Taylor resets at 18:40.' : undefined,
     blocks: [
       { t: 'p', c: [{ s: 'The parser takes the year from the previous invoice, so I will read the export command first.' }] },
@@ -123,40 +123,39 @@ const people = [
 ];
 const accounts = { activeId: 'default', accounts: people.slice(0, Number(params.get('accounts') ?? 2)) };
 
-// The live menu of a Google AI Pro account (docs/gemini-ui.md, protocol.rs models_menu): Carbon is an
-// Ultra model, so it shows greyed out; the levels are Gemini's own labels and hints.
+// The live menu of a Google AI Pro account on 2026-12-19, in the app's order (Gemini's own list
+// reversed, protocol.rs sort_models); the levels and hints are Gemini's own labels.
 const levels = (on: string) => [['Low', 'Fast and efficient'], ['Medium', 'Balanced depth'], ['High', 'Extra thorough']]
   .map(([label, hint]) => ({ label, hint, on: label === on }));
 const modes: Modes = {
   modes: [
-    { label: '4 Carbon', hint: 'Code and complex work', on: false, levels: [], limited: 'Not available on this account' },
-    { label: '4 Neon', hint: 'Deeper analysis', on: true, levels: levels('High') },
-    { label: '4 Hydrogen', hint: 'Everyday help', on: false, levels: levels('Low') },
+    { label: 'Neon', hint: 'Deeper analysis', on: true, levels: levels('High') },
+    { label: 'Helium', hint: 'Everyday help', on: false, levels: levels('Low') },
     { label: 'Auto', hint: 'Adapts to your needs', on: false, levels: [] },
   ],
 };
 
 // Design review of the activity panel's subagents (?agents): one per state that reads differently.
 const agents = [
-  { handle: 'agent-1', status: 'done', task: 'Check which tests cover the CSV writer', steps: 5, model: '4 Neon High', chat: 'a1', result: 'Only export.test.ts covers it; the JSON path has no test yet.' },
-  { handle: 'agent-2', status: 'running', task: 'Find other callers of formatRow', steps: 3, model: '4 Neon High', chat: 'a2', recent_steps: ['Read src/report.ts'] },
+  { handle: 'agent-1', status: 'done', task: 'Check which tests cover the CSV writer', steps: 5, model: 'Neon High', chat: 'a1', result: 'Only export.test.ts covers it; the JSON path has no test yet.' },
+  { handle: 'agent-2', status: 'running', task: 'Find other callers of formatRow', steps: 3, model: 'Neon High', chat: 'a2', recent_steps: ['Read src/report.ts'] },
   { handle: 'agent-3', status: 'queued', task: 'Draft the changelog entry', steps: 0, waiting: 'a free Gemini page (2 of 2 in use)' },
 ];
 messages.a2 = [
   { role: 'user', text: 'Find every caller of formatRow and say which would break if it returned JSON. Read only; change nothing.' },
-  { role: 'gemini', mode: '4 Neon High · Ask first', tools: [
+  { role: 'gemini', mode: 'Neon High · Ask first', tools: [
     { name: 'list_files', ok: true, args: { path: 'src' }, summary: '14 entries' },
     { name: 'read_file', ok: true, args: { path: 'src/report.ts' }, summary: '96 lines' },
   ] },
 ];
 messages.a1 = [
   { role: 'user', text: 'Check which tests cover the CSV writer.' },
-  { role: 'gemini', mode: '4 Neon High · Ask first', tools: [{ name: 'read_file', ok: true, args: { path: 'test/export.test.ts' }, summary: '64 lines' }],
+  { role: 'gemini', mode: 'Neon High · Ask first', tools: [{ name: 'read_file', ok: true, args: { path: 'test/export.test.ts' }, summary: '64 lines' }],
     blocks: [{ t: 'p', c: [{ s: 'Only ' }, { s: 'export.test.ts', code: true }, { s: ' covers it; the JSON path has no test yet.' }] }] },
 ];
 
 // Design review of what Gemini waits for (?s=question|plan) and of the queue (?s=queue).
-const config = { mode: '4 Neon', level: 'High', permission: 'ask' as const };
+const config = { mode: 'Neon', level: 'High', permission: 'ask' as const };
 // ?upnext[=paused|held]: messages waiting across chats (Gemini works in c2), in the panel's Up next. Move reorders it.
 let upnext: { id: string; chat: string; title: string; project: string; kind: 'message'; preview: string; position: number; config: typeof config; attachment_names: string[] }[] | null = null;
 const inputs: Record<string, Input> = {
@@ -200,12 +199,12 @@ if (params.has('stopped')) {
     tools: [...(last.tools ?? []), { name: 'exec_command', args: { cmd: 'npm test' }, ok: false, summary: 'The user stopped this reply, so this call was not run' }] }];
 }
 // ?updated: the good-news notice after an update installed.
-if (params.has('updated')) setTimeout(() => store.showNotice("Progravity updated to 1.0.6. What's new is in Settings, About.", true), 400);
+if (params.has('updated')) setTimeout(() => store.showNotice("Progravity updated to 1.0.7. What's new is in Settings, About.", true), 400);
 if (params.has('notes')) setTimeout(() => store.useApp.setState({ snapshots: { c1: 7 } }), 400);
   // ?s=uncertain: the last message may not have reached Gemini (Delivery uncertain card).
 if (scene === 'uncertain') {
   messages.c1 = [{ role: 'user', text: messages.c1[0].text, files: [{ name: 'invoice-2026-11.pdf', size: 248_000 }] },
-    { id: 'r1', role: 'gemini', mode: '4 Neon High · Ask first', tools: tools.slice(0, 2), blocks: [],
+    { id: 'r1', role: 'gemini', mode: 'Neon High · Ask first', tools: tools.slice(0, 2), blocks: [],
       error: 'Delivery uncertain. Gemini may have received this message. Check the conversation before sending it again.',
       receipt: { mode: 'ask', input_sha256: 'x', delivery: 'uncertain', attempts: [] } }];
 }
@@ -702,7 +701,7 @@ const handlers: Record<string, (args: never) => unknown> = {
     messages.c2 = [{ role: 'user', text: 'What is wrong with this export?', files: [{ name: 'export.csv', size: 3_400_000 }, { name: 'Screenshot 2026-12-02 101422.png', size: 182_000, image: true }] }, ...messages.c2.slice(1)];
   }
   // ?interrupted: c2's last reply was cut off by the app closing (its steps saved, no answer).
-  if (params.has('interrupted')) messages.c2 = [...messages.c2.slice(0, -1), { id: 'r9', role: 'gemini', mode: '4 Neon High · Full access', tools: [{ name: 'list_files', ok: true, summary: '3 entries' }, { name: 'exec_command', ok: true, args: { cmd: 'Start-Sleep 20' } }] }];
+  if (params.has('interrupted')) messages.c2 = [...messages.c2.slice(0, -1), { id: 'r9', role: 'gemini', mode: 'Neon High · Full access', tools: [{ name: 'list_files', ok: true, summary: '3 entries' }, { name: 'exec_command', ok: true, args: { cmd: 'Start-Sleep 20' } }] }];
   if (params.get('agent')) setTimeout(() => void store.openAgent(params.get('agent')), 600);
   if (params.get('diff')) setTimeout(() => void store.openDiff(params.get('diff')), 600);
   // &comment: a comment on a diff line, shown in the diff and above the composer.
@@ -729,7 +728,7 @@ const handlers: Record<string, (args: never) => unknown> = {
   if (harnessScene === 'start') setTimeout(() => void store.openHarnessStart('c1'), 900);
   if (params.get('fileline')) setTimeout(() => void store.openFile('src/commands/export.ts', Number(params.get('fileline'))), 900);
   if (params.has('accountmenu')) setTimeout(() => document.querySelector<HTMLElement>('[aria-label^="Google account:"]')?.click(), 900);
-  if (params.get('pending')) setTimeout(() => store.useApp.setState({ pendingSend: true }), 400);
+  if (params.get('pending')) setTimeout(() => store.useApp.setState({ pendingSend: { chat: null, project: 'p1', text: 'Add a test', override: false } }), 400);
   if (params.has('nav')) setTimeout(() => store.useApp.setState({ navOpen: true }), 600);
 if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!); document.getElementById('prompt')?.focus(); }, 700);
   if (scene === 'settings') setTimeout(() => store.openSettings((params.get('section') as never) ?? 'general'), 300);
@@ -792,7 +791,7 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
     // The browser has no page zoom to set from script; CSS zoom stands in for the design mock.
     setZoom: scale => { document.documentElement.style.zoom = String(scale); },
     setTheme: () => {},
-    version: async () => '1.0.6',
+    version: async () => '1.0.7',
     paste: async (name: string, bytes: ArrayBuffer) => ({ id: `p${Date.now()}`, name, size: bytes.byteLength, image: /\.(png|jpe?g|gif|webp)$/i.test(name) }),
     onDragDrop: () => {},
   };

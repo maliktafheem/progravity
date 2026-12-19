@@ -33,14 +33,47 @@ impl Job {
         Ok(())
     }
 
+    /// A command runs while a process of its job runs, except the helpers Microsoft's linker
+    /// leaves: VCTIP.EXE (Visual C++ telemetry) outlives link.exe by minutes, so every Rust or C++
+    /// build in a Harness² sandbox, which keeps it in the job, looked unfinished (live, 2026-12-19; a plain job lets it out), and mspdbsrv.exe waits for more
+    /// links. With only those left (and conhost.exe, the console host Windows adds to the job for
+    /// them), the command has ended; closing its job ends them too.
     pub(super) fn active(&self) -> io::Result<bool> {
         let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
         unsafe {
             QueryInformationJobObject(Some(raw(&self.0)), JobObjectBasicAccountingInformation,
                 (&raw mut info).cast(), size_of_val(&info) as u32, None)?;
         }
-        Ok(info.ActiveProcesses != 0)
+        Ok(info.ActiveProcesses != 0 && !self.only_build_helpers())
     }
+
+    fn only_build_helpers(&self) -> bool {
+        // The list's two u32 counts take the first usize; a longer list fails and counts as running.
+        let mut list = [0usize; 64];
+        let listed = unsafe {
+            QueryInformationJobObject(Some(raw(&self.0)), JobObjectBasicProcessIdList,
+                list.as_mut_ptr().cast(), size_of_val(&list) as u32, None)
+        };
+        let header = list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+        let (assigned, shown) = unsafe { ((*header).NumberOfAssignedProcesses, (*header).NumberOfProcessIdsInList) };
+        if listed.is_err() || shown == 0 || assigned != shown {
+            return false;
+        }
+        let ids = unsafe { std::slice::from_raw_parts((&raw const (*header).ProcessIdList).cast::<usize>(), shown as usize) };
+        ids.iter().all(|&pid| image_name(pid as u32).is_some_and(|name| {
+            ["vctip.exe", "mspdbsrv.exe", "conhost.exe"].iter().any(|helper| name.eq_ignore_ascii_case(helper))
+        }))
+    }
+}
+
+/// The file name of a running process, if Windows lets the app read it.
+fn image_name(pid: u32) -> Option<String> {
+    let process = unsafe { own(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?) };
+    let mut path = [0u16; 1024];
+    let mut len = path.len() as u32;
+    unsafe { QueryFullProcessImageNameW(raw(&process), PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut len) }.ok()?;
+    let path = PathBuf::from(OsString::from_wide(&path[..len as usize]));
+    path.file_name()?.to_str().map(str::to_owned)
 }
 
 /// Ends a long-lived helper (cloudflared) whenever Progravity ends, also when it is killed or
@@ -368,4 +401,23 @@ fn a_child_starts_in_the_plain_form_of_a_verbatim_folder() {
     out.read_to_string(&mut text).unwrap();
     drop(process);
     assert_eq!(text.trim(), crate::browse::display_path(&dir), "{text}");
+}
+
+#[test]
+fn a_job_left_with_only_the_linker_s_telemetry_helper_has_ended() {
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let dir = tempfile::tempdir().unwrap();
+    // A copy of PING.EXE stands in for the helper link.exe leaves behind.
+    let run = |name: &str| {
+        let helper = dir.path().join(name);
+        std::fs::copy(system.join("PING.EXE"), &helper).unwrap();
+        let child = spawn_program(&helper, &["-n", "30", "127.0.0.1"], dir.path()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let active = child.job.active().unwrap();
+        child.job.stop().unwrap();
+        active
+    };
+    assert!(!run("VCTIP.EXE"), "only the helper is left, so the command has ended");
+    assert!(!run("mspdbsrv.exe"));
+    assert!(run("server.exe"), "any other process keeps the command running");
 }

@@ -31,7 +31,7 @@ body:
     attributes:
       label: Progravity version
       description: Settings › About shows it.
-      placeholder: "1.0.6"
+      placeholder: "1.0.7"
     validations:
       required: true
   - type: input
@@ -44,7 +44,7 @@ body:
     attributes:
       label: Model and mode
       description: From the message box, if it matters.
-      placeholder: "4 Neon High, Ask first"
+      placeholder: "Neon High, Ask first"
   - type: textarea
     id: report
     attributes:
