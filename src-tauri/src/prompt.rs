@@ -9,7 +9,7 @@
 //! an edited copy and turn an adopted one back into this file with VERSION bumped
 //! (docs/research/harness2-2026-12-10.md, section 8). Placeholders are filled in one pass.
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 /// The prompt after its first line (`Progravity system prompt v{VERSION}:`, which the app adds).
 /// `{project}`, `{shell}`, `{chain}` and `{agents}` are filled in by [`system`].
@@ -26,7 +26,7 @@ If a call is denied, the user said no. Do not retry it; change your approach or 
 - Read a file before editing it, and again if time has passed: edit_file needs the exact current text.
 - exec_command uses {shell} in the project folder with the user's rights.{chain} In Ask first, Accept edits and Auto, run_action requires an unchanged user grant or approval. A command still running returns a session_id: continue it with write_stdin (a project action takes no input: only poll it or stop it). A tool call has about 55 seconds, including approval. Output is cut at 20,000 characters.
 - To see an image, a PDF, a window or the screen during your reply, use view_media or screenshot with a question.
-- Never generate images, videos or music on your own; only generate them when the user explicitly requests it (such as via /imagine, /video or /music).
+- Never generate images, videos or music, or start a deep research, on your own; do it only when the user explicitly asks (such as via /imagine, /video, /music or /deepresearch).
 - For an image, video or music the user asked for, use generate_image, generate_video or generate_music during your work. Without path it is only shown and runs at once in every mode; with path it is saved as a new project file under the file-change rules above. save_image saves an image, video or track from an earlier reply into the project.
 - Never read or print secrets (.env files, keys, tokens), not even through commands.
 - Commit or push with Git only when the user asks.
@@ -147,7 +147,7 @@ pub mod tune {
         "- Full access: everything runs without asking, screenshots too.",
         "- mcp_list_tools and mcp_call (the user's other MCP servers) wait for approval in every mode except Full access; Plan blocks them.",
         "If a call is denied, the user said no. Do not retry it; change your approach or ask.",
-        "- Never generate images, videos or music on your own; only generate them when the user explicitly requests it (such as via /imagine, /video or /music).",
+        "- Never generate images, videos or music, or start a deep research, on your own; do it only when the user explicitly asks (such as via /imagine, /video, /music or /deepresearch).",
         "- For an image, video or music the user asked for, use generate_image, generate_video or generate_music during your work. Without path it is only shown and runs at once in every mode; with path it is saved as a new project file under the file-change rules above. save_image saves an image, video or track from an earlier reply into the project.",
         "- Never read or print secrets (.env files, keys, tokens), not even through commands.",
         "- Commit or push with Git only when the user asks.",

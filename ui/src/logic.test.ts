@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
+import { researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
 import type { ChatSummary, Modes } from './tauri';
 
 describe('modes and approvals', () => {
@@ -834,5 +834,57 @@ describe('typedText (owner, 2026-12-20: "Show what I typed")', () => {
     for (const [command, ask] of Object.values(COMMAND_ASKS)) expect(typedText(`${ask}an orange planet`)).toBe(`/${command} an orange planet`);
     expect(typedText('Generate an image of a cat')).toBe('Generate an image of a cat');
     expect(typedText('/imagine a cat')).toBe('/imagine a cat');
+  });
+});
+
+describe('reply formatting (2026-12-20)', () => {
+  it('keeps only the alignment, padding and colour of a formula', () => {
+    expect(mathStyle('text-align: right;justify-items: end;padding-right: 0;')).toEqual({ textAlign: 'right', justifyItems: 'end', paddingRight: '0' });
+    expect(mathStyle('color:#FF0000;background:url(https://x)')).toEqual({ color: '#FF0000' });
+    expect(mathStyle('color: expression(alert(1))')).toBeUndefined();
+    expect(mathStyle('position: fixed; top: 0')).toBeUndefined();
+  });
+
+  it('copies list numbers, table alignment, cell formatting, struck text and quotes as Markdown', () => {
+    expect(blocksMarkdown([{ t: 'ol', start: 3, items: [[{ s: 'c' }], [{ s: 'd' }]] }])).toBe('3. c\n4. d');
+    expect(blocksMarkdown([{ t: 'table', rows: [['n', 'x'], ['1', 'a\nb']], align: ['right', null],
+      cells: [[[{ s: 'n' }], [{ s: 'x' }]], [[{ s: '1' }], [{ s: 'a', b: true }, { s: '\n', br: true }, { s: 'b' }]]] }]))
+      .toBe('| n | x |\n| --: | --- |\n| 1 | **a**  <br>b |');
+    expect(blocksMarkdown([{ t: 'p', c: [{ s: 'old', del: true }, { s: ' new' }] }])).toBe('~~old~~ new');
+    expect(blocksMarkdown([{ t: 'quote', c: [], blocks: [{ t: 'p', c: [{ s: 'one' }] }, { t: 'p', c: [{ s: 'two' }] }] }])).toBe('> one\n>\n> two');
+  });
+});
+
+describe('deep research plan (2026-12-20)', () => {
+  const t = (text: string, subs: string[] = []) => ({ text, subs });
+  it('reads a title and numbered steps however Gemini lays them out', () => {
+    expect(researchPlan('Comparing SQLite crates\n(1) Find the current versions.\n(2) Compare async support\nand migrations.\n'))
+      .toEqual({ title: 'Comparing SQLite crates', steps: [t('Find the current versions.'), t('Compare async support and migrations.')] });
+    expect(researchPlan('(1) One. (2) Two. (3) Three.')).toEqual({ title: '', steps: [t('One.'), t('Two.'), t('Three.')] });
+    expect(researchPlan('Title\n1. First\n2. Second')).toEqual({ title: 'Title', steps: [t('First'), t('Second')] });
+    expect(researchPlan('Look at A\nThen at B')).toEqual({ title: 'Look at A', steps: [t('Then at B')] });
+    expect(researchPlan('Only one line')).toEqual({ title: '', steps: [t('Only one line')] });
+  });
+  it('keeps lettered sub-steps under their step (the live plan of 2026-12-20)', () => {
+    const live = 'Rust LaTeX Renderer Comparison\n(1) Read the uploaded `notes.md`.\n(2) Gather release status:\n   (a) latest published version\n   (b) exact current SPDX licenses\n(3) Compare coverage.';
+    expect(researchPlan(live)).toEqual({ title: 'Rust LaTeX Renderer Comparison', steps: [
+      t('Read the uploaded `notes.md`.'), t('Gather release status:', ['latest published version', 'exact current SPDX licenses']), t('Compare coverage.'),
+    ] });
+  });
+});
+
+describe('plainPath', () => {
+  it('drops the verbatim prefix for display', () => {
+    expect(plainPath('\\\\?\\C:\\Users\\dev\\wt')).toBe('C:\\Users\\dev\\wt');
+    expect(plainPath('\\\\?\\UNC\\host\\share\\x')).toBe('\\\\host\\share\\x');
+    expect(plainPath('C:\\plain')).toBe('C:\\plain');
+  });
+});
+
+describe('mdLink (Copy reply with its Sources)', () => {
+  it('keeps a page title with brackets and an address with brackets or spaces one link', () => {
+    expect(mdLink('Rust [book] \\ guide', 'https://en.wikipedia.org/wiki/Rust_(programming language)'))
+      .toBe('[Rust \\[book\\] \\\\ guide](https://en.wikipedia.org/wiki/Rust_%28programming%20language%29)');
+    expect(mdLink('Plain', 'https://example.com/a?b=1')).toBe('[Plain](https://example.com/a?b=1)');
   });
 });

@@ -9,11 +9,12 @@ import {
   GitCommitHorizontal, ListOrdered, ListTodo, MessageSquareText, Minus, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload, X,
 } from 'lucide-react';
 import type { AgentInfo, AgentStatus, CheckResult, CheckState, CheckSummary, CommandSummary, ContextFolder, DirEntry, GitDiffScope, GitFile, GitScope, GitStatus, Message } from './tauri';
-import { ago, chatRoot, mediaLabel, PLAIN, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
+import { ago, chatRoot, COLUMNS, mediaLabel, PLAIN, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
 import { diffChecks } from './review';
 import {
   addComment, addContextFolder, editQueued, gitCommit, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand, openContextFolder, openDiff, openFile, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, removeContextFolder, resumeQueue,
   removeComment, restoreRemoved, reviewChanges, selectChat, selectProject, showNotice, stopAgents, stopCommand, useApp,
+  activeWorktreeChat,
 } from './store';
 import { GeminiTurn, PlanList, WrapToggle } from './Thread';
 import { MoveButtons, useQueueMove } from './Input';
@@ -978,10 +979,9 @@ function AgentView({ a }: { a: AgentInfo }) {
 
 export function Panel() {
   const { project, worktreeChat, agent, diff, file, git, command, check, checkResult, harness } = useApp(useShallow(s => {
-    const c = s.chat ? (s.chats.find(x => x.id === s.chat) ?? s.archived?.find(x => x.id === s.chat)) : undefined;
-    const wt = c && c.project === s.project && c.worktree ? c.id : undefined;
     return {
-      project: s.project, worktreeChat: wt,
+      // A worktree chat and a chat without a project each have their own folder, and Git in it.
+      project: s.project, worktreeChat: activeWorktreeChat(s),
       agent: s.agents.find(a => a.handle === s.panelAgent) ?? null, diff: s.panelDiff, file: s.panelFile, git: s.git,
       command: s.panelCommand ? s.commands.find(x => x.id === s.panelCommand!.id) ?? null : null,
       check: s.panelCheck ? s.checks?.find(x => x.id === s.panelCheck!.id) ?? s.panelCheck.result ?? null : null,
@@ -1026,10 +1026,12 @@ export function Panel() {
     });
   }, [view]);
   const hasChat = useApp(s => !!s.chat);
+  const widths = useApp(s => s.widths);
+  const wide = !!(agent || diff || file || command || check || harness);
   if (!project) return null;
   return (
-    <aside ref={aside} data-region="panel" tabIndex={-1} aria-label="Activity" className={cx('panel-surface mr-2 mb-2 flex shrink-0 flex-col overflow-hidden rounded-[14px] outline-none max-w-[calc(100vw-3rem)]',
-      agent || diff || file || command || check || harness ? 'w-[560px]' : 'w-[320px]')}>
+    <aside ref={aside} data-region="panel" data-wide={wide || undefined} tabIndex={-1} aria-label="Activity" style={{ width: widths[wide ? 'view' : 'panel'], minWidth: COLUMNS[wide ? 'view' : 'panel'].min }}
+      className="panel-surface mr-2 mb-2 flex flex-col overflow-hidden rounded-[14px] outline-none max-w-[calc(100vw-3rem)]">
       {file || diff || agent || command || check || harness ? (
         <Safe key={view} what="view">
           {file ? <FileView f={file} /> : diff ? <DiffView d={diff} /> : agent ? <AgentView a={agent} /> : command ? <CommandView c={command} /> : check ? <CheckView c={check} result={checkResult} /> : <HarnessView />}

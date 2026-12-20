@@ -56,6 +56,10 @@ async (step, a) => {
   const { tokens, streams } = state;
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
+  // A request that got no answer at all (offline, a dropped connection) rejects with a TypeError, which
+  // elsewhere means a bug. Its own class lets Rust tell the person so; aborts and the rest pass through.
+  class NetworkError extends Error { constructor() { super('network'); this.name = 'NetworkError'; } }
+  const fetch = (...args) => globalThis.fetch(...args).catch(e => { throw e instanceof TypeError ? new NetworkError() : e; });
   // Errors leave this page only as one of these short codes (security review 2026-12-13, "Free-text
   // errors from the page"): an exception's text can quote what it failed on (a `JSON.parse` error
   // quotes the page's text, a fetch error its URL), which could one day hold a token.
@@ -69,6 +73,7 @@ async (step, a) => {
     if (name === 'AbortError') return 'aborted';
     if (name === 'TimeoutError') return 'timeout';
     if (name === 'SyntaxError') return 'bad_json';
+    if (name === 'NetworkError') return 'fetch_failed';
     // `fetch` rejects with a TypeError when the network fails; elsewhere a TypeError is a bug.
     if (name === 'TypeError' && network) return 'fetch_failed';
     return 'unexpected';
@@ -782,7 +787,7 @@ async (step, a) => {
       let rows; try { rows = JSON.parse(line); } catch { continue; }
       for (const row of rows) {
         if (Array.isArray(row) && row[0] === 'wrb.fr' && row[1] === 'hNvQHb') {
-          seen = row.map(kind).join(',') + (Array.isArray(row[5]) ? ` err=${JSON.stringify(row[5]).slice(0, 40)}` : '');
+          seen = row.map(kind).join(',');
           if (typeof row[2] !== 'string') continue;
           try { const body = JSON.parse(row[2]); seen += ` body=${Array.isArray(body) ? body.map(kind).join(',') : kind(body)}`; turns = body[0]; } catch {}
         }
@@ -826,6 +831,9 @@ async (step, a) => {
   };
   const NOTEBOOK_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const notebookId = v => typeof v === 'string' && NOTEBOOK_ID.test(v.replace(/^notebooks\//, '')) ? v.replace(/^notebooks\//, '') : null;
+  // A notebook's chats from MaZiqc. Gemini answers a bare [] for an empty notebook (live 2026-12-21);
+  // any shape but that and [_, _, [chats]] is null, never read as empty: deleting cascades to the chats.
+  const notebookChats = body => Array.isArray(body) && body.length === 0 ? [] : Array.isArray(body?.[2]) ? body[2] : null;
 
   switch (step) {
     case 'ping':
@@ -1230,23 +1238,20 @@ async (step, a) => {
       let url = '', working = false, status = 0, reason = '';
       // The finished video's download link, wherever the turn holds it: its place has moved before
       // (gemini-web-api reads candidate[12][59]; live 2026-12-15 it was not there). The thumbnail
-      // is an lh3 image, never this host. `at` is where it was found, for the log.
+      // is an lh3 image, never this host. Only counts go back for diagnostics.
       const DOWNLOAD = /^https:\/\/[a-z0-9-]+\.usercontent\.google\.com\/download\?/;
-      let at = '';
-      const find = (v, path, depth) => {
+      const find = (v, depth) => {
         if (url || depth > 40) return;
-        if (typeof v === 'string') { if (DOWNLOAD.test(v)) { url = v; at = path; } return; }
-        if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) find(x, `${path}.${k}`, depth + 1);
+        if (typeof v === 'string') { if (DOWNLOAD.test(v)) url = v; return; }
+        if (v && typeof v === 'object') for (const x of Object.values(v)) find(x, depth + 1);
       };
       for (const cand of cands) {
-        find(cand, 'c', 0);
+        find(cand, 0);
         if (rich(cand, 6)?.[0] != null) working = true;
-        status = cand?.[8]?.[0] || status;
+        if (Number.isSafeInteger(cand?.[8]?.[0])) status = cand[8][0];
         if (typeof cand?.[1]?.[0] === 'string') reason = cand[1][0];
       }
-      const richKeys = cands[0] && cands[0][12] && typeof cands[0][12] === 'object'
-        ? Object.entries(cands[0][12]).filter(([, x]) => x != null).map(([k]) => k).join(',') : '';
-      const shape = { turns: turns.length, cands: cands.length, status, working, at, rich: richKeys, said: reason.length };
+      const shape = { turns: turns.length, cands: cands.length, status, working, said: reason.length };
       if (!url) {
         // Status 1 is a turn still going (Veo renders after the reply; seen live 2026-12-15), and a
         // reply marked finished (2) can still have its video rendering; only another status
@@ -1262,19 +1267,46 @@ async (step, a) => {
         // first loads the link (gemini-web-api devlog, 2026-07-08).
         await new Promise(done => {
           const v = document.createElement('video');
-          const end = () => { v.removeAttribute('src'); v.load(); done(); };
+          const end = () => {
+            clearTimeout(timer);
+            v.onloadedmetadata = v.onerror = null;
+            v.removeAttribute('src'); v.load(); done();
+          };
           v.muted = true; v.preload = 'metadata';
-          v.onloadedmetadata = end; v.onerror = end; setTimeout(end, 15000);
+          const timer = setTimeout(end, 15000);
+          v.onloadedmetadata = end; v.onerror = end;
           v.src = url;
         });
         got = await get();
       }
       if (!got.ok) return { ok: false, stage: 'download_failed', status: got.status, shape };
-      const buf = new Uint8Array(await got.arrayBuffer());
-      if (buf.byteLength > 100 * 1024 * 1024) return { ok: false, stage: 'too_large', bytes: buf.byteLength };
-      return { ok: true, state: 'ready', mime: (got.headers.get('content-type') || '').trim(), bytes: buf.byteLength, base64: bytesToB64(buf), shape };
+      // Limit bytes while reading, including responses without a length.
+      if (!got.body) return { ok: false, stage: 'download_failed', status: got.status, shape };
+      const reader = got.body.getReader();
+      const parts = [];
+      let bytes = 0;
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes > 100 * 1024 * 1024) {
+            await reader.cancel();
+            return { ok: false, stage: 'too_large', bytes };
+          }
+          parts.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const buf = new Uint8Array(bytes);
+      let offset = 0;
+      for (const part of parts) { buf.set(part, offset); offset += part.byteLength; }
+      parts.length = 0;
+      return { ok: true, state: 'ready', bytes, base64: bytesToB64(buf), shape };
     }
 
+    case 'fetch_research_start':
     case 'fetch_research': {
       // Read-only: where a Deep Research run stands, from its chat as Gemini web reads it (live
       // 2026-12-19). While it runs, the reply's rich content 8, field 59 holds the current step and the
@@ -1287,10 +1319,20 @@ async (step, a) => {
       if (!/^r_[0-9a-f]{8,64}$/i.test(rid)) return { ok: false, stage: 'invalid_reply_id', status: 0 };
       const read = await readTurns(cid);
       if (!read.turns) return read.error;
+      if (step === 'fetch_research_start') {
+        // Newest first. Earlier edits of the plan must never count as Start.
+        const plan = read.turns.findIndex(t => t?.[0]?.[0] === cid && t[0][1] === rid);
+        if (plan === 0) return { ok: true, state: 'plan' };
+        const next = read.turns[plan - 1]?.[0];
+        if (next?.[0] !== cid || typeof next[1] !== 'string' || !/^r_[0-9a-f]{8,64}$/i.test(next[1])) {
+          return { ok: false, stage: 'unconfirmed_start', status: 0 };
+        }
+        return { ok: true, state: 'running', replyId: next[1] };
+      }
       const turn = read.turns.find(t => t && t[0] && t[0][1] === rid);
       if (!turn) return { ok: true, state: 'missing', shape: { turns: read.turns.length } };
       const cand = (turn[3] && turn[3][0] && turn[3][0][0]) || [];
-      const status = cand?.[8]?.[0] || 0;
+      const status = Number.isSafeInteger(cand?.[8]?.[0]) ? cand[8][0] : 0;
       const doc = Array.isArray(cand[30]) ? cand[30][0] : null;
       const markdown = Array.isArray(doc) && typeof doc[4] === 'string' ? doc[4] : '';
       const shape = { status, doc: Array.isArray(doc) ? doc.length : 0, chars: markdown.length };
@@ -1345,6 +1387,30 @@ async (step, a) => {
       return { ok: true, state: 'stopped', reason: reason.slice(0, 600), shape };
     }
 
+    case 'fetch_research_plan': {
+      // Read-only: the research plan a Deep Research plan turn wrote, from its chat as Gemini web
+      // reads it (live 2026-12-20): the candidate's rich content 56 holds the title at [0], the
+      // stages at [1] as [n, label, steps?] (the first, "Research Websites", with the numbered
+      // steps), the time it expects at [2], and the Start research and Edit plan buttons.
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const cid = String((a && a.conversationId) || '');
+      const rid = String((a && a.replyId) || '');
+      if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) return { ok: false, stage: 'invalid_conversation_id', status: 0 };
+      if (!/^r_[0-9a-f]{8,64}$/i.test(rid)) return { ok: false, stage: 'invalid_reply_id', status: 0 };
+      const read = await readTurns(cid);
+      if (!read.turns) return read.error;
+      const turn = read.turns.find(t => t && t[0] && t[0][1] === rid);
+      if (!turn) return { ok: true, state: 'missing', shape: { turns: read.turns.length } };
+      const cand = (turn[3] && turn[3][0] && turn[3][0][0]) || [];
+      const rich = cand[12] && cand[12][0] && cand[12][0]['56'];
+      if (!Array.isArray(rich)) return { ok: true, state: 'none', shape: { keys: cand[12] ? Object.keys(cand[12]).length : 0 } };
+      const str = v => (typeof v === 'string' ? v.trim() : '');
+      const stages = Array.isArray(rich[1]) ? rich[1] : [];
+      const steps = stages.map(st => Array.isArray(st) ? str(st[2]) : '').filter(Boolean).join('\n');
+      return { ok: true, state: 'found', title: str(rich[0]).slice(0, 300), plan: steps.slice(0, 20000), eta: str(rich[2]).slice(0, 100),
+        shape: { stages: stages.length, chars: steps.length } };
+    }
+
     case 'list_chat_ids': {
       // Read-only (MaZiqc, as Gemini web lists its chats, pinned and not): the active account's chat
       // ids only, never their titles. For the developer-only "delete every chat" (owner 2026-12-15).
@@ -1390,21 +1456,34 @@ async (step, a) => {
       return { ok: true, ids: [...ids] };
     }
 
-    case 'list_notebooks': {
-      // Read-only (CNgdBe, as Gemini web lists its notebooks): the id and name of each of the
-      // account's notebooks whose name starts with `prefix`, nothing else (notebooks.rs).
+    case 'notebook_matches': {
+      // Only ids with this exact name. On recovery only one new, empty notebook can be ours.
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
-      const prefix = String((a && a.prefix) || '');
-      if (!prefix) return { ok: false, stage: 'missing_prefix', status: 0 };
+      const { name, before } = a || {};
+      if (typeof name !== 'string' || !name || name.length > 100) return { ok: false, stage: 'invalid_name', status: 0 };
       const r = await callRpc('CNgdBe', [2, ['en-GB'], 0, null, [2]]);
-      if (!Array.isArray(r.body)) return { ok: false, stage: 'list_failed', status: r.status };
-      const notebooks = [];
-      for (const nb of Array.isArray(r.body[2]) ? r.body[2] : []) {
-        const id = Array.isArray(nb) ? notebookId(nb[0]) : null;
-        const name = Array.isArray(nb) && Array.isArray(nb[1]) ? nb[1][0] : null;
-        if (id && typeof name === 'string' && name.startsWith(prefix)) notebooks.push({ id, name });
+      if (!Array.isArray(r.body?.[2])) return { ok: false, stage: 'list_failed', status: r.status };
+      const ids = [];
+      for (const nb of r.body[2]) {
+        const id = notebookId(nb?.[0]);
+        if (!id || typeof nb?.[1]?.[0] !== 'string') return { ok: false, stage: 'list_failed', status: r.status };
+        if (nb[1][0] === name && !before?.includes(id)) ids.push(id);
       }
-      return { ok: true, notebooks };
+      if (!before) return { ok: true, ids };
+      if (ids.length !== 1) return { ok: true, ids: [] };
+      const chats = await callRpc('MaZiqc', [100, null, [null, null, 1, `notebooks/${ids[0]}`, 1]]);
+      const listed = notebookChats(chats.body);
+      if (!listed) return { ok: false, stage: 'list_failed', status: chats.status };
+      return { ok: true, ids: listed.length ? [] : ids };
+    }
+
+    case 'notebook_exists': {
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const id = notebookId(String((a && a.notebookId) || ''));
+      if (!id) return { ok: false, stage: 'invalid_arguments', status: 0 };
+      const r = await callRpc('CNgdBe', [2, ['en-GB'], 0, null, [2]]);
+      if (!Array.isArray(r.body) || !Array.isArray(r.body[2])) return { ok: false, stage: 'list_failed', status: r.status };
+      return { ok: true, exists: r.body[2].some(nb => Array.isArray(nb) && notebookId(nb[0]) === id) };
     }
 
     case 'create_notebook': {
@@ -1444,6 +1523,11 @@ async (step, a) => {
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
       const nb = notebookId(String((a && a.notebookId) || ''));
       if (!nb) return { ok: false, stage: 'invalid_arguments', status: 0 };
+      // Never cascade a project deletion to a chat that stayed behind after a move.
+      const chats = await callRpc('MaZiqc', [100, null, [null, null, 1, `notebooks/${nb}`, 1]]);
+      const listed = notebookChats(chats.body);
+      if (!listed) return { ok: false, stage: 'list_failed', status: chats.status };
+      if (listed.length) return { ok: true, occupied: true };
       const r = await callRpc('Nwkn9', [`notebooks/${nb}`]);
       if (r.error === null && Array.isArray(r.body)) return { ok: true };
       return { ok: false, stage: 'delete_failed', status: r.status, error: r.error };

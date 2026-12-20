@@ -4,10 +4,10 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
-import { ArrowDown, ArrowUp, Check, Clock, ChevronDown, Copy, CornerDownRight, Hand, Image as ImageIcon, ListChecks, MessageCircleQuestion, Pause, Pencil, Play, Send, X } from 'lucide-react';
-import type { InputRequest, Perm, Queued, Question, QuestionAnswer, StepRequest } from './tauri';
-import { appendDraft, heldText, PERM_ICON, PERM_TONE, PERMS, planSteps, queueMove, typesText, type QueueKey } from './logic';
-import { answerQuestion, decidePlan, decideStep, dismissRequest, editQueued, moveQueued, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
+import { ArrowDown, ArrowUp, Check, Clock, ChevronDown, ChevronRight, Copy, CornerDownRight, FileText, Hand, Image as ImageIcon, ListChecks, MessageCircleQuestion, Pause, Pencil, Play, Send, Square, Telescope, X } from 'lucide-react';
+import type { InputRequest, Perm, Queued, Question, QuestionAnswer, StepRequest, ToolEvent } from './tauri';
+import { appendDraft, hasUsage, heldText, PERM_ICON, PERM_TONE, PERMS, planSteps, queueMove, researchPlan, typesText, type QueueKey, type ResearchStep } from './logic';
+import { answerQuestion, decidePlan, decideStep, dismissRequest, editQueued, moveQueued, openFile, researchCancel, researchChange, researchStart, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
 import { Button, cx, focusLost, keepFocus, onTabKeys, Tip } from './ui';
 
 /** `code` spans of a plan step, the rest as text. */
@@ -277,6 +277,101 @@ export function StepCard({ req }: { req: StepRequest }) {
         <span className="ml-auto text-xs text-muted">{WAITS}</span>
       </div>
     </Need>
+  );
+}
+
+/** Gemini's words in a plan step, with its `names` set as code. */
+function PlanText({ text }: { text: string }) {
+  return <>{text.split(/(`[^`]+`)/).map((p, i) => p.startsWith('`') && p.endsWith('`') && p.length > 2
+    ? <code key={i} className="rounded bg-fill px-1 font-mono text-[0.92em]">{p.slice(1, -1)}</code> : p)}</>;
+}
+
+/** A research plan's numbered steps, each with its lettered sub-steps under it. */
+function PlanList({ steps, className }: { steps: ResearchStep[]; className?: string }) {
+  return (
+    <ol className={cx('flex list-decimal flex-col pl-5 leading-snug marker:text-muted', className)}>
+      {steps.map((s, i) => (
+        <li key={i} className="pl-1">
+          <PlanText text={s.text} />
+          {s.subs.length > 0 && <ol className="mt-0.5 flex list-[lower-alpha] flex-col gap-0.5 pl-5 text-text-2 marker:text-muted">{s.subs.map((x, j) => <li key={j} className="pl-0.5"><PlanText text={x} /></li>)}</ol>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
+/** A deep research under the reply that asked for it (research.rs). Its plan waits here for Start,
+ *  a change in plain words, or Cancel; then one quiet line follows it to the report. */
+export function ResearchCard({ reply, ev }: { reply: string; ev: ToolEvent }) {
+  const r = ev.research!;
+  const usage = useApp(s => s.usage);
+  const [change, setChange] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const act = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } finally { setBusy(false); } };
+  const { title, steps } = researchPlan(r.plan ?? '');
+  const waits = r.state === 'plan' || r.state === 'changing';
+  if (waits) {
+    const changing = r.state === 'changing';
+    const used = hasUsage(usage) ? ` Gemini usage now ${usage.current.used}%.` : '';
+    const send = () => {
+      const text = change.trim();
+      if (text) void act(async () => { if (await researchChange(reply, r.id, text)) setChange(''); });
+    };
+    return (
+      <Need tone="plan" label="Research plan" icon={<Telescope size={15} />} title={changing ? 'Changing the research plan' : 'Research plan'}>
+        {title && <p className="-mt-1 text-[13.5px] font-medium text-text">{title}</p>}
+        <PlanList steps={steps} className={cx('gap-1.5 text-[13.5px]', changing && 'opacity-60')} />
+        {!!r.files?.length && <p className="text-xs text-muted">It also reads {r.files.map((f, i) => <span key={f}>{i > 0 && ', '}<span className="font-mono">{f}</span></span>)}.</p>}
+        {!!r.changes?.length && <p className="text-xs text-muted">Changed: {r.changes.map(c => `“${c}”`).join(', then ')}</p>}
+        {r.question && (
+          <details className="group text-xs">
+            <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-muted hover:text-text"><ChevronRight size={12} aria-hidden="true" className="transition-transform group-open:rotate-90" />What the research was told</summary>
+            <p className="mt-1.5 rounded-lg bg-fill px-2.5 py-1.5 leading-relaxed whitespace-pre-wrap text-text-2">{r.question}</p>
+          </details>
+        )}
+        {r.error && <p className="text-xs text-bad">{r.error}</p>}
+        <form className="flex items-center gap-2" onSubmit={e => { e.preventDefault(); send(); }}>
+          <label htmlFor={`change-${r.id}`} className="sr-only">Change the plan</label>
+          <input id={`change-${r.id}`} value={change} maxLength={4000} disabled={busy || changing} onChange={e => setChange(e.target.value)}
+            placeholder={changing ? 'Gemini is rewriting the plan…' : 'Change something, such as “also cover Linux, skip pricing”'}
+            className="h-8 min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-2.5 text-sm outline-none placeholder:text-muted focus:border-accent disabled:opacity-60" />
+          {change.trim() && <Button type="submit" disabled={busy || changing}><CornerDownRight size={13} />Change</Button>}
+        </form>
+        <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          <Button variant="primary" disabled={busy || changing} onClick={() => void act(() => researchStart(reply, r.id))}><Play size={13} />Start research</Button>
+          <Button variant="ghost" disabled={busy} onClick={() => void act(() => researchCancel(reply, r.id))}>Cancel</Button>
+          <span className="ml-auto text-xs text-muted tabular-nums">{r.eta ? `${r.eta.replace(/\.$/, '')}.` : 'Runs 5 to 60 minutes.'} Counts toward your usage.{used}</span>
+        </div>
+      </Need>
+    );
+  }
+  const working = r.state === 'planning' || r.state === 'starting' || r.state === 'running';
+  const text = r.state === 'cancelled' ? 'Cancelled' : ev.summary || (r.state === 'planning' ? 'Writing a research plan' : 'Researching');
+  return (
+    <div data-research={r.state} className="my-3 flex flex-col gap-1.5 rounded-xl border border-line px-3.5 py-2.5">
+      <div className={cx('flex min-h-7 gap-2.5 text-sm', r.state === 'failed' ? 'items-start' : 'items-center')}>
+        <Telescope size={15} aria-hidden="true" className={cx('shrink-0', r.state === 'done' ? 'text-ok' : 'text-muted', r.state === 'failed' && 'mt-[3px]')} />
+        {/* A failure says what to do next, so it wraps instead of being cut off. */}
+        <span className={cx('min-w-0 flex-1', r.state === 'failed' ? 'break-words' : 'truncate')}>
+          <span className="font-medium">Deep research</span>{' '}
+          <span className={cx(working ? 'gem-text' : r.state === 'failed' ? 'text-bad' : 'text-muted')}>{text}</span>
+        </span>
+        {r.state === 'done' && ev.saved && <Button className="h-7 px-2.5 text-xs" onClick={() => void openFile(ev.saved!)}><FileText size={13} />Open report</Button>}
+        {working && r.state !== 'planning' && (stopping
+          ? <span className="flex items-center gap-1.5">
+              <Button className="h-7 px-2.5 text-xs text-bad" disabled={busy} onClick={() => void act(() => researchCancel(reply, r.id))}>Stop it</Button>
+              <Button variant="ghost" className="h-7 px-2 text-xs" onClick={() => setStopping(false)}>Keep</Button>
+            </span>
+          : <Tip label="Stops the research and deletes its Gemini chat"><Button variant="ghost" className="h-7 px-2 text-xs" onClick={() => setStopping(true)}><Square size={11} />Stop</Button></Tip>)}
+      </div>
+      {steps.length > 0 && r.state !== 'cancelled' && (
+        <details className="group pl-[25px] text-xs">
+          <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-muted hover:text-text"><ChevronRight size={12} aria-hidden="true" className="transition-transform group-open:rotate-90" />Plan{title ? `: ${title}` : ''}</summary>
+          <PlanList steps={steps} className="mt-1.5 gap-1 text-text-2" />
+        </details>
+      )}
+    </div>
   );
 }
 

@@ -33,6 +33,9 @@ const GAP: Duration = Duration::from_millis(300);
 struct Saved {
     #[serde(default)]
     notebooks: BTreeMap<String, BTreeMap<String, String>>,
+    /// One sync at a time, so at most one unfinished creation per account.
+    #[serde(default)]
+    creating: BTreeMap<String, Creation>,
     #[serde(default)]
     gone: BTreeMap<String, BTreeSet<String>>,
     /// Conversations of chats deleted in Progravity.
@@ -41,6 +44,13 @@ struct Saved {
     /// Notebooks of projects removed in Progravity.
     #[serde(default)]
     drop: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Creation {
+    project: String,
+    name: String,
+    before: Vec<String>,
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
@@ -61,30 +71,46 @@ pub fn name(project: &store::Project, all: &[store::Project]) -> String {
     let clean = |s: &str, n: usize| s.chars().filter(|c| !c.is_control()).take(n).collect::<String>();
     let twin = all.iter().any(|p| p.id != project.id && p.name.eq_ignore_ascii_case(&project.name));
     let parent = std::path::Path::new(&project.path).parent().and_then(|p| p.file_name()).map(|p| p.to_string_lossy().into_owned());
-    match parent.filter(|_| twin && !project.plain) {
+    let name = match parent.filter(|_| twin && !project.plain) {
         Some(parent) => format!("{PREFIX}{} ({})", clean(&project.name, 60), clean(&parent, 30)),
         None => format!("{PREFIX}{}", clean(&project.name, 60)),
-    }
+    };
+    // The page measures its 100-character limit in UTF-16 code units.
+    let mut units = 0;
+    name.chars().take_while(|c| { units += c.len_utf16(); units <= 100 }).collect()
 }
 
 /// Have Gemini follow a deletion in Progravity: delete these conversations (a chat's current and
 /// earlier ones) and the notebooks of these projects. Every account gets the conversations, since
 /// a chat continued from another account at a limit left its earlier ones there; deleting one an
 /// account never had changes nothing (`GzXR5e` answers the same, checked live 2026-12-20).
-pub fn forget(app: &AppHandle, conversations: Vec<String>, projects: &[String]) {
-    if conversations.is_empty() && projects.is_empty() { return; }
+pub fn forget<T>(app: &AppHandle, conversations: Vec<String>, projects: &[String], remove: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if conversations.is_empty() && projects.is_empty() { return remove(); }
     let accounts = crate::accounts::ids(app);
-    let queued = path().and_then(|path| update(&path, |s| {
+    let path = path()?;
+    // An already running sync must not see the queue until the local save has settled.
+    let _file = FILE_LOCK.lock().unwrap();
+    update_locked(&path, |s| {
         for account in &accounts {
             s.delete.entry(account.clone()).or_default().extend(conversations.iter().cloned());
         }
-        for (account, ids) in &mut s.notebooks {
+        for (account, ids) in &s.notebooks {
             for project in projects {
-                if let Some(id) = ids.remove(project) { s.drop.entry(account.clone()).or_default().insert(id); }
+                if let Some(id) = ids.get(project) { s.drop.entry(account.clone()).or_default().insert(id.clone()); }
             }
         }
-    }));
-    if let Err(e) = queued { crate::log::add(format!("notebooks: a deletion could not be saved ({e})")); }
+    })?;
+    remove()
+}
+
+/// A research chat belongs to exactly one account, even if another is active at cancellation.
+pub(crate) fn forget_research(app: &AppHandle, account: &str, url: String) {
+    if let Err(e) = path().and_then(|path| update(&path, |s| {
+        s.delete.entry(account.into()).or_default().insert(url);
+    })) {
+        crate::log::add(format!("research: could not queue deletion ({e})"));
+        return;
+    }
     kick(app);
 }
 
@@ -93,7 +119,8 @@ pub fn forget(app: &AppHandle, conversations: Vec<String>, projects: &[String]) 
 pub fn kick(app: &AppHandle) {
     #[cfg(test)]
     if !TEST_ON.load(Ordering::SeqCst) { return; }
-    if RUNNING.swap(true, Ordering::SeqCst) { AGAIN.store(true, Ordering::SeqCst); return; }
+    AGAIN.store(true, Ordering::SeqCst);
+    if RUNNING.swap(true, Ordering::SeqCst) { return; }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
@@ -134,11 +161,33 @@ fn load(path: &Path) -> Result<Saved, String> {
 /// Change the saved file and return what it now holds.
 fn update(path: &Path, change: impl FnOnce(&mut Saved)) -> Result<Saved, String> {
     let _file = FILE_LOCK.lock().unwrap();
+    update_locked(path, change)
+}
+
+fn update_locked(path: &Path, change: impl FnOnce(&mut Saved)) -> Result<Saved, String> {
     let mut saved: Saved = store::load_json(path, LIMIT)?.unwrap_or_default();
     change(&mut saved);
     let bytes = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
     store::save_json::<Saved>(path, &bytes, LIMIT)?;
     Ok(saved)
+}
+
+/// A crash between the queue write and the local save leaves the chats or project in place.
+/// Check and discard their entries together, before another deletion can queue the same ids.
+fn reconcile(path: &Path, account: &str) -> Result<Saved, String> {
+    update(path, |s| {
+        if let Some(urls) = s.delete.get_mut(account).filter(|urls| !urls.is_empty()) {
+            for url in store::conversations(|_| true) { urls.remove(&url); }
+        }
+        if let (Some(drop), Some(ids)) = (s.drop.get_mut(account), s.notebooks.get_mut(account)) {
+            ids.retain(|project, id| {
+                if !drop.contains(id) { return true; }
+                if store::project(project).is_none() { return false; }
+                drop.remove(id);
+                true
+            });
+        }
+    })
 }
 
 /// The active account's work: first what Progravity deleted, then the moves (only with the switch on).
@@ -155,8 +204,15 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
             s.drop.retain(|a, _| accounts.contains(a));
         })?;
     }
-    // This account's notebooks named by the app, read when first needed.
-    let mut listed = None;
+    if let Some(pending) = saved.creating.get(&account) {
+        let _account = crate::accounts::PROFILE_OPERATION.read().await;
+        if crate::accounts::active_id(app) != account { return Ok(()); }
+        let ids = hollow::notebook_matches(app, &pending.name, Some(&pending.before)).await.inspect_err(|_| hold(&account))?;
+        saved = finish_creation(&path, &account, &pending.project, ids.first())?;
+    }
+    if saved.delete.get(&account).is_some_and(|v| !v.is_empty()) || saved.drop.get(&account).is_some_and(|v| !v.is_empty()) {
+        saved = reconcile(&path, &account)?;
+    }
     for url in saved.delete.get(&account).cloned().unwrap_or_default() {
         let _account = crate::accounts::PROFILE_OPERATION.read().await;
         if crate::accounts::active_id(app) != account { return Ok(()); }
@@ -170,11 +226,15 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
     for id in saved.drop.get(&account).cloned().unwrap_or_default() {
         let _account = crate::accounts::PROFILE_OPERATION.read().await;
         if crate::accounts::active_id(app) != account { return Ok(()); }
-        if let Err(e) = hollow::delete_notebook(app, &id).await {
-            // Gemini gives the same answer for a notebook already gone and for an outage.
-            if notebooks(app, &account, &mut listed, true).await?.iter().any(|(n, _)| *n == id) {
-                hold(&account);
-                return Err(format!("a removed project's notebook stays for now ({e})"));
+        match hollow::delete_notebook(app, &id).await {
+            Ok(true) => {}
+            // A moved chat can still be here with sync off, or until its next sync.
+            Ok(false) => continue,
+            Err(e) => {
+                if exists(app, &account, &id).await? {
+                    hold(&account);
+                    return Err(format!("a removed project's notebook stays for now ({e})"));
+                }
             }
         }
         update(&path, |s| { s.drop.get_mut(&account).map(|set| set.remove(&id)); })?;
@@ -183,54 +243,63 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
     if !api::settings().notebooks { return Ok(()); }
     let gone = saved.gone.get(&account).cloned().unwrap_or_default();
     let work: Vec<_> = store::notebook_work(&account, |p| saved.notebooks.get(&account).and_then(|m| m.get(p)).cloned())
-        .into_iter().filter(|w| !failed(&w.urls[0]) && !gone.contains(&w.urls[0])).collect();
+        .into_iter().filter(|w| !failed(&w.urls[0]) && w.urls.iter().any(|u| !gone.contains(u))).collect();
     for w in work {
         // No account switch while one chat moves (accounts.rs takes this lock for writing).
         let _account = crate::accounts::PROFILE_OPERATION.read().await;
         if !api::settings().notebooks || crate::accounts::active_id(app) != account { return Ok(()); }
         let Some(project) = store::project(&w.project) else { continue };
-        let current = &w.urls[0];
+        if store::chat_project(&w.chat).as_deref() != Some(&w.project) { continue; }
+        let mut urls = w.urls.iter().filter(|u| !gone.contains(*u));
+        let Some(current) = urls.next() else { continue };
         let mapped = load(&path)?.notebooks.get(&account).and_then(|m| m.get(&w.project)).cloned();
         let mut notebook = match mapped {
             Some(id) => id,
-            None => ensure(app, &account, &project, &mut listed, &path).await?,
+            None => ensure(app, &account, &project, &path).await?,
         };
         let started = Instant::now();
         let mut moved = hollow::move_to_notebook(app, current, &notebook).await;
         if let Err(error) = &moved {
             // A notebook deleted on Gemini's page is made again, once. The failed move still filed the
             // chat under the deleted id, out of sight on Gemini's page, so it must move again now.
-            if notebooks(app, &account, &mut listed, true).await?.iter().any(|(id, _)| *id == notebook) {
+            if exists(app, &account, &notebook).await? {
                 crate::log::add(format!("notebooks: a chat did not move ({error})"));
-                FAILED.lock().unwrap().get_or_insert_default().insert(current.clone());
+                FAILED.lock().unwrap().get_or_insert_default().insert(w.urls[0].clone());
                 continue;
             }
             update(&path, |s| { s.notebooks.get_mut(&account).map(|m| m.remove(&w.project)); })?;
-            notebook = ensure(app, &account, &project, &mut listed, &path).await?;
+            notebook = ensure(app, &account, &project, &path).await?;
             moved = hollow::move_to_notebook(app, current, &notebook).await;
         }
+        let placed = matches!(moved, Ok(true));
         match moved {
             Ok(true) => {}
             Ok(false) => {
                 update(&path, |s| { s.gone.entry(account.clone()).or_default().insert(current.clone()); })?;
-                continue;
             }
             Err(error) => {
                 crate::log::add(format!("notebooks: a chat did not move ({error})"));
-                FAILED.lock().unwrap().get_or_insert_default().insert(current.clone());
+                FAILED.lock().unwrap().get_or_insert_default().insert(w.urls[0].clone());
                 continue;
             }
         }
         // Earlier conversations (before a context handoff) as far as Gemini has them: some may be in
         // another account the chat continued from.
-        for url in &w.urls[1..] {
+        let mut complete = true;
+        for url in urls {
+            if !api::settings().notebooks { return Ok(()); }
             tokio::time::sleep(GAP).await;
             // Ok(false): deleted on Gemini's page, nothing to move.
             if let Err(error) = hollow::move_to_notebook(app, url, &notebook).await {
+                complete = false;
                 crate::log::add(format!("notebooks: an earlier conversation did not move ({error})"));
             }
         }
-        store::set_notebook(&w.chat, &notebook, current)?;
+        if !complete {
+            FAILED.lock().unwrap().get_or_insert_default().insert(w.urls[0].clone());
+        } else if placed || w.urls.len() > 1 {
+            store::set_notebook(&w.chat, &notebook, &w.urls[0])?;
+        }
         // Google takes 1 to 7 s for one move (more in a notebook with memory on; live 2026-12-20).
         crate::log::add(format!("notebooks: a chat moved in {} ms", started.elapsed().as_millis()));
         tokio::time::sleep(GAP).await;
@@ -238,36 +307,33 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// The account's notebooks named by the app, read once per sync unless `fresh`. A failed read
-/// leaves the account alone for a while.
-async fn notebooks<'a>(app: &AppHandle, account: &str, listed: &'a mut Option<Vec<(String, String)>>, fresh: bool)
-    -> Result<&'a [(String, String)], String> {
-    if fresh || listed.is_none() {
-        *listed = Some(hollow::notebooks(app, PREFIX).await.inspect_err(|_| hold(account))?);
-    }
-    Ok(listed.as_deref().unwrap_or_default())
+async fn exists(app: &AppHandle, account: &str, id: &str) -> Result<bool, String> {
+    hollow::notebook_exists(app, id).await.inspect_err(|_| hold(account))
 }
 
-/// The project's notebook: one of ours by its name that no other project has (the app may have
-/// stopped between making it and saving its id), or a new one.
-async fn ensure(app: &AppHandle, account: &str, project: &store::Project,
-    listed: &mut Option<Vec<(String, String)>>, path: &Path) -> Result<String, String> {
+/// Exclude even empty namesakes that were already there before our request.
+async fn ensure(app: &AppHandle, account: &str, project: &store::Project, path: &Path) -> Result<String, String> {
     let name = name(project, &store::projects());
-    let saved = load(path)?;
-    let taken: HashSet<&String> = saved.notebooks.get(account).into_iter().flat_map(|m| m.values())
-        .chain(saved.drop.get(account).into_iter().flatten()).collect();
-    let found = notebooks(app, account, listed, false).await?.iter()
-        .find(|(id, n)| *n == name && !taken.contains(id)).map(|(id, _)| id.clone());
-    let id = match found {
-        Some(id) => id,
-        None => {
-            let id = hollow::create_notebook(app, &name).await.inspect_err(|_| hold(account))?;
-            listed.get_or_insert_default().push((id.clone(), name));
-            id
-        }
-    };
-    update(path, |s| { s.notebooks.entry(account.into()).or_default().insert(project.id.clone(), id.clone()); })?;
+    let before = hollow::notebook_matches(app, &name, None).await.inspect_err(|_| hold(account))?;
+    update(path, |s| {
+        s.creating.insert(account.into(), Creation { project: project.id.clone(), name: name.clone(), before });
+    })?;
+    let id = hollow::create_notebook(app, &name).await.inspect_err(|_| hold(account))?;
+    finish_creation(path, account, &project.id, Some(&id))?;
     Ok(id)
+}
+
+fn finish_creation(path: &Path, account: &str, project: &str, id: Option<&String>) -> Result<Saved, String> {
+    update(path, |s| {
+        s.creating.remove(account);
+        let Some(id) = id else { return };
+        // Project removal and its queue update may have finished while Google was creating it.
+        if store::project(project).is_some() {
+            s.notebooks.entry(account.into()).or_default().insert(project.into(), id.clone());
+        } else {
+            s.drop.entry(account.into()).or_default().insert(id.clone());
+        }
+    })
 }
 
 #[cfg(test)]
@@ -283,6 +349,7 @@ mod tests {
         assert_eq!(name(&a, &all), "Progravity: app (work)");
         assert_eq!(name(&b, &all), "Progravity: App (home)");
         assert_eq!(name(&c, &all), "Progravity: site", "control characters are dropped");
+        assert!(name(&p("x", &"😀".repeat(60), "x"), &[]).encode_utf16().count() <= 100);
         assert_eq!(name(&a, std::slice::from_ref(&a)), "Progravity: app");
     }
 }

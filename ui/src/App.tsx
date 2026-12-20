@@ -3,9 +3,9 @@ import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Tooltip } from '@base-ui/react/tooltip';
 import { ArrowDownToLine, Hand, PanelRight, SquareTerminal } from 'lucide-react';
-import { announcement, inputWaits, isTextEntry, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
+import { announcement, CHAT_MIN, columnMax, COLUMNS, PLAIN, inputWaits, isTextEntry, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, cycleChat, jumpToChatSlot, jumpToNextWaiting, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp } from './store';
+import { closeSettings, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp } from './store';
 import { Composer } from './Composer';
 import { Thread } from './Thread';
 import { NewChat } from './NewChat';
@@ -23,7 +23,7 @@ import { WorktreeDialog } from './WorktreeDialog';
 import { HarnessStartDialog, IfDeveloper } from './HarnessViews';
 import { TerminalPane } from './TerminalPane';
 import { ContextMenuHost, TitleBar } from './Chrome';
-import { cx, IconButton, Safe, Tip } from './ui';
+import { cx, IconButton, Resizer, Safe, Tip } from './ui';
 import { BrowseDialog } from './Browse';
 
 /** Settings chooses the theme; "system" leaves it to Windows (CSS media query). */
@@ -98,6 +98,33 @@ function useCloseWhenFocusLeaves(box: RefObject<HTMLElement | null>, close: () =
     document.addEventListener('focusin', landed);
     return () => document.removeEventListener('focusin', landed);
   }, [box, close]);
+}
+
+/** The sidebar's drag edge, on its border with the chat (ui.tsx Resizer). */
+function SidebarEdge() {
+  const widths = useApp(s => s.widths);
+  const wide = useApp(s => !!(s.panelFile || s.panelDiff || s.panelAgent || s.panelCommand || s.panelCheck || s.panelHarness));
+  const project = useApp(s => !!s.project);
+  // What the panel takes beside the chat: nothing when it opens over the chat or there is none.
+  const narrow = useNarrow();
+  const panel = narrow || !project ? 0 : wide ? widths.view : widths.panel;
+  return <Resizer label="Resize the sidebar" value={widths.sidebar} min={COLUMNS.sidebar.min} reset={COLUMNS.sidebar.reset} grow={1}
+    max={() => columnMax('sidebar', window.innerWidth, panel + 24)}
+    target={() => document.querySelector<HTMLElement>('[data-region="sidebar"]')} onChange={x => setWidth('sidebar', x)} />;
+}
+
+/** The panel's drag edge, in the gap between the chat and the panel. Its lists and its wide views
+ *  (a file, a diff, a subagent) keep a width each. */
+function PanelEdge() {
+  const project = useApp(s => s.project);
+  const wide = useApp(s => !!(s.panelFile || s.panelDiff || s.panelAgent || s.panelCommand || s.panelCheck || s.panelHarness));
+  const widths = useApp(s => s.widths);
+  const sidebar = useApp(s => s.sidebar);
+  if (!project) return null;
+  const c = wide ? 'view' : 'panel';
+  return <Resizer gap label={wide ? 'Resize the panel view' : 'Resize the panel'} value={widths[c]} min={COLUMNS[c].min} reset={COLUMNS[c].reset} grow={-1}
+    max={() => columnMax(c, window.innerWidth, (sidebar ? widths.sidebar : 8) + 24)}
+    target={() => document.querySelector<HTMLElement>('[data-region="panel"]')} onChange={x => setWidth(c, x)} />;
 }
 
 const closePanel = () => setPanelOpen(false);
@@ -181,7 +208,7 @@ function TerminalToggle() {
   const { open, project } = useApp(useShallow(s => ({ open: s.terminalOpen, project: s.project })));
   if (!project) return null;
   return (
-    <IconButton label={open ? 'Hide terminal (Ctrl+`)' : 'Show project terminal (Ctrl+`)'} tipSide="bottom" aria-pressed={open}
+    <IconButton label={open ? 'Hide terminal (Ctrl+`)' : project === PLAIN ? 'Show terminal (Ctrl+`)' : 'Show project terminal (Ctrl+`)'} tipSide="bottom" aria-pressed={open}
       onClick={toggleTerminal} className={cx('size-7 shrink-0', open && 'bg-fill text-text')}>
       <SquareTerminal size={15} aria-hidden="true" />
     </IconButton>
@@ -370,15 +397,15 @@ export function App() {
           : needsConnection ? <div className="min-h-0 flex-1"><ConnectionStep /></div>
           : launching ? <div className="min-h-0 flex-1"><Launch /></div> : (
           <div className="relative flex min-h-0 flex-1">
-            {view === 'settings' ? <SettingsNav /> : sidebar && !compact ? <Safe what="sidebar"><Sidebar /></Safe> : <div className="w-2 shrink-0" />}
-            <main className="panel-surface mr-2 mb-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[14px]">
+            {view === 'settings' ? <SettingsNav /> : sidebar && !compact ? <><Safe what="sidebar"><Sidebar /></Safe><SidebarEdge /></> : <div className="w-2 shrink-0" />}
+            <main style={{ minWidth: compact ? 0 : CHAT_MIN }} className="panel-surface mr-2 mb-2 flex flex-1 flex-col overflow-hidden rounded-[14px]">
               {view === 'settings' ? <SettingsPage /> : <>
                 {newChat ? <Safe what="new chat"><NewChat /></Safe> : <><Safe what="chat"><Thread /></Safe><Safe what="message box"><Composer /></Safe></>}
                 <Safe what="terminal"><TerminalPane /></Safe><Announcer />
               </>}
             </main>
             {view === 'chat' && compact && navOpen && <Safe what="sidebar"><NavOverlay /></Safe>}
-            {view === 'chat' && <Safe what="activity panel">{!narrow ? <Panel /> : panelOpen && <PanelOverlay />}</Safe>}
+            {view === 'chat' && <Safe what="activity panel">{!narrow ? <><PanelEdge /><Panel /></> : panelOpen && <PanelOverlay />}</Safe>}
           </div>
         )}
       </div>

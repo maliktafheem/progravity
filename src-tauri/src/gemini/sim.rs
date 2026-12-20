@@ -60,7 +60,7 @@ pub(crate) enum Reply {
 /// Where a network cut stops `hollow.js`'s uplink POSTs (task 31), as the page meets it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cut {
-    /// The `ofs=0` POST fails: `start_turn` throws (`TypeError`) before the prompt leaves.
+    /// The `ofs=0` POST fails: `start_turn` throws (`NetworkError`) before the prompt leaves.
     BeforePrompt,
     /// The prompt's `ofs=1` POST fails: `start_turn` answers `ofs1_network`, so whether Gemini got
     /// the prompt is unknown. The attempt counts in [`Sim::sends`].
@@ -103,6 +103,7 @@ struct State {
     moves: Vec<(String, String)>,
     closed: Vec<String>,
     usage: Option<Value>,
+    research_start: Option<String>,
     uploads: Vec<Upload>,
     /// Uploads under way, by upload ID: the file name and the bytes so far, until the last part
     /// or `upload_abort`.
@@ -132,6 +133,9 @@ impl Sim {
     /// What the usage read answers from now on (`hollow.js` `fetch_usage`, see [`usage`]).
     pub(crate) fn set_usage(&self, usage: Value) {
         with(|s| s.usage = Some(usage));
+    }
+    pub(crate) fn set_research_start(&self, reply: &str) {
+        with(|s| s.research_start = Some(reply.into()));
     }
     /// Every `start_turn` Gemini received, oldest first: the scenario's request count.
     pub(crate) fn sends(&self) -> Vec<Send> {
@@ -221,10 +225,14 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             other => json!({ "ok": false, "error": format!("unscripted RPC {other:?}") }),
         }),
         "fetch_usage" => Ok(with(|s| s.usage.clone()).unwrap_or_else(|| usage(10, None))),
+        "fetch_research_start" => Ok(with(|s| match &s.research_start {
+            Some(reply) => json!({ "ok": true, "state": "running", "replyId": reply }),
+            None => json!({ "ok": true, "state": "plan" }),
+        })),
         "start_turn" => {
             let id = args["id"].as_str().unwrap_or_default().to_string();
             if with(|s| s.cut) == Some(Cut::BeforePrompt) {
-                return Err(super::hollow::StepThrew::new("start_turn", "TypeError").to_string());
+                return Err(super::hollow::StepThrew::new("start_turn", "NetworkError").to_string());
             }
             with(|s| {
                 s.sends.push(Send {
@@ -253,7 +261,7 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
         }
         "drain_stream" => drain(app, args["id"].as_str().unwrap_or_default()).await,
         "finish_turn" => match with(|s| s.cut) {
-            Some(_) => Err(super::hollow::StepThrew::new("finish_turn", "TypeError").to_string()),
+            Some(_) => Err(super::hollow::StepThrew::new("finish_turn", "NetworkError").to_string()),
             None => Ok(json!({ "ok": true })),
         },
         "close_stream" => {
@@ -301,11 +309,15 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             with(|s| s.deleted.push(args["conversationId"].as_str().unwrap_or_default().into()));
             Ok(json!({ "ok": true }))
         }
-        "list_notebooks" => {
-            let prefix = args["prefix"].as_str().unwrap_or_default();
-            Ok(json!({ "ok": true, "notebooks": with(|s| s.notebooks.iter().filter(|(_, name)| name.starts_with(prefix))
-                .map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>()) }))
-        }
+        "notebook_exists" => Ok(json!({ "ok": true,
+            "exists": with(|s| s.notebooks.iter().any(|(id, _)| args["notebookId"] == id.as_str())) })),
+        "notebook_matches" => Ok(with(|s| {
+            let before = args["before"].as_array();
+            let mut ids: Vec<_> = s.notebooks.iter().filter(|(id, name)| args["name"] == *name
+                && !before.is_some_and(|old| old.iter().any(|v| v == id))).map(|(id, _)| id).collect();
+            if before.is_some() && (ids.len() != 1 || s.moves.iter().any(|(_, nb)| nb == ids[0])) { ids.clear(); }
+            json!({ "ok": true, "ids": ids })
+        })),
         "create_notebook" => Ok(with(|s| {
             // Never an id a deleted notebook had: the step count only grows.
             let id = format!("00000000-0000-4000-8000-{:012}", s.steps.len());

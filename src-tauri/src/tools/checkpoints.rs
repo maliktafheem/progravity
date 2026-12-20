@@ -482,7 +482,7 @@ fn preflight(
         files.push(UndoFile { path, status, error, kept: None });
     }
     if ready.len() != files.len() {
-        return Err("A checkpoint file conflicts with the current workspace or failed a path check.".into());
+        return Err("Some files changed after Gemini edited them, or failed a safety check. Nothing was rewound.".into());
     }
     Ok(RestorePlan { journals, ready })
 }

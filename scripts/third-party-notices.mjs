@@ -58,6 +58,9 @@ const omitted = {
   'alloc-stdlib@0.3.0': join(crateDir('alloc-no-stdlib'), 'LICENSE'),
   // The LICENSE of github.com/google/flatbuffers at tag v25.12.19.
   'flatbuffers@25.12.19': join(assets, 'flatbuffers-LICENSE.txt'),
+  // The LICENSE of github.com/tmke8/math-core at tag v0.9.1 (commit 9678390), both crates.
+  'math-core@0.9.1': join(assets, 'math-core-LICENSE.txt'),
+  'math-core-renderer-internal@0.9.1': join(assets, 'math-core-LICENSE.txt'),
   'selectors@0.41.0': join(crateDir('cssparser'), 'LICENSE'),
   'webview2-com@0.39.1': join(assets, 'webview2-rs-LICENSE.txt'),
   'webview2-com-macros@0.8.1': join(assets, 'webview2-rs-LICENSE.txt'),

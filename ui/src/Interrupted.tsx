@@ -3,12 +3,17 @@
 import { Pause, Play, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { interruptedChats, interruptedHeading } from './logic';
-import { hideInterrupted, keepPaused, openInterrupted, useApp } from './store';
+import { hideInterrupted, keepPaused, openInterrupted, resumeQueue, useApp } from './store';
 import { continueReply } from './Thread';
 import { Button, IconButton } from './ui';
 
 async function resume(id: string) {
-  if (await openInterrupted(id)) continueReply();
+  if (!(await openInterrupted(id))) return;
+  // After a restart the queue is paused too: Resume here unpauses it when it holds only this chat's
+  // messages, or the Continue would wait behind the pause. Other chats' messages keep waiting for the queue's own Resume.
+  const q = useApp.getState().queue;
+  if (q?.paused && q.items.every(i => i.chat === id)) await resumeQueue();
+  continueReply();
 }
 
 export function InterruptedChats() {

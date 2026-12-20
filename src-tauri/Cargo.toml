@@ -1,7 +1,7 @@
 [package]
 name = "progravity"
 default-run = "progravity"
-version = "1.0.9"
+version = "1.0.10"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -39,6 +39,10 @@ png = "0.18"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls"] }
 tempfile = "3.27"
+# Gemini's Markdown replies (CommonMark + GFM tables, strikethrough, task lists, $ maths) into UI blocks.
+pulldown-cmark = { version = "0.13", default-features = false }
+# Gemini's LaTeX ($x$, $$x$$) into MathML Core, shown natively by WebView2 in Cambria Math.
+math-core = "0.9"
 
 # Debug builds keep line numbers for our code only: dependency debug info was most of a
 # 23 GB target folder (2026-12-05). Backtraces still name our files and lines.

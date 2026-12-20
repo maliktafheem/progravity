@@ -345,6 +345,7 @@ pub fn reply_text(blocks: &Value) -> String {
                         });
                         walk(&v["c"], out);
                         walk(&v["s"], out);
+                        walk(&v["blocks"], out);
                         if block == Some("math") { out.push_str("$$"); }
                     }
                     Some(_) => walk(&v["c"], out),

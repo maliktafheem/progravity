@@ -30,7 +30,7 @@ it('numbers the cited pages under the answer and marks each claim with its pages
   await settle(300);
   expect(document.querySelector('ol[aria-label="Sources"]')).toBeNull();
   expect(document.querySelector('[data-searched]')).toBeNull();
-});
+}, 15_000); // two full app renders: ~4.6 s alone, more when the suite runs in parallel
 
 it('copies the marks as [n] next to the numbered sources', () => {
   expect(blocksMarkdown([{ t: 'p', c: [{ s: 'Rounded half up.' }, { s: '', cite: [1, 2] }, { s: ' Then summed.' }] }]))

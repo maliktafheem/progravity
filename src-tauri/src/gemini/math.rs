@@ -1,0 +1,209 @@
+//! Gemini's LaTeX (`$x$`, `$$x$$`) as MathML data for the UI. math-core writes MathML Core, which
+//! WebView2 draws natively in Cambria Math; it is read back here into plain data
+//! (`[tag, {attrs}, ...children]`), so the UI rebuilds it from an allowlist (Thread.tsx `MathView`)
+//! and never inserts markup.
+use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
+use math_core::{LatexToMathML, MathCoreConfig, MathDisplay};
+use serde_json::{json, Map, Value};
+use std::{cell::RefCell, sync::OnceLock};
+
+/// Longer formulas stay as their LaTeX source: nobody reads a 16 KB equation, and it bounds the work.
+const MAX_TEX: usize = 16 * 1024;
+const MAX_DEPTH: usize = 40;
+
+fn converter() -> Option<&'static LatexToMathML> {
+    static CONVERTER: OnceLock<Option<LatexToMathML>> = OnceLock::new();
+    CONVERTER.get_or_init(|| LatexToMathML::new(MathCoreConfig::default(), vec![]).ok()).as_ref()
+}
+
+/// `latex` as a MathML node, or None when math-core cannot read it (the caller then shows the
+/// source as code, as before).
+pub fn tex(latex: &str, block: bool) -> Option<Value> {
+    let latex = latex.trim();
+    if latex.is_empty() || latex.len() > MAX_TEX {
+        return None;
+    }
+    // math-core descends recursively before the tokenizer sees its output. Bound both group
+    // nesting and chains of commands that take the next one as their argument (\sqrt\sqrt x);
+    // a long formula with many commands side by side (an aligned block) is fine.
+    let (mut depth, mut chain) = (0usize, 0usize);
+    let mut chars = latex.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '\\' => {
+                // The command's name: letters, or one other character (\\, \{, \,).
+                if chars.next_if(char::is_ascii_alphabetic).is_some() {
+                    while chars.next_if(char::is_ascii_alphabetic).is_some() {}
+                } else {
+                    chars.next();
+                }
+                while chars.next_if(|c| c.is_whitespace()).is_some() {}
+                chain = if chars.peek() == Some(&'\\') { chain + 1 } else { 0 };
+            }
+            _ => {}
+        }
+        if depth > 24 || chain > 24 { return None; }
+    }
+    let display = if block { MathDisplay::Block } else { MathDisplay::Inline };
+    let out = converter()?.convert_with_local_state(latex, display).ok()?;
+    tree(&out.mathml)
+}
+
+/// The `<math>` element of math-core's output as nested arrays.
+fn tree(mathml: &str) -> Option<Value> {
+    let tok = Tokenizer::new(Sink(RefCell::new(vec![json!(["", {}])])), Default::default());
+    let input = BufferQueue::default();
+    input.push_back(mathml.into());
+    let _ = tok.feed(&input);
+    tok.end();
+    let mut stack = tok.sink.0.take();
+    while stack.len() > 1 {
+        let node = stack.pop()?;
+        append(&mut stack, node);
+    }
+    stack.pop()?.as_array()?.iter().skip(2).find(|n| n[0] == "math").cloned()
+}
+
+struct Sink(RefCell<Vec<Value>>);
+
+impl TokenSink for Sink {
+    type Handle = ();
+    fn process_token(&self, token: Token, _: u64) -> TokenSinkResult<()> {
+        let mut stack = self.0.borrow_mut();
+        if stack.is_empty() { return TokenSinkResult::Continue; }
+        match token {
+            Token::TagToken(tag) => match tag.kind {
+                TagKind::StartTag => {
+                    let attrs: Map<String, Value> =
+                        tag.attrs.iter().map(|a| (a.name.local.to_string(), json!(a.value.to_string()))).collect();
+                    let node = json!([tag.name.to_string(), attrs]);
+                    if stack.len() >= MAX_DEPTH {
+                        stack.clear();
+                        return TokenSinkResult::Continue;
+                    }
+                    if tag.self_closing {
+                        append(&mut stack, node);
+                    } else {
+                        stack.push(node);
+                    }
+                }
+                TagKind::EndTag => {
+                    if stack.len() > 1 {
+                        if let Some(node) = stack.pop() {
+                            append(&mut stack, node);
+                        }
+                    }
+                }
+            },
+            Token::CharacterTokens(text) => {
+                let Some(Value::Array(parent)) = stack.last_mut() else { return TokenSinkResult::Continue };
+                // Layout whitespace between elements is not content; text in mtext and ms is.
+                let keeps_space = matches!(parent[0].as_str(), Some("mtext" | "ms"));
+                if text.trim().is_empty() && !keeps_space {
+                    return TokenSinkResult::Continue;
+                }
+                let has_kids = parent.len() > 2;
+                match parent.last_mut() {
+                    Some(Value::String(s)) if has_kids => s.push_str(&text),
+                    _ => parent.push(json!(text.to_string())),
+                }
+            }
+            _ => {}
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+fn append(stack: &mut [Value], node: Value) {
+    if let Some(Value::Array(parent)) = stack.last_mut() {
+        parent.push(node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn walk(node: &Value, tags: &mut BTreeSet<String>, attrs: &mut BTreeSet<String>) {
+        let Some(arr) = node.as_array() else { return };
+        tags.insert(arr[0].as_str().unwrap().to_owned());
+        attrs.extend(arr[1].as_object().unwrap().keys().cloned());
+        for kid in &arr[2..] {
+            walk(kid, tags, attrs);
+        }
+    }
+
+    #[test]
+    fn latex_becomes_mathml_data() {
+        assert_eq!(tex("x", false), Some(json!(["math", {}, ["mi", {}, "x"]])));
+        let block = tex(r"\frac{2}{0.27}", true).unwrap();
+        assert_eq!(block[1]["display"], "block");
+        assert_eq!(block[2][0], "mfrac");
+        assert_eq!(tex(r"\frac{1}{", false), None, "unreadable LaTeX is left to the caller");
+        assert_eq!(tex("  ", false), None);
+        assert_eq!(tex(&"x".repeat(MAX_TEX + 1), false), None);
+        assert!(tex(&format!("{}x{}", "{".repeat(500), "}".repeat(500)), false).is_none());
+        assert!(tex(&format!("{}x", r"\sqrt".repeat(500)), false).is_none());
+        // An aligned block has many commands, none of them taking the next as its argument.
+        let aligned = format!(r"\begin{{aligned}} {} \end{{aligned}}", r"a_i &= \frac{\alpha}{\beta} \cdot \sqrt{\gamma} \\ ".repeat(12));
+        assert!(aligned.matches('\\').count() > 90, "far more than the old limit of 48");
+        assert!(tex(&aligned, true).is_some(), "a long aligned block still becomes maths");
+        let lt = tex("a < b", false).unwrap();
+        assert!(lt.to_string().contains("\"<\""), "entities are decoded: {lt}");
+    }
+
+    /// Every element and attribute math-core writes for the LaTeX Gemini uses (a long technical review,
+    /// physics, statistics, matrices) is one the UI's allowlist (Thread.tsx `MATH_TAGS`,
+    /// `MATH_ATTRS`) keeps; a new one fails here before it silently disappears on screen.
+    #[test]
+    fn output_stays_inside_the_ui_allowlist() {
+        let corpus = [
+            r"\lambda_{\max}(P) = \frac{\|H\|_2^2}{\sigma^2} + \lambda",
+            r"z_k = z_{k-1} - \mu(Pz_{k-1}-q)",
+            r"D \in \mathbb{R}^{n \times m}, n < m",
+            r"\mu < \frac{2}{\lambda_{\max}(P)} \implies \mu_{\max} = \mathbf{7.407}",
+            r"Q = 200\text{-}300",
+            r"\min_x \frac{1}{2\sigma^2}\|Hx - y\|_2^2 + \lambda_1 r_{\text{Flow}}(x)",
+            r"D_\sigma(x) = x - \nabla g_\sigma(x)",
+            r"\sum_{i=1}^{n} x_i^2 \leq \int_0^\infty e^{-t^2}\,dt = \frac{\sqrt{\pi}}{2}",
+            r"\begin{pmatrix} a & b \\ c & d \end{pmatrix} \begin{bmatrix} 1 \\ 0 \end{bmatrix}",
+            r"\begin{aligned} f(x) &= x^2 \\ f'(x) &= 2x \end{aligned}",
+            r"\begin{cases} 1 & x > 0 \\ 0 & \text{otherwise} \end{cases}",
+            r"\hat{x}, \tilde{y}, \bar{z}, \vec{v}, \dot{a}, \overline{AB}, \underbrace{a+b}_{n}",
+            r"\sqrt[3]{x}, \binom{n}{k}, \lim_{n \to \infty} \left( 1 + \frac{1}{n} \right)^n",
+            r"\mathcal{L}, \mathrm{d}x, \operatorname{argmin}_\theta, \partial_t u = \Delta u",
+            r"\{20, 40, 80\}, \ell_2, \ell_0, \epsilon^2, \infty, -\infty, \pm, \cdot, \approx",
+            r"\boxed{E = mc^2}, \cancel{x}, \color{red}{x}",
+        ];
+        let (mut tags, mut attrs) = (BTreeSet::new(), BTreeSet::new());
+        for latex in corpus {
+            for block in [false, true] {
+                if let Some(node) = tex(latex, block) {
+                    walk(&node, &mut tags, &mut attrs);
+                } else {
+                    assert!(latex.contains("cancel") || latex.contains("color"), "math-core read none of: {latex}");
+                }
+            }
+        }
+        let allowed_tags: BTreeSet<&str> = [
+            "math", "mrow", "mi", "mn", "mo", "ms", "mtext", "mspace", "msub", "msup", "msubsup", "mfrac", "msqrt",
+            "mroot", "mover", "munder", "munderover", "mtable", "mtr", "mtd", "mstyle", "mpadded", "mphantom", "menclose",
+        ]
+        .into();
+        let allowed_attrs: BTreeSet<&str> = [
+            "mathvariant", "displaystyle", "stretchy", "fence", "separator", "lspace", "rspace", "width", "height", "depth",
+            "accent", "accentunder", "columnalign", "rowalign", "columnspacing", "rowspacing", "linethickness", "scriptlevel",
+            "form", "largeop", "movablelimits", "symmetric", "minsize", "maxsize", "notation", "display",
+            // `style` aligns the columns of aligned and cases (and colours \color); the UI keeps only
+            // a few properties of it. `class` (math-core's \cancel polyfill) is dropped by the UI.
+            "style", "class",
+        ]
+        .into();
+        let extra_tags: Vec<_> = tags.iter().filter(|t| !allowed_tags.contains(t.as_str())).collect();
+        let extra_attrs: Vec<_> = attrs.iter().filter(|a| !allowed_attrs.contains(a.as_str())).collect();
+        assert!(extra_tags.is_empty() && extra_attrs.is_empty(), "outside the allowlist: tags {extra_tags:?}, attributes {extra_attrs:?}");
+    }
+}

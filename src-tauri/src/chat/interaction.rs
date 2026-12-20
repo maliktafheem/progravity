@@ -1287,7 +1287,7 @@ pub(super) fn enqueue_with_title(
     if workspace_mutating(project) { return Err(WORKSPACE_BUSY.into()); }
     // A new chat without a project gets its id and folder now (as in `start_turn`).
     let reserved = (existing.is_none() && project == store::PLAIN).then(store::reserve_plain_chat).transpose()?;
-    let chat_id = t.chat.as_deref().or(reserved.as_deref());
+    let chat_id = t.chat.as_deref().or(reserved.as_ref().map(store::Reservation::id));
     let p = store::workspace_project(project, chat_id)?;
     let root = crate::files::workspace_root(project, chat_id)?;
     crate::files::validate_mentions(&root, &mentions)?;

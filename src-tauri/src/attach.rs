@@ -208,6 +208,15 @@ pub fn media(root: &Path, path: PathBuf) -> Result<Attachment, String> {
     Ok(a)
 }
 
+/// A project file a deep research reads as a source (research.rs): any file a message can carry,
+/// as Gemini's own Deep Research takes added files.
+pub fn source(root: &Path, path: PathBuf) -> Result<Attachment, String> {
+    let (_, meta) = crate::tools::open_plain_file(&path, crate::tools::SHARE_ALL)?;
+    let mut a = describe(path, &meta, false)?;
+    a.media_root = Some(root.to_owned());
+    Ok(a)
+}
+
 /// "Add to my message": files Gemini asked to see go to the composer, like files the user attached.
 pub fn draft_page() -> u64 { PAGE.load(Ordering::Relaxed) }
 

@@ -6,7 +6,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { Check, ExternalLink, Plus, Trash2, TriangleAlert } from 'lucide-react';
 import type { AgentFilesStatus, FileScope, PromptInfo } from './tauri';
 import { bridge } from './tauri';
-import { fileSize } from './logic';
+import { fileSize, plainPath } from './logic';
 import { loadPrompts, refresh, showNotice, useApp } from './store';
 import { Group, Row } from './Settings';
 import { HooksSection, McpServersSection } from './Integrations';
@@ -30,7 +30,7 @@ function FileEditor({ load, save, placeholder, rows = 10, extra, label }: {
   const [state, setState] = useState<'' | 'saving' | 'saved'>('');
   useEffect(() => {
     let stale = false;
-    load().then(r => { if (!stale) { setSaved(r.text); setText(r.text); setPath(r.path.startsWith('\\\\?\\') ? r.path.slice(4) : r.path); } }, e => { if (!stale) { setSaved(''); showNotice(err(e)); } });
+    load().then(r => { if (!stale) { setSaved(r.text); setText(r.text); setPath(plainPath(r.path)); } }, e => { if (!stale) { setSaved(''); showNotice(err(e)); } });
     return () => { stale = true; };
     // The loader changes identity on every render; the editor reads once per mount (keyed by its owner).
     // eslint-disable-next-line react-hooks/exhaustive-deps

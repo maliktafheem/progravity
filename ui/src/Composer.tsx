@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Popover } from '@base-ui/react/popover';
-import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Music, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, Telescope, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Music, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
 import type { Perm } from './tauri';
 import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount } from './logic';
 import { cancelMediaGen, confirmMediaGen, dismissUndoToast, goToRunning, loadModes, MAX_FILES, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
@@ -248,7 +248,7 @@ function CompactLine() {
       {snapshot != null
         ? <span className="truncate">Gemini is writing notes for its next conversation<span className="text-muted">. A message you send waits for them</span></span>
         : fork != null
-        ? <span className="truncate">Forked chat ready: your first message carries the reviewed handoff summary</span>
+        ? <span className="truncate">Your next message starts a fresh Gemini conversation with a summary of the turns kept here</span>
         : <span className="truncate">Your next message starts a fresh Gemini conversation with a summary of this chat{notes && <span className="text-muted">, with your notes</span>}</span>}
       {snapshot != null && <button type="button" onClick={() => stopSnapshot(snapshot)} className="-mr-1.5 shrink-0 rounded-full px-2 py-0.5 font-medium text-text hover:bg-fill">Skip</button>}
     </div>
@@ -304,17 +304,16 @@ function UndoToast() {
   );
 }
 
-/** Explicit confirmation card for /imagine, /video, /music and /deepresearch showing current Gemini usage quota first. */
+/** Explicit confirmation card for /imagine, /video and /music showing current Gemini usage quota first. /deepresearch
+ *  confirms on its plan card instead (ResearchCard). */
 function MediaGenConfirm() {
-  const { req, usage } = useApp(useShallow(s => ({ req: s.pendingMediaGen, usage: s.usage })));
-  if (!req) return null;
-  const research = req.kind === 'research';
-  const Icon = req.kind === 'video' ? Film : req.kind === 'music' ? Music : research ? Telescope : ImageIcon;
+  // Shown only in the chat it was asked in: another chat has its own mode and model.
+  const { req, usage } = useApp(useShallow(s => ({ req: s.pendingMediaGen?.chat === s.chat && s.pendingMediaGen?.project === s.project ? s.pendingMediaGen : null, usage: s.usage })));
+  if (!req || req.kind === 'research') return null;
+  const Icon = req.kind === 'video' ? Film : req.kind === 'music' ? Music : ImageIcon;
   const label = req.kind;
-  const what = research ? 'deep research' : `${label} generation`;
-  const cost = research
-    ? 'Deep research counts toward your Gemini quota. It runs 5 to 60 minutes, and the report is saved in the project.'
-    : 'Media generation counts toward your Gemini quota.';
+  const what = `${label} generation`;
+  const cost = 'Media generation counts toward your Gemini quota.';
   const reset = hasUsage(usage) ? resetText(usage.current.resets) : null;
   const week = hasUsage(usage) && usage.weekly && usage.weekly.used >= 0 ? usage.weekly.used : null;
   return (
@@ -336,7 +335,7 @@ function MediaGenConfirm() {
       <div className="flex items-center justify-end gap-2">
         <Button variant="ghost" className="h-7 px-2.5 text-xs" onClick={cancelMediaGen}>Cancel</Button>
         <Button variant="primary" autoFocus className="h-7 px-3 text-xs" onClick={() => void confirmMediaGen()}>
-          {research ? 'Start research' : `Generate ${label}`}
+          {`Generate ${label}`}
         </Button>
       </div>
     </section>

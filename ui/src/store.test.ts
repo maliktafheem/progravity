@@ -742,6 +742,13 @@ it('opens Goal setup via /goal, starts a budgeted goal turn, and pauses if user 
   await store.send();
   expect(useApp.getState().goals.c?.status).toBe('paused');
   expect(useApp.getState().goals.c?.pauseReason).toContain('stopped');
+
+  // A new goal in the same chat replaces the earlier one instead of looking superseded.
+  useApp.setState({ running: null, turn: null, chat: 'c' });
+  const again = store.startGoal({ objective: 'Fix the docs', maxTurns: 2, requiredCheck: null });
+  pending.chat_send.resolve({ chat: 'c', turn: 92 });
+  await again;
+  expect(useApp.getState().goals.c).toMatchObject({ objective: 'Fix the docs', status: 'active', turnsUsed: 1 });
   store.dismissGoal('c');
   expect(useApp.getState().goals.c).toBeUndefined();
   useApp.setState({ running: null, turn: null });

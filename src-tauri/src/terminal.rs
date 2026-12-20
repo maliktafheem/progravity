@@ -943,10 +943,12 @@ pub(crate) fn close_workspace(_project: &str, _root: &Path) {}
 /// whose state cannot be read) stops the removal, so no hidden shell keeps a slot and no work is
 /// killed by surprise (review row 35, decided 2026-12-13).
 #[cfg(windows)]
-pub(crate) fn close_for_removal(project: &str) -> Result<(), String> {
+pub(crate) fn close_for_removal(project: &str, chat: Option<&str>) -> Result<(), String> {
     let mut map = SESSIONS.lock().unwrap();
     let Some(Slot::Active(session)) = map.get(project) else { return Ok(()) };
+    if chat.is_some() && session.chat.as_deref() != chat { return Ok(()); }
     if session.job.active_processes().ok().map(command_running) != Some(false) {
+        if chat.is_some() { return Err("A command is still running in this chat's terminal. Stop it or close the terminal first.".into()); }
         return Err("A command is still running in this project's terminal. Stop it or close the terminal, then remove the project.".into());
     }
     if let Some(Slot::Active(session)) = map.remove(project) {
@@ -957,7 +959,7 @@ pub(crate) fn close_for_removal(project: &str) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub(crate) fn close_for_removal(_project: &str) -> Result<(), String> { Ok(()) }
+pub(crate) fn close_for_removal(_project: &str, _chat: Option<&str>) -> Result<(), String> { Ok(()) }
 
 #[cfg(not(windows))]
 #[tauri::command]
@@ -1114,6 +1116,8 @@ mod tests {
         assert!(get_session(&project, original.id).is_err());
         assert!(open(Some("missing".into())).await.is_err());
         assert_eq!(open(Some(chat)).await.unwrap().id, switched.id);
+        close_for_removal(&project, Some("another")).unwrap();
+        assert!(get_session(&project, switched.id).is_ok());
         close_workspace(&project, &root);
         assert!(get_session(&project, switched.id).is_err());
     }
@@ -1142,12 +1146,12 @@ mod tests {
         wait_for(true, "ping running");
         // Project removal refuses while the command runs and closes the idle terminal after.
         SESSIONS.lock().unwrap().insert("test-busy".into(), Slot::Active(session.clone()));
-        assert!(close_for_removal("test-busy").unwrap_err().contains("still running"));
+        assert!(close_for_removal("test-busy", None).unwrap_err().contains("still running"));
         assert!(SESSIONS.lock().unwrap().contains_key("test-busy"), "the busy terminal stays");
         wait_for(false, "back at the prompt");
-        close_for_removal("test-busy").unwrap();
+        close_for_removal("test-busy", None).unwrap();
         assert!(!SESSIONS.lock().unwrap().contains_key("test-busy"), "the idle terminal closed");
-        assert!(close_for_removal("test-busy").is_ok(), "no terminal, nothing to stop");
+        assert!(close_for_removal("test-busy", None).is_ok(), "no terminal, nothing to stop");
         session.shutdown();
     }
 

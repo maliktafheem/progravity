@@ -221,6 +221,7 @@ fn plain(block: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Some("code" | "math") => block["s"].as_str().unwrap_or("").to_owned(),
+        Some("quote") if block["blocks"].is_array() => block["blocks"].as_array().into_iter().flatten().map(plain).collect::<Vec<_>>().join("\n"),
         _ => inlines(&block["c"]),
     }
 }
@@ -258,6 +259,8 @@ fn slice(blocks: &[&Value], start: Point, end: Point) -> Vec<Value> {
                 let mut at = 0;
                 block["c"].as_array_mut().unwrap().retain_mut(|span| {
                     let text = span["s"].as_str().unwrap_or("");
+                    // A zero-width citation belongs to the text immediately before it.
+                    if span.get("cite").is_some() { return from < at && at <= to; }
                     let (lo, hi) = (
                         from.saturating_sub(at),
                         to.saturating_sub(at).min(text.len()),
@@ -313,6 +316,14 @@ mod tests {
             split,
             json!({ "work": [{ "blocks": blocks }, { "tool": 0 }], "answer": [] })
         );
+    }
+
+    #[test]
+    fn a_citation_stays_with_its_claim_at_a_tool_boundary() {
+        let cite = json!({ "s": "", "cite": [1] });
+        let p = json!({ "t": "p", "c": [{ "s": "a" }, cite, { "s": "b" }] });
+        assert_eq!(slice(&[&p], Point(0, 0), Point(0, 1))[0]["c"][1], cite);
+        assert_eq!(slice(&[&p], Point(0, 1), Point(1, 0)), [para("b")]);
     }
 
     #[test]

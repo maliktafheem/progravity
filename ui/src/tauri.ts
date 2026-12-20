@@ -175,16 +175,21 @@ export interface TerminalSnapshot {
 export type MathNode = [string, Record<string, string>, ...(MathNode | string)[]];
 /** `m`: the formula (then `s` is its LaTeX source). */
 /** `cite`: a citation mark, no text: the numbers of the reply's `sources` that back the words before it. */
-export interface Inline { s: string; b?: boolean; i?: boolean; code?: boolean; href?: string; m?: MathNode; cite?: number[] }
+/** `del`: struck through; `br`: a line break (`s` is "\n"). */
+export interface Inline { s: string; b?: boolean; i?: boolean; del?: boolean; br?: boolean; code?: boolean; href?: string; m?: MathNode; cite?: number[] }
 /** A highlight.js token of a code block: its text and kind ("keyword", "string", …). */
 export interface Token { s: string; k?: string }
 export type Block =
-  | { t: 'p' | 'quote'; c: Inline[] }
+  | { t: 'p'; c: Inline[] }
+  /** A quote of one paragraph has `c`; a longer one has its `blocks` (and an empty `c`). */
+  | { t: 'quote'; c: Inline[]; blocks?: Block[] }
   | { t: 'h'; l: number; c: Inline[] }
-  | { t: 'ul' | 'ol'; items: Inline[][]; subs?: (Block[] | null)[] }
+  /** `start`: the first number of an ordered list that goes on after something between its items. */
+  | { t: 'ul' | 'ol'; items: Inline[][]; subs?: (Block[] | null)[]; start?: number }
   | { t: 'math'; s: string; m: MathNode }
   | { t: 'hr' }
-  | { t: 'table'; rows: string[][]; cells?: Inline[][][] }
+  /** `rows`: each cell's text; `cells`: the same with formatting, when any cell has some; `align` per column. */
+  | { t: 'table'; rows: string[][]; cells?: Inline[][][]; align?: ('left' | 'center' | 'right' | null)[] }
   | { t: 'code'; lang?: string; s: string; tok?: Token[] }
   | { t: 'img'; id: string; alt?: string };
 export interface PlanStep { step: string; status: 'pending' | 'in_progress' | 'completed' }
@@ -204,8 +209,26 @@ export interface ToolEvent {
   created?: boolean;
   /** save_image, generate_image and deep_research: the project file the image or report went to. */
   saved?: string;
-  /** deep_research: its background job, which updates this step when the report is in (research.rs). */
-  research?: { id: string; state: 'starting' | 'running' | 'done' | 'failed' };
+  /** deep_research: its plan and background job, which update this step as it goes (research.rs). */
+  research?: Research;
+}
+/** A deep research's stage, saved on its step: the plan waits for Start, Change or Cancel on its card. */
+export interface Research {
+  id: string;
+  state: 'planning' | 'plan' | 'changing' | 'starting' | 'running' | 'done' | 'failed' | 'cancelled';
+  /** Gemini's research plan, as its page shows it. */
+  plan?: string;
+  /** How long Gemini expects it to take ("Ready in a few mins"). */
+  eta?: string;
+  /** What the research was told: the question Gemini wrote, with this chat's context. */
+  question?: string;
+  /** Project files it reads as sources. */
+  files?: string[];
+  /** The changes the user asked for, in order. */
+  changes?: string[];
+  /** Why the last change or start did not happen (the plan still waits). */
+  error?: string | null;
+  sources?: number;
 }
 /** A file the user attached: picked, dropped or pasted. The core keeps its path. */
 export interface Attachment { id: string; name: string; size: number; image: boolean }
@@ -532,6 +555,9 @@ export interface Commands {
   checkpoints_clear: [{}, number];
   chat_context: [{ id: string }, Context];
   chat_delete: [{ id: string }, void];
+  research_start: [{ chat: string; reply: string; id: string }, void];
+  research_change: [{ chat: string; reply: string; id: string; text: string }, void];
+  research_cancel: [{ chat: string; reply: string; id: string }, void];
   chat_search: [{ query: string }, ChatSummary[]];
   chat_rename: [{ id: string; title: string }, ChatSummary];
   chat_pin: [{ id: string; pinned: boolean }, ChatSummary];

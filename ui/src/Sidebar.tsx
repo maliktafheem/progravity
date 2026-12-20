@@ -5,7 +5,7 @@ import { Menu } from '@base-ui/react/menu';
 import { Toolbar } from '@base-ui/react/toolbar';
 import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FlaskConical, Folder, FolderInput, FolderPlus, GitBranch, GitFork, History, MessageSquare, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react';
 import type { ChatSummary, Project } from './tauri';
-import { age, bulkPlan, connView, hasUsage, matchesSearch, pickRange, PLAIN, resetText, togglePick, waitingChats } from './logic';
+import { age, bulkPlan, COLUMNS, connView, hasUsage, matchesSearch, pickRange, PLAIN, resetText, togglePick, waitingChats } from './logic';
 import { addProject, clearPicked, deleteChat, newChat, openHandoffDialog, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, organizeChat, organizePicked, prefs, removeProject, selectChat, selectProject, showGemini, useApp, openHarnessStart } from './store';
 import { Button, cx, IconButton, Kbd, Tip } from './ui';
 import { AccountMenu } from './Accounts';
@@ -392,6 +392,7 @@ const NO_CHATS: ChatSummary[] = [];
 export function Sidebar() {
   const { all, chats, conn, archived } = useApp(useShallow(s => ({ all: s.projects, chats: s.chats, conn: s.conn, archived: s.archived ?? NO_CHATS })));
   const projects = useMemo(() => all.filter(p => !p.plain), [all]);
+  const widths = useApp(s => s.widths);
   const [showArchived, setShowArchived] = useState(false);
   const [q, setQ] = useState('');
   const [closed, setClosed] = useState<string[]>(() => prefs.get('progravity.closedProjects', []));
@@ -407,7 +408,7 @@ export function Sidebar() {
   const cv = connView(conn || '');
   return (
     // In a short window (large text) the chat list keeps some height and the sidebar scrolls as a whole.
-    <aside data-region="sidebar" className="flex w-[264px] shrink-0 flex-col overflow-y-auto px-2.5 pt-1.5 pb-2.5" aria-label="Projects and chats"
+    <aside data-region="sidebar" style={{ width: widths.sidebar, minWidth: COLUMNS.sidebar.min }} className="flex flex-col overflow-y-auto px-2.5 pt-1.5 pb-2.5" aria-label="Projects and chats"
       onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented && useApp.getState().picked.length) { e.preventDefault(); clearPicked(); } }}>
 
       <button type="button" onClick={() => void newChat()}

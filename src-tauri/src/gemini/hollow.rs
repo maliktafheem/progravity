@@ -725,8 +725,9 @@ pub(crate) struct StepThrew {
 
 impl StepThrew {
     /// The exception classes the message may name; any other class reads as `exception`.
-    const KINDS: [&'static str; 7] =
-        ["Error", "TypeError", "SyntaxError", "RangeError", "ReferenceError", "DOMException", "AbortError"];
+    /// `NetworkError` is hollow.js's own: a fetch that got no answer at all.
+    const KINDS: [&'static str; 8] =
+        ["Error", "TypeError", "SyntaxError", "RangeError", "ReferenceError", "DOMException", "AbortError", "NetworkError"];
 
     pub(crate) fn new(step: &str, class: &str) -> Self {
         // Step names are Rust's own literals; the filter keeps the message short and plain anyway.
@@ -747,6 +748,9 @@ impl StepThrew {
 
 impl std::fmt::Display for StepThrew {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.kind == "NetworkError" {
+            return f.write_str(&page_error_text("fetch_failed"));
+        }
         write!(f, "hollow.js {} threw ({})", self.step, self.kind)
     }
 }
@@ -790,6 +794,8 @@ fn a_thrown_step_keeps_its_name_and_class_and_drops_the_page_text() {
     assert_eq!(StepThrew::from_exception("start_turn", &odd).to_string(), "hollow.js start_turn threw (exception)");
     assert_eq!(StepThrew::from_exception("bootstrap", &json!({ "text": "x" })).to_string(), "hollow.js bootstrap threw (exception)");
     assert_eq!(StepThrew::new("a b\nSAPISID", "TypeError").to_string(), "hollow.js step threw (TypeError)");
+    // A fetch that got no answer reads as a dropped connection, in plain words.
+    assert_eq!(StepThrew::new("start_turn", "NetworkError").to_string(), page_error_text("fetch_failed"));
 }
 
 /// JavaScript has one number type, and DevTools hands numbers beyond 32 bits to Rust as doubles,
@@ -1031,24 +1037,27 @@ pub async fn delete_conversation(app: &AppHandle, path: &str) -> Result<(), Stri
 
 /// Delete one of the active account's notebooks, with the chats in it (`Nwkn9`), when its project is
 /// removed in Progravity (owner, 2026-12-20: "Delete with its chats").
-pub async fn delete_notebook(app: &AppHandle, notebook: &str) -> Result<(), String> {
+pub async fn delete_notebook(app: &AppHandle, notebook: &str) -> Result<bool, String> {
     ensure_bootstrapped(app).await?;
     let res = run_step(app, "delete_notebook", json!({ "notebookId": notebook })).await?;
     if res["ok"].as_bool() != Some(true) {
         return Err(format!("Gemini did not delete the notebook ({}, HTTP {}, error {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"], res["error"]));
     }
-    Ok(())
+    Ok(res["occupied"] != true)
 }
 
-/// The active account's notebooks whose name starts with `prefix`, as (id, name) (`CNgdBe`).
-pub async fn notebooks(app: &AppHandle, prefix: &str) -> Result<Vec<(String, String)>, String> {
+/// Look up an owned id, including when the user renamed the notebook.
+pub async fn notebook_exists(app: &AppHandle, id: &str) -> Result<bool, String> {
     ensure_bootstrapped(app).await?;
-    let res = run_step(app, "list_notebooks", json!({ "prefix": prefix })).await?;
-    if res["ok"].as_bool() != Some(true) {
-        return Err(format!("Gemini's notebooks could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
-    }
-    Ok(res["notebooks"].as_array().into_iter().flatten()
-        .filter_map(|n| Some((n["id"].as_str()?.to_string(), n["name"].as_str()?.to_string()))).collect())
+    let res = run_step(app, "notebook_exists", json!({ "notebookId": id })).await?;
+    res["exists"].as_bool().ok_or_else(|| "Gemini's notebooks could not be read.".into())
+}
+
+/// Exact matches before creation, or the one new empty match after an interrupted creation.
+pub async fn notebook_matches(app: &AppHandle, name: &str, before: Option<&[String]>) -> Result<Vec<String>, String> {
+    ensure_bootstrapped(app).await?;
+    let res = run_step(app, "notebook_matches", json!({ "name": name, "before": before })).await?;
+    serde_json::from_value(res["ids"].clone()).map_err(|_| "Gemini's matching notebooks could not be read.".into())
 }
 
 /// Make a notebook named `name` in the active account (`oMH3Zd`, owner-approved 2026-12-19); its id.
@@ -1299,15 +1308,26 @@ pub async fn fetch_video(app: &AppHandle, conversation_id: &str, reply_id: Optio
     append_hollow_log(&format!("video: read {} {} {}", if state.is_empty() { res["stage"].as_str().unwrap_or("?") } else { state },
         res["status"], res["shape"]));
     if res["ok"].as_bool() != Some(true) {
-        return Err(format!("Gemini's video could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
+        return Err(format!("Gemini's generated media could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
     }
     Ok(match state {
         "ready" => VideoState::Ready(base64::engine::general_purpose::STANDARD.decode(res["base64"].as_str().unwrap_or("").as_bytes())
-            .map_err(|_| "The generated video could not be read.")?),
+            .map_err(|_| "The generated media could not be read.")?),
         "stopped" => VideoState::Stopped(res["reason"].as_str().unwrap_or("").to_string()),
         "missing" => VideoState::Missing,
         _ => VideoState::Working,
     })
+}
+
+/// Only a read that found the plan as the latest turn permits another Start.
+pub async fn research_start_reply(app: &AppHandle, conversation: &str, plan: &str) -> Result<Option<String>, String> {
+    ensure_bootstrapped(app).await?;
+    let res = run_step(app, "fetch_research_start", json!({ "conversationId": conversation, "replyId": plan })).await?;
+    match (res["state"].as_str(), res["replyId"].as_str()) {
+        (Some("plan"), _) => Ok(None),
+        (Some("running"), Some(id)) => Ok(Some(id.into())),
+        _ => Err("Gemini did not confirm whether the research started.".into()),
+    }
 }
 
 /// Where a Deep Research run stands, from its chat as Gemini web reads it.
@@ -1324,7 +1344,7 @@ pub enum ResearchState {
 
 /// Read conversation `conversation_id` for reply `reply_id`'s Deep Research run (`hollow.js`).
 pub async fn fetch_research(app: &AppHandle, conversation_id: &str, reply_id: &str) -> Result<ResearchState, String> {
-    open(app).await?;
+    ensure_bootstrapped(app).await?;
     let res = run_step(app, "fetch_research", json!({ "conversationId": conversation_id, "replyId": reply_id })).await?;
     let state = res["state"].as_str().unwrap_or("");
     // Counts and flags only, for the log.

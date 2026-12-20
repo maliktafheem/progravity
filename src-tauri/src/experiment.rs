@@ -136,6 +136,11 @@ pub async fn act(app: &AppHandle, action: &str, body: &Value) -> Result<Value, S
                 "bytes": len,
             }))
         }
+        // Read-only: a research chat's plan or report state (research.rs).
+        "research_read" => {
+            let step = if body["plan"].as_bool() == Some(true) { "fetch_research_plan" } else { "fetch_research" };
+            crate::gemini::hollow::run_step(app, step, json!({ "conversationId": body["conversationId"], "replyId": body["replyId"] })).await
+        }
         "hollow_fetch_media" => {
             use base64::Engine as _;
             let url = body["url"].as_str().ok_or("missing url")?;

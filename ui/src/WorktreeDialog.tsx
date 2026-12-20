@@ -4,6 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { Dialog } from '@base-ui/react/dialog';
 import { AlertTriangle, GitBranch, GitMerge, Layers, Trash2, X } from 'lucide-react';
 import { closeWorktreeDialog, createWorktreeChat, handoffWorktree, removeWorktree, useApp } from './store';
+import { plainPath } from './logic';
 import { Button, cx, IconButton, Tip } from './ui';
 
 export function WorktreeDialog() {
@@ -148,7 +149,7 @@ export function WorktreeDialog() {
                   <>
                     <div className="rounded-lg border border-line bg-panel px-3 py-2 text-xs">
                       <p className="font-medium text-text">{chat?.title || 'Worktree chat'}</p>
-                      <Tip label={wt.path}><p className="mt-0.5 truncate font-mono text-[11.5px] text-muted">{wt.path}</p></Tip>
+                      <Tip label={plainPath(wt.path)}><p className="mt-0.5 truncate font-mono text-[11.5px] text-muted">{plainPath(wt.path)}</p></Tip>
                     </div>
                     <div role="radiogroup" aria-label="Handoff mode" className="flex flex-col gap-2">
                       <button

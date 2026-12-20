@@ -208,34 +208,36 @@ export function RewindDialog() {
                 )}
               </>
             )}
-
-            {result && !result.ok && (
-              <div className="rounded-lg border border-auto/40 bg-auto/10 px-3 py-2.5 text-xs">
-                <p className="font-medium text-auto">{result.message ?? (result.applied
-                  ? 'Some files were restored, then the rewind stopped. Check the files below and rewind again.'
-                  : 'Some files changed outside these turns. No files or messages were modified.')}</p>
-                {result.files.length > 0 && (
-                  <ul className="mt-1.5 flex flex-col gap-1 font-mono">
-                    {result.files.map(f => (
-                      <li key={f.path} className="flex items-center gap-1.5">
-                        {f.status === 'conflict'
-                          ? <AlertTriangle size={12} className="shrink-0 text-auto" />
-                          : f.status === 'error'
-                            ? <AlertTriangle size={12} className="shrink-0 text-bad" />
-                            : f.status === 'removed'
-                              ? <Trash2 size={12} className="shrink-0 text-muted" />
-                              : <Check size={12} className="shrink-0 text-ok" />}
-                        <span className="truncate text-text">{f.path}</span>
-                        <span className="ml-auto shrink-0 pl-2 font-sans text-muted">{f.error ?? REWIND_ROW[f.status]}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-
-            {error && <p role="alert" className="text-xs text-bad">{error}</p>}
           </div>
+          {(error || (result && !result.ok)) && (
+            <div role="status" className="flex max-h-48 shrink-0 flex-col gap-2 overflow-y-auto border-t border-line px-4 py-3">
+              {result && !result.ok && (
+                <div className="rounded-lg border border-auto/40 bg-auto/10 px-3 py-2.5 text-xs">
+                  <p className="font-medium text-auto">{result.message ?? (result.applied
+                    ? 'Some files were restored, then the rewind stopped. Check the files below and rewind again.'
+                    : 'Some files changed outside these turns. No files or messages were modified.')}</p>
+                  {result.files.length > 0 && (
+                    <ul className="mt-1.5 flex flex-col gap-1 font-mono">
+                      {result.files.map(f => (
+                        <li key={f.path} className="flex items-center gap-1.5">
+                          {f.status === 'conflict'
+                            ? <AlertTriangle size={12} className="shrink-0 text-auto" />
+                            : f.status === 'error'
+                              ? <AlertTriangle size={12} className="shrink-0 text-bad" />
+                              : f.status === 'removed'
+                                ? <Trash2 size={12} className="shrink-0 text-muted" />
+                                : <Check size={12} className="shrink-0 text-ok" />}
+                          <span className="truncate text-text">{f.path}</span>
+                          <span className="ml-auto shrink-0 pl-2 font-sans text-muted">{f.error ?? REWIND_ROW[f.status]}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+              {error && <p role="alert" className="text-xs text-bad">{error}</p>}
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line bg-fill px-4 py-2.5">
             <Button variant="ghost" disabled={busy} onClick={closeRewindDialog}>Cancel</Button>

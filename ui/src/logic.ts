@@ -955,27 +955,41 @@ const mark = (t: string, m: string) => {
 const inlineMarkdown = (c: Inline[]) => c.map(x => {
   if (x.cite) return x.cite.map(n => `[${n}]`).join('');
   if (x.m) return `$${x.s}$`;
+  if (x.br) return '  \n';
   let t = x.code ? `\`${x.s}\`` : x.s;
   if (x.b) t = mark(t, '**');
   if (x.i) t = mark(t, '*');
-  return x.href ? `[${t}](${x.href})` : t;
+  if (x.del) t = mark(t, '~~');
+  return x.href ? `[${t}](${mdUrl(x.href)})` : t;
 }).join('').replaceAll('****', ''); // adjacent bold pieces ("**a (**`b`**)**") read as one bold run
+
+/** A link destination that stays one in Markdown: brackets, spaces and angle brackets escaped. */
+const mdUrl = (url: string) => url.replace(/[()\s<>]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
+/** A Windows path without its verbatim prefix, for display: \\?\C:\x is C:\x, \\?\UNC\host\x is \\host\x. */
+export const plainPath = (p: string) => p.startsWith('\\\\?\\UNC\\') ? `\\${p.slice(7)}` : p.startsWith('\\\\?\\') ? p.slice(4) : p;
+
+/** A Markdown link whose text is plain words (a page title), so its brackets and backslashes stay text. */
+export const mdLink = (text: string, url: string) => `[${text.replace(/[\\[\]]/g, c => `\\${c}`)}](${mdUrl(url)})`;
 
 /** A reply's blocks as Markdown, for Copy: what Gemini wrote, in the form it would be pasted elsewhere. */
 export function blocksMarkdown(blocks: Block[], indent = ''): string {
   return blocks.map(b => {
     switch (b.t) {
       case 'p': return indent + inlineMarkdown(b.c);
-      case 'quote': return indent + '> ' + inlineMarkdown(b.c);
+      case 'quote': return (b.blocks ? blocksMarkdown(b.blocks) : inlineMarkdown(b.c)).split('\n').map(l => indent + (l ? '> ' + l : '>')).join('\n');
       case 'h': return indent + '#'.repeat(b.l) + ' ' + inlineMarkdown(b.c);
       case 'ul': case 'ol': return b.items.map((it, i) => {
-        const mark = b.t === 'ul' ? '- ' : `${i + 1}. `;
+        const mark = b.t === 'ul' ? '- ' : `${(b.start ?? 1) + i}. `;
         const sub = b.subs?.[i];
         return indent + mark + inlineMarkdown(it) + (sub?.length ? '\n' + blocksMarkdown(sub, indent + ' '.repeat(mark.length)).replace(/\n\n/g, '\n') : '');
       }).join('\n');
       case 'math': return `${indent}$$\n${indent}${b.s}\n${indent}$$`;
       case 'hr': return indent + '---';
-      case 'table': return b.rows.map((r, i) => indent + '| ' + r.join(' | ') + ' |' + (i === 0 ? '\n' + indent + '|' + r.map(() => ' --- |').join('') : '')).join('\n');
+      case 'table': {
+        const rule = (k: number) => { const a = b.align?.[k]; return a ? { left: ' :-- |', center: ' :-: |', right: ' --: |' }[a] : ' --- |'; };
+        const cell = (r: string[], j: number) => r.map((c, k) => (b.cells?.[j]?.[k] ? inlineMarkdown(b.cells[j][k]) : c).replace(/\n/g, '<br>').replace(/\|/g, '\\|'));
+        return b.rows.map((r, j) => indent + '| ' + cell(r, j).join(' | ') + ' |' + (j === 0 ? '\n' + indent + '|' + r.map((_, k) => rule(k)).join('') : '')).join('\n');
+      }
       case 'code': return `${indent}\`\`\`${b.lang ?? ''}\n${b.s.replace(/\n$/, '').split('\n').map(l => indent + l).join('\n')}\n${indent}\`\`\``;
       case 'img': return indent + (b.alt ? `[${b.alt}]` : '[Image]');
     }
@@ -987,7 +1001,8 @@ function blocksText(blocks: Block[]): string {
   const line = (c: Inline[]) => c.map(x => x.s).join('');
   return blocks.map(b => {
     switch (b.t) {
-      case 'p': case 'quote': case 'h': return line(b.c);
+      case 'quote': return b.blocks ? blocksText(b.blocks) : line(b.c);
+      case 'p': case 'h': return line(b.c);
       case 'ul': case 'ol': return b.items.map((it, i) => line(it) + '\n' + blocksText(b.subs?.[i] ?? [])).join('\n');
       case 'table': return b.rows.map(r => r.join('\n')).join('\n');
       case 'code': return b.s;
@@ -1158,4 +1173,60 @@ export function heldText(until: number, now = Date.now()): string {
   const days = Math.round((new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86_400_000);
   const when = days <= 0 ? time : days === 1 ? `tomorrow at ${time}` : `${at.toLocaleDateString(undefined, { weekday: 'long' })} at ${time}`;
   return `Sends ${days <= 0 ? 'at ' : ''}${when}, when the usage limit resets`;
+}
+
+// math-core aligns the columns of aligned and cases with inline styles (and colours \color); only
+// these properties, with plain values (no url(), no expressions), reach the element.
+const MATH_STYLE: Record<string, string> = { 'text-align': 'textAlign', 'justify-items': 'justifyItems', 'padding-left': 'paddingLeft', 'padding-right': 'paddingRight', color: 'color' };
+export function mathStyle(css: string): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const decl of css.split(';')) {
+    const at = decl.indexOf(':');
+    const prop = MATH_STYLE[decl.slice(0, at).trim().toLowerCase()];
+    const value = decl.slice(at + 1).trim();
+    if (at > 0 && prop && /^[#\w.\s-]{1,40}$/.test(value)) out[prop] = value;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+/** A deep research plan as Gemini's page writes it (research.rs, live 2026-12-20): a title, then
+ *  numbered steps "(1) …", each with lettered sub-steps "(a) …" on their own lines. Text with no
+ *  numbers keeps its lines as the steps. */
+export type ResearchStep = { text: string; subs: string[] };
+export function researchPlan(plan: string): { title: string; steps: ResearchStep[] } {
+  const text = plan.replace(/\r/g, '').trim();
+  const flat = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const at = text.search(/(?:^|\s)\(?1[).]\s/);
+  if (at < 0) {
+    const lines = text.split('\n').map(flat).filter(Boolean).map(t => ({ text: t, subs: [] as string[] }));
+    return lines.length > 1 ? { title: lines[0].text, steps: lines.slice(1) } : { title: '', steps: lines };
+  }
+  const title = text.slice(0, at).split('\n').map(flat).filter(Boolean)[0] ?? '';
+  const steps = text.slice(at).split(/(?:^|\s)\(?\d{1,2}[).]\s+/).filter(s => s.trim()).map(chunk => {
+    const [head, ...subs] = chunk.split(/\n\s*\([a-z]\)\s+/);
+    return { text: flat(head), subs: subs.map(flat).filter(Boolean) };
+  });
+  return { title, steps };
+}
+
+/** The columns the user can resize by dragging their inner edge (owner, 2026-12-20: "the side bars
+ *  should have that arrow thing to resize"): the sidebar, the panel's lists, and its wide views (a
+ *  file, a diff, a subagent). Each keeps its own width; when the window is too small for all of them, the columns give way
+ *  together (flex shrink down to their `min`) and the chat keeps CHAT_MIN. */
+export type Column = 'sidebar' | 'panel' | 'view';
+export const COLUMNS: Record<Column, { min: number; max: number; reset: number }> = {
+  sidebar: { min: 200, max: 420, reset: 264 },
+  panel: { min: 260, max: 560, reset: 320 },
+  view: { min: 320, max: 960, reset: 560 },
+};
+export const CHAT_MIN = 440;
+/** A saved width brought within its column's limits (a missing or broken one is the default). */
+export function columnWidth(c: Column, w: unknown): number {
+  const { min, max, reset } = COLUMNS[c];
+  return typeof w === 'number' && Number.isFinite(w) ? Math.round(Math.min(max, Math.max(min, w))) : reset;
+}
+/** The widest a column may be dragged with `others` px taken by the rest of the row. */
+export function columnMax(c: Column, viewport: number, others: number): number {
+  const { min, max } = COLUMNS[c];
+  return Math.max(min, Math.min(max, viewport - others - CHAT_MIN));
 }

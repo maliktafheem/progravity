@@ -143,6 +143,8 @@ pub enum Event<'a> {
     AccountLimit,
     /// A deep_research report came in (true) or the research ended without one (false).
     Research(bool),
+    /// A deep research plan waits for the user to start or change it.
+    ResearchPlan,
 }
 
 fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, viewed: bool) -> bool {
@@ -153,7 +155,7 @@ fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, view
             ReplyNotifications::Always => !foreground || !viewed,
         },
         Event::Approval(_) => settings.approvals && !foreground,
-        Event::Question | Event::Plan | Event::Step => settings.questions && !foreground,
+        Event::Question | Event::Plan | Event::Step | Event::ResearchPlan => settings.questions && !foreground,
         Event::AccountLimit => false,
     }
 }
@@ -195,6 +197,7 @@ fn body(event: Event<'_>) -> Option<&'static str> {
         Event::Failed(_) => "Gemini stopped: the reply failed.",
         Event::Research(true) => "Deep research finished. The report is in the project.",
         Event::Research(false) => "Deep research ended without a report.",
+        Event::ResearchPlan => "Your research plan is ready. Start it or change it.",
         Event::AccountLimit => return None,
     })
 }
@@ -216,6 +219,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
             Event::Step => Event::Step,
             Event::AccountLimit => Event::AccountLimit,
             Event::Research(done) => Event::Research(done),
+            Event::ResearchPlan => Event::ResearchPlan,
         };
         let handle = app.clone();
         let chat = chat.to_owned();

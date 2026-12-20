@@ -2,6 +2,30 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.10
+
+- **Maths shows as maths.** Formulas Gemini writes now appear as real formulas, with fractions, symbols, subscripts and aligned equations, instead of raw code like `\frac{2}{0.27}` in grey boxes. A number between dollar signs, such as $4$, no longer shows its dollar signs. Point at a formula to see its LaTeX.
+- **Tables read properly.** Bold, italics, code, formulas and line breaks inside a table now show as formatting, not as `**`, `*` and `<br>`. Columns no longer break a word in two, numbers line up, and a wide table scrolls inside its frame.
+- **Lists keep their numbers.** A numbered list that Gemini interrupts with a formula or a note goes on at 2, 3 and so on, instead of starting again at 1. Code and formulas inside a list item stay inside it.
+- **Everything else Gemini writes.** Struck-through text, task lists with ticked boxes, quotes of several paragraphs, line breaks, and escaped characters like `\*` now show as on Gemini's own page.
+- **Easier to read.** Answers use slightly larger text with more space between lines, headings and sections, and quieter code names. What Gemini writes between its steps now looks like the steps, smaller and quieter, so the final answer stands apart.
+- Replies you already have get the same maths, tables and list numbers when you open them.
+- **Deep research shows its plan first.** After `/deepresearch`, Gemini's research plan appears as a card under the reply, with its steps and how long it expects to take. Type a change in plain words, such as "also cover Linux, skip pricing", and Gemini rewrites the plan; then press Start research. This one card replaces the confirmation before sending, and in Ask first it is the only approval. The plan waits as long as you like, even after a restart, and a notification tells you when it is ready.
+- **Deep research knows the chat.** Gemini now writes what the chat already knows into the research question and can hand it project files to read as sources; the card shows what the research was told. When the report is in, your next message tells Gemini where it is, so you can ask about it straight away. A running research has Stop on its card, and a finished one has Open report.
+- **Resize the sidebar and the panel.** Drag the edge of the left sidebar or the right panel to make it wider or narrower; the cursor turns into a left-right arrow there. Double-click the edge to put the default width back. The width stays after a restart, and the chat in between never gets narrower than it needs to be readable. With the keyboard, focus the edge with Tab and use the arrow keys.
+- **Attach files to /imagine, /video, /music and /deepresearch.** Files in the message box now go along, such as a picture to make a logo like, or a paper to research. Before, they were left out.
+- **Chats without a project, more robust.** Their files are never removed to make room when you have many chats, and moving or copying a chat refuses linked files instead of copying them. The terminal, Git, checks and Goal mode now work in the chat's own folder. Before, some of them used the shared Chats folder.
+- **Gemini notebooks, safer.** Progravity deletes only notebooks it made itself, and never one that still holds a chat, for example one you moved there on Gemini's page.
+- **Deep research, steadier.** A report is saved only into the chat's current folder: if you moved the chat meanwhile, the card says so and the report stays in Gemini. Stopping a research deletes its Gemini chat in the account it ran on, even if you switched accounts. After a restart the time limit counts from the real start, and Gemini hears about a finished report even if the first message telling it failed to send.
+- Gemini starts a deep research only when you ask for one, as with images, videos and music, because each uses the account's small Deep Research allowance.
+- Copy reply keeps the links in its Sources list working, even when a title has brackets or an address has spaces.
+- A second goal in the same chat now runs as a goal. Before, its first turn went out, but its turns were not counted or checked.
+- After a restart, Resume on a chat that stopped also sends the messages waiting for it in the queue. Before, they stayed paused until you pressed the queue's own Resume.
+- When a message cannot reach Gemini, for example with the internet off, the reply says the connection dropped and offers Try again, instead of an internal error.
+- When a rewind cannot go ahead because a file changed after Gemini edited it, the reason now shows above the buttons, in plain words, and says nothing was rewound.
+- Smaller wording fixes: the terminal button in a chat without a project, and worktree folder paths in the handoff dialog.
+- Very long or deeply nested replies and formulas can no longer slow the app down; such a reply shows as plain text.
+
 ## 1.0.9
 
 - **Sources under web answers.** When Gemini answers from Google Search, the pages it used now show under the answer as a numbered list, and a small number after each sentence shows which page it came from. Point at a number to see the site, the page title and the line Gemini took from it; click to open the page in your browser. Copy reply includes the numbers and the links.

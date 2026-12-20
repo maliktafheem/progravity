@@ -1,7 +1,7 @@
 // App state and every call to the core. Components read from here and call the actions.
 import { create } from 'zustand';
 import { bridge, type Added, type AgentInfo, type Ask, type Attachment, type BangEntry, type CoreSettings, type CheckResult, type CheckState, type CheckSummary, type Block, type ChatSummary, type CommandOutput, type QueueSnapshot, type RemovedFile, type CommandSummary, type Context, type Events, type Accounts, type FileScope, type LimitOffer, type GitDiffScope, type GitScope, type GitStatus, type HookRunEvent, type HooksStatus, type Input, type LocalBridgeStatus, type McpServerInfo, type ProjectConfigName, type McpServersStatus, type PermissionRulesSnapshot, type PromptInfo, type RewindMode, type RewindResult, type RuleEffect, type RuleKind, type Schedule, type ScheduleInput, type StorageReport, type StartupState, type Message, type Modes, type Perm, type Project, type QuestionAnswer, type RelayInfo, type TerminalSnapshot, type Theme, type ToolEvent, type UndoFile, type UpdateStatus, type Usage, type WorktreeHandoff, type HarnessResult, type HarnessRun } from './tauri';
-import { bulkPlan, COMMAND_ASKS, fileSize, chatAtSlot, initialPerm, PLAIN, inputWaits, nextWaitingChat, ownComment, PERMS, sendChoice, stepChat, waitingChats, withComments, type DiffComment, type ModeChoice } from './logic';
+import { bulkPlan, chatRoot, columnWidth, COMMAND_ASKS, type Column, fileSize, chatAtSlot, initialPerm, PLAIN, inputWaits, nextWaitingChat, ownComment, PERMS, sendChoice, stepChat, waitingChats, withComments, type DiffComment, type ModeChoice } from './logic';
 import { buildFixPrompt, buildReviewPrompt, snapshotCheckBaseline, type ReviewFinding } from './review';
 import { buildGoalContinuePrompt, buildGoalStartPrompt, clampGoalTurns, evaluateGoalTurn, hydrateGoals, waitForRunningCheck, type GoalRun } from './goal';
 import { chooseContextFolder, chooseFiles, chooseFolder } from './Browse';
@@ -179,7 +179,7 @@ export interface State {
   worktreeDialog: { mode: 'create'; project: string } | { mode: 'handoff'; chat: string } | null;
   worktreeBusy: boolean;
   /** Explicit /imagine or /video confirmation awaiting user sign-off after viewing quota. */
-  pendingMediaGen: { kind: MediaKind; prompt: string; chat: string | null; project: string; rawDraft: string } | null;
+  pendingMediaGen: { kind: MediaKind; prompt: string; chat: string | null; project: string; rawDraft: string; files: Attachment[] } | null;
   /** Inline Goal mode setup card (null when closed). */
   goalSetup: { objective: string } | null;
   /** Persisted receipt-backed Goal runs, keyed by chat ID. */
@@ -197,6 +197,8 @@ export interface State {
   whatsNew: { version: string; notes: string } | null;
   /** The projects-and-chats sidebar is shown (Ctrl+B). */
   sidebar: boolean;
+  /** The widths the user dragged the sidebar and the panel to (logic.ts `COLUMNS`). */
+  widths: Record<Column, number>;
   /** In a compact window the sidebar folds away; this opens it over the chat (the saved choice stays). */
   navOpen: boolean;
   /** In a narrow window the panel folds away; this opens it over the chat. Opening a wide view
@@ -279,7 +281,8 @@ export const useApp = create<State>(() => ({
   accounts: null, accountBusy: '', accountNote: '', compactNotes: null, forkPreamble: null, handoffDialog: null, worktreeDialog: null, worktreeBusy: false, pendingMediaGen: null,
   goalSetup: null, goals: hydrateGoals(prefs.get<Record<string, GoalRun>>('progravity.goals', {})),
   snapshots: {}, archived: null,
-  sidebar: prefs.get<boolean>('progravity.sidebar', true) !== false, panelOpen: false, navOpen: false,
+  sidebar: prefs.get<boolean>('progravity.sidebar', true) !== false,
+  widths: savedWidths(), panelOpen: false, navOpen: false,
   zoom: ZOOMS.includes(savedZoom) ? savedZoom : 1, find: null, keys: false,
   palette: false, expandedWork: prefs.get<boolean>('progravity.expandedWork', false) === true, undoToast: null, picked: [], pickFrom: null, interruptedHidden: false, storage: null,
   terminalOpen: false, terminals: {},
@@ -612,6 +615,22 @@ export async function deleteChat(id: string) {
   await refresh();
 }
 
+/** A deep research card's buttons (research.rs): start the plan, change it in the user's words, or
+ *  cancel it (before or while it runs). The step updates by itself as the research goes on. */
+export async function researchStart(reply: string, id: string) {
+  const chat = get().chat;
+  if (chat) try { await bridge.invoke('research_start', { chat, reply, id }); } catch (e) { showNotice(err(e)); }
+}
+export async function researchChange(reply: string, id: string, text: string): Promise<boolean> {
+  const chat = get().chat;
+  if (!chat) return false;
+  try { await bridge.invoke('research_change', { chat, reply, id, text }); return true; } catch (e) { showNotice(err(e)); return false; }
+}
+export async function researchCancel(reply: string, id: string) {
+  const chat = get().chat;
+  if (chat) try { await bridge.invoke('research_cancel', { chat, reply, id }); } catch (e) { showNotice(err(e)); }
+}
+
 /** Open the chat that waits for an answer, so the card can be reached. */
 export async function goToRunning() {
   const { running, chat, chats } = get();
@@ -656,6 +675,8 @@ export async function confirmMediaGen() {
   if (!req) return;
   const s = get();
   if (s.sending || s.switching) return;
+  // The card belongs to the chat it was asked in, and sends with that chat's mode and model.
+  if (req.chat !== s.chat || req.project !== s.project) return;
   if (s.conn !== 'connected') {
     showNotice('Gemini is not connected yet.');
     return;
@@ -674,17 +695,19 @@ export async function confirmMediaGen() {
       mode,
       level,
       permission: s.perm,
-      files: [],
+      // Attached files go along, as with any message: a reference picture, or a paper to research.
+      files: req.files.map(a => a.id),
     });
     clearDraftOf(req.chat, req.project, d => d.trim() === req.rawDraft);
     if ('queued' in result) {
+      clearSentAttachments(req.files);
       if (req.chat !== result.chat && get().chat === req.chat && get().project === req.project) void selectChat(result.chat);
       queued = null;
       set({ sending: false });
       for (const event of pending) event();
       void refresh();
     } else {
-      await showStarted(result.chat, result.turn, req.chat, req.project, [], pending);
+      await showStarted(result.chat, result.turn, req.chat, req.project, req.files, pending);
     }
   } catch (e) {
     showNotice(err(e));
@@ -705,11 +728,9 @@ function bumpGoalGen(chatId: string): number {
 
 function goalWorkspacePath(projectId: string, chatId: string | null): string | null {
   const s = get();
-  if (chatId) {
-    const found = s.chats.find(c => c.id === chatId) ?? s.archived?.find(c => c.id === chatId);
-    if (found && found.project === projectId && found.worktree?.path) return found.worktree.path;
-  }
-  return s.projects.find(p => p.id === projectId)?.path ?? null;
+  const found = chatId ? s.chats.find(c => c.id === chatId) ?? s.archived?.find(c => c.id === chatId) : undefined;
+  // A worktree's checkout, a chat without a project's own folder, or the project folder.
+  return chatRoot(s.projects.find(p => p.id === projectId), found?.project === projectId ? found : undefined);
 }
 
 function cancelQueuedGoalPrompt(chatId: string, queueId: string | null | undefined) {
@@ -848,7 +869,8 @@ export async function startGoal(spec: { objective: string; maxTurns: number; req
   const maxTurns = clampGoalTurns(spec.maxTurns);
   const now = Date.now();
   const { mode, level } = sendChoice(s.modes, s.choice);
-  if (s.chat) bumpGoalGen(s.chat);
+  // A new goal replaces this chat's earlier one (finished or paused), or its reply would look superseded.
+  if (s.chat) { dismissGoal(s.chat); bumpGoalGen(s.chat); }
   const draftGoal: GoalRun = {
     id: `goal-${now}`,
     chat: s.chat ?? '',
@@ -943,7 +965,7 @@ async function onGoalTurnFinished(chatId: string, finishedTurn: number) {
       : null;
     if (reply?.id && latest.history.some(h => h.replyId === reply.id)) return;
     const goalChatSummary = get().chats.find(c => c.id === chatId) ?? get().archived?.find(c => c.id === chatId);
-    const goalWtChat = goalChatSummary && goalChatSummary.project === latest.project && goalChatSummary.worktree ? goalChatSummary.id : undefined;
+    const goalWtChat = goalChatSummary && goalChatSummary.project === latest.project && (goalChatSummary.worktree || goalChatSummary.project === PLAIN) ? goalChatSummary.id : undefined;
     // The required check is still running: wait for it here (bounded) instead of deciding now,
     // which would send Gemini a whole extra turn just to wait for the result.
     if (latest.requiredCheck) {
@@ -1063,7 +1085,9 @@ export async function send(overrideText?: string) {
         showNotice(askFor(media[1]));
         return;
       }
-      set({ pendingMediaGen: { kind, prompt, chat: s.chat, project: s.project, rawDraft: text } });
+      set({ pendingMediaGen: { kind, prompt, chat: s.chat, project: s.project, rawDraft: text, files: s.attachments } });
+      // Deep research needs no card here: its plan comes back as a card to start or change (research.rs).
+      if (kind === 'research') void confirmMediaGen();
       return;
     }
   }
@@ -1525,7 +1549,8 @@ export async function sendWhileRunning(how: 'steer' | 'queue') {
     const prompt = (media[2] ?? '').trim();
     if (!s.project) return;
     if (!prompt) { showNotice(askFor(media[1])); return; }
-    set({ pendingMediaGen: { kind: mediaKind(media[1]), prompt, chat: s.chat, project: s.project, rawDraft: text } });
+    set({ pendingMediaGen: { kind: mediaKind(media[1]), prompt, chat: s.chat, project: s.project, rawDraft: text, files: s.attachments } });
+    if (mediaKind(media[1]) === 'research') void confirmMediaGen();
     return;
   }
   if (/^\/goal(?:\s|$)/i.test(text)) {
@@ -2045,6 +2070,16 @@ export function toggleSidebar() {
   set({ sidebar });
 }
 export const setPanelOpen = (panelOpen: boolean) => set({ panelOpen });
+function savedWidths(): Record<Column, number> {
+  const w = prefs.get<Partial<Record<Column, unknown>>>('progravity.widths', {});
+  return { sidebar: columnWidth('sidebar', w.sidebar), panel: columnWidth('panel', w.panel), view: columnWidth('view', w.view) };
+}
+/** A column's new width, kept for the next start. */
+export function setWidth(c: Column, w: number) {
+  const widths = { ...get().widths, [c]: columnWidth(c, w) };
+  prefs.set('progravity.widths', widths);
+  set({ widths });
+}
 export const setNavOpen = (navOpen: boolean) => set({ navOpen });
 /** Below this width the sidebar folds away and opens over the chat, as the panel does below 1000 px. */
 export const COMPACT_QUERY = '(max-width: 719px)';

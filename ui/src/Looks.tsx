@@ -18,11 +18,25 @@ function sniffImageMime(bytes: ArrayBuffer): string {
   return 'image/jpeg';
 }
 
-// ponytail: kept for the session; previews are small JPEGs and a chat shows few of them (a
-// generated video is a few MB).
+// Kept while something shows it and a minute after, so going back to a chat or reopening the
+// viewer does not read it again; then let go, since a generated video or track is a few MB.
 const urls = new Map<string, Promise<string | null>>();
 const videos = new Set<string>();
 const tracks = new Set<string>();
+const users = new Map<string, number>();
+const KEEP_MS = 60_000;
+function hold(image: string) { users.set(image, (users.get(image) ?? 0) + 1); }
+function release(image: string) {
+  const left = (users.get(image) ?? 1) - 1;
+  if (left > 0) { users.set(image, left); return; }
+  users.delete(image);
+  setTimeout(() => {
+    if (users.has(image)) return;
+    const url = urls.get(image);
+    urls.delete(image); videos.delete(image); tracks.delete(image);
+    void url?.then(u => { if (u) URL.revokeObjectURL(u); });
+  }, KEEP_MS);
+}
 function load(image: string) {
   let url = urls.get(image);
   if (!url) {
@@ -42,8 +56,9 @@ function usePreview(image: string) {
   const [url, setUrl] = useState<string | null | undefined>(undefined);
   useEffect(() => {
     let live = true;
+    hold(image);
     void load(image).then(u => { if (live) setUrl(u); });
-    return () => { live = false; };
+    return () => { live = false; release(image); };
   }, [image]);
   return url;
 }

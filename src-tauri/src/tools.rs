@@ -854,13 +854,14 @@ fn write_new(rel: &str, bytes: &[u8]) -> Result<(), String> {
 /// Copy `from` to `rel` in `root` as a new file there, never a replacement, with a new file's checks:
 /// no link on the way and inside the project (a chat without a project moving into one).
 pub(crate) fn copy_new_into(root: &Path, rel: &Path, from: &Path) -> Result<PathBuf, String> {
+    refuse_ignore_rules(rel.to_str().ok_or("Path is not Unicode.")?)?;
+    let mut source = open_verified(from, std::fs::File::options().read(true)).map_err(|e| e.to_string())?;
     let to = resolve_at(root, rel, true)?;
     if let Some(p) = to.parent() { make_parents(root, p)?; }
     let to = resolve_at(root, rel, true)?;
-    let mut source = std::fs::File::open(from).map_err(|e| e.to_string())?;
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)
         .map_err(|e| format!("{}: {e}", rel.display()))?;
-    if let Err(e) = std::io::copy(&mut source, &mut target) {
+    if let Err(e) = check_file_handle(&to, &target).and_then(|()| std::io::copy(&mut source, &mut target)) {
         drop(target);
         let _ = std::fs::remove_file(&to);
         return Err(format!("{}: {e}", rel.display()));
@@ -1093,9 +1094,10 @@ pub fn list() -> Value {
         {
             "name": "deep_research",
             "title": "Deep research",
-            "description": "Run Gemini's Deep Research on a question: for 5 to 60 minutes on Google's side it reads many websites and writes a long report with its sources. Only when the user asks for deep research: it uses the account's small Deep Research allowance. The call returns at once. The app saves the report as a new Markdown file at path (project-relative, such as docs/research/topic.md; a taken name gets a -2 sibling) and tells the user when it is in. Do not wait for it, check on it or call it again for the same question. question says what to research: the topic, its scope and what the report should compare or answer.",
+            "description": "Run Gemini's Deep Research: for 5 to 60 minutes on Google's side it reads many websites, and any project files you give it, and writes a long report with its sources. Only when the user asks for deep research: it uses the account's small Deep Research allowance. The research sees only question and files, not this chat, so write into question the topic and scope, what this chat already knows or decided, the user's constraints, and what the report should compare or answer. If the request is too vague to plan, ask the user first with ask_user. files: up to 10 project files it reads as sources (notes, papers, data, code). The call returns quickly: the app shows Gemini's research plan for the user to start or change, or starts it, and saves the report as a new Markdown file at path (project-relative, such as docs/research/topic.md; a taken name gets a -2 sibling). A later message tells you when the report is in. Do not wait for it, check on it or call it again for the same question.",
             "inputSchema": { "type": "object", "required": ["question", "path"], "properties": {
-                "question": { "type": "string" }, "path": { "type": "string" } } },
+                "question": { "type": "string" }, "path": { "type": "string" },
+                "files": { "type": "array", "items": { "type": "string" } } } },
             "annotations": write
         },
         {
@@ -1478,6 +1480,17 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
             let report = REPORT.try_with(Clone::clone).map_err(|_| "Unknown tool.")?;
             let rel = free_name(&s("path"), "md")?;
             if report.is_empty() { return Ok(json!({ "path": rel })); }
+            // Rewind and Undo take FILES too. Recheck after waiting for them.
+            let owner = OWNER.with(String::clone);
+            let reply = REPLY.with(String::clone);
+            let chat = crate::store::chat(&owner).ok_or("That chat is gone.")?;
+            if !chat.messages.iter().any(|m| m.id == reply && m.tools.iter().any(|ev|
+                ev["name"] == "deep_research" && ev["research"]["state"] == "running")) {
+                return Err("That research is no longer running.".into());
+            }
+            if crate::files::workspace_root(&chat.project, Some(&owner))? != project_root()? {
+                return Err("The chat's folder changed.".into());
+            }
             write_new(&rel, &report)?;
             Ok(json!({ "path": rel, "bytes": report.len(), "created": true }))
         }

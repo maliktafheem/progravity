@@ -158,6 +158,8 @@ fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
         Permission::Auto if shell_approval(tool, args) => Policy::Ask,
         Permission::Auto | Permission::FullAccess => Policy::Allow,
         Permission::AcceptEdits if matches!(tool, "write_file" | "edit_file" | "save_image" | "generate_image" | "generate_video" | "generate_music" | "deep_research") => Policy::Allow,
+        // Its plan card is the approval: the user starts, changes or cancels it there (research.rs).
+        Permission::Ask if tool == "deep_research" => Policy::Allow,
         // A subagent works in the parent's mode, so starting or waiting for one only looks.
         _ if tools::read_only(tool) || agents::TOOLS.contains(&tool) || matches!(tool, "exit_plan_mode" | "remember") => Policy::Allow,
         _ if tool == "web_fetch" => Policy::Ask,
@@ -206,6 +208,7 @@ fn harness_refusal(tool: &str, args: &Value) -> Option<&'static str> {
         "remember" => Some("Project memory is outside this run. Include the observation in your reply."),
         "list_context_folders" => Some("The run can read only its worktree."),
         _ if tools::MEDIA_EXPERIMENT_TOOLS.contains(&tool) => Some("Run tools cannot use experimental media."),
+        "web_fetch" if args.get("question").is_some() => Some("PDF questions use an extra page. Use web_fetch without question for web text."),
         "view_media" | "generate_image" | "generate_video" | "generate_music" => Some("Live media uses an extra page. Work from project text and report any missing evidence."),
         "deep_research" => Some("Deep research runs for many minutes after the reply. Use web_fetch for what the run needs."),
         _ if agents::TOOLS.contains(&tool) => Some("Harness runs cannot start or manage subagents. Complete the work on this page."),
@@ -1248,6 +1251,7 @@ pub async fn run_hollow_chat_turn(app: &AppHandle, body: &Value) -> Result<Value
             if let Ok(reply) = c.reply(&msg_id) {
                 reply.text = text_save;
                 reply.blocks = blocks_save;
+                reply.format = crate::gemini::blocks::FORMAT;
                 reply.tools = tools_save;
                 reply.error = err_save;
                 reply.done = Some(store::now());
@@ -1681,6 +1685,7 @@ fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id
     if let Some(app) = APP.get() {
         // Publish the tool in trace order before a live split can refer to it.
         let mut payload = json!({ "chat": dest.chat, "turn": dest.turn, "tool": ev });
+        crate::research::expose(&mut payload["tool"]);
         if response { payload["tool"]["userResponse"] = result.clone(); }
         if let Some(segments) = segments { payload["segments"] = segments; }
         let _ = app.emit("chat-tool", payload);
@@ -1907,7 +1912,8 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     // A new chat without a project gets its id and folder now, so the turn has its root.
     let reserved = (existing.is_none() && parent.is_none() && project == store::PLAIN)
         .then(store::reserve_plain_chat).transpose().map_err(Fail)?;
-    let workspace_chat = existing.as_ref().map(|c| c.id.as_str()).or(parent).or(reserved.as_deref());
+    let reserved = reserved.as_ref().map(store::Reservation::id);
+    let workspace_chat = existing.as_ref().map(|c| c.id.as_str()).or(parent).or(reserved);
     let p = store::workspace_project(project, workspace_chat).map_err(Fail)?;
     let root = crate::files::workspace_root(project, workspace_chat).map_err(Fail)?;
     crate::files::validate_mentions(&root, &mentions).map_err(Fail)?;
@@ -2021,7 +2027,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         let name = if !t.text.trim().is_empty() { t.text.as_str() }
             else { files.first().map_or("Mentioned files", |file| file.name.as_str()) };
         // The other running chats must not be evicted at the history limit.
-        store::start_turn_for_account(t.chat.as_deref().or(reserved.as_deref()), &active, parent, &p.id, &title(name), [
+        store::start_turn_for_account(t.chat.as_deref().or(reserved), &active, parent, &p.id, &title(name), [
             store::Message { role: "user".into(), text: t.text.clone(), files: files.iter().chain(&media).map(attach::Attachment::record).collect(),
                              mentions: mentions.clone(), instructions: included, handoff, bang_context: bangs, ..Default::default() },
             store::Message { id: msg.clone(), role: "gemini".into(), mode: Some(label), tokens: Some(0),
@@ -2418,6 +2424,12 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         None if agents::enabled() => agents::note_for(&chat_id),
         other => (other, vec![]),
     };
+    // Researches that ended since the last message: where their reports are (research.rs).
+    let (research, reports) = if harness { Default::default() } else { crate::research::note_for(&chat_id) };
+    let note = match (note, research) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
+    };
     let prompt = turn_prompt(preamble, &text, note.as_deref(), &mentions);
     // Unpacked while the page gets ready, so counting never waits for it.
     drop(tauri::async_runtime::spawn_blocking(crate::tokens::warm));
@@ -2590,6 +2602,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         let m = c.reply(&msg)?;
         let same_tools = m.tools == recorded;
         m.blocks = blocks.clone();
+        m.format = crate::gemini::blocks::FORMAT;
         m.segments = trace.finish(&mut m.blocks, &mut m.tools, same_tools);
         m.error = error.clone();
         m.done = Some(store::now());
@@ -2606,6 +2619,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         if c.url.is_none() { c.url = failed.iter().rev().find(|u| u.starts_with("/app/")).cloned(); }
         delivery = if crashed { receipt::finish_page_failure(c, &msg)? } else { receipt::finish(c, &msg)? };
         receipt::settle_predecessor(c, &msg, delivery);
+        if delivery == Some(receipt::Delivery::Delivered) { crate::research::mark_noted(c, &reports); }
         c.updated = store::now();
         let changed = !harness && c.parent.is_none() && c.finish_reply(c.updated, seen);
         Ok(changed.then(|| c.summary()))
@@ -2812,20 +2826,34 @@ pub fn move_chat(id: &str, project: &str) -> Result<Value, String> {
     let copy = if from_plain { Some((store::chat_folder(id)?, crate::files::project_root(project)?)) } else { None };
     let summary = while_idle(|chat, _| chat == id, "Stop this chat or wait for it to finish before moving it.", || {
         if store::project(project).is_none() { return Err("That project no longer exists.".into()); }
+        let owners = store::inspect_chats(|chats, _| chats.iter()
+            .filter(|c| c.id == id || c.parent.as_deref() == Some(id)).map(|c| c.id.clone()).collect::<Vec<_>>());
+        if owners.iter().any(|owner| crate::shell::running_for(owner)) {
+            return Err("Stop or wait for this chat's commands before moving it.".into());
+        }
+        if from_plain { crate::terminal::close_for_removal(store::PLAIN, Some(id))?; }
+        let mut copied = Vec::new();
         store::organize_chat(id, |chat| {
             if chat.project != project {
                 if workspace_mutating(&chat.project) || workspace_mutating(project) { return Err(WORKSPACE_BUSY.into()); }
                 if chat.worktree.is_some() { return Err("Remove this chat's Git worktree before moving it.".into()); }
                 chat.input.check_move()?;
-                if let Some((dir, root)) = copy.as_ref().filter(|_| chat.project == store::PLAIN) { store::copy_plain_files(dir, root)?; }
+                if let Some((dir, root)) = copy.as_ref().filter(|_| chat.project == store::PLAIN) { copied = store::copy_plain_files(dir, root)?; }
                 chat.project = project.into();
                 chat.project_context_pending = true;
                 chat.agent_context.clear();
             }
             Ok(())
-        }).and_then(|summary| store::move_subagents(id, project).map(|()| summary))
+        }).inspect_err(|_| {
+            for file in &copied { let _ = std::fs::remove_file(file); }
+        })
     })??;
-    if from_plain { store::remove_chat_folder(id); }
+    if from_plain {
+        store::remove_chat_folder(id);
+        if let Err(e) = crate::checks::forget_chat(store::PLAIN, id) {
+            log::add(format!("checks: could not forget a moved chat's runs ({e})"));
+        }
+    }
     // Its Gemini conversations follow it into the project's notebook.
     if let Some(app) = app() { crate::notebooks::kick(&app); }
     Ok(summary)
@@ -4593,7 +4621,8 @@ pub mod tests {
             let allowed = looks || matches!(t, "exit_plan_mode" | "remember" | "generate_image" | "generate_video" | "generate_music");
             let plan = if allowed { Policy::Allow } else if matches!(t, "web_fetch" | "screenshot") { Policy::Ask } else { Policy::Deny };
             assert_eq!(policy(Plan, t, &safe), plan, "{t} in Plan");
-            assert_eq!(policy(Ask, t, &safe), if allowed { Policy::Allow } else { Policy::Ask }, "{t} in Ask first");
+            // deep_research's plan card is its approval in Ask first.
+            assert_eq!(policy(Ask, t, &safe), if allowed || t == "deep_research" { Policy::Allow } else { Policy::Ask }, "{t} in Ask first");
             assert_eq!(policy(AcceptEdits, t, &safe), if allowed || matches!(t, "edit_file" | "write_file" | "save_image" | "generate_image" | "generate_video" | "generate_music" | "deep_research") {
                 Policy::Allow
             } else { Policy::Ask }, "{t} in Accept edits");
@@ -4604,7 +4633,8 @@ pub mod tests {
         let saved = json!({ "prompt": "a cube", "path": "assets/cube.png" });
         for mode in modes {
             for tool in ["generate_image", "generate_video", "generate_music", "deep_research"] {
-                assert_eq!(policy(mode, tool, &saved), policy(mode, "write_file", &saved), "{tool} with a path in {mode:?}");
+                let expected = if tool == "deep_research" && mode == Ask { Policy::Allow } else { policy(mode, "write_file", &saved) };
+                assert_eq!(policy(mode, tool, &saved), expected, "{tool} with a path in {mode:?}");
             }
         }
         for (mode, expected) in modes.into_iter().zip([Policy::Deny, Policy::Allow, Policy::Allow, Policy::Allow, Policy::Allow]) {
@@ -5279,7 +5309,8 @@ pub mod tests {
         assert_eq!(policy_with_rules(&rules, Permission::Ask, "mcp_call", &mcp), Policy::Allow);
         assert_eq!(policy_in_workspace(&rules, Permission::FullAccess, true, "mcp_call", &mcp), Policy::Deny);
         assert_eq!(policy_in_workspace(&rules, Permission::FullAccess, true, "web_fetch", &json!({})), Policy::Allow);
-        for tool in ["screenshot", "mcp_list_tools", "ask_user", "step_for_you", "view_media"].into_iter().chain(agents::TOOLS.iter().copied()) {
+        assert_eq!(policy_in_workspace(&rules, Permission::FullAccess, true, "web_fetch", &json!({"question":"read"})), Policy::Deny);
+        for tool in ["screenshot", "mcp_list_tools", "ask_user", "step_for_you", "view_media", "generate_music", "deep_research"].into_iter().chain(agents::TOOLS.iter().copied()) {
             assert!(harness_refusal(tool, &json!({})).is_some(), "{tool}");
         }
         assert_eq!(policy_with_rules(&rules, Permission::Plan, "mcp_call", &mcp), Policy::Deny);

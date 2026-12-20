@@ -1891,7 +1891,8 @@ async fn uplinks_cut_mid_turn_end_the_turn_with_its_reason_and_never_send_a_prom
     sim.cut_uplinks(Some(sim::Cut::BeforePrompt));
     let starts = sim.steps().iter().filter(|s| *s == "start_turn").count();
     let chat = scene.send(None, "Third", Permission::Auto).await;
-    assert!(chat.messages.last().unwrap().error.is_some());
+    let said = crate::gemini::hollow::page_error_text("fetch_failed");
+    assert_eq!(chat.messages.last().unwrap().error.as_deref(), Some(said.as_str()), "in plain words");
     assert_eq!(delivery(&chat), receipt::Delivery::NotSent);
     assert_eq!(chat.url, None, "nothing reached Gemini");
     let tries = sim.steps().iter().filter(|s| *s == "start_turn").count() - starts;
@@ -2099,6 +2100,7 @@ async fn chats_go_into_their_projects_notebooks_and_a_moved_chat_takes_its_files
     let _off = Off;
     let sim = Sim::install(vec![answer("5c0ffee1", "Plain."), answer("5c0ffee2", "In the project.")]);
 
+    let foreign = crate::gemini::hollow::create_notebook(&scene.app, "Progravity: Chats").await.unwrap();
     // A chat without a project works in its own folder, and goes into the shared Chats notebook.
     let plain = start_turn(&scene.app, NewTurn { project: store::PLAIN.into(), ..scene.turn(None, "A quick question", Permission::Auto) }, Pick::User).unwrap();
     let plain_id = plain.chat.clone();
@@ -2106,16 +2108,28 @@ async fn chats_go_into_their_projects_notebooks_and_a_moved_chat_takes_its_files
     assert!(folder.is_dir(), "its folder is there before the turn");
     drive(scene.app.clone(), plain, None).await;
     notebooks_settled(&scene.app).await;
-    let chats_nb = sim.notebooks()[0].clone();
+    let chats_nb = sim.notebooks()[1].clone();
+    assert_ne!(chats_nb.0, foreign, "a matching name proves no ownership");
+    sim.drop_notebook(&foreign);
     assert_eq!(chats_nb.1, "Progravity: Chats");
     assert_eq!(sim.moves(), [("c_5c0ffee1".to_string(), chats_nb.0.clone())]);
     assert_eq!(store::chat(&plain_id).unwrap().notebook, Some(store::NotebookPlace { id: chats_nb.0.clone(), url: "/app/5c0ffee1".into() }));
 
-    // A project chat gets the project's own notebook; nothing moves twice.
+    // Google created the project notebook, but the app closed before it saved the id.
+    let name = store::project(&scene.project).unwrap().name;
+    let title = format!("Progravity: {name}");
+    let created = crate::gemini::hollow::create_notebook(&scene.app, &title).await.unwrap();
+    let path = store::folder().unwrap().join("notebooks.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let account = crate::accounts::active_id(&scene.app);
+    saved["creating"][&account] = json!({ "project": scene.project, "name": title, "before": [] });
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
     let project_chat = scene.send(None, "Work on the project", Permission::Auto).await;
     notebooks_settled(&scene.app).await;
-    let name = store::project(&scene.project).unwrap().name;
+    assert_eq!(sim.notebooks().len(), 2);
+    assert!(serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()["creating"].get(&account).is_none());
     let project_nb = sim.notebooks()[1].clone();
+    assert_eq!(project_nb.0, created);
     assert_eq!(project_nb.1, format!("Progravity: {name}"));
     assert_eq!(sim.moves()[1..], [("c_5c0ffee2".to_string(), project_nb.0.clone())]);
     assert_eq!(project_chat.messages.len(), 2);
@@ -2143,36 +2157,60 @@ async fn chats_go_into_their_projects_notebooks_and_a_moved_chat_takes_its_files
     let again = sim.notebooks().last().unwrap().clone();
     assert_eq!(again.1, format!("Progravity: {name}"));
     assert_ne!(again.0, project_nb.0);
-    assert!(sim.moves().contains(&("c_5c0ffee3".to_string(), again.0)), "{:?}", sim.moves());
+    assert!(sim.moves().contains(&("c_5c0ffee3".to_string(), again.0.clone())), "{:?}", sim.moves());
     assert_eq!(sim.notebooks().len(), 2, "one notebook per project, no duplicates");
 
     // A conversation deleted on Gemini's page is remembered and never tried again.
     sim.push(answer("5c0ffee4", "Gone soon."));
     let gone = scene.send(None, "A chat the user deletes on Gemini", Permission::Auto).await;
     sim.delete_on_page("c_5c0ffee4");
+    store::update_chat_atomic(&gone.id, |c| { c.previous_urls.push("/app/5c0ffee5".into()); Ok(()) }).unwrap();
     notebooks_settled(&scene.app).await;
     let tries = || sim.steps().iter().filter(|s| *s == "move_to_notebook").count();
-    let (before, lists) = (tries(), sim.steps().iter().filter(|s| *s == "list_notebooks").count());
+    let (before, lists) = (tries(), sim.steps().iter().filter(|s| *s == "notebook_exists").count());
     let saved = std::fs::read_to_string(store::folder().unwrap().join("notebooks.json")).unwrap();
     assert!(saved.contains("/app/5c0ffee4"), "{saved}");
-    assert_eq!(store::chat(&gone.id).unwrap().notebook, None);
+    assert!(sim.moves().iter().any(|(cid, _)| cid == "c_5c0ffee5"), "a missing current chat must not strand older conversations");
     notebooks_settled(&scene.app).await;
-    assert_eq!((tries(), sim.steps().iter().filter(|s| *s == "list_notebooks").count()), (before, lists), "not tried again");
+    assert_eq!((tries(), sim.steps().iter().filter(|s| *s == "notebook_exists").count()), (before, lists), "not tried again");
+
+    // The queue reached disk but the app closed before the local project deletion.
+    let reply = &project_chat.messages.last().unwrap().id;
+    store::add_tool(&project_chat.id, reply, json!({ "name": "deep_research",
+        "research": { "state": "running", "conversation": "c_5c0ffee6" } }), 0).unwrap();
+    let project = std::slice::from_ref(&scene.project);
+    let urls = store::conversations(|c| c.project == scene.project);
+    let deleted = sim.deleted();
+    let notebooks = sim.notebooks();
+    crate::notebooks::forget(&scene.app, urls, project, || Ok(())).unwrap();
+    let queued = || serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(!queued()["delete"][&account].as_array().unwrap().is_empty());
+    assert_eq!(queued()["drop"][&account], json!([again.0]));
+    notebooks_settled(&scene.app).await;
+    assert_eq!(sim.deleted(), deleted);
+    assert_eq!(sim.notebooks(), notebooks);
+    assert_eq!(queued()["delete"][&account], json!([]));
+    assert_eq!(queued()["drop"][&account], json!([]));
+    assert_eq!(queued()["notebooks"][&account][&scene.project], again.0);
+
+    store::update_tool(&project_chat.id, reply, |t| t["name"] == "deep_research",
+        |t| t["research"]["state"] = json!("cancelled")).unwrap();
+    crate::notebooks::forget_research(&scene.app, &account, "/app/5c0ffee6".into());
+    notebooks_settled(&scene.app).await;
+    assert!(sim.deleted().contains(&"c_5c0ffee6".to_string()));
 
     // A chat deleted here is deleted on Gemini too (as api.rs `chat_delete` does).
     let conversations = store::conversations(|c| c.id == project_chat.id);
     assert_eq!(conversations, ["/app/5c0ffee2"]);
-    store::delete_chat(&project_chat.id).unwrap();
-    crate::notebooks::forget(&scene.app, conversations, &[]);
+    crate::notebooks::forget(&scene.app, conversations, &[], || store::delete_chat(&project_chat.id)).unwrap();
     notebooks_settled(&scene.app).await;
     assert!(sim.deleted().contains(&"c_5c0ffee2".to_string()), "{:?}", sim.deleted());
 
     // A removed project takes its chats and its notebook on Gemini; the Chats notebook stays.
     let notebook = sim.notebooks().into_iter().find(|(_, n)| *n == format!("Progravity: {name}")).unwrap().0;
     let rest = store::conversations(|c| c.project == scene.project);
-    assert_eq!(rest.len(), 3, "{rest:?}");
-    store::remove_project(&scene.project, || {}).unwrap();
-    crate::notebooks::forget(&scene.app, rest.clone(), std::slice::from_ref(&scene.project));
+    assert_eq!(rest.len(), 4, "{rest:?}");
+    crate::notebooks::forget(&scene.app, rest.clone(), project, || store::remove_project(&scene.project, || {})).unwrap();
     notebooks_settled(&scene.app).await;
     for url in &rest {
         assert!(sim.deleted().contains(&url.replace("/app/", "c_")), "{url} in {:?}", sim.deleted());

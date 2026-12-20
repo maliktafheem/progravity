@@ -62,11 +62,24 @@ const PLAIN_DIR: &str = "chats";
 static RESERVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// An id and folder for a new chat without a project.
-pub(crate) fn reserve_plain_chat() -> Result<String, String> {
+pub(crate) struct Reservation(String, PathBuf);
+impl Reservation {
+    pub fn id(&self) -> &str { &self.0 }
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        RESERVED.lock().unwrap().retain(|r| r != &self.0);
+        if chat_project(&self.0).is_none() { let _ = std::fs::remove_dir(&self.1); }
+    }
+}
+
+pub(crate) fn reserve_plain_chat() -> Result<Reservation, String> {
     let id = new_id();
-    std::fs::create_dir_all(plain_folder(&folder()?, &id)).map_err(|e| format!("The chat's folder could not be made: {e}"))?;
+    let dir = plain_folder(&folder()?, &id);
+    crate::files::check_folder_links(dir.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::create_dir(&dir).map_err(|e| format!("The chat's folder could not be made: {e}"))?;
     RESERVED.lock().unwrap().push(id.clone());
-    Ok(id)
+    Ok(Reservation(id, dir))
 }
 
 fn reserved(id: &str) -> bool {
@@ -96,6 +109,10 @@ pub struct Message {
     /// Gemini's reply as simple blocks (see chat.js `blocks`), never raw HTML.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub blocks: Value,
+    /// Which parser made `blocks`: 0 before 2026-12-20, 2 for pulldown-cmark with maths and
+    /// formatted table cells. Older replies are upgraded for display (`blocks::upgrade`).
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub format: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Value>,
     /// The work fold and the answer extracted from this reply's blocks.
@@ -306,6 +323,7 @@ impl TitleSource {
 
 fn is_zero(n: &u64) -> bool { *n == 0 }
 fn is_zero_u32(n: &u32) -> bool { *n == 0 }
+fn is_zero_u8(n: &u8) -> bool { *n == 0 }
 fn default_account() -> String { crate::accounts::DEFAULT.into() }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -348,7 +366,7 @@ fn ensure_plain(data: &mut Data, data_dir: &Path) {
     let dir = data_dir.join(PLAIN_DIR);
     if let Err(e) = std::fs::create_dir_all(&dir) { crate::log::add(format!("chats: could not make the folder for chats without a project ({e})")); }
     // An empty folder of no chat: a new chat whose first turn never started.
-    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+    for entry in crate::files::check_folder_links(&dir).and_then(|_| std::fs::read_dir(&dir)).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let known = name.to_str().is_some_and(|id| data.chats.iter().any(|c| c.id == id));
         if !known && entry.file_type().is_ok_and(|t| t.is_dir()) { let _ = std::fs::remove_dir(entry.path()); }
@@ -356,7 +374,8 @@ fn ensure_plain(data: &mut Data, data_dir: &Path) {
     let path = dir.to_string_lossy().into_owned();
     // Found by its id too: a version before 1.0.8 drops the `plain` flag when it saves (seen
     // 2026-12-20 after going back to 1.0.7), and a second "chats" would then appear.
-    let is_plain = |p: &Project| p.plain || p.id == PLAIN;
+    for p in &mut data.projects { p.plain = p.id == PLAIN; }
+    let is_plain = |p: &Project| p.plain;
     let mut seen = false;
     data.projects.retain(|p| !is_plain(p) || !std::mem::replace(&mut seen, true));
     match data.projects.iter_mut().find(|p| is_plain(p)) {
@@ -364,6 +383,10 @@ fn ensure_plain(data: &mut Data, data_dir: &Path) {
         None => data.projects.push(Project { id: PLAIN.into(), name: "Chats".into(), path, instructions_enabled: false,
             context_folders: Vec::new(), permission_rules: Vec::new(), approved_configs: Default::default(), plain: true }),
     }
+}
+
+fn valid_chat_id(id: &str) -> bool {
+    id.len() == 12 && id.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// The folder of a chat without a project; `id` is the top-level chat's.
@@ -374,6 +397,7 @@ fn plain_folder(data_dir: &Path, id: &str) -> PathBuf {
 /// Delete a chat's own folder (chats without a project). A chat moved into a project took its
 /// files along, so most have none.
 fn remove_plain_folder(data_dir: &Path, id: &str) {
+    if !valid_chat_id(id) || crate::files::check_folder_links(&data_dir.join(PLAIN_DIR)).is_err() { return; }
     let dir = plain_folder(data_dir, id);
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() && crate::tools::check_link(&dir, &meta).is_ok() => {
@@ -385,15 +409,16 @@ fn remove_plain_folder(data_dir: &Path, id: &str) {
 
 /// The folder of chat `id` if it has no project ([`copy_plain_files`] copies from it).
 pub(crate) fn chat_folder(id: &str) -> Result<PathBuf, String> {
+    if !valid_chat_id(id) { return Err("Invalid chat folder.".into()); }
     Ok(plain_folder(&folder()?, id))
 }
 
 /// Copy the files in `dir`, a chat's own folder ([`chat_folder`]), into `root`, the project the
 /// chat moves to, at the same paths. Nothing is copied when one would replace a file there, and a
 /// failed copy takes back what it copied. Touches no store data, so it can run inside an update.
-pub(crate) fn copy_plain_files(dir: &Path, root: &Path) -> Result<(), String> {
-    let Ok(meta) = std::fs::symlink_metadata(dir) else { return Ok(()) };
-    crate::tools::check_link(dir, &meta).map_err(|_| "The chat's folder is a link.")?;
+pub(crate) fn copy_plain_files(dir: &Path, root: &Path) -> Result<Vec<PathBuf>, String> {
+    crate::files::check_folder_links(dir).map_err(|_| "The chat's folder is missing or linked.")?;
+    let dir = dir.canonicalize().map_err(|e| e.to_string())?;
     let mut files = vec![];
     let mut folders = vec![PathBuf::new()];
     while let Some(rel) = folders.pop() {
@@ -422,20 +447,7 @@ pub(crate) fn copy_plain_files(dir: &Path, root: &Path) -> Result<(), String> {
             }
         }
     }
-    Ok(())
-}
-
-/// A subagent's chat follows its parent chat into another project.
-pub(crate) fn move_subagents(parent: &str, project: &str) -> Result<(), String> {
-    let mut g = DATA.lock().unwrap();
-    let (path, data) = g.as_mut().expect("store not loaded");
-    let mut moved = false;
-    for c in data.chats.iter_mut().filter(|c| c.parent.as_deref() == Some(parent) && c.project != project) {
-        c.project = project.into();
-        moved = true;
-    }
-    if moved { save_data(path, data)?; }
-    Ok(())
+    Ok(copied)
 }
 
 /// Delete the folder of chat `id` (a chat without a project, or one that just left it).
@@ -990,6 +1002,7 @@ fn effective_workspace(chat_id: &str) -> Option<(Project, Option<String>)> {
     let owner = worktree_owner(data, chat)?;
     let mut project = data.projects.iter().find(|p| p.id == chat.project)?.clone();
     let workspace_chat = if project.plain {
+        if !valid_chat_id(&owner.id) { return None; }
         project.path = plain_folder(path.parent()?, &owner.id).to_string_lossy().into_owned();
         Some(owner.id.clone())
     } else if let Some(worktree) = &owner.worktree {
@@ -1259,14 +1272,13 @@ fn prepare_chat(data: &Data, chat: Option<&str>, active: &[String], parent: Opti
         match data.chats.iter().position(|c| c.id == id && c.project == project) {
             Some(i) => return Ok((Some(i), data.chats[i].clone())),
             None if project == PLAIN && parent.is_none() && !data.chats.iter().any(|c| c.id == id) && reserved(id) => {
-                RESERVED.lock().unwrap().retain(|r| r != id);
                 fresh = Some(id.to_string());
             }
             None => return Err("That chat no longer exists.".into()),
         }
     }
     let oldest = if data.chats.len() >= MAX_CHATS {
-        data.chats.iter().enumerate().filter(|(_, c)| !active.contains(&c.id) && Some(c.id.as_str()) != parent && !c.input.has_pending() &&
+        data.chats.iter().enumerate().filter(|(_, c)| (c.project != PLAIN || c.parent.is_some()) && !active.contains(&c.id) && Some(c.id.as_str()) != parent && !c.input.has_pending() &&
             c.worktree.is_none() && (c.harness_run.is_some() || crate::chat::receipt::unresolved(c).is_none()) && !data.chats.iter().any(|child| child.parent.as_ref() == Some(&c.id)))
             .min_by_key(|(_, c)| c.updated).map(|(i, _)| i)
     } else { None };
@@ -1321,7 +1333,15 @@ fn save_chat(path: &std::path::Path, data: &mut Data, index: Option<usize>, next
     let new = index.is_none_or(|i| data.chats[i].id != id);
     if new && next.project == PLAIN && next.parent.is_none() {
         let dir = plain_folder(path.parent().ok_or("The app data folder is unavailable.")?, &id);
+        crate::files::check_folder_links(dir.parent().unwrap()).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("The chat's folder could not be made: {e}"))?;
+    }
+    // A move and its children must survive a restart together.
+    let mut children = Vec::new();
+    if index.is_some_and(|i| !new && data.chats[i].project != next.project) {
+        for (i, child) in data.chats.iter_mut().enumerate().filter(|(_, c)| c.parent.as_ref() == Some(&id)) {
+            children.push((i, std::mem::replace(&mut child.project, next.project.clone())));
+        }
     }
     let replaced = if let Some(i) = index {
         Some((i, std::mem::replace(&mut data.chats[i], next)))
@@ -1332,6 +1352,7 @@ fn save_chat(path: &std::path::Path, data: &mut Data, index: Option<usize>, next
     let pause = if data.chats.iter().any(|c| c.input.has_queue()) { None } else { data.queue_pause.take() };
     if let Err(e) = save_data(path, data) {
         if pause.is_some() { data.queue_pause = pause; }
+        for (i, project) in children { data.chats[i].project = project; }
         if let Some((i, old)) = replaced { data.chats[i] = old; } else { data.chats.pop(); }
         return Err(e.to_string());
     }
@@ -1371,13 +1392,19 @@ pub fn fork_chat(
     next.fork_from_url = from_url;
     next.fork_tokens = from_tokens;
     let summary = next.summary_data();
-    save_chat(path, data, index, next)?;
-    // A chat without a project works in its own folder: the fork starts with a copy of it.
     if project == PLAIN {
         let dir = path.parent().ok_or("The app data folder is unavailable.")?;
-        let copied = plain_folder(dir, &summary.id).canonicalize().map_err(|e| e.to_string())
-            .and_then(|to| copy_plain_files(&plain_folder(dir, source_id), &to));
-        if let Err(e) = copied { crate::log::add(format!("chats: a fork's files could not be copied ({e})")); }
+        if !valid_chat_id(source_id) { return Err("Invalid chat folder.".into()); }
+        crate::files::check_folder_links(&dir.join(PLAIN_DIR)).map_err(|e| e.to_string())?;
+        let to = plain_folder(dir, &summary.id);
+        std::fs::create_dir(&to).map_err(|e| e.to_string())?;
+        if let Err(e) = copy_plain_files(&plain_folder(dir, source_id), &to)
+            .and_then(|_| save_chat(path, data, index, next)) {
+            remove_plain_folder(dir, &summary.id);
+            return Err(e);
+        }
+    } else {
+        save_chat(path, data, index, next)?;
     }
     Ok(summary)
 }
@@ -1577,12 +1604,12 @@ pub fn update_tool(chat: &str, msg: &str, find: impl Fn(&Value) -> bool, change:
     })
 }
 
-/// The saved deep_research steps whose report is still to come (starting or running): chat, reply and event.
-pub fn running_research() -> Vec<(String, String, Value)> {
+/// The saved deep_research steps in one of `states` (research.rs): chat, reply and event.
+pub fn research_steps(states: &[&str]) -> Vec<(String, String, Value)> {
     let data = DATA.lock().unwrap();
     let Some((_, d)) = data.as_ref() else { return vec![] };
     d.chats.iter().flat_map(|c| c.messages.iter().filter(|m| m.role == "gemini").flat_map(move |m| m.tools.iter()
-        .filter(|t| t["name"] == "deep_research" && matches!(t["research"]["state"].as_str(), Some("starting" | "running")))
+        .filter(|t| t["name"] == "deep_research" && t["research"]["state"].as_str().is_some_and(|s| states.contains(&s)))
         .map(move |t| (c.id.clone(), m.id.clone(), t.clone()))))
         .collect()
 }
@@ -1656,7 +1683,12 @@ pub fn notebook_work(account: &str, notebook: impl Fn(&str) -> Option<String>) -
 /// own): what Gemini deletes when they are deleted here (notebooks.rs `forget`).
 pub fn conversations(matches: impl Fn(&Chat) -> bool) -> Vec<String> {
     with(|d| d.chats.iter().filter(|c| c.harness_run.is_none() && matches(c))
-        .flat_map(|c| c.url.iter().chain(&c.previous_urls).cloned()).collect(), false)
+        .flat_map(|c| c.url.iter().chain(&c.previous_urls).cloned().chain(
+            c.messages.iter().flat_map(|m| &m.tools).filter(|t| t["name"] == "deep_research")
+                .filter(|t| matches!(t["research"]["state"].as_str(), Some("planning" | "plan" | "changing" | "starting" | "running")))
+                .filter_map(|t| t["research"]["conversation"].as_str()?.strip_prefix("c_"))
+                .filter(|id| crate::binding::channel::is_hex_id(id)).map(|id| format!("/app/{id}"))
+        )).collect(), false)
 }
 
 /// Record that the chat's conversations up to `url` are in `notebook`, without moving it in the list.
@@ -1703,8 +1735,8 @@ fn remove(project: Option<&str>, matches: impl Fn(&Chat) -> bool) -> Result<Vec<
             crate::chat::recall::remove(root, &c.id);
             if c.parent.is_none() { remove_plain_folder(root, &c.id); }
         }
-        // Check runs of a worktree chat are kept per chat; a project removal drops the whole store.
-        if project.is_none() && c.worktree.is_some() {
+        // A workspace with its own folder has its own check history.
+        if project.is_none() && (c.worktree.is_some() || c.project == PLAIN) {
             if let Err(error) = crate::checks::forget_chat(&c.project, &c.id) {
                 crate::log::add(format!("checks: could not forget a deleted chat's runs ({error})"));
             }
@@ -2001,6 +2033,34 @@ mod tests {
         assert_eq!(chat("Temperature -5 Check"), "Temperature -5 Check");
         assert_eq!(chat("HR2mVKMUcDhm-1"), "First prompt");
         assert_eq!(chat("@Progravity (For ask_user, step_for_you and exit_plan_mode: set key to JLtCK4hmZ88x followed by a da"), "First prompt");
+    }
+
+    #[test]
+    fn plain_chat_files_survive_failed_forks_and_history_eviction() {
+        use super::*;
+        let _store = TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::test_dir::test_dir();
+        load(dir.path().join("chats.json")).unwrap();
+        let reserved_id = reserve_plain_chat().unwrap();
+        let unused = chat_folder(reserved_id.id()).unwrap();
+        drop(reserved_id);
+        assert!(!unused.exists());
+        let id = start_turn(None, &[], None, PLAIN, "plain", Default::default(), None).unwrap();
+        let folder = chat_folder(&id).unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, "private").unwrap();
+        std::fs::hard_link(&outside, folder.join("copy")).unwrap();
+        assert!(fork_chat(&id, &[], "fork".into(), "notes".into(), None, 0).is_err());
+        assert_eq!(chat_list().len(), 1);
+        assert_eq!(std::fs::read_dir(folder.parent().unwrap()).unwrap().count(), 1);
+        std::fs::remove_file(folder.join("copy")).unwrap();
+        std::fs::create_dir(folder.join(".agents")).unwrap();
+        std::fs::write(folder.join(".agents/ignore"), "hidden").unwrap();
+        assert!(fork_chat(&id, &[], "fork".into(), "notes".into(), None, 0).is_err());
+        with(|d| d.chats.resize(MAX_CHATS, d.chats[0].clone()), false);
+        assert!(start_turn(None, &[], None, PLAIN, "new", Default::default(), None).is_err());
+        assert!(!valid_chat_id(".."));
+        assert!(folder.join(".agents/ignore").exists());
     }
 
     #[test]

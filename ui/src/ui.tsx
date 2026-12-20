@@ -1,5 +1,5 @@
 // Small shared pieces: buttons, the brand mark, tooltips, the segmented control and the switch.
-import { Component, useId, type ComponentProps, type KeyboardEvent, type ReactElement, type ReactNode } from 'react';
+import { Component, useEffect, useId, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactElement, type ReactNode } from 'react';
 import { Tooltip } from '@base-ui/react/tooltip';
 import { RadioGroup } from '@base-ui/react/radio-group';
 import { Radio } from '@base-ui/react/radio';
@@ -193,4 +193,64 @@ export function SetupSteps({ at }: { at: 0 | 1 | 2 }) {
 
 function SetupCheck() {
   return <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M2 5.2 4.1 7.2 8 3" /></svg>;
+}
+
+/** The drag edge between two columns, as VS Code's sash: the left-right resize cursor on an 8 px
+ *  strip, a thin accent line on hover (after a moment) and while dragging, double-click for the
+ *  default width, and the keyboard of a WAI-ARIA window splitter (arrows, Shift for bigger steps,
+ *  Home, End, Enter to reset). While dragging it sets the column's width directly and saves once,
+ *  on release, so nothing else renders on each move. `grow` is 1 when dragging right widens the
+ *  column (the sidebar) and -1 when dragging left does (the panel). `gap`: the edge sits in the
+ *  8 px gap before it, not on a column's border. */
+export function Resizer({ label, value, min, max, reset, grow, target, onChange, gap }: {
+  label: string; value: number; min: number; max: () => number; reset: number; grow: 1 | -1;
+  target: () => HTMLElement | null | undefined; onChange: (w: number) => void; gap?: boolean;
+}) {
+  const [dragging, setDragging] = useState(false);
+  const drag = useRef<{ x: number; w: number; last: number } | null>(null);
+  const fit = (w: number) => Math.round(Math.min(Math.max(w, min), Math.max(min, max())));
+  // Removed mid-drag (the window narrowed, the chat closed): the cursor goes back to normal.
+  useEffect(() => () => { if (drag.current) document.documentElement.classList.remove('resizing'); }, []);
+  const top = Math.max(min, max());
+  const end = () => {
+    const d = drag.current;
+    if (!d) return;
+    drag.current = null;
+    setDragging(false);
+    document.documentElement.classList.remove('resizing');
+    if (d.last !== value) onChange(d.last);
+  };
+  return (
+    <div role="separator" aria-orientation="vertical" aria-label={label} aria-valuenow={Math.min(value, top)} aria-valuemin={min} aria-valuemax={top}
+      tabIndex={0} data-resizer data-dragging={dragging || undefined} className="group relative z-20 w-0 shrink-0 outline-none"
+      onPointerDown={e => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        drag.current = { x: e.clientX, w: value, last: value };
+        setDragging(true);
+        document.documentElement.classList.add('resizing');
+      }}
+      onPointerMove={e => {
+        const d = drag.current;
+        if (!d) return;
+        d.last = fit(d.w + grow * (e.clientX - d.x));
+        const el = target();
+        if (el) el.style.width = `${d.last}px`;
+      }}
+      onPointerUp={end} onLostPointerCapture={end} onPointerCancel={end}
+      onDoubleClick={() => onChange(reset)}
+      onKeyDown={e => {
+        const step = e.shiftKey ? 64 : 16;
+        const to = e.key === 'ArrowRight' ? value + grow * step : e.key === 'ArrowLeft' ? value - grow * step
+          : e.key === 'Home' ? min : e.key === 'End' ? max() : e.key === 'Enter' ? reset : null;
+        if (to == null) return;
+        e.preventDefault();
+        onChange(fit(to));
+      }}>
+      <span aria-hidden="true" className={cx('absolute inset-y-0 w-2 cursor-col-resize touch-none', gap ? '-left-2' : '-left-1')}>
+        <span className="absolute inset-y-3 left-1/2 w-[2px] -translate-x-1/2 rounded-full bg-accent opacity-0 transition-opacity duration-150 group-hover:opacity-70 group-hover:delay-300 group-focus-visible:opacity-100 group-data-[dragging]:opacity-100 group-data-[dragging]:delay-0" />
+      </span>
+    </div>
+  );
 }

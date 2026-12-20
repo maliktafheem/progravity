@@ -21,6 +21,7 @@ const MAX_PDF: usize = 20 * 1024 * 1024;
 /// page and asking about a PDF read the same copy instead of downloading it again.
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 128;
 /// Under this many characters an HTML page most likely builds its text with scripts.
 const SCRIPT_PAGE_CHARS: usize = 200;
 
@@ -33,7 +34,10 @@ enum Got {
 
 impl Got {
     fn size(&self) -> usize {
-        match self { Got::Text { text, .. } => text.len(), Got::Pdf { bytes, .. } => bytes.len() }
+        match self {
+            Got::Text { url, kind, title, text } => url.as_str().len() + kind.len() + title.as_ref().map_or(0, String::len) + text.len(),
+            Got::Pdf { url, bytes } => url.as_str().len() + bytes.len(),
+        }
     }
 }
 
@@ -50,7 +54,7 @@ fn keep(key: &str, got: &Got) {
     let mut cache = CACHE.lock().unwrap();
     cache.retain(|e| e.key != key && e.at.elapsed() < CACHE_TTL);
     cache.push(Cached { key: key.to_string(), at: Instant::now(), got: got.clone() });
-    while cache.len() > 1 && cache.iter().map(|e| e.got.size()).sum::<usize>() > CACHE_BYTES {
+    while cache.len() > CACHE_ENTRIES || cache.iter().map(|e| e.key.len() + e.got.size()).sum::<usize>() > CACHE_BYTES {
         cache.remove(0);
     }
 }
@@ -72,8 +76,8 @@ pub(crate) fn cached_pdf(url: &str) -> Option<(String, Arc<Vec<u8>>)> {
 
 /// Same site: the same host, give or take a leading `www.`.
 fn same_site(a: &Url, b: &Url) -> bool {
-    let host = |u: &Url| u.host_str().unwrap_or("").trim_start_matches("www.").to_ascii_lowercase();
-    host(a) == host(b)
+    let (a, b) = (a.host_str().unwrap_or(""), b.host_str().unwrap_or(""));
+    a == b || a.strip_prefix("www.") == Some(b) || b.strip_prefix("www.") == Some(a)
 }
 
 fn public(ip: IpAddr) -> bool {
@@ -572,6 +576,7 @@ mod tests {
         let page = target("https://docs.example.com/guide", None).unwrap();
         assert!(same_site(&page, &target("https://docs.example.com/guide/", None).unwrap()));
         assert!(same_site(&target("https://example.com/a", None).unwrap(), &target("https://www.example.com/a", None).unwrap()));
+        assert!(!same_site(&page, &target("https://www.www.docs.example.com/guide", None).unwrap()));
         assert!(!same_site(&page, &target("https://example.com/guide", None).unwrap()), "another host is another site");
         assert!(!same_site(&page, &target("https://evil.test.example.org/", None).unwrap()));
 
@@ -593,6 +598,9 @@ mod tests {
         assert!(cached_pdf(page.as_str()).is_none(), "a text page is not a PDF");
         CACHE.lock().unwrap().iter_mut().for_each(|e| e.at -= CACHE_TTL);
         assert!(cached(page.as_str()).is_none() && cached_pdf(pdf_url.as_str()).is_none(), "gone after 15 minutes");
+        for n in 0..=CACHE_ENTRIES { keep(&format!("empty{n}"), &short); }
+        assert!(cached("empty0").is_none() && cached("empty128").is_some());
+        CACHE.lock().unwrap().clear();
     }
 
     #[test]

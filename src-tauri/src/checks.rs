@@ -535,7 +535,9 @@ fn workspace_root(project: &str, chat: Option<&str>) -> Option<PathBuf> {
     let (workspace, current) = store::workspace(project, chat).ok()?;
     if current.as_deref() != chat { return None; }
     let root = files::workspace_root(project, chat).ok()?;
-    (chat.is_none() || Path::new(&workspace.path) == root).then_some(root)
+    // Plain roots are derived from the store directory, which need not have the Windows
+    // verbatim prefix. files::workspace_root has checked its links and chat ownership.
+    (chat.is_none() || workspace.plain || Path::new(&workspace.path) == root).then_some(root)
 }
 
 #[tauri::command]
@@ -858,13 +860,23 @@ mod tests {
         };
         let (gone, kept) = (worktree_chat("gone"), worktree_chat("kept"));
 
-        TEST_DIR.scope(data.clone(), async {
+        // Test check files use the project id as their name. Keep chats.json separate.
+        let checks = data.join("check-results");
+        fs::create_dir(&checks).unwrap();
+        TEST_DIR.scope(checks, async {
             let row = |id: usize, chat: Option<&String>| Run { chat: chat.cloned(),
                 ..completed(id, "test", StopReason::Exited, Some(0)) };
             save(&path(&project).unwrap(), &Data(vec![row(1, Some(&gone)), row(2, Some(&kept)), row(3, None)])).unwrap();
             store::delete_chat(&gone).unwrap();
             let ids: Vec<_> = load(&path(&project).unwrap()).unwrap().0.into_iter().map(|row| row.id).collect();
-            assert_eq!(ids, ["2", "3"], "the deleted chat's run and its output stay on disk");
+            assert_eq!(ids, ["2", "3"], "the other chats keep their check runs");
+            let plain = store::start_turn(None, &[], None, store::PLAIN, "plain", Default::default(), None).unwrap();
+            let folder = store::chat_folder(&plain).unwrap().canonicalize().unwrap();
+            assert_eq!(workspace_root(store::PLAIN, Some(&plain)), Some(folder));
+            let runs = path(store::PLAIN).unwrap();
+            save(&runs, &Data(vec![row(4, Some(&plain))])).unwrap();
+            store::delete_chat(&plain).unwrap();
+            assert!(!runs.exists(), "deleted plain chat output must not stay on disk");
         }).await;
     }
 

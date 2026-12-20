@@ -4,6 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { AtSign, GitBranch, Maximize2, Minimize2, RotateCw, SquareTerminal, Trash2, X } from 'lucide-react';
 import { commandRunning, encodeTerminalKey, mentionOutput, parseTerminalOutput, type TermTone } from './terminal';
 import { toComposer } from './Input';
+import { PLAIN } from './logic';
 import { clearTerminal, closeTerminal, openTerminal, resizeTerminal, terminalBusy, toggleTerminal, useApp, writeTerminal } from './store';
 import { Button, cx, IconButton } from './ui';
 
@@ -18,14 +19,17 @@ const TONE_CLASS: Record<TermTone, string> = {
 };
 
 export function TerminalPane() {
-  const { open, project, projectName, worktreeChat, worktreeBranch, session } = useApp(useShallow(s => {
+  const { open, project, projectName, worktreeChat, worktreeBranch, session, noFolder } = useApp(useShallow(s => {
     const c = s.chat ? (s.chats.find(x => x.id === s.chat) ?? s.archived?.find(x => x.id === s.chat)) : undefined;
     const wt = c && c.project === s.project ? c.worktree : undefined;
     return {
       open: s.terminalOpen,
       project: s.project,
       projectName: s.projects.find(p => p.id === s.project)?.name ?? '',
-      worktreeChat: wt && c ? c.id : undefined,
+      // A worktree chat and a chat without a project each have their own folder.
+      worktreeChat: c && c.project === s.project && (wt || c.project === PLAIN) ? c.id : undefined,
+      // A new chat without a project has no folder until its first message.
+      noFolder: s.project === PLAIN && !(c && c.project === PLAIN),
       worktreeBranch: wt?.branch ?? '',
       session: s.project ? (s.terminals[s.project] ?? null) : null,
     };
@@ -47,12 +51,12 @@ export function TerminalPane() {
 
   // Open (or re-attach to) this project's or worktree's ConPTY session when the pane opens or workspace changes.
   useEffect(() => {
-    if (!open || !project) return;
+    if (!open || !project || noFolder) return;
     const { cols, rows } = measure();
     lastSize.current = { cols, rows };
     void openTerminal(project, cols, rows, false, worktreeChat);
     requestAnimationFrame(() => viewRef.current?.focus());
-  }, [open, project, worktreeChat]);
+  }, [open, project, worktreeChat, noFolder]);
 
   const workspaceMatched = !!session && !session.error && (session.chat ?? null) === (worktreeChat ?? null);
 
@@ -196,7 +200,9 @@ export function TerminalPane() {
         }}
         className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[12.5px] leading-[19px] text-text outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-inset"
       >
-        {session?.error ? (
+        {noFolder ? (
+          <p className="text-muted">The terminal opens in this chat's own folder after its first message.</p>
+        ) : session?.error ? (
           <p role="alert" className="text-bad">{session.error}</p>
         ) : !workspaceMatched ? (
           <p className="text-muted">Starting terminal...</p>

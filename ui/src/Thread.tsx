@@ -9,12 +9,12 @@ import {
 } from 'lucide-react';
 import { LimitCard } from './Accounts';
 import type { BangBlock, CheckSummary, TurnReceipt, Block, Handoff, WebSource, HookRunEvent, Inline, InputRequest, StepRequest, MathNode, Message, Token, ToolEvent } from './tauri';
-import { RequestCard, StepCard } from './Input';
+import { RequestCard, ResearchCard, StepCard } from './Input';
 import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
 import { GeneratedImage, LookStrip } from './Looks';
 import { FindingCards } from './Findings';
 import { extractFindings } from './review';
-import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, typedText, type Line } from './logic';
+import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, mdLink, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, typedText, mathStyle, type Line } from './logic';
 import { addProject, approve, openCheck, openFile, openLink, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
@@ -34,11 +34,13 @@ function Inlines({ parts }: { parts?: Inline[] }) {
   return (parts ?? []).map((p, i) => {
     if (p.cite) return <span key={i}>{p.cite.map(n => <Cite key={n} n={n} />)}</span>;
     if (p.m) return <Tip key={i} label={p.s}><span className="math-inline"><MathView node={p.m} /></span></Tip>;
+    if (p.br) return <br key={i} />;
     const file = p.code && !p.href ? filePath(p.s) : null;
     let node: ReactNode = p.code ? <code>{p.s}</code> : p.s;
     if (file) node = <Tip label={`Open ${file}`}><button type="button" className="file-link" onClick={() => void openFile(file)}>{node}</button></Tip>;
     if (p.b) node = <strong>{node}</strong>;
     if (p.i) node = <em>{node}</em>;
+    if (p.del) node = <del>{node}</del>;
     if (p.href) node = <Link href={p.href}>{node}</Link>;
     return <span key={i}>{node}</span>;
   });
@@ -54,8 +56,9 @@ function MathView({ node }: { node: MathNode | string }): ReactNode {
   if (typeof node === 'string') return node;
   const [tag, attrs, ...kids] = node;
   if (!MATH_TAGS.has(tag)) return null;
-  const safe: Record<string, string> = {};
+  const safe: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(attrs ?? {})) if (MATH_ATTRS.has(k) && typeof v === 'string') safe[k] = v;
+  if (typeof attrs?.style === 'string') safe.style = mathStyle(attrs.style);
   return createElement(tag, safe, ...kids.map((k, i) => <MathView key={i} node={k} />));
 }
 
@@ -301,24 +304,35 @@ function Blocks({ blocks, bare }: { blocks: Block[]; bare?: boolean }) {
       {blocks.map((b, i) => {
         switch (b.t) {
           case 'p': return <p key={i}><Inlines parts={b.c} /></p>;
-          case 'quote': return <blockquote key={i}><Inlines parts={b.c} /></blockquote>;
+          case 'quote': return <blockquote key={i}>{b.blocks ? <Blocks blocks={b.blocks} bare /> : <Inlines parts={b.c} />}</blockquote>;
           case 'h': {
             const H = (['h1', 'h2', 'h3', 'h4'] as const)[Math.min(4, Math.max(1, b.l)) - 1];
             return <H key={i}><Inlines parts={b.c} /></H>;
           }
           case 'ul': case 'ol': {
             const L = b.t;
-            return <L key={i}>{b.items.map((it, j) => <li key={j}><Inlines parts={it} />{b.subs?.[j] && <Blocks blocks={b.subs[j]!} bare />}</li>)}</L>;
+            // A task list's boxes (☐ ☑ from the parser) are its markers: no bullet beside them.
+            const tasks = b.t === 'ul' && b.items.every(it => /^[☐☑] /.test(it[0]?.s ?? ''));
+            return <L key={i} className={tasks ? 'tasks' : undefined} start={b.t === 'ol' && b.start ? b.start : undefined}>{b.items.map((it, j) => <li key={j}><Inlines parts={it} />{b.subs?.[j] && <Blocks blocks={b.subs[j]!} bare />}</li>)}</L>;
           }
           case 'hr': return <hr key={i} />;
-          case 'table': return (
-            <table key={i}><tbody>
-              {(b.rows ?? []).map((r, j) => <tr key={j}>{r.map((c, k) => {
-                const v = b.cells?.[j]?.[k] ? <Inlines parts={b.cells[j][k]} /> : c;
-                return j ? <td key={k}>{v}</td> : <th key={k}>{v}</th>;
-              })}</tr>)}
-            </tbody></table>
-          );
+          case 'table': {
+            const cell = (r: string[], j: number) => r.map((c, k) => {
+              const v = b.cells?.[j]?.[k] ? <Inlines parts={b.cells[j][k]} /> : c;
+              const style = b.align?.[k] ? { textAlign: b.align[k]! } : undefined;
+              return j ? <td key={k} style={style}>{v}</td> : <th key={k} scope="col" style={style}>{v}</th>;
+            });
+            const [head, ...body] = b.rows ?? [];
+            // The wrapper scrolls a wide table sideways; the table itself never squeezes a word apart.
+            return (
+              <div key={i} className="table-wrap" tabIndex={0} role="region" aria-label="Table">
+                <table>
+                  {head && <thead><tr>{cell(head, 0)}</tr></thead>}
+                  <tbody>{body.map((r, j) => <tr key={j}>{cell(r, j + 1)}</tr>)}</tbody>
+                </table>
+              </div>
+            );
+          }
           case 'code': return <CodeBlock key={i} lang={b.lang} s={b.s} tok={b.tok} />;
           case 'math': return <Tip key={i} label={b.s}><div className="math-block"><MathView node={b.m} /></div></Tip>;
           case 'img': return <GeneratedImage key={i} id={b.id} alt={b.alt} />;
@@ -765,8 +779,10 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
       {!open && steers.length > 0 && <div className="pl-[26px]">{steers.map((x, i) => <SteerMark key={i} text={x.text} after={x.after} />)}</div>}
       {live && !blocks.length && !m.ask && !m.offer && !request && !step && <p className="gem-text pl-[26px] text-[13px] font-medium">{m.status || 'Thinking'}</p>}
       {/* Under an open fold with text between steps, a wider gap sets the answer apart from that text. */}
-      {parsedReview.blocks.length > 0 && <div data-answer className={cx(hasWork && 'pl-[26px]', hasWork && (open && seg ? 'mt-3' : 'mt-1'))}><Blocks blocks={parsedReview.blocks} /></div>}
+      {parsedReview.blocks.length > 0 && <div data-answer className={cx(hasWork && 'pl-[26px]', hasWork && (open && seg ? 'mt-5' : 'mt-1.5'))}><Blocks blocks={parsedReview.blocks} /></div>}
       {!live && !!m.sources?.length && <Sources sources={m.sources} className={cx('mt-3', hasWork && 'pl-[26px]')} />}
+      {/* A deep research's plan, progress and report stay in view under its reply, whatever the fold. */}
+      {!live && m.id && tools.filter(t => t.name === 'deep_research' && t.research).map(t => <div key={t.research!.id} className={cx(hasWork && 'pl-[26px]')}><ResearchCard reply={m.id!} ev={t} /></div>)}
       {(parsedReview.cleanReview || parsedReview.findings.length > 0) && <div className={cx(hasWork && 'pl-[26px]')}><FindingCards findings={parsedReview.findings} cleanReview={parsedReview.cleanReview} /></div>}
       {live && m.offer && <div className={cx(hasWork && 'pl-[26px]')}><LimitCard offer={m.offer} /></div>}
       {live && m.ask ? <Safe key={String(m.ask.id)} what="approval"><AskCard ask={m.ask} /></Safe> : null}
@@ -801,7 +817,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
       {!live && delivery === 'resent' && <AppNote className="mt-1 pl-[26px]">You sent this message again; the reply is below.</AppNote>}
       {!live && <div className={cx(hasWork && 'pl-[26px]')}><ReplyChanges m={m} /><ReplyChecks m={m} /></div>}
       {!live && undo && m.id && <div className={cx(hasWork && 'pl-[26px]')}><UndoEdits key={m.id} m={m} /></div>}
-      {!live && answer.length > 0 && <div className={cx(HOVER_ACTIONS, '-mb-7 mt-1', hasWork && 'pl-[26px]', !hasWork && '-ml-1.5')}><CopyAction text={blocksMarkdown(answer) + (m.sources?.length ? `\n\nSources:\n${m.sources.map((x, i) => `${i + 1}. [${x.title}](${x.url})`).join('\n')}` : '')} label="Copy reply" /></div>}
+      {!live && answer.length > 0 && <div className={cx(HOVER_ACTIONS, '-mb-7 mt-1', hasWork && 'pl-[26px]', !hasWork && '-ml-1.5')}><CopyAction text={blocksMarkdown(answer) + (m.sources?.length ? `\n\nSources:\n${m.sources.map((x, i) => `${i + 1}. ${mdLink(x.title, x.url)}`).join('\n')}` : '')} label="Copy reply" /></div>}
     </article>
     </CiteSources.Provider>
   );

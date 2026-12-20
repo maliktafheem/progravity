@@ -4,6 +4,7 @@ use std::{sync::{atomic::{AtomicBool, Ordering}, OnceLock}, time::Duration};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 pub(crate) mod blocks;
+pub(crate) mod math;
 pub(crate) mod hollow;
 pub(crate) mod protocol;
 #[cfg(test)]

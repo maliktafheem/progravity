@@ -38,12 +38,17 @@ pub fn chat_get(id: String) -> Result<Value, String> {
     let mut chat = store::owner_chat(&id).ok_or("That chat no longer exists.")?;
     for event in chat.messages.iter_mut().flat_map(|m| &mut m.tools) {
         crate::tools::check_plan_event(event);
+        crate::research::expose(event);
     }
     // Internal hollow-origin continuation state stays strictly on disk and never reaches the UI.
     chat.hollow_token = None;
     chat.hollow_reply_id = None;
     chat.hollow_turn_index = 0;
     let unread = chat.unread();
+    for m in chat.messages.iter_mut().filter(|m| m.format < crate::gemini::blocks::FORMAT) {
+        crate::gemini::blocks::upgrade(&mut m.blocks);
+        if let Some(segments) = m.segments.as_mut() { crate::gemini::blocks::upgrade(segments); }
+    }
     let mut chat = json!(chat);
     chat["unread"] = json!(unread);
     crate::chat::interaction::expose_step(&mut chat["input"]);
@@ -122,6 +127,8 @@ pub fn chat_archive(app: AppHandle, webview: Webview, id: String, archived: bool
 #[tauri::command]
 pub fn chat_move(app: AppHandle, webview: Webview, id: String, project: String) -> Result<Value, String> {
     crate::attach::main_only(&webview)?;
+    let _git = crate::git::mutation()?;
+    let _files = crate::tools::FILES.try_lock().map_err(|_| "Wait for file operations to finish before moving the chat.")?;
     crate::chat::move_chat(&id, &project).map(|summary| organize(&app, summary))
 }
 
@@ -143,12 +150,12 @@ pub async fn chat_delete(app: AppHandle, webview: Webview, id: String) -> Result
         .map(|c| (c.project.clone(), c.worktree.clone())));
     let Some((project, worktree)) = saved else { return Ok(()) };
     let _idle = crate::chat::reserve_workspace(&project, Some(&id))?;
+    if project == store::PLAIN { crate::terminal::close_for_removal(&project, Some(&id))?; }
     let chat = worktree.map(|worktree| (id.clone(), worktree)).into_iter().collect();
     let checkouts = crate::git::prepare_chat_deletion(&project, chat).await?;
     let conversations = store::conversations(|c| c.id == id || c.parent.as_deref() == Some(id.as_str()));
-    let dropped = store::delete_chat(&id)?;
-    // Gemini deletes them too (owner, 2026-12-20).
-    crate::notebooks::forget(&app, conversations, &[]);
+    let dropped = crate::notebooks::forget(&app, conversations, &[], || store::delete_chat(&id))?;
+    crate::notebooks::kick(&app);
     crate::chat::interaction::withdrawn(&app, &dropped);
     crate::agents::forget(|job| job.parent == id);
     crate::git::cleanup_deleted_chats(&project, checkouts).await;
@@ -201,22 +208,22 @@ pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Res
     let _work = crate::update::project_work()?;
     let _git = crate::git::mutation()?;
     let _idle = crate::chat::reserve_workspace(&id, None)?;
-    crate::terminal::close_for_removal(&id)?;
+    if id == store::PLAIN { return Err("Delete chats without a project one by one.".into()); }
+    crate::terminal::close_for_removal(&id, None)?;
     let chats = store::inspect_chats(|chats, _| chats.iter()
         .filter(|c| c.project == id && c.harness_run.is_none())
         .filter_map(|c| c.worktree.clone().map(|worktree| (c.id.clone(), worktree))).collect());
     let checkouts = crate::git::prepare_chat_deletion(&id, chats).await?;
     crate::checks::forget_project(&id)?;
     let conversations = store::conversations(|c| c.project == id);
-    let dropped = store::remove_project(&id, || {
+    let dropped = crate::notebooks::forget(&app, conversations, std::slice::from_ref(&id), || store::remove_project(&id, || {
         #[cfg(windows)]
         {
             crate::harness::remove_results(results);
             drop(harness);
         }
-    })?;
-    // Gemini deletes the chats and the project's notebooks too (owner, 2026-12-20).
-    crate::notebooks::forget(&app, conversations, std::slice::from_ref(&id));
+    }))?;
+    crate::notebooks::kick(&app);
     crate::chat::interaction::withdrawn(&app, &dropped);
     if crate::actions::forget_project(&id).is_err() {
         crate::log::add("actions: could not remove saved actions for a removed project".into());

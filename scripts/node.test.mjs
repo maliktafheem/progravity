@@ -611,6 +611,7 @@ test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and
   };
   let turns = [];
   const downloads = [];
+  let tooLarge = false, cancelled = false, released = false;
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: { tokens: { SNlM0e: 'tok:1' }, streams: new Map(), reqId: 100000 } },
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
@@ -624,7 +625,11 @@ test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and
       }
       downloads.push(url);
       const mp4 = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
-      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'video/mp4' }), arrayBuffer: async () => mp4.buffer };
+      if (tooLarge) return { ok: true, headers: new Headers(), body: { getReader: () => ({
+        read: async () => ({ value: { byteLength: 101 * 1024 * 1024 } }),
+        cancel: async () => { cancelled = true; }, releaseLock: () => { released = true; },
+      }) } };
+      return new Response(mp4);
     },
   });
   const read = () => step('fetch_video', { conversationId: 'c_0123456789abcdef', replyId: 'r_2' });
@@ -639,6 +644,7 @@ test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and
   assert.equal(stopped.state, 'stopped');
   assert.equal(stopped.reason, 'Your video is ready!');
   turns = [[['c_0123456789abcdef', 'r_1'], null, null, [[cand(2, null, false)]]], [['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, signed, false)]]]];
+  turns[1][3][0][0][12] = { SIGNED_SECRET: signed };
   const ready = await read();
   assert.equal(ready.state, 'ready', 'the matching reply, not the first turn');
   assert.equal(Buffer.from(ready.base64, 'base64').subarray(4, 8).toString(), 'ftyp');
@@ -647,12 +653,52 @@ test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and
   turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, 'https://evil.example.com/download?x', false)]]]];
   assert.equal((await read()).state, 'working', 'only a Google download link counts as the video');
   assert.equal(downloads.length, 1);
+  tooLarge = true;
+  turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, signed, false)]]]];
+  assert.equal((await read()).stage, 'too_large');
+  assert.ok(cancelled && released);
   // Without the video's own reply id: any turn but the opening one, and none yet is "missing".
   turns = [[['c_0123456789abcdef', 'r_1'], null, null, [[cand(2, null, false)]]]];
   assert.equal((await step('fetch_video', { conversationId: 'c_0123456789abcdef', skipReplyId: 'r_1' })).state, 'missing');
   turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, null, true)]]], ...turns];
   assert.equal((await step('fetch_video', { conversationId: 'c_0123456789abcdef', skipReplyId: 'r_1' })).state, 'working');
   assert.equal((await step('fetch_video', { conversationId: '../x' })).stage, 'invalid_conversation_id');
+});
+
+test('hollow.js reads only the matching research plan and report and never returns RPC errors', async () => {
+  const args = { conversationId: 'c_0123456789abcdef', replyId: 'r_01234567' };
+  const candidate = [];
+  const turns = [[[args.conversationId, args.replyId], null, null, [[candidate]]]];
+  let fail = false;
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: { tokens: { SNlM0e: 'token' }, streams: new Map(), reqId: 100000 } },
+    location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    fetch: async () => ({ ok: true, status: 200, text: async () =>
+      JSON.stringify([['wrb.fr', 'hNvQHb', fail ? null : JSON.stringify([turns]), null, null, [13, 'private error detail']]]) }),
+  });
+  candidate[12] = [{ 56: ['Title', [[1, 'Web', '(1) Read']], 'A few minutes'] }];
+  assert.equal((await step('fetch_research_plan', args)).plan, '(1) Read');
+  assert.equal((await step('fetch_research_plan', { ...args, replyId: 'r_99999999' })).state, 'missing');
+  const start = () => step('fetch_research_start', args);
+  turns.push([[args.conversationId, 'r_00000000']]); // An earlier version of the plan.
+  assert.equal((await start()).state, 'plan');
+  turns.unshift([[args.conversationId, 'private error detail']]);
+  assert.equal((await start()).ok, false);
+  turns[0][0][1] = 'r_12345678';
+  assert.equal(JSON.stringify(await start()), JSON.stringify({ ok: true, state: 'running', replyId: 'r_12345678' }));
+  assert.equal((await step('fetch_research_start', { ...args, replyId: 'r_99999999' })).ok, false);
+  candidate[8] = [1];
+  assert.equal((await step('fetch_research', args)).state, 'working');
+  const page = [null, null, null, [['icon', 'https://example.org', 'Example']]];
+  candidate[30] = [[null, null, null, null, 'Report [cite: 1]', [['[cite: 1]'], [page]]]];
+  const ready = await step('fetch_research', args);
+  assert.equal(ready.markdown, 'Report [cite: 1]');
+  assert.equal(JSON.stringify(ready.sources), '[[1,"https://example.org","Example"]]');
+  fail = true;
+  const error = await step('fetch_research', args);
+  assert.equal(error.ok, false);
+  assert.ok(!JSON.stringify(error).includes('private error detail'));
 });
 
 test('hollow.js list_chat_ids returns only chat ids, pinned and not, never titles', async () => {
@@ -678,7 +724,7 @@ test('hollow.js list_chat_ids returns only chat ids, pinned and not, never title
   assert.equal(JSON.stringify(res).includes('title'), false);
 });
 
-test('hollow.js notebook steps check their arguments and return only ids and names', async () => {
+test('hollow.js notebook steps check arguments without exposing private names', async () => {
   const NB = '11111111-2222-4333-8444-555555555555';
   const sent = [];
   let reply = {}, error = {};
@@ -694,7 +740,7 @@ test('hollow.js notebook steps check their arguments and return only ids and nam
     },
   });
   // Bad arguments never reach Gemini.
-  for (const [name, args, stage] of [['list_notebooks', {}, 'missing_prefix'], ['create_notebook', { name: '' }, 'invalid_name'],
+  for (const [name, args, stage] of [['notebook_exists', {}, 'invalid_arguments'], ['create_notebook', { name: '' }, 'invalid_name'],
     ['create_notebook', { name: 'a\nb' }, 'invalid_name'], ['move_to_notebook', { conversationId: '../x', notebookId: NB }, 'invalid_arguments'],
     ['move_to_notebook', { conversationId: 'c_0123456789abcdef', notebookId: 'notebooks/../x' }, 'invalid_arguments'],
     ['delete_notebook', { notebookId: 'x' }, 'invalid_arguments']]) {
@@ -702,7 +748,24 @@ test('hollow.js notebook steps check their arguments and return only ids and nam
   }
   assert.equal(sent.length, 0);
   reply = { CNgdBe: [null, null, [[`notebooks/${NB}`, ['Progravity: app', 'secret description']], ['22222222-2222-4333-8444-555555555555', ['Holiday plans']], ['bad', ['Progravity: x']]]] };
-  assert.equal(JSON.stringify(await step('list_notebooks', { prefix: 'Progravity: ' })), JSON.stringify({ ok: true, notebooks: [{ id: NB, name: 'Progravity: app' }] }));
+  assert.equal(JSON.stringify(await step('notebook_exists', { notebookId: NB })), JSON.stringify({ ok: true, exists: true }));
+  const matches = before => step('notebook_matches', { name: 'Progravity: app', before });
+  assert.equal((await matches()).stage, 'list_failed');
+  reply.CNgdBe[2].pop();
+  assert.equal(JSON.stringify(await matches()), JSON.stringify({ ok: true, ids: [NB] }));
+  assert.equal((await matches([NB])).ids.length, 0);
+  assert.equal((await matches([])).stage, 'list_failed');
+  reply.MaZiqc = [null, null, [['c_12345678']]];
+  assert.equal((await matches([])).ids.length, 0);
+  reply.MaZiqc[2] = [];
+  assert.equal((await matches([])).ids[0], NB);
+  // Live 2026-12-21: Gemini lists an empty notebook as a bare [].
+  reply.MaZiqc = [];
+  assert.equal((await matches([])).ids[0], NB);
+  reply.MaZiqc = [null];
+  assert.equal((await matches([])).stage, 'list_failed');
+  reply.CNgdBe[2][1][1][0] = 'Progravity: app';
+  assert.equal((await matches([])).ids.length, 0);
   reply = { oMH3Zd: [`notebooks/${NB}`, true] };
   assert.equal(JSON.stringify(await step('create_notebook', { name: 'Progravity: app' })), JSON.stringify({ ok: true, id: NB }));
   assert.equal(sent.at(-1)[1][0][0], 'Progravity: app');
@@ -720,8 +783,17 @@ test('hollow.js notebook steps check their arguments and return only ids and nam
   error = { MUAZcd: [13] };
   assert.equal(JSON.stringify(await step('move_to_notebook', { conversationId: 'c_0123456789abcdef', notebookId: NB })), JSON.stringify({ ok: false, stage: 'move_failed', status: 200, error: 13 }));
   // Deleting a notebook: Gemini answers [], or (gone, or an outage) 13 with reason 1160.
-  error = {}; reply = { Nwkn9: [] };
+  error = {}; reply = { MaZiqc: [null, null, [['c_12345678', 'private']]], Nwkn9: [] };
+  assert.equal(JSON.stringify(await step('delete_notebook', { notebookId: NB })), JSON.stringify({ ok: true, occupied: true }));
+  reply.MaZiqc = [null];
+  assert.equal((await step('delete_notebook', { notebookId: NB })).stage, 'list_failed');
+  assert.ok(!sent.some(([rpc]) => rpc === 'Nwkn9'));
+  reply.MaZiqc = [null, null, []];
   assert.equal(JSON.stringify(await step('delete_notebook', { notebookId: `notebooks/${NB}` })), JSON.stringify({ ok: true }));
+  assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify(['Nwkn9', [`notebooks/${NB}`]]));
+  // An empty notebook, as Gemini lists it live (a bare []), is deleted too.
+  sent.length = 0; reply.MaZiqc = [];
+  assert.equal(JSON.stringify(await step('delete_notebook', { notebookId: NB })), JSON.stringify({ ok: true }));
   assert.equal(JSON.stringify(sent.at(-1)), JSON.stringify(['Nwkn9', [`notebooks/${NB}`]]));
   error = { Nwkn9: [13, null, [['type.googleapis.com/assistant.boq.bard.application.BardErrorInfo', [1160, null, "Can't reach Gemini Notebook at the moment. Try again later. (1160)"]]]] };
   assert.equal(JSON.stringify(await step('delete_notebook', { notebookId: NB })), JSON.stringify({ ok: false, stage: 'delete_failed', status: 200, error: 13 }));
@@ -1420,10 +1492,10 @@ test('publish-public looks for this PC\'s user and home folder in every written 
 
 test('LICENSE is the plain MIT text GitHub detects, and the installer shows it with the notice after it', () => {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  const mit = readFileSync(join(root, 'LICENSE'), 'utf8');
+  const mit = readFileSync(join(root, 'LICENSE'), 'utf8').replaceAll('\r\n', '\n');
   assert.match(mit, /^MIT License\n/);
   assert.ok(mit.trimEnd().endsWith('OTHER DEALINGS IN THE\nSOFTWARE.'), 'nothing after the MIT text, or GitHub reads the licence as Other');
-  const installer = readFileSync(join(root, 'src-tauri/assets/installer-license.txt'), 'utf8');
+  const installer = readFileSync(join(root, 'src-tauri/assets/installer-license.txt'), 'utf8').replaceAll('\r\n', '\n');
   assert.ok(installer.startsWith(mit.trimEnd()), 'the installer copy starts with LICENSE word for word');
   assert.match(installer, /Before you use Progravity/);
   const conf = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));

@@ -728,7 +728,9 @@ pub fn blocks_text(blocks: &Value) -> String {
     let spans = |c: &Value| c.as_array().into_iter().flatten().map(|s| {
         let t = s["s"].as_str().unwrap_or("");
         if s.get("m").is_some() { format!("${t}$") }
+        else if s.get("br").is_some() { "  \n".into() }
         else if s.get("code").is_some() { format!("`{t}`") }
+        else if s.get("del").is_some() { format!("~~{t}~~") }
         else if let Some(h) = s["href"].as_str() { format!("[{t}]({h})") }
         else { t.to_string() }
     }).collect::<String>();
@@ -739,11 +741,11 @@ pub fn blocks_text(blocks: &Value) -> String {
             "h" => format!("{} {}", "#".repeat(b["l"].as_u64().unwrap_or(2).clamp(1, 6) as usize), spans(&b["c"])),
             "code" => format!("```{}\n{}\n```", b["lang"].as_str().unwrap_or(""), b["s"].as_str().unwrap_or("")),
             "math" => format!("$$\n{}\n$$", b["s"].as_str().unwrap_or("")),
-            "quote" => format!("> {}", spans(&b["c"])),
+            "quote" => if b["blocks"].is_array() { blocks_text(&b["blocks"]).lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n") } else { format!("> {}", spans(&b["c"])) },
             "hr" => "---".into(),
             // A nested list comes back indented under its item, so the Markdown keeps the outline.
             t @ ("ul" | "ol") => b["items"].as_array().into_iter().flatten().enumerate().map(|(i, item)| {
-                let mark = if t == "ul" { "- ".to_string() } else { format!("{}. ", i + 1) };
+                let mark = if t == "ul" { "- ".to_string() } else { format!("{}. ", b["start"].as_u64().unwrap_or(1) + i as u64) };
                 let mut line = format!("{mark}{}", spans(item));
                 if b["subs"][i].is_array() {
                     let pad = " ".repeat(mark.len());

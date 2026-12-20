@@ -385,7 +385,6 @@ pub fn commands_running() -> bool {
 }
 
 /// Whether a command of this chat still has a record open (its processes may already be gone).
-#[cfg(test)]
 pub(crate) fn running_for(owner: &str) -> bool {
     COMMANDS.lock().unwrap().running.iter().any(|s| s.owner == owner)
 }

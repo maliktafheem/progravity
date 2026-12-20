@@ -126,7 +126,7 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - Run builds, tests and scripts, with live output and a time limit
 - Attach files to a message: pictures, PDFs, Word and Excel files, code, audio and video. Large files, such as a long video, upload in small pieces with a progress line, so the app stays light
 - Ask Gemini for images, short videos and music for your project while it works, such as a logo, a hero clip or a game theme, saved as new files (or type `/imagine`, `/video` or `/music`). It makes them only when you ask
-- **Deep research:** type `/deepresearch` and a question. Gemini reads the web for 5 to 60 minutes while you keep working, and Progravity saves the report with its sources in your project
+- **Deep research:** type `/deepresearch` and a question. Gemini writes a research plan you can change in plain words, then reads the web, and your files if you like, for 5 to 60 minutes while you keep working. Progravity saves the report with its sources in your project, and Gemini knows where it is when you ask about it.
 - **Chats without a project:** ask anything under **Chats**, no folder needed. Files such a chat makes stay in a folder of its own, and **Move to project** takes them into a project later
 - Let Gemini take screenshots of your app to check its own work
 - **Web research:** Gemini searches Google by itself when a question needs current facts. A line above the answer says how many pages it found, each claim gets a small number, and the pages it used are listed under the answer. It can also read a web page or a PDF you give it, such as documentation, a paper or an error message
@@ -201,7 +201,8 @@ Choose a mode in the message box:
 - **Usage meter:** see how much of your Gemini limit is used and when it resets.
 - **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task. Move waiting messages up or down, also ahead of another chat's.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
-- Light and dark themes that follow Windows, text size, find in chat (Ctrl+F), a command menu (Ctrl+K), and a list of keyboard shortcuts (Ctrl+/).
+- Answers show formulas as real maths, and tables, lists and code as Gemini writes them
+- Light and dark themes that follow Windows, text size, a sidebar and panel you can widen by dragging their edge, find in chat (Ctrl+F), a command menu (Ctrl+K), and a list of keyboard shortcuts (Ctrl+/).
 - Every part of the app works from the keyboard, and it follows Windows contrast themes.
 - **Updates:** Progravity updates itself and checks each update's signature before it installs it.
 
@@ -218,7 +219,7 @@ Choose a mode in the message box:
 - **Gemini works only in the folders you add**, and a chat without a project only in its own folder inside `.progravity`. Its commands run with your normal Windows rights, which is why *Ask first* is the default.
 - **One data folder.** Chats and settings are in `.progravity` in your user folder. To remove everything, uninstall from **Windows Settings › Apps** and tick **Delete the application data**.
 
-The full list is in the app under **Settings › Privacy**.
+The full list is in the app under **Settings › Privacy** and in the [privacy policy](https://maliktafheem.github.io/progravity/privacy/).
 
 ## Questions
 

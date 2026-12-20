@@ -1271,7 +1271,8 @@ fn web_page(url: Option<&Value>, title: Option<&Value>, site: Option<&Value>, qu
 ///   `[favicon, url, title, ..]`. Gemini does not send the search words.
 fn web_findings(cand: &[Value]) -> WebFindings {
     let mut web = WebFindings::default();
-    for claim in cand.get(2).and_then(|c| c.get(1)).and_then(Value::as_array).into_iter().flatten() {
+    // Each claim requires a text search when placing its marks, even for a repeated URL.
+    for claim in cand.get(2).and_then(|c| c.get(1)).and_then(Value::as_array).into_iter().flatten().take(256) {
         let mut numbers: Vec<u8> = Vec::new();
         for page in claim.get(2).and_then(Value::as_array).into_iter().flatten() {
             let Some(found) = web_page(page.get(0), page.get(1), page.get(6), page.get(3)) else { continue };
@@ -1570,6 +1571,8 @@ mod tests {
             Citation { text: "Third claim.".into(), sources: vec![3] },
         ], "each claim numbers its pages into the list; a claim with no usable page has no mark");
         assert!(web_findings(serde_json::json!(["rc_1", ["text"], null]).as_array().unwrap()).is_empty());
+        let repeated = vec![claim("c", vec![page(github, "t", "s")]); 300];
+        assert_eq!(web_findings(serde_json::json!(["rc", ["t"], [null, repeated]]).as_array().unwrap()).citations.len(), 256);
         let many: Vec<Value> = (0..30).map(|i| claim("c", vec![page(&format!("https://e.com/{i}"), "t", "s")])).collect();
         let capped = web_findings(serde_json::json!(["rc", ["t"], [null, many]]).as_array().unwrap());
         assert_eq!((capped.sources.len(), capped.citations.len()), (20, 20), "pages past 20 get no number, so their claims no mark");
