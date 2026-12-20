@@ -73,6 +73,8 @@ pub struct TurnFrame {
     pub text: Option<String>,
     pub thoughts: Option<String>,
     pub generated_images: Vec<String>,
+    /// What Gemini's own Google Search gave this answer ([`web_findings`]).
+    pub web: WebFindings,
     pub tool_announcement: Option<ToolAnnouncement>,
     pub consent_card: Option<ConsentCard>,
     pub model_name: Option<String>,
@@ -843,6 +845,7 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
     let mut text = None;
     let mut thoughts = None;
     let mut generated_images = Vec::new();
+    let mut web = WebFindings::default();
     let mut tool_announcement = None;
     let mut consent_card = None;
     let mut model_name = None;
@@ -887,6 +890,7 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
             {
                 text = Some(super::blocks::strip_citation_markers(t));
             }
+            web = web_findings(cand);
             if let Some(th) = cand
                 .get(37)
                 .and_then(Value::as_array)
@@ -1072,6 +1076,7 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
         text,
         thoughts,
         generated_images,
+        web,
         tool_announcement,
         consent_card,
         model_name,
@@ -1193,6 +1198,107 @@ fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// One claim of an answer and the cited pages that back it, numbered from 1 into
+/// [`WebFindings::sources`]. `text` is the claim exactly as it stands in the answer's Markdown.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Citation {
+    pub text: String,
+    pub sources: Vec<u8>,
+}
+
+/// What Gemini's own Google Search gave one answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WebFindings {
+    /// The pages the answer cites, each once, in order of first citation (at most 20).
+    pub sources: Vec<crate::store::WebSource>,
+    /// The answer's claims and their pages, for the marks in the text (blocks.rs `cite`).
+    pub citations: Vec<Citation>,
+    /// How many searches Gemini ran, and the pages they found (at most 30), cited or not.
+    pub searches: u32,
+    pub searched: Vec<crate::store::WebSource>,
+}
+
+impl WebFindings {
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty() && self.searches == 0
+    }
+
+    /// A later reply of the same turn: its searches add up; its sources and claims replace the
+    /// earlier ones only when it has some, as they belong to that reply's own text.
+    pub fn merge(&mut self, later: &WebFindings) {
+        self.searches += later.searches;
+        for page in &later.searched {
+            if self.searched.len() < MAX_SEARCHED && !self.searched.iter().any(|p| p.url == page.url) {
+                self.searched.push(page.clone());
+            }
+        }
+        if !later.sources.is_empty() {
+            self.sources = later.sources.clone();
+            self.citations = later.citations.clone();
+        }
+    }
+}
+
+const MAX_SOURCES: usize = 20;
+const MAX_SEARCHED: usize = 30;
+
+/// A web page from Gemini's data: http(s) only, without a `#:~:text=` quote fragment, lengths
+/// capped. Without a site name the host stands in, without a title the site. Untrusted input.
+fn web_page(url: Option<&Value>, title: Option<&Value>, site: Option<&Value>, quote: Option<&Value>) -> Option<crate::store::WebSource> {
+    let url = url?.as_str()?;
+    let url = url.split("#:~:").next().unwrap_or(url);
+    let host = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?
+        .split(['/', '?', '#']).next().filter(|h| !h.is_empty())?;
+    if url.len() > 2048 { return None; }
+    let text = |v: Option<&Value>, max: usize| v.and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty())
+        .map(|t| t.chars().take(max).collect::<String>());
+    let site = text(site, 80).unwrap_or_else(|| host.trim_start_matches("www.").to_string());
+    Some(crate::store::WebSource {
+        url: url.to_string(),
+        title: text(title, 200).unwrap_or_else(|| site.clone()),
+        site,
+        quote: text(quote, 300).unwrap_or_default(),
+    })
+}
+
+/// What an answer from Gemini's own Google Search carries (live 2026-12-20,
+/// docs/research/web-fetch.md › Gemini's own search):
+/// - `candidate[2][1]`: the claims, each `[[text, _, _, spans], [1], pages, "spp_…"]`, where `text`
+///   is the claim as it stands in the answer and each page is `[url, title, favicon, quote, spans, _, site, ..]`;
+/// - `candidate[37][1]`: one entry per search ("Searched the web"), its results at `[7]` as
+///   `[favicon, url, title, ..]`. Gemini does not send the search words.
+fn web_findings(cand: &[Value]) -> WebFindings {
+    let mut web = WebFindings::default();
+    for claim in cand.get(2).and_then(|c| c.get(1)).and_then(Value::as_array).into_iter().flatten() {
+        let mut numbers: Vec<u8> = Vec::new();
+        for page in claim.get(2).and_then(Value::as_array).into_iter().flatten() {
+            let Some(found) = web_page(page.get(0), page.get(1), page.get(6), page.get(3)) else { continue };
+            let at = match web.sources.iter().position(|s| s.url == found.url) {
+                Some(at) => at,
+                None if web.sources.len() < MAX_SOURCES => { web.sources.push(found); web.sources.len() - 1 }
+                None => continue,
+            };
+            let n = at as u8 + 1;
+            if !numbers.contains(&n) { numbers.push(n); }
+        }
+        let text = claim.get(0).and_then(|c| c.get(0)).and_then(Value::as_str).unwrap_or("");
+        if !numbers.is_empty() && !text.trim().is_empty() && text.len() <= 4096 {
+            web.citations.push(Citation { text: text.to_string(), sources: numbers });
+        }
+    }
+    for search in cand.get(37).and_then(|c| c.get(1)).and_then(Value::as_array).into_iter().flatten() {
+        let Some(results) = search.get(7).and_then(Value::as_array) else { continue };
+        web.searches += 1;
+        for r in results {
+            if web.searched.len() == MAX_SEARCHED { break; }
+            if let Some(page) = web_page(r.get(1), r.get(2), None, None) {
+                if !web.searched.iter().any(|p| p.url == page.url) { web.searched.push(page); }
+            }
+        }
+    }
+    web
 }
 
 /// Redact sensitive query parameters (`$httpHeaders`, `gsessionid`, `SID`, `at`, `key`, `f.sid`)
@@ -1440,6 +1546,53 @@ mod tests {
         assert_eq!(card.details.as_deref(), Some("* Path: card1.txt\n* Content: CARD-ONE\n"));
         assert_eq!(card.options, vec!["Always allow", "Allow once", "Don't allow"]);
         assert_eq!(cont.as_deref(), Some("AwAAAAAAAAAQANM7mBjXKZSJtBeeJBo"));
+    }
+
+    #[test]
+    fn reads_the_web_pages_an_answer_cites_once_each_and_only_http() {
+        // The shape seen live on 2026-12-20 (questions about TypeScript, Node.js and Python releases).
+        let page = |url: &str, title: &str, site: &str| serde_json::json!([url, title, "https://encrypted-tbn2.gstatic.com/favicon-tbn?q=x", "a quote", [], null, site, 0, ""]);
+        let claim = |text: &str, pages: Vec<Value>| serde_json::json!([[text, null, null, [["0", "12"]]], [1], pages, "spp_1"]);
+        let github = "https://github.com/microsoft/typescript/releases";
+        let cand = serde_json::json!(["rc_1", ["text"], [null, [
+            claim("First claim.", vec![page(github, "Releases · microsoft/TypeScript", "GitHub")]),
+            claim("Second claim.", vec![page("https://dev.to/a/b#:~:text=Dozens%20of", "TypeScript 7.1 RC", "DEV Community"), page(github, "again", "GitHub")]),
+            claim("Third claim.", vec![page("javascript:alert(1)", "bad", "x"), page("https://", "no host", "x"), page("https://www.example.org/x?y=1", " ", "")]),
+            claim("Only bad pages.", vec![page("javascript:alert(1)", "bad", "x")]),
+        ]]]);
+        let got = web_findings(cand.as_array().unwrap());
+        assert_eq!(got.sources.iter().map(|s| s.url.as_str()).collect::<Vec<_>>(), [github, "https://dev.to/a/b", "https://www.example.org/x?y=1"]);
+        assert_eq!((got.sources[0].title.as_str(), got.sources[0].site.as_str(), got.sources[0].quote.as_str()), ("Releases · microsoft/TypeScript", "GitHub", "a quote"));
+        assert_eq!((got.sources[2].title.as_str(), got.sources[2].site.as_str()), ("example.org", "example.org"), "no title or site: the host");
+        assert_eq!(got.citations, vec![
+            Citation { text: "First claim.".into(), sources: vec![1] },
+            Citation { text: "Second claim.".into(), sources: vec![2, 1] },
+            Citation { text: "Third claim.".into(), sources: vec![3] },
+        ], "each claim numbers its pages into the list; a claim with no usable page has no mark");
+        assert!(web_findings(serde_json::json!(["rc_1", ["text"], null]).as_array().unwrap()).is_empty());
+        let many: Vec<Value> = (0..30).map(|i| claim("c", vec![page(&format!("https://e.com/{i}"), "t", "s")])).collect();
+        let capped = web_findings(serde_json::json!(["rc", ["t"], [null, many]]).as_array().unwrap());
+        assert_eq!((capped.sources.len(), capped.citations.len()), (20, 20), "pages past 20 get no number, so their claims no mark");
+    }
+
+    #[test]
+    fn counts_gemini_searches_and_the_pages_they_found() {
+        let result = |url: &str, title: &str| serde_json::json!(["https://encrypted-tbn0.gstatic.com/favicon", url, title]);
+        let entry = |results: Vec<Value>| serde_json::json!([[], "Searched the web", "Google Search", "logo", [], null, null, results]);
+        let mut cand: Vec<Value> = vec![Value::Null; 38];
+        cand[37] = serde_json::json!([["thoughts"], [
+            entry(vec![result("https://docs.python.org/3/whatsnew/3.15.html", "What's New In Python 3.15"), result("https://python.org/downloads/", "Download Python")]),
+            entry(vec![result("https://python.org/downloads/", "Download Python again"), result("ftp://x", "bad")]),
+            serde_json::json!([[], "Something else"]),
+        ]]);
+        let got = web_findings(&cand);
+        assert_eq!(got.searches, 2, "an entry without results is not a search");
+        assert_eq!(got.searched.iter().map(|p| (p.site.as_str(), p.title.as_str())).collect::<Vec<_>>(),
+            [("docs.python.org", "What's New In Python 3.15"), ("python.org", "Download Python")]);
+        let mut turn = WebFindings::default();
+        turn.merge(&got);
+        turn.merge(&WebFindings { searches: 1, searched: vec![got.searched[0].clone()], ..Default::default() });
+        assert_eq!((turn.searches, turn.searched.len()), (3, 2), "searches add up, pages once each");
     }
 
     #[test]

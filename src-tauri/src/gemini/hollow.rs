@@ -285,6 +285,9 @@ pub struct HollowTurnResult {
     pub text: String,
     pub thoughts: String,
     pub generated_images: Vec<String>,
+    /// What Gemini's own Google Search gave the answer: cited pages, claims, the pages it found
+    /// (protocol.rs `web_findings`).
+    pub web: super::protocol::WebFindings,
     pub conversation_id: Option<String>,
     pub reply_id: Option<String>,
     pub continuation_token: Option<String>,
@@ -1471,6 +1474,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                 text: String::new(),
                 thoughts: String::new(),
                 generated_images: Vec::new(),
+                web: Default::default(),
                 conversation_id: None,
                 reply_id: None,
                 continuation_token: None,
@@ -1509,6 +1513,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut text = String::new();
     let mut thoughts = String::new();
     let mut generated_images = Vec::new();
+    let mut web = super::protocol::WebFindings::default();
     let mut conversation_id = None;
     let mut reply_id = None;
     let mut continuation_token = None;
@@ -1664,6 +1669,9 @@ pub(crate) async fn run_turn_streaming_with_id(
                                 changed = true;
                             }
                         }
+                        if !frame.web.is_empty() {
+                            web = frame.web.clone();
+                        }
                         if !frame.generated_images.is_empty() {
                             generated_images = frame.generated_images.clone();
                             progress.generated_images = frame.generated_images;
@@ -1780,6 +1788,7 @@ pub(crate) async fn run_turn_streaming_with_id(
         text,
         thoughts,
         generated_images,
+        web,
         conversation_id,
         reply_id,
         continuation_token,

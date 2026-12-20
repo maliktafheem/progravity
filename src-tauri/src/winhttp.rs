@@ -137,7 +137,8 @@ impl HttpPage {
                 return Err(format!("web callback context: {e}"));
             }
             let buffer = std::ptr::addr_of_mut!((*io).buffer) as usize;
-            let headers = w!("Accept-Encoding: identity\r\n");
+            // Markdown first where a site offers it (as Claude Code's WebFetch asks), then HTML.
+            let headers = w!("Accept-Encoding: identity\r\nAccept: text/markdown, text/html;q=0.9, text/plain;q=0.8, application/pdf;q=0.7, */*;q=0.5\r\n");
             WinHttpSendRequest(req.0, Some(headers.as_wide()), None, 0, 0, context)
                 .map_err(|e| format!("send web request: {e}"))?;
             Ok(Self { req, _conn: conn, _session: session, events, buffer })
@@ -198,7 +199,7 @@ impl HttpPage {
             let chunk = self.completed().await?;
             if chunk.is_empty() { return Ok(body); }
             if body.len() + chunk.len() > limit {
-                return Err("The page exceeds the 2 MiB download limit.".into());
+                return Err(format!("The page exceeds the {} MiB download limit.", limit / (1024 * 1024)));
             }
             body.extend_from_slice(&chunk);
         }
@@ -517,7 +518,10 @@ mod unix_imp {
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .map_err(|e| e.to_string())?;
-            let response = client.get(&url).send().await.map_err(|e| e.to_string())?;
+            let response = client.get(&url)
+                .header("Accept", "text/markdown, text/html;q=0.9, text/plain;q=0.8, application/pdf;q=0.7, */*;q=0.5")
+                .header("Accept-Encoding", "identity")
+                .send().await.map_err(|e| e.to_string())?;
             let status = response.status().as_u16();
             let headers = response.headers().clone();
             Ok(Self {
@@ -544,9 +548,7 @@ mod unix_imp {
             let mut out = Vec::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
                 if out.len() + chunk.len() > limit {
-                    let take = limit.saturating_sub(out.len());
-                    out.extend_from_slice(&chunk[..take]);
-                    break;
+                    return Err(format!("The page exceeds the {} MiB download limit.", limit / (1024 * 1024)));
                 }
                 out.extend_from_slice(&chunk);
             }

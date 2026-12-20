@@ -6,6 +6,7 @@
 
 **Use Gemini as a coding agent on Windows.**
 
+A free, open-source AI coding agent for Windows, in the spirit of Claude Code and Codex, that runs on Gemini.<br>
 Tell Gemini what you want in plain words. It reads your project, edits files and runs commands,<br>
 and you see each step in the app. All you need is your Google account: no API key and no extra cost.
 
@@ -34,13 +35,19 @@ The Gemini website gives your plan every model it includes, and Progravity works
 
 <br>
 
+https://github.com/user-attachments/assets/9cbd2f0d-3827-4e0a-ad67-288ffbc793d1
+
+<sub>Progravity in 25 seconds, with music (turn the sound on). Every screen is the app itself.</sub>
+
+<br>
+
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.png">
-  <img src=".github/assets/hero-dark.png" width="900" alt="A Progravity chat. Gemini added a --json option to a project. The plan and the changed file are in the panel on the right.">
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.webp">
+  <img src=".github/assets/hero-dark.webp" width="900" alt="A finished Progravity chat: Gemini added a --json flag to the export command and a test for it. The answer, the command it ran and Changed 2 files with Undo are in the middle; the plan with every step done is on the right.">
 </picture>
 
-[Get started](#get-started) &ensp;|&ensp; [Features](#features) &ensp;|&ensp; [Privacy](#privacy) &ensp;|&ensp; [Questions](#questions)
+[Get started](#get-started) &ensp;|&ensp; [Features](#features) &ensp;|&ensp; [Privacy](#privacy) &ensp;|&ensp; [Questions](#questions) &ensp;|&ensp; [Website](https://maliktafheem.github.io/progravity/)
 
 </div>
 
@@ -122,7 +129,7 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - **Deep research:** type `/deepresearch` and a question. Gemini reads the web for 5 to 60 minutes while you keep working, and Progravity saves the report with its sources in your project
 - **Chats without a project:** ask anything under **Chats**, no folder needed. Files such a chat makes stay in a folder of its own, and **Move to project** takes them into a project later
 - Let Gemini take screenshots of your app to check its own work
-- Let Gemini read web pages, such as documentation or an error message
+- **Web research:** Gemini searches Google by itself when a question needs current facts. A line above the answer says how many pages it found, each claim gets a small number, and the pages it used are listed under the answer. It can also read a web page or a PDF you give it, such as documentation, a paper or an error message
 - Add up to five read-only folders to a project, such as your docs or another project, for Gemini to read but not change
 - Gemini asks you a question with choices when it needs a decision from you
 - Run a command yourself: start a message with `!`, such as `!git status`
@@ -130,8 +137,8 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - **Goal mode:** set a goal, and Gemini keeps working until it is met
 
 <picture>
-  <source media="(prefers-color-scheme: light)" srcset=".github/assets/working-light.png">
-  <img src=".github/assets/working-dark.png" width="900" alt="Gemini working: the files it read and changed appear one by one, and the plan updates on the right.">
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/working-light.webp">
+  <img src=".github/assets/working-dark.webp" width="900" alt="Gemini working: its steps so far, such as Wrote test/export-json.test.ts, and on the right the plan at 3 of 4 and the two files changed in this chat.">
 </picture>
 
 ### Stay in control
@@ -148,12 +155,20 @@ Choose a mode in the message box:
 
 <table>
 <tr>
-<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/approval-light.png"><img src=".github/assets/approval-dark.png" alt="Progravity asks: Allow Gemini to run a command? The command is npm run build and npm test."></picture></td>
-<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/modes-light.png"><img src=".github/assets/modes-dark.png" alt="The mode menu: Plan, Ask first, Accept edits, Auto and Full access. Ask first is selected."></picture></td>
+<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/approval-light.webp"><img src=".github/assets/approval-dark.webp" alt="Progravity asks: Allow Gemini to run a command? The command is npm test, with Deny and Allow."></picture></td>
+<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/modes-light.webp"><img src=".github/assets/modes-dark.webp" alt="The mode menu over the message box: Plan, Ask first, Accept edits, Auto and Full access, each with what it allows."></picture></td>
 </tr>
 <tr>
 <td align="center"><sub>Gemini asks before it runs a command</sub></td>
 <td align="center"><sub>The five modes</sub></td>
+</tr>
+<tr>
+<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/undo-light.webp"><img src=".github/assets/undo-dark.webp" alt="Changed 2 files, and below: Undo the file edits from this reply? The files go back to how they were before it."></picture></td>
+<td width="50%"><picture><source media="(prefers-color-scheme: light)" srcset=".github/assets/sources-light.webp"><img src=".github/assets/sources-dark.webp" alt="An answer from the web: Searched the web 2 times, numbered marks after the claims, and Sources: Wikipedia and the European Commission."></picture></td>
+</tr>
+<tr>
+<td align="center"><sub>One click undoes a reply's file changes</sub></td>
+<td align="center"><sub>Web answers with their sources</sub></td>
 </tr>
 </table>
 
@@ -191,8 +206,8 @@ Choose a mode in the message box:
 - **Updates:** Progravity updates itself and checks each update's signature before it installs it.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/new-chat-dark.png">
-  <img src=".github/assets/new-chat-light.png" width="900" alt="The new chat screen, with suggestions and keyboard hints.">
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/new-chat-dark.webp">
+  <img src=".github/assets/new-chat-light.webp" width="900" alt="The new chat screen: What should Gemini work on?, the message box, suggestions and keyboard hints.">
 </picture>
 
 ## Privacy
@@ -217,6 +232,12 @@ Yes. Progravity is free and open source. It uses your Google account and the nor
 <summary><b>I got a Google AI plan through Jio or a student offer. Do I get its best models?</b></summary>
 <br>
 Yes. Progravity uses the Gemini website, which gives your plan the same models as the Gemini app: Gemini Helium with Google AI Plus, Gemini Neon with Pro, and Gemini Carbon as well with Ultra. Google Antigravity treats these plans as trials and locks those models, but the Gemini website does not.
+</details>
+
+<details>
+<summary><b>How is it different from Antigravity, Gemini CLI, Claude Code or Codex?</b></summary>
+<br>
+They are all coding agents. Claude Code and Codex need a Claude or ChatGPT plan. Antigravity and Gemini CLI are Google's own tools and count your plan their own way: Antigravity treats Jio, student and other trial plans as trials, with fewer models. Progravity works through the Gemini website with the Google account you already have, so you get the models and limits your plan shows there. It is a Windows desktop app, not a terminal tool or an editor, and it works with any editor you like.
 </details>
 
 <details>

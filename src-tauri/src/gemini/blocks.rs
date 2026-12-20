@@ -5,6 +5,64 @@
 //! only — never raw HTML. Only `http://` and `https://` links are permitted in `href`.
 use serde_json::{json, Value};
 
+/// A citation mark in the text handed to [`markdown_to_blocks_with_images`]: the source numbers
+/// between two private-use characters, so it can never collide with what Gemini wrote. The parser
+/// turns it into an inline span `{ s: "", cite: [n, ..] }`, which adds no text, so the work
+/// fold's text anchors (chat/reply_trace.rs) stay where they were.
+const CITE_OPEN: char = '\u{E000}';
+const CITE_CLOSE: char = '\u{E001}';
+
+/// `text` with a citation mark after each claim Gemini's web pages back (protocol.rs
+/// `web_findings`), as Claude shows its search citations. A claim is found by its own words,
+/// from where the previous one ended; one Gemini quotes differently, or that ends inside a code
+/// fence, gets no mark, and one ending inside an inline code span gets it after the span.
+pub fn cite(text: &str, citations: &[super::protocol::Citation]) -> String {
+    let mut marks: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut from = 0;
+    for c in citations {
+        let claim = c.text.trim_end();
+        if claim.is_empty() { continue; }
+        let Some(start) = text[from..].find(claim).map(|i| i + from).or_else(|| text.find(claim)) else { continue };
+        let mut end = start + claim.len();
+        from = end;
+        if text[..end].lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1 { continue; }
+        let line = text[..end].rfind('\n').map_or(0, |i| i + 1);
+        if text[line..end].matches('`').count() % 2 == 1 {
+            match text[end..].find('`') { Some(i) => end += i + 1, None => continue }
+        }
+        match marks.iter_mut().find(|(at, _)| *at == end) {
+            Some((_, numbers)) => numbers.extend(c.sources.iter().filter(|n| !numbers.contains(n)).collect::<Vec<_>>()),
+            None => marks.push((end, c.sources.clone())),
+        }
+    }
+    marks.sort_by_key(|(at, _)| *at);
+    let mut out = String::with_capacity(text.len() + marks.len() * 8);
+    let mut last = 0;
+    for (at, numbers) in marks {
+        out.push_str(&text[last..at]);
+        out.push(CITE_OPEN);
+        out.push_str(&numbers.iter().map(u8::to_string).collect::<Vec<_>>().join(","));
+        out.push(CITE_CLOSE);
+        last = at;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Text where a citation mark cannot show (code, a formula, a link label, a table cell) loses it.
+fn uncited(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains(CITE_OPEN) { return s.into(); }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find(CITE_OPEN) {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + CITE_OPEN.len_utf8()..];
+        rest = after.find(CITE_CLOSE).map_or("", |close| &after[close + CITE_CLOSE.len_utf8()..]);
+    }
+    out.push_str(rest);
+    out.into()
+}
+
 /// Strip Gemini's inline citation markers (`[cite: 1]`, `[cite: 1, 2]`, `[cite: 1-3]`) from
 /// prose while preserving fenced code blocks (`` ``` ``) and inline code spans (`` `...` ``).
 pub fn strip_citation_markers(input: &str) -> String {
@@ -423,7 +481,7 @@ fn is_table_separator(s: &str) -> bool {
 
 fn parse_table_row(s: &str) -> Vec<String> {
     let inner = s.trim().trim_start_matches('|').trim_end_matches('|');
-    inner.split('|').map(|cell| cell.trim().to_string()).collect()
+    inner.split('|').map(|cell| uncited(cell.trim()).into_owned()).collect()
 }
 
 fn parse_inline(s: &str) -> Vec<Value> {
@@ -439,6 +497,17 @@ fn parse_inline(s: &str) -> Vec<Value> {
     };
 
     while i < bytes.len() {
+        // A citation mark (`cite`): its source numbers, no text.
+        if s[i..].starts_with(CITE_OPEN) {
+            let body = &s[i + CITE_OPEN.len_utf8()..];
+            if let Some(close) = body.find(CITE_CLOSE) {
+                let numbers: Vec<u8> = body[..close].split(',').filter_map(|n| n.parse().ok()).filter(|n| *n > 0).collect();
+                flush(&mut buf, &mut spans);
+                if !numbers.is_empty() { spans.push(json!({ "s": "", "cite": numbers })); }
+                i += CITE_OPEN.len_utf8() + close + CITE_CLOSE.len_utf8();
+                continue;
+            }
+        }
         // Inline math: $...$ (non-space inner boundaries so currency like `$5` stays plain text)
         if bytes[i] == b'$' && !s[i..].starts_with("$$") {
             if let Some(end) = s[i + 1..].find('$') {
@@ -450,7 +519,7 @@ fn parse_inline(s: &str) -> Vec<Value> {
                     && !inner.ends_with(' ')
                 {
                     flush(&mut buf, &mut spans);
-                    spans.push(json!({ "s": inner, "code": true }));
+                    spans.push(json!({ "s": uncited(inner), "code": true }));
                     i += end + 2;
                     continue;
                 }
@@ -461,7 +530,7 @@ fn parse_inline(s: &str) -> Vec<Value> {
             if let Some(end) = s[i + 1..].find('`') {
                 flush(&mut buf, &mut spans);
                 let code = &s[i + 1..i + 1 + end];
-                spans.push(json!({ "s": code, "code": true }));
+                spans.push(json!({ "s": uncited(code), "code": true }));
                 i += end + 2;
                 continue;
             }
@@ -502,7 +571,7 @@ fn parse_inline(s: &str) -> Vec<Value> {
                             && (href.starts_with("https://") || href.starts_with("http://"))
                         {
                             flush(&mut buf, &mut spans);
-                            spans.push(json!({ "s": label, "href": href }));
+                            spans.push(json!({ "s": uncited(label), "href": href }));
                             i = after_br + 1 + close_par + 1;
                             continue;
                         }
@@ -521,6 +590,31 @@ fn parse_inline(s: &str) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marks_each_cited_claim_where_it_ends_and_never_in_code() {
+        use super::super::protocol::Citation;
+        let c = |text: &str, sources: Vec<u8>| Citation { text: text.into(), sources };
+        let md = "The latest is **Python 3.15.3**, from December 8.\n\nIt adds `lazy` imports and UTF-8 by default.\n\n```\ncode claim\n```";
+        let cited = cite(md, &[
+            c("The latest is **Python 3.15.3**, from December 8.", vec![1]),
+            c("It adds `lazy", vec![2]),
+            c("UTF-8 by default.", vec![2, 3]),
+            c("code claim", vec![4]),
+            c("words Gemini never wrote", vec![5]),
+        ]);
+        assert_eq!(markdown_to_blocks(&cited), json!([
+            { "t": "p", "c": [{ "s": "The latest is " }, { "s": "Python 3.15.3", "b": true }, { "s": ", from December 8." }, { "s": "", "cite": [1] }] },
+            { "t": "p", "c": [{ "s": "It adds " }, { "s": "lazy", "code": true }, { "s": "", "cite": [2] }, { "s": " imports and UTF-8 by default." }, { "s": "", "cite": [2, 3] }] },
+            { "t": "code", "lang": "", "s": "code claim" },
+        ]), "{cited:?}");
+        assert_eq!(cite(md, &[]), md, "no claims, no change");
+        let same = cite("One. Two.", &[c("One.", vec![1]), c("One.", vec![2])]);
+        assert_eq!(markdown_to_blocks(&same)[0]["c"][1], json!({ "s": "", "cite": [1, 2] }), "a claim not found after the last falls back to its first place");
+        let merged = cite("A fact.", &[c("A fact.", vec![1]), c("fact.", vec![2])]);
+        assert_eq!(markdown_to_blocks(&merged)[0]["c"][1], json!({ "s": "", "cite": [1, 2] }), "claims ending together share one mark");
+        assert_eq!(uncited("a\u{E000}1\u{E001}b\u{E000}2"), "ab", "a stray mark never shows");
+    }
 
     #[test]
     fn code_inside_bold_or_italic_stays_code() {

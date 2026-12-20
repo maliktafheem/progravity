@@ -1030,11 +1030,19 @@ async fn mcp_request(a: At, request: Request) -> Response {
                         Ok(file) => crate::chat::interaction::queue_media(&a.dest, &file),
                         Err(e) => Err(e),
                     },
-                    Ok(a) if tool == "web_fetch" => tokio::select! {
-                        biased;
-                        _ = crate::chat::wait_for_stop(a.dest.turn) => Err("The web fetch was stopped.".into()),
-                        result = tools::call_in(a.dest.chat.clone(), a.project, a.deadline, tool, &args) => result,
-                    },
+                    Ok(a) if tool == "web_fetch" => {
+                        let read = tokio::select! {
+                            biased;
+                            _ = crate::chat::wait_for_stop(a.dest.turn) => Err("The web fetch was stopped.".into()),
+                            result = tools::call_in(a.dest.chat.clone(), a.project.clone(), a.deadline, tool, &args) => result,
+                        };
+                        // A PDF with a question: Gemini reads the file itself on an extra page, as
+                        // view_media does, from the copy just downloaded (web_fetch.rs `cached_pdf`).
+                        match read {
+                            Ok(page) if page["pdf"] == true && args.get("question").is_some() => crate::vision::call(&a, tool, &args).await,
+                            other => other,
+                        }
+                    }
                     Ok(a) if crate::mcp_client::TOOLS.contains(&tool) => {
                         let turn = a.dest.turn;
                         tokio::select! {
@@ -1083,6 +1091,11 @@ async fn mcp_request(a: At, request: Request) -> Response {
                         "still running".into()
                     } else if let Some(c) = v["exit_code"].as_i64() {
                         format!("exit {c}")
+                    } else if let Some(to) = v["moved_to"].as_str() {
+                        // web_fetch: another site; the next call reads it (and asks again).
+                        format!("moved to {}", url::Url::parse(to).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())).unwrap_or_else(|| "another site".into()))
+                    } else if v["pdf"] == true {
+                        "a PDF".into()
                     } else if let Some(c) = v["content"].as_str() {
                         plural(c.lines().count(), "line")
                     } else if let Some(s) = v["summary"].as_str() {

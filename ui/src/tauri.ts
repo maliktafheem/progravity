@@ -174,7 +174,8 @@ export interface TerminalSnapshot {
 /** MathML as data: [tag, attributes, ...children]. The app rebuilds it from an allowlist, never as markup. */
 export type MathNode = [string, Record<string, string>, ...(MathNode | string)[]];
 /** `m`: the formula (then `s` is its LaTeX source). */
-export interface Inline { s: string; b?: boolean; i?: boolean; code?: boolean; href?: string; m?: MathNode }
+/** `cite`: a citation mark, no text: the numbers of the reply's `sources` that back the words before it. */
+export interface Inline { s: string; b?: boolean; i?: boolean; code?: boolean; href?: string; m?: MathNode; cite?: number[] }
 /** A highlight.js token of a code block: its text and kind ("keyword", "string", …). */
 export interface Token { s: string; k?: string }
 export type Block =
@@ -233,9 +234,16 @@ export interface Message {
   account_note?: string;
   /** Gemini applied one of the Google account's own skills (Customize › Skills) in this reply. */
   skills?: boolean;
+  /** The web pages the answer cites from Gemini's own Google Search, numbered from 1 by `cite` marks (protocol.rs `web_findings`). */
+  sources?: WebSource[];
+  /** The pages Gemini's own Google Search found for this reply, and how many searches it ran. */
+  searched?: WebSource[];
+  searches?: number;
   /** A reply's text between its steps: the work fold in order, and the answer after the last step (reply_trace.rs). */
   segments?: { work: ({ blocks: Block[] } | { tool: number })[]; answer: Block[] } | null;
 }
+/** `quote`: the words on the page that back the answer (cited pages only). */
+export interface WebSource { url: string; title: string; site: string; quote?: string }
 /** `tokens`: the old conversation's upper estimate; `previous`: its Gemini path; `preamble`: what the new one got. */
 export interface Handoff { tokens: number; previous: string | null; preamble_tokens: number; reason: 'auto' | 'compact' | 'account' | 'fork' | 'rewind'; preamble: string; snapshot?: string }
 export interface HandoffPreview { tokens: number; preamble: string; preamble_tokens: number; has_snapshot: boolean }

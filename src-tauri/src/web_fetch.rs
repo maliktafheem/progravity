@@ -3,7 +3,8 @@ use crate::{tools, winhttp::HttpPage};
 use serde_json::{json, Value};
 use std::{
     net::{IpAddr, SocketAddr},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use url::{Host, Position, Url};
 
@@ -14,6 +15,66 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_CHARS: usize = 24_000;
 const MAX_REDIRECTS: usize = 5;
 const MAX_WAIT: Duration = Duration::from_secs(30);
+/// A PDF is handed to Gemini whole (`question`), so it may be larger than a text page.
+const MAX_PDF: usize = 20 * 1024 * 1024;
+/// A page read once is reused this long, as Claude Code's WebFetch does: paging through a long
+/// page and asking about a PDF read the same copy instead of downloading it again.
+const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Under this many characters an HTML page most likely builds its text with scripts.
+const SCRIPT_PAGE_CHARS: usize = 200;
+
+/// A page as read: readable text, or a PDF's bytes.
+#[derive(Clone)]
+enum Got {
+    Text { url: Url, kind: String, title: Option<String>, text: Arc<str> },
+    Pdf { url: Url, bytes: Arc<Vec<u8>> },
+}
+
+impl Got {
+    fn size(&self) -> usize {
+        match self { Got::Text { text, .. } => text.len(), Got::Pdf { bytes, .. } => bytes.len() }
+    }
+}
+
+struct Cached { key: String, at: Instant, got: Got }
+static CACHE: Mutex<Vec<Cached>> = Mutex::new(Vec::new());
+
+fn cached(key: &str) -> Option<Got> {
+    let mut cache = CACHE.lock().unwrap();
+    cache.retain(|e| e.at.elapsed() < CACHE_TTL);
+    cache.iter().find(|e| e.key == key).map(|e| e.got.clone())
+}
+
+fn keep(key: &str, got: &Got) {
+    let mut cache = CACHE.lock().unwrap();
+    cache.retain(|e| e.key != key && e.at.elapsed() < CACHE_TTL);
+    cache.push(Cached { key: key.to_string(), at: Instant::now(), got: got.clone() });
+    while cache.len() > 1 && cache.iter().map(|e| e.got.size()).sum::<usize>() > CACHE_BYTES {
+        cache.remove(0);
+    }
+}
+
+/// The PDF `url` pointed to, if it was read in the last 15 minutes: its file name and bytes, for
+/// Gemini to read it (vision.rs, `web_fetch` with a question).
+pub(crate) fn cached_pdf(url: &str) -> Option<(String, Arc<Vec<u8>>)> {
+    let key = target(url, None).ok()?.to_string();
+    match cached(&key)? {
+        Got::Pdf { url, bytes } => {
+            let name = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("")
+                .chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')).take(80).collect::<String>();
+            let name = if name.to_ascii_lowercase().ends_with(".pdf") && name.len() > 4 { name } else { "page.pdf".into() };
+            Some((name, bytes))
+        }
+        Got::Text { .. } => None,
+    }
+}
+
+/// Same site: the same host, give or take a leading `www.`.
+fn same_site(a: &Url, b: &Url) -> bool {
+    let host = |u: &Url| u.host_str().unwrap_or("").trim_start_matches("www.").to_ascii_lowercase();
+    host(a) == host(b)
+}
 
 fn public(ip: IpAddr) -> bool {
     match ip {
@@ -164,12 +225,13 @@ fn mime(content_type: &str) -> Result<String, String> {
             | "text/json"
             | "application/xml"
             | "text/xml"
+            | "application/pdf"
     ) || (kind.starts_with("application/")
         && (kind.ends_with("+json") || kind.ends_with("+xml")))
     {
         return Ok(kind);
     }
-    Err("Unsupported content type. Use an HTML, plain text, Markdown, JSON or XML page. PDFs, images and binaries are unavailable.".into())
+    Err("Unsupported content type. Use an HTML, plain text, Markdown, JSON, XML or PDF page. Images and binaries are unavailable.".into())
 }
 
 fn result(
@@ -198,7 +260,17 @@ fn result(
     })
 }
 
-async fn fetch(mut url: Url, offset: usize, max_chars: usize) -> Result<Value, String> {
+/// What one download gave: the page, or the address of another site it redirected to.
+enum Fetched {
+    Page(Got),
+    Moved(Url),
+}
+
+/// Download `start`, following redirects on the same site. A redirect to another site is not
+/// followed: Gemini gets its address and calls again, so that call is checked and approved on its
+/// own (the host rules apply to the new site too), as Claude Code's WebFetch does.
+async fn download(start: &Url) -> Result<Fetched, String> {
+    let mut url = start.clone();
     for hop in 0..=MAX_REDIRECTS {
         let addr = address(&url).await?;
         let mut page = HttpPage::open(
@@ -218,6 +290,9 @@ async fn fetch(mut url: Url, offset: usize, max_chars: usize) -> Result<Value, S
                 if url.scheme() == "https" && next.scheme() == "http" {
                     return Err("The page redirected from HTTPS to HTTP.".into());
                 }
+                if !same_site(start, &next) {
+                    return Ok(Fetched::Moved(next));
+                }
                 url = next;
             }
             301 | 302 | 303 | 307 | 308 => return Err("The page exceeded five redirects.".into()),
@@ -232,14 +307,21 @@ async fn fetch(mut url: Url, offset: usize, max_chars: usize) -> Result<Value, S
                             .into(),
                     );
                 }
+                let limit = if kind == "application/pdf" { MAX_PDF } else { MAX_BODY };
                 if page
                     .header("Content-Length")?
                     .and_then(|s| s.parse::<u64>().ok())
-                    .is_some_and(|n| n > MAX_BODY as u64)
+                    .is_some_and(|n| n > limit as u64)
                 {
-                    return Err("The page exceeds the 2 MiB download limit.".into());
+                    return Err(format!("The page exceeds the {} MiB download limit.", limit / (1024 * 1024)));
                 }
-                let bytes = page.body(MAX_BODY).await?;
+                let bytes = page.body(limit).await?;
+                if kind == "application/pdf" {
+                    if !bytes.starts_with(b"%PDF-") {
+                        return Err("The server called the page a PDF, but it is not one.".into());
+                    }
+                    return Ok(Fetched::Page(Got::Pdf { url, bytes: Arc::new(bytes) }));
+                }
                 let text =
                     std::str::from_utf8(&bytes).map_err(|_| "The page is not UTF-8 text.")?;
                 let text = text.trim_start_matches('\u{feff}');
@@ -274,11 +356,9 @@ async fn fetch(mut url: Url, offset: usize, max_chars: usize) -> Result<Value, S
                     .await
                     .map_err(|_| "Could not render the HTML page.")??;
                     drop(cancel);
-                    return Ok(result(
-                        &url, &kind, html.title, &html.text, offset, max_chars,
-                    ));
+                    return Ok(Fetched::Page(Got::Text { url, kind, title: html.title, text: html.text.into() }));
                 }
-                return Ok(result(&url, &kind, None, text, offset, max_chars));
+                return Ok(Fetched::Page(Got::Text { url, kind, title: None, text: text.into() }));
             }
             status => return Err(format!("The page returned HTTP {status}.")),
         }
@@ -286,15 +366,45 @@ async fn fetch(mut url: Url, offset: usize, max_chars: usize) -> Result<Value, S
     unreachable!("the last allowed redirect is handled in the loop")
 }
 
+/// The tool result for a page: a slice of its text, or what a PDF needs to be read.
+fn answer(requested: &Url, got: &Got, offset: usize, max_chars: usize, question: bool, from_cache: bool) -> Value {
+    let mut out = match got {
+        Got::Text { url, kind, title, text } => {
+            let mut out = result(url, kind, title.clone(), text, offset, max_chars);
+            if offset == 0 && matches!(kind.as_str(), "text/html" | "application/xhtml+xml") && text.trim().chars().count() < SCRIPT_PAGE_CHARS {
+                out["note"] = json!("The page has almost no text without JavaScript, which this reader does not run. It probably loads its content with scripts: try the site's documentation, an API, or another source.");
+            } else if question {
+                out["note"] = json!("question applies to PDFs only. The page text is below.");
+            }
+            out
+        }
+        Got::Pdf { url, bytes } => json!({
+            "untrusted_web_content": true,
+            "url": url.as_str(),
+            "content_type": "application/pdf",
+            "pdf": true,
+            "bytes": bytes.len(),
+            "note": "This link is a PDF. To read it, call web_fetch again with the same url and a question about it: Gemini then reads the PDF itself, tables and pictures included, and answers. The download is kept for 15 minutes.",
+        }),
+    };
+    if from_cache { out["from_cache"] = json!(true); }
+    if requested != got_url(got) { out["requested_url"] = json!(requested.as_str()); }
+    out
+}
+
+fn got_url(got: &Got) -> &Url {
+    match got { Got::Text { url, .. } | Got::Pdf { url, .. } => url }
+}
+
 pub async fn call(args: &Value) -> Result<Value, String> {
     let args = args
         .as_object()
-        .ok_or("Expected a URL and optional offset and max_chars.")?;
+        .ok_or("Expected a URL and optional offset, max_chars and question.")?;
     if args
         .keys()
-        .any(|key| !matches!(key.as_str(), "url" | "offset" | "max_chars"))
+        .any(|key| !matches!(key.as_str(), "url" | "offset" | "max_chars" | "question"))
     {
-        return Err("Expected only url, offset and max_chars.".into());
+        return Err("Expected only url, offset, max_chars and question.".into());
     }
     let url = target(
         args.get("url")
@@ -314,13 +424,36 @@ pub async fn call(args: &Value) -> Result<Value, String> {
     if !(1..=MAX_CHARS).contains(&max_chars) {
         return Err("max_chars must be between 1 and 24000.".into());
     }
+    let question = match args.get("question") {
+        None => false,
+        Some(q) => {
+            q.as_str().map(str::trim).filter(|q| !q.is_empty() && q.len() <= 4000)
+                .ok_or("question must be a nonempty text of up to 4000 bytes.")?;
+            true
+        }
+    };
+    let key = url.to_string();
+    if let Some(got) = cached(&key) {
+        return Ok(answer(&url, &got, offset, max_chars, question, true));
+    }
     let time = tools::time_left().unwrap_or(MAX_WAIT).min(MAX_WAIT);
     if time.is_zero() {
         return Err("The web fetch deadline has expired.".into());
     }
-    tokio::time::timeout(time, fetch(url, offset, max_chars))
+    let fetched = tokio::time::timeout(time, download(&url))
         .await
-        .map_err(|_| "The web fetch timed out.".to_string())?
+        .map_err(|_| "The web fetch timed out.".to_string())??;
+    match fetched {
+        Fetched::Moved(to) => Ok(json!({
+            "url": url.as_str(),
+            "moved_to": to.as_str(),
+            "note": "The page moved to another site. To read it, call web_fetch with moved_to as the url; that call is checked and approved on its own.",
+        })),
+        Fetched::Page(got) => {
+            keep(&key, &got);
+            Ok(answer(&url, &got, offset, max_chars, question, false))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -417,11 +550,8 @@ mod tests {
             );
         }
         assert!(!page.text.contains("omitted") && !page.text.contains("javascript:"));
-        assert!(
-            mime("application/pdf").is_err()
-                && mime("image/png").is_err()
-                && mime("application/octet-stream").is_err()
-        );
+        assert!(mime("image/png").is_err() && mime("application/octet-stream").is_err());
+        assert_eq!(mime("application/pdf").unwrap(), "application/pdf");
         assert_eq!(
             mime("Application/JSON; charset=UTF-8").unwrap(),
             "application/json"
@@ -435,6 +565,34 @@ mod tests {
         assert_eq!(last["content"], "𐐀z");
         assert_eq!(last["truncated"], false);
         assert!(last["next_offset"].is_null());
+    }
+
+    #[test]
+    fn reuses_a_page_for_15_minutes_and_redirects_to_another_site_ask_again() {
+        let page = target("https://docs.example.com/guide", None).unwrap();
+        assert!(same_site(&page, &target("https://docs.example.com/guide/", None).unwrap()));
+        assert!(same_site(&target("https://example.com/a", None).unwrap(), &target("https://www.example.com/a", None).unwrap()));
+        assert!(!same_site(&page, &target("https://example.com/guide", None).unwrap()), "another host is another site");
+        assert!(!same_site(&page, &target("https://evil.test.example.org/", None).unwrap()));
+
+        let text = Got::Text { url: page.clone(), kind: "text/html".into(), title: None, text: "x".repeat(300).into() };
+        keep(page.as_str(), &text);
+        let again = answer(&page, &cached(page.as_str()).unwrap(), 100, 50, false, true);
+        assert_eq!((again["offset"].as_u64(), again["from_cache"].as_bool()), (Some(100), Some(true)));
+        let short = Got::Text { url: page.clone(), kind: "text/html".into(), title: None, text: "Loading…".into() };
+        assert!(answer(&page, &short, 0, 50, false, false)["note"].as_str().unwrap().contains("JavaScript"));
+
+        let pdf_url = target("https://example.com/papers/Attention%20Is.pdf", None).unwrap();
+        let pdf = Got::Pdf { url: pdf_url.clone(), bytes: Arc::new(b"%PDF-1.7 ...".to_vec()) };
+        keep(pdf_url.as_str(), &pdf);
+        let told = answer(&pdf_url, &pdf, 0, 100, false, false);
+        assert_eq!((told["pdf"].as_bool(), told["bytes"].as_u64()), (Some(true), Some(12)));
+        assert!(told["note"].as_str().unwrap().contains("question"));
+        let (name, bytes) = cached_pdf(pdf_url.as_str()).unwrap();
+        assert_eq!((name.as_str(), bytes.len()), ("Attention20Is.pdf", 12), "a safe file name from the path");
+        assert!(cached_pdf(page.as_str()).is_none(), "a text page is not a PDF");
+        CACHE.lock().unwrap().iter_mut().for_each(|e| e.at -= CACHE_TTL);
+        assert!(cached(page.as_str()).is_none() && cached_pdf(pdf_url.as_str()).is_none(), "gone after 15 minutes");
     }
 
     #[test]

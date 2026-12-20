@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Progravity",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "identifier": "com.progravity.app",
   "build": {
     "frontendDist": "../ui/dist",
@@ -36,13 +36,13 @@
       "nsis"
     ],
     "createUpdaterArtifacts": true,
-    "licenseFile": "../LICENSE",
+    "licenseFile": "assets/installer-license.txt",
     "icon": [
       "icons/icon.ico",
       "icons/icon.png"
     ],
     "resources": {
-      "../LICENSE": "licenses/LICENSE.txt",
+      "assets/installer-license.txt": "licenses/LICENSE.txt",
       "assets/THIRD-PARTY-NOTICES.txt": "licenses/THIRD-PARTY-NOTICES.txt",
       "assets/gemma4-NOTICE.txt": "licenses/gemma4-NOTICE.txt",
       "assets/gemma4-LICENSE.txt": "licenses/gemma4-LICENSE.txt"

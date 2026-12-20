@@ -57,6 +57,12 @@ async fn stage(a: &Admit, tool: &str, args: &Value) -> Result<(MediaUploads, Val
         let slot = if window.is_some() { &WINDOW } else { &DESKTOP };
         return capture_on_thread(slot, window, capture::png)?.await.map_err(|e| e.to_string())?;
     }
+    if tool == "web_fetch" {
+        let url = args["url"].as_str().ok_or("url is missing.")?;
+        let (name, bytes) = crate::web_fetch::cached_pdf(url)
+            .ok_or("The PDF is no longer kept. Call web_fetch again with the same url and question.")?;
+        return Ok((MediaUploads::written(&name, &bytes)?, json!({ "url": url, "content_type": "application/pdf", "bytes": bytes.len() })));
+    }
     let rel = args["path"].as_str().ok_or("path is missing.")?.to_string();
     let (root, shown) = (a.project.clone(), rel.clone());
     let staged = tokio::task::spawn_blocking(move || {
@@ -121,7 +127,7 @@ fn take_pending(key: &str, turn: u64) -> Option<Pending> {
 }
 
 fn look_key(chat: &str, tool: &str, args: &Value, question: &str) -> String {
-    json!([chat, tool, args.get("path"), args.get("window"), args.get("portrait"), args.get("images"), question]).to_string()
+    json!([chat, tool, args.get("path"), args.get("url"), args.get("window"), args.get("portrait"), args.get("images"), question]).to_string()
 }
 
 /// What a look brings back: Gemini's answer, or the image, video or track generate_image,
@@ -140,6 +146,7 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
         "generate_video" => ("prompt", "prompt is missing. Describe the video to make."),
         "generate_music" => ("prompt", "prompt is missing. Describe the music to make."),
         "screenshot" => ("question", "question is missing. Say what you need to know from the screenshot."),
+        "web_fetch" => ("question", "question is missing. Say what you need to know from the PDF."),
         _ => ("question", "question is missing. Say what you need to know about the file, or set attach to true to get the file with the next message."),
     };
     let question = args[field].as_str().map(str::trim).filter(|q| !q.is_empty()).ok_or(missing)?.to_string();

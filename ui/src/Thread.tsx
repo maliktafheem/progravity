@@ -1,6 +1,6 @@
 // The conversation: the user's messages, Gemini's steps and answers, and its requests for approval.
 // Everything from Gemini is rendered as text, never as HTML.
-import { createElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { createContext, createElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   Check, ChevronRight, Copy, FilePen, FilePlus, FileText, FolderPlus, FolderTree, Hand, Image as ImageIcon, Keyboard, ListTodo,
@@ -8,14 +8,14 @@ import {
   OctagonX, CircleAlert, CircleSlash, History, Users, Puzzle, BookmarkPlus, ScreenShare, Pencil, Play, RotateCcw, WrapText, ChevronUp, ChevronDown, Search, X, MessageSquareText, Square, CornerDownRight, Info,
 } from 'lucide-react';
 import { LimitCard } from './Accounts';
-import type { BangBlock, CheckSummary, TurnReceipt, Block, Handoff, HookRunEvent, Inline, InputRequest, StepRequest, MathNode, Message, Token, ToolEvent } from './tauri';
+import type { BangBlock, CheckSummary, TurnReceipt, Block, Handoff, WebSource, HookRunEvent, Inline, InputRequest, StepRequest, MathNode, Message, Token, ToolEvent } from './tauri';
 import { RequestCard, StepCard } from './Input';
 import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
 import { GeneratedImage, LookStrip } from './Looks';
 import { FindingCards } from './Findings';
 import { extractFindings } from './review';
 import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, typedText, type Line } from './logic';
-import { addProject, approve, openCheck, openFile, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
+import { addProject, approve, openCheck, openFile, openLink, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
 const stopTurn = () => { const s = useApp.getState(); if (s.running && s.running === s.chat) void send(); };
@@ -32,6 +32,7 @@ const TOOL_ICONS: Record<string, typeof FileText> = {
 
 function Inlines({ parts }: { parts?: Inline[] }) {
   return (parts ?? []).map((p, i) => {
+    if (p.cite) return <span key={i}>{p.cite.map(n => <Cite key={n} n={n} />)}</span>;
     if (p.m) return <Tip key={i} label={p.s}><span className="math-inline"><MathView node={p.m} /></span></Tip>;
     const file = p.code && !p.href ? filePath(p.s) : null;
     let node: ReactNode = p.code ? <code>{p.s}</code> : p.s;
@@ -69,6 +70,84 @@ const TOKEN: Record<string, string> = {
 };
 
 /** The app-wide Wrap switch for long lines, as a small toggle in a code, diff, file or output header. */
+/** The web pages an answer cites from Gemini's own Google Search (protocol.rs `web_sources`), as
+ *  Gemini's site shows them under an answer. Each opens in the browser; two pages of one site differ by title. */
+/** The reply's cited pages, for the citation marks in its text (numbered from 1). */
+const CiteSources = createContext<WebSource[]>([]);
+
+/** What a cited page says, in a tooltip: the site, the page, and the words that back the answer. */
+function SourceTip({ s }: { s: WebSource }) {
+  return (
+    <span className="block">
+      <span className="block font-semibold">{s.site}</span>
+      {s.title !== s.site && <span className="block">{s.title}</span>}
+      {s.quote && <span className="mt-1 block opacity-80">“{s.quote}”</span>}
+    </span>
+  );
+}
+
+/** A page opens in the browser, never in the app. */
+function SourceLink({ s, className, label, children }: { s: WebSource; className: string; label?: string; children: ReactNode }) {
+  return (
+    <Tip label={<SourceTip s={s} />}>
+      <a href={s.url} aria-label={label} className={className} onClick={e => { e.preventDefault(); openLink(s.url); }} onAuxClick={e => e.preventDefault()}>{children}</a>
+    </Tip>
+  );
+}
+
+/** A citation mark after a claim, as Claude marks its search citations: the page's number in Sources. */
+function Cite({ n }: { n: number }) {
+  const s = useContext(CiteSources)[n - 1];
+  return s ? <SourceLink s={s} className="cite" label={`Source ${n}: ${s.site}, ${s.title}`}>{n}</SourceLink> : null;
+}
+
+function Sources({ sources, className }: { sources: WebSource[]; className?: string }) {
+  return (
+    <div className={cx('flex items-start gap-2', className)}>
+      <span className="inline-flex h-7 shrink-0 items-center gap-1.5 text-xs text-muted"><Globe size={13} aria-hidden="true" />Sources</span>
+      <ol aria-label="Sources" className="flex min-w-0 flex-wrap gap-1.5">
+        {sources.map((s, i) => (
+          <li key={s.url} className="min-w-0">
+            <SourceLink s={s} className="inline-flex h-7 max-w-[300px] min-w-0 items-center gap-1.5 rounded-lg pr-2.5 pl-1.5 text-xs text-text-2 ring-1 ring-line hover:bg-fill hover:text-text">
+              <span className="cite !ml-0 shrink-0" aria-hidden="true">{i + 1}</span>
+              <span className="shrink-0 font-medium">{s.site}</span>
+              {s.title !== s.site && <span className="min-w-0 truncate text-muted">{s.title}</span>}
+            </SourceLink>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+/** Gemini searched Google before it answered, as Codex shows its searches: how often, and the
+ *  pages it found, cited or not. Gemini does not send the words it searched for. */
+function Searched({ m }: { m: Message }) {
+  const n = m.searches ?? 0;
+  const pages = m.searched ?? [];
+  if (!n) return null;
+  return (
+    <details data-searched className="group -mx-2 mb-1">
+      <summary className="flex h-7 cursor-pointer list-none items-center gap-2.5 rounded-lg px-2 text-sm hover:bg-fill [&::-webkit-details-marker]:hidden">
+        <span className="flex w-4 shrink-0 justify-center"><Search size={14} className="text-muted" aria-hidden="true" /></span>
+        <span className="shrink-0 font-medium">{n === 1 ? 'Searched the web' : `Searched the web ${n} times`}</span>
+        <span className="ml-auto shrink-0 pl-3 text-xs text-muted tabular-nums">{pages.length} {pages.length === 1 ? 'page' : 'pages'}</span>
+        <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" aria-hidden="true" />
+      </summary>
+      <ul aria-label="Pages found" className="mt-1 mb-2 flex flex-col pl-[34px]">
+        {pages.map(p => (
+          <li key={p.url} className="min-w-0">
+            <SourceLink s={p} className="-mx-1.5 flex h-6 min-w-0 items-center gap-2 rounded-md px-1.5 text-xs hover:bg-fill">
+              <span className="shrink-0 font-medium text-text-2">{p.site}</span>
+              {p.title !== p.site && <span className="min-w-0 truncate text-muted">{p.title}</span>}
+            </SourceLink>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 export function WrapToggle({ className }: { className?: string }) {
   const wrap = useApp(s => s.wrap);
   return (
@@ -660,6 +739,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
   const delivery = m.receipt?.delivery;
   const uncertain = !live && delivery === 'uncertain' && !!m.id;
   return (
+    <CiteSources.Provider value={m.sources ?? []}>
     <article data-turn data-live={live || undefined} className="group/msg mb-8">
       {m.account_note && <AppNote className="mb-2">{m.account_note}</AppNote>}
       {hasWork && (
@@ -679,12 +759,14 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
           <ChevronRight size={14} aria-hidden="true" className={cx('pointer-events-none shrink-0 text-muted transition-transform', open && 'rotate-90')} />
         </div>
       )}
+      {!live && (open || !hasWork) && <div className={cx(hasWork ? 'pl-[26px]' : 'mb-1.5')}><Searched m={m} /></div>}
       {open && (seg ? <Work work={seg.work} tools={tools} /> : tools.length > 0 && <Steps tools={tools} live={live} />)}
       {/* A shut fold still shows what the user said while Gemini worked, and after which step. */}
       {!open && steers.length > 0 && <div className="pl-[26px]">{steers.map((x, i) => <SteerMark key={i} text={x.text} after={x.after} />)}</div>}
       {live && !blocks.length && !m.ask && !m.offer && !request && !step && <p className="gem-text pl-[26px] text-[13px] font-medium">{m.status || 'Thinking'}</p>}
       {/* Under an open fold with text between steps, a wider gap sets the answer apart from that text. */}
       {parsedReview.blocks.length > 0 && <div data-answer className={cx(hasWork && 'pl-[26px]', hasWork && (open && seg ? 'mt-3' : 'mt-1'))}><Blocks blocks={parsedReview.blocks} /></div>}
+      {!live && !!m.sources?.length && <Sources sources={m.sources} className={cx('mt-3', hasWork && 'pl-[26px]')} />}
       {(parsedReview.cleanReview || parsedReview.findings.length > 0) && <div className={cx(hasWork && 'pl-[26px]')}><FindingCards findings={parsedReview.findings} cleanReview={parsedReview.cleanReview} /></div>}
       {live && m.offer && <div className={cx(hasWork && 'pl-[26px]')}><LimitCard offer={m.offer} /></div>}
       {live && m.ask ? <Safe key={String(m.ask.id)} what="approval"><AskCard ask={m.ask} /></Safe> : null}
@@ -719,8 +801,9 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
       {!live && delivery === 'resent' && <AppNote className="mt-1 pl-[26px]">You sent this message again; the reply is below.</AppNote>}
       {!live && <div className={cx(hasWork && 'pl-[26px]')}><ReplyChanges m={m} /><ReplyChecks m={m} /></div>}
       {!live && undo && m.id && <div className={cx(hasWork && 'pl-[26px]')}><UndoEdits key={m.id} m={m} /></div>}
-      {!live && answer.length > 0 && <div className={cx(HOVER_ACTIONS, '-mb-7 mt-1', hasWork && 'pl-[26px]', !hasWork && '-ml-1.5')}><CopyAction text={blocksMarkdown(answer)} label="Copy reply" /></div>}
+      {!live && answer.length > 0 && <div className={cx(HOVER_ACTIONS, '-mb-7 mt-1', hasWork && 'pl-[26px]', !hasWork && '-ml-1.5')}><CopyAction text={blocksMarkdown(answer) + (m.sources?.length ? `\n\nSources:\n${m.sources.map((x, i) => `${i + 1}. [${x.title}](${x.url})`).join('\n')}` : '')} label="Copy reply" /></div>}
     </article>
+    </CiteSources.Provider>
   );
 });
 

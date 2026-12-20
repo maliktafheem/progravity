@@ -2,6 +2,14 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.9
+
+- **Sources under web answers.** When Gemini answers from Google Search, the pages it used now show under the answer as a numbered list, and a small number after each sentence shows which page it came from. Point at a number to see the site, the page title and the line Gemini took from it; click to open the page in your browser. Copy reply includes the numbers and the links.
+- **"Searched the web".** Above such an answer, a line says how many times Gemini searched and how many pages it found. Open it to see them all.
+- **Gemini reads PDFs on the web.** Give Gemini a link to a PDF, such as a paper or a manual, and it reads the whole PDF itself and answers your question about it.
+- **Faster, safer web pages.** A page Gemini reads is kept for 15 minutes, so reading the next part of a long page does not download it again. Pages that offer Markdown send it. When a link moves to another website, Gemini asks you again before it opens the new site. A page that shows nothing without JavaScript now says so, instead of looking empty.
+- Going back to an older Progravity and then updating again no longer shows Chats twice in the sidebar.
+
 ## 1.0.8
 
 - **Music.** Ask for a track, or type `/music` and a description, and Gemini makes one with its music tool (Lyria). It plays under the reply, and it is saved as an MP3 in your project when the work needs it, such as `assets/theme.mp3`. Undo and Put back cover the file, as they do for images and videos.

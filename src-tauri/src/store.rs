@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{path::PathBuf, sync::Mutex};
 
+/// A web page a reply cites (gemini/protocol.rs `web_sources`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSource {
+    pub url: String,
+    pub title: String,
+    pub site: String,
+    /// The words on the page that back the answer, as Gemini quoted them (cited pages only).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
+}
+
 const MAX_CHATS: usize = 300;
 const MAX_MESSAGES: usize = 200;
 const MAX_PENDING_BANGS: usize = 5;
@@ -97,6 +108,14 @@ pub struct Message {
     /// Gemini applied one of the account's own skills (Customize › Skills) in this reply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skills: bool,
+    /// The web pages Gemini's answer cites from its own Google Search, shown under the answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<WebSource>,
+    /// The pages Gemini's own Google Search found for this reply, and how many searches it ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searched: Vec<WebSource>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub searches: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     /// The user's attachments: name, size and whether it is an image (attach.rs `record`).
@@ -335,8 +354,13 @@ fn ensure_plain(data: &mut Data, data_dir: &Path) {
         if !known && entry.file_type().is_ok_and(|t| t.is_dir()) { let _ = std::fs::remove_dir(entry.path()); }
     }
     let path = dir.to_string_lossy().into_owned();
-    match data.projects.iter_mut().find(|p| p.plain) {
-        Some(p) => p.path = path,
+    // Found by its id too: a version before 1.0.8 drops the `plain` flag when it saves (seen
+    // 2026-12-20 after going back to 1.0.7), and a second "chats" would then appear.
+    let is_plain = |p: &Project| p.plain || p.id == PLAIN;
+    let mut seen = false;
+    data.projects.retain(|p| !is_plain(p) || !std::mem::replace(&mut seen, true));
+    match data.projects.iter_mut().find(|p| is_plain(p)) {
+        Some(p) => { p.path = path; p.plain = true; }
         None => data.projects.push(Project { id: PLAIN.into(), name: "Chats".into(), path, instructions_enabled: false,
             context_folders: Vec::new(), permission_rules: Vec::new(), approved_configs: Default::default(), plain: true }),
     }
@@ -1977,6 +2001,22 @@ mod tests {
         assert_eq!(chat("Temperature -5 Check"), "Temperature -5 Check");
         assert_eq!(chat("HR2mVKMUcDhm-1"), "First prompt");
         assert_eq!(chat("@Progravity (For ask_user, step_for_you and exit_plan_mode: set key to JLtCK4hmZ88x followed by a da"), "First prompt");
+    }
+
+    #[test]
+    fn chats_saved_by_an_older_version_keep_one_built_in_chats_project() {
+        use super::*;
+        let _store = TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join("chats.json");
+        // 1.0.7 drops the `plain` flag when it saves; a duplicate must collapse too.
+        let old = serde_json::json!({ "id": "chats", "name": "Chats", "path": "x" });
+        std::fs::write(&path, serde_json::json!({ "projects": [old, old], "chats": [] }).to_string()).unwrap();
+        load(path).unwrap();
+        let plain: Vec<_> = projects().into_iter().filter(|p| p.id == PLAIN).collect();
+        assert_eq!(plain.len(), 1);
+        assert!(plain[0].plain);
+        assert_eq!(plain[0].path, dir.path().join(PLAIN_DIR).to_string_lossy());
     }
 
     #[test]

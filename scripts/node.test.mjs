@@ -1417,3 +1417,15 @@ test('publish-public looks for this PC\'s user and home folder in every written 
   const pcUser = `${os.hostname()}\\${os.userInfo().username}`;
   for (const n of [pcUser, pcUser.replaceAll('\\', '\\\\'), os.homedir(), os.homedir().replaceAll('\\', '/')]) assert.ok(names.includes(n), n);
 });
+
+test('LICENSE is the plain MIT text GitHub detects, and the installer shows it with the notice after it', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const mit = readFileSync(join(root, 'LICENSE'), 'utf8');
+  assert.match(mit, /^MIT License\n/);
+  assert.ok(mit.trimEnd().endsWith('OTHER DEALINGS IN THE\nSOFTWARE.'), 'nothing after the MIT text, or GitHub reads the licence as Other');
+  const installer = readFileSync(join(root, 'src-tauri/assets/installer-license.txt'), 'utf8');
+  assert.ok(installer.startsWith(mit.trimEnd()), 'the installer copy starts with LICENSE word for word');
+  assert.match(installer, /Before you use Progravity/);
+  const conf = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
+  assert.equal(conf.bundle.licenseFile, 'assets/installer-license.txt');
+});

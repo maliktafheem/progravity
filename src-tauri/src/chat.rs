@@ -1211,7 +1211,7 @@ pub async fn run_hollow_chat_turn(app: &AppHandle, body: &Value) -> Result<Value
         crate::accounts::mark_limit(app, res.model_name.as_deref());
     }
     let next_turn_index = final_turn_index.saturating_add(1);
-    let blocks = crate::gemini::blocks::markdown_to_blocks(&res.text);
+    let blocks = crate::gemini::blocks::markdown_to_blocks(&crate::gemini::blocks::cite(&res.text, &res.web.citations));
     let delivery = if res.ok {
         receipt::Delivery::Delivered
     } else if res.uplink_sent {
@@ -3776,6 +3776,8 @@ async fn turn_hollow(
     };
 
     let mut cards_answered = 0u32;
+    // Gemini's own searches over every reply of the turn (protocol.rs `WebFindings::merge`).
+    let mut web_turn = crate::gemini::protocol::WebFindings::default();
     let mut last_res = None;
     let mut final_turn_index = base_turn_index;
     let mut stream_err = None;
@@ -3889,6 +3891,7 @@ async fn turn_hollow(
                     text: live_text.clone(),
                     thoughts: String::new(),
                     generated_images: Vec::new(),
+                    web: Default::default(),
                     conversation_id: best_conv_id.clone(),
                     reply_id: None,
                     continuation_token: best_token.clone(),
@@ -3918,6 +3921,7 @@ async fn turn_hollow(
                 if let Some(ref rid) = turn_res.reply_id { best_reply_id = Some(rid.clone()); }
                 if let Some(ref mn) = turn_res.model_name { best_model_name = Some(mn.clone()); }
                 skills |= turn_res.skills;
+                web_turn.merge(&turn_res.web);
                 if let Some(ref tk) = turn_res.continuation_token { best_token = Some(tk.clone()); }
                 if turn_res.stopped {
                     last_res = Some(turn_res);
@@ -4073,7 +4077,8 @@ async fn turn_hollow(
     }
     // After Gemini's own images, whose placeholders count from 0; these join at the end.
     saved_images.extend(made);
-    let blocks = crate::gemini::blocks::markdown_to_blocks_with_images(&res.text, &saved_images);
+    // The marks belong to this reply's own text: its claims are cited where they stand.
+    let blocks = crate::gemini::blocks::markdown_to_blocks_with_images(&crate::gemini::blocks::cite(&res.text, &res.web.citations), &saved_images);
     let conv_path = best_conv_id
         .as_deref()
         .or(res.conversation_id.as_deref())
@@ -4167,6 +4172,13 @@ async fn turn_hollow(
         }
         if skills {
             if let Ok(reply) = c.reply(&msg) { reply.skills = true; }
+        }
+        if !web_turn.is_empty() {
+            if let Ok(reply) = c.reply(&msg) {
+                reply.sources = web_turn.sources.clone();
+                reply.searched = web_turn.searched.clone();
+                reply.searches = web_turn.searches;
+            }
         }
         Ok(())
     });

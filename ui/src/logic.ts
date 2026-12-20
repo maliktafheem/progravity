@@ -953,6 +953,7 @@ const mark = (t: string, m: string) => {
   return core ? t.slice(0, at) + m + core + m + t.slice(at + core.length) : t;
 };
 const inlineMarkdown = (c: Inline[]) => c.map(x => {
+  if (x.cite) return x.cite.map(n => `[${n}]`).join('');
   if (x.m) return `$${x.s}$`;
   let t = x.code ? `\`${x.s}\`` : x.s;
   if (x.b) t = mark(t, '**');
