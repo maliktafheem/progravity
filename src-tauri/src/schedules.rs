@@ -302,7 +302,7 @@ fn run(app: &AppHandle, id: &str, automatic: bool) -> Result<Schedule, String> {
         return Ok(saved);
     }
     let turn = NewTurn { chat: None, project: schedule.project, text: schedule.prompt,
-        files: vec![], media: vec![], mode: None, level: None, permission: schedule.permission, worker: None, resend: None };
+        files: vec![], media: vec![], mode: None, level: None, permission: schedule.permission, worker: None, confirmed_media: None, resend: None };
     let title = format!("[Schedule] {}", schedule.name);
     let mut admitted = false;
     let submitted = chat::enqueue_background(app, turn, Some(&title), schedule.last_chat.as_deref(),
@@ -409,8 +409,20 @@ fn upsert(input: ScheduleInput) -> Result<(Schedule, Vec<(String, String)>), Str
                 kind: input.kind, permission: input.permission, cadence: input.cadence, enabled: input.enabled, last_run_at: None,
                 next_run_at: due, last_chat: None, last_status: None, history: vec![] }
         };
-        let refused = !input.enabled || input.permission.rank() < next.permission.rank();
+        let moved = next.project != input.project || next.kind != input.kind;
+        let replaced = moved || next.prompt != input.prompt;
+        let refused = replaced || !input.enabled || input.permission.rank() < next.permission.rank();
         let waiting = if input.id.is_some() && refused { next.waiting() } else { vec![] };
+        // Invalidate queued work in the same transaction, before withdrawal can race dispatch.
+        if moved { next.last_chat = None; }
+        if refused {
+            for run in &mut next.history {
+                if run.status == "queued" {
+                    run.status = "cancelled".into();
+                    if next.last_run_at == Some(run.at) { next.last_status = Some(run.status.clone()); }
+                }
+            }
+        }
         next.project = input.project;
         next.name = input.name.trim().into();
         next.prompt = input.prompt;
@@ -629,16 +641,26 @@ mod tests {
 
         for (name, permission, enabled, gone) in [
             ("Renamed", Permission::Auto, true, false),
+            ("Rewritten", Permission::Auto, true, true),
+            ("Moved", Permission::Auto, true, true),
             ("Lowered", Permission::Plan, true, true),
             ("Paused", Permission::Auto, false, true),
         ] {
             let schedule = upsert(input(None, "Nightly", Permission::Auto, true)).unwrap().0;
             run(&app, &schedule.id, false).unwrap();
             assert_eq!(waiting(&schedule.id), (1, 1), "the run waits in its chat's queue");
-            schedule_edit(&app, input(Some(&schedule.id), name, permission, enabled)).unwrap();
+            let mut edited = input(Some(&schedule.id), name, permission, enabled);
+            if name == "Rewritten" { edited.prompt = "Check formatting".into(); }
+            if name == "Moved" {
+                let other = data.path().join("other");
+                std::fs::create_dir(&other).unwrap();
+                edited.project = store::add_project(other.display().to_string()).id;
+            }
+            let saved = schedule_edit(&app, edited).unwrap();
+            if name == "Moved" { assert!(saved.last_chat.is_none()); }
             let (chat, queued) = get(&schedule.id).unwrap().history.last().map(|run| (run.chat.clone().unwrap(), run.queued.clone().unwrap())).unwrap();
             if gone {
-                // Its history becomes "cancelled" through `turn_status`, as for Pause (it needs the running app).
+                assert!(check_dispatch(&schedule.id, &chat, &queued, Permission::Auto).is_err());
                 assert_eq!(waiting(&schedule.id).1, 0, "{name}: the waiting run left the queue");
                 assert!(!store::chat(&chat).unwrap().input.has_queue(), "{name}");
             } else {

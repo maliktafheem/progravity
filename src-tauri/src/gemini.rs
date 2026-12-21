@@ -88,22 +88,17 @@ impl Page {
 ///   app's peak during a long answer fell from 717-825 MB to 389-437 MB at the same speed, for
 ///   2 to 9 more CPU seconds per turn; the app's window is pixel-identical with and without it.
 ///
-/// - one renderer per site (`--process-per-site`, measured 2026-12-05, docs/research/lean-engine-round2.md):
-///   two awake Gemini pages share one renderer of about 390 MB instead of two of about 245 MB, so the
-///   WebView2 total fell from 641-650 MB to 541-549 MB, with the same reply times and no more CPU
-///   over three pairs of concurrent replies. The app's window is another site and keeps its own.
-/// - a 1 GB JavaScript heap limit (`--max-old-space-size=1024`, measured 2026-12-06): low-end mode
-///   makes Chromium size V8 for a 512 MB device, a 259 MB heap limit per renderer, and the shared
-///   renderer gives all Gemini pages one heap. Three awake pages (two subagents) reached it and
-///   V8 ended the renderer ("Reached heap limit", every page at once, 4 of 4 runs). 1 GB is about
-///   four pages' worth; it is a ceiling, not a reservation.
+/// - use WebView2's default renderer allocation. Forcing one process per site kept closed
+///   setup pages in the long-lived hollow renderer (docs/research/windows-reliability.md).
+/// - keep the 1 GB JavaScript heap ceiling. Low-end mode alone capped the heap at 259 MB
+///   in the original multi-page engine. The higher limit does not reserve memory.
 ///
 /// Setting arguments replaces wry's default `--disable-features` list, so it is repeated.
 pub fn browser_args() -> &'static str {
     static ARGS: OnceLock<String> = OnceLock::new();
     ARGS.get_or_init(|| {
         let gpu = crate::api::settings().hardware_acceleration;
-        format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache --disk-cache-size={CACHE_CAP} --enable-low-end-device-mode --process-per-site --js-flags=--max-old-space-size=1024{}",
+        format!("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,BackForwardCache --disk-cache-size={CACHE_CAP} --enable-low-end-device-mode --js-flags=--max-old-space-size=1024{}",
             if gpu { "" } else { " --disable-gpu" })
     })
 }

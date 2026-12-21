@@ -122,6 +122,9 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 
 ### Work on your code
 
+- Ask for parallel subagents to split a task. With a stable Cloudflare connection, Progravity prepares up to three workers after sign-in. You can name a model and thinking level from your account for each worker. Each uses your Gemini allowance. Workers inherit your chat permissions. For a read-only worker, use a saved agent with a tool allowlist that permits only reads.
+- Watch the Orbit mark beside the message box for activity even when you scroll away from the latest reply.
+
 - Read, search, change and create files anywhere in the project
 - Run builds, tests and scripts, with live output and a time limit
 - Attach files to a message: pictures, PDFs, Word and Excel files, code, audio and video. Large files, such as a long video, upload in small pieces with a progress line, so the app stays light
@@ -151,7 +154,7 @@ Choose a mode in the message box:
 | **Ask first** | Read files. It asks before each change and each command. This is the default. |
 | **Accept edits** | Read and change files. It asks before commands. |
 | **Auto** | Most things. It asks before risky commands and before touching sensitive files. |
-| **Full access** | Everything, screenshots included. It never asks. |
+| **Full access** | Project tools and screenshots run without asking. Image, video and music generation still need your confirmation. |
 
 <table>
 <tr>

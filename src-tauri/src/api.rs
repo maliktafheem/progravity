@@ -542,7 +542,9 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     if settings.compact_at.is_some_and(|n| !(50_000..=900_000).contains(&n)) {
         return Err("Context handoff must be off or between 50,000 and 900,000 tokens.".into());
     }
-    let notebooks_on = settings.notebooks && !self::settings().notebooks;
+    let previous = self::settings();
+    let notebooks_on = settings.notebooks && !previous.notebooks;
+    let more_workers = settings.subagents > previous.subagents;
     {
         let mut current = SETTINGS.lock().unwrap();
         settings.tray_note_shown = current.as_ref().is_some_and(|saved| saved.tray_note_shown);
@@ -554,6 +556,10 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     }
     SAVED.notify_waiters();
     crate::awake::refresh(&app);
+    if more_workers && connect::current() == "connected" {
+        let count = subagents();
+        tauri::Manager::state::<crate::server::Shared>(&app).lock().unwrap().prepare_workers(count);
+    }
     if notebooks_on { crate::notebooks::kick(&app); }
     Ok(())
 }

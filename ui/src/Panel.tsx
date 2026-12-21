@@ -40,11 +40,12 @@ function StateIcon({ s }: { s: AgentStatus }) {
 
 /** One line under a subagent: why it waits, what it did last, or how it ended. */
 function agentLine(a: AgentInfo): string {
-  if (a.status === 'queued') return a.waiting ? `Waiting: ${a.waiting}` : 'Waiting for a free Gemini page';
+  if (a.status === 'queued') return a.waiting || 'Waiting for a free Gemini page';
   if (a.error && !ACTIVE.includes(a.status)) return forYou(a.error);
   const steps = `${a.steps} ${a.steps === 1 ? 'step' : 'steps'}`;
   const last = a.recent_steps?.at(-1);
-  return last && ACTIVE.includes(a.status) ? `${steps}, now: ${last}` : steps;
+  if (!ACTIVE.includes(a.status)) return `${STATE[a.status].word}, ${steps}`;
+  return last ? `${steps}, now: ${last}` : steps;
 }
 
 /** A panel section. With nothing to list it is one line, "None yet", and says what it will hold on hover
@@ -70,8 +71,9 @@ function Agents() {
   const { agents, available } = useApp(useShallow(s => ({ agents: s.agents, available: !!s.core?.subagentsAvailable })));
   if (!agents.length && !available) return null;
   const active = agents.filter(a => ACTIVE.includes(a.status)).length;
-  const done = agents.length - active;
-  const count = [active && `${active} active`, done && `${done} finished`].filter(Boolean).join(', ');
+  const done = agents.filter(a => a.status === 'done').length;
+  const stopped = agents.length - active - done;
+  const count = [active && `${active} active`, done && `${done} done`, stopped && `${stopped} incomplete`].filter(Boolean).join(', ');
   return (
     <Section icon={Bot} title="Subagents" count={count} empty={!agents.length && 'When Gemini hands part of the work to a subagent, it shows here. Click one to watch it.'}
       action={active > 1 ? <button type="button" onClick={() => void stopAgents(null)} className="text-xs font-normal text-text-2 hover:text-text">Stop all</button> : undefined}>

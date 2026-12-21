@@ -76,9 +76,10 @@ pub fn snapshot(app: &AppHandle) -> Snapshot {
     let g = state.lock().unwrap();
     let mut accounts: Vec<_> = g.saved.accounts().cloned().collect();
     accounts.sort_by_key(|a| (a.created_at, a.label.clone()));
+    let now = store::now();
     let accounts = accounts.into_iter().map(|a| serde_json::json!({
         "id": a.id, "label": a.label, "googleName": a.google_name, "googleEmail": a.google_email,
-        "createdAt": a.created_at, "lastUsedAt": a.last_used_at, "usage": a.usage, "linked": a.linked,
+        "createdAt": a.created_at, "lastUsedAt": a.last_used_at, "usage": if usage_current(&a, "current", now) { &a.usage } else { &Value::Null }, "linked": a.linked,
     })).collect();
     Snapshot { active_id: g.saved.account.id.clone(), accounts }
 }
@@ -250,14 +251,19 @@ pub fn linked(app: &AppHandle) {
 const HOUR: u64 = 60 * 60 * 1_000;
 const LIMIT_WINDOW: u64 = 5 * HOUR;
 
+fn usage_current(account: &Account, pool: &str, now: u64) -> bool {
+    let window = if pool == "current" { LIMIT_WINDOW } else { 7 * 24 * HOUR };
+    now.saturating_sub(account.usage_at) < window
+        && account.usage[pool]["reset_at"].as_u64().is_none_or(|reset| now < reset)
+}
+
 fn eligible(account: &Account, from: &str, model: Option<&str>, now: u64) -> bool {
     if account.id == from || !account.linked { return false; }
     if account.limit.as_ref().is_some_and(|l| {
         now < l.until && (model.is_none() || l.model.is_none() || l.model.as_deref() == model)
     }) { return false; }
-    let age = now.saturating_sub(account.usage_at);
-    !(age < LIMIT_WINDOW && account.usage["current"]["used"].as_u64() == Some(100)
-        || age < 7 * 24 * HOUR && account.usage["weekly"]["used"].as_u64() == Some(100))
+    !["current", "weekly"].into_iter().any(|pool|
+        usage_current(account, pool, now) && account.usage[pool]["used"].as_u64() == Some(100))
 }
 
 fn select<'a>(accounts: impl Iterator<Item = &'a Account>, from: &str, model: Option<&str>, now: u64) -> Option<&'a Account> {
@@ -440,6 +446,9 @@ fn account_selection_skips_unlinked_and_observed_limits() {
     assert_eq!(next(&second, &third, Some("Neon")), Some(third.id.clone()));
     third.usage = serde_json::json!({ "weekly": { "used": 100 } });
     third.usage_at = now;
+    third.usage["current"] = serde_json::json!({"used": 100, "reset_at": now});
+    assert!(!usage_current(&third, "current", now));
+    assert!(usage_current(&third, "weekly", now));
     assert_eq!(next(&second, &third, Some("Neon")), None);
     assert_eq!(select([&first, &second, &third].into_iter(), &first.id, Some("Neon"), now + 2).unwrap().id, second.id);
 }

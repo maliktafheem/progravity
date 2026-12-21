@@ -133,7 +133,7 @@ pub(crate) fn segment_needs_approval(words: &[String]) -> bool {
     let Some((head, args)) = words.split_first() else { return false };
     let name = executable_name(head);
     if shell_wrapper(&name) || args.iter().any(|arg| arg == "--%") { return true; }
-    if args.iter().any(|arg| owner_path(arg)) { return true; }
+    if words.iter().any(|arg| owner_path(arg)) { return true; }
     match name.as_str() {
         "remove-item" | "clear-content" | "rm" | "del" | "erase" | "rd" | "rmdir" | "ri"
         | "remove" | "clc" | "unlink" | "shred" | "deltree" => true,
@@ -341,6 +341,7 @@ mod tests {
             "npm test; if ($?) { }",
             "Get-Content .env",
             "type config\\.env.local",
+            "./.progravity/check.ps1",
             "Set-Content $HOME\\.progravity\\hooks.json '{}'",
             "Copy-Item evil.ps1 .git\\hooks\\pre-commit",
             "Write-Output '' > .agents/ignore",

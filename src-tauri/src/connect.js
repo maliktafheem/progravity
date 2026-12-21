@@ -59,7 +59,8 @@ async (step, a) => {
       const signInUrl = gemini && !account && document.querySelector('a[href^="https://accounts.google.com/ServiceLogin"], a[href^="https://accounts.google.com/signin/"], a[href^="https://accounts.google.com/v3/signin/"]')?.href;
       return {
         signedIn: gemini && (location.pathname === '/app' || location.pathname.startsWith('/app/'))
-          && !!account && !!document.querySelector('rich-textarea'),
+          && !!account && !!(document.querySelector('rich-textarea')
+            || document.querySelector('[role="textbox"][contenteditable="true"][aria-label="Ask Gemini"]')),
         googleAccounts: location.origin === 'https://accounts.google.com',
         accountLabel: gemini ? account?.getAttribute('aria-label') : undefined,
         signInUrl,
@@ -68,7 +69,7 @@ async (step, a) => {
     case 'open_connectors': {
       if (!location.pathname.startsWith('/customize/connectors')) {
         // One click once the button exists opened the menu on 8 of 8 fresh page loads (2026-12-01).
-        (await until('Settings button', () => document.querySelector('button[aria-label=Settings]'))).click();
+        (await until('Settings button', () => document.querySelector('button[aria-label=Settings], button[aria-label="Settings and help"]'))).click();
         (await until('settings menu', () => document.querySelector('a[href="/personalization-settings"]'))).click();
         (await until('connectors link', () => document.querySelector('a[href="/customize/connectors"]'))).click();
       }

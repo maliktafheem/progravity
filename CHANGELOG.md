@@ -2,6 +2,23 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.12
+
+### Parallel work and long chats
+
+- Progravity prepares worker connections in the background after sign-in. The main chat can select a different available model and thinking level for each worker. The sidebar distinguishes finished, failed and stopped work.
+- Long chats carry worker outcomes into the next conversation. Larger pasted handoffs fit in the queue. When Gemini overlooks recorded tool results, Progravity can give them back without rerunning completed work.
+- Progress notes stay inside the activity list. The composer shows when Gemini is working or reconnecting. A short network interruption can resume the same reply without resending your message. A stalled reply keeps the text received so far. A send error clears when you switch chats or try again.
+
+### Everyday improvements
+
+- Gemini gets clearer guidance on checking assumptions, reporting results, and grouping related edits. Named workers see their tool restrictions.
+- A finished media preview can be saved in the same reply. Collecting a pending generation uses the original approval.
+- Notebook sync recognizes an empty account. Notebook errors no longer hold up unrelated chat deletions.
+- Closing the temporary Google setup page can release its memory while chat stays open.
+
+The first setup of worker connections can take a few minutes. Once linked, Progravity reuses them on the same account.
+
 ## 1.0.11
 
 - **Slow answers are no longer cut off.** Gemini sometimes takes more than a minute to start a reply, especially on big tasks. Before, Progravity gave up after 60 s with "Gemini sent no reply content within 60 s", even though Gemini was still working, and later messages could fail the same way. Now a slow start gets the same time as any pause in a reply.

@@ -7,13 +7,13 @@ import { Popover } from '@base-ui/react/popover';
 import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Music, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
 import type { Perm } from './tauri';
 import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount } from './logic';
-import { cancelMediaGen, confirmMediaGen, dismissUndoToast, goToRunning, loadModes, MAX_FILES, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
+import { cancelMediaGen, composerActivity, confirmMediaGen, dismissUndoToast, goToRunning, loadModes, MAX_FILES, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
 import { GoalProgressBar, GoalSetupCard } from './GoalBar';
 import { QueueList } from './Input';
 import { PickerList, usePicker } from './Picker';
 import { StartupLine } from './Launch';
 import { InterruptedChats } from './Interrupted';
-import { Button, cx, IconButton, Tip } from './ui';
+import { Button, cx, IconButton, Mark, Tip } from './ui';
 
 const trigger = 'inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-sm text-text-2 transition-colors hover:bg-raised hover:text-text data-popup-open:bg-raised disabled:opacity-50';
 
@@ -521,6 +521,7 @@ function Attachments() {
 }
 
 export function Composer() {
+  const activity = useApp(composerActivity);
   const { draft, running, sending, switching, conn, project, projects, perm, enterOn, chat, files, comments, dragging, attaching, pendingSend, queued, bangBusy } = useApp(useShallow(s => ({
     queued: s.queue?.items.length ?? 0,
     draft: s.draft, running: s.running, sending: s.sending, switching: s.switching, conn: s.conn, project: s.project, pendingSend: s.pendingSend,
@@ -645,12 +646,18 @@ export function Composer() {
           </IconButton>
           <ModelMenu />
           <ModeMenu />
-          {/* Named like the model and mode beside it: an unlabelled target said nothing (audit item 13). */}
-          <Tip label="Gemini keeps working over several replies until a goal is met, within a turn limit you set (also /goal)">
-            <button type="button" disabled={here} onClick={() => openGoalSetup(draft.trim())} className={trigger}>
-              <Target size={14} /><span className="@max-md:sr-only">Goal</span>
-            </button>
-          </Tip>
+          {activity ? (
+            <span role="status" data-activity className="inline-flex h-7 shrink-0 items-center gap-1.5 px-2 text-xs font-medium text-text-2">
+              <Mark size={16} className="motion-safe:animate-pulse" />
+              <span className="@max-md:sr-only">{activity}</span>
+            </span>
+          ) : (
+            <Tip label="Gemini keeps working over several replies until a goal is met, within a turn limit you set (also /goal)">
+              <button type="button" disabled={here} onClick={() => openGoalSetup(draft.trim())} className={trigger}>
+                <Target size={14} /><span className="@max-md:sr-only">Goal</span>
+              </button>
+            </Tip>
+          )}
           <span className="ml-auto" />
           <ContextRing />
           {here && steerable && (

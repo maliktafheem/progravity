@@ -96,6 +96,7 @@ fn capture_on_thread(slot: &'static tokio::sync::Semaphore, window: Option<Strin
 /// next call with the same chat, tool, file or window and question takes its answer, so a slow look
 /// never fails on the 55 s a tool call gets (owner, 2026-12-14). Dropped with its turn.
 struct Pending {
+    generation: bool,
     key: String,
     turn: u64,
     look: tokio::task::JoinHandle<Result<Got, String>>,
@@ -108,6 +109,31 @@ struct Pending {
 
 static PENDING: std::sync::Mutex<Vec<Pending>> = std::sync::Mutex::new(Vec::new());
 
+// Gemini can finish its reply before a long generation finishes. Keep the original job
+// alive and collect its preview. Never repeat the generation or extend a file grant.
+fn claim_generation(turn: u64) -> Option<Pending> {
+    let mut pending = PENDING.lock().unwrap();
+    let index = pending.iter().position(|p| p.turn == turn && p.generation)?;
+    Some(pending.swap_remove(index))
+}
+
+pub(crate) async fn finish_generations(turn: u64, chat: &str, blocks: &mut Value) -> Result<(), String> {
+    while let Some(mut job) = claim_generation(turn) {
+        let outcome = tokio::select! {
+            biased;
+            _ = chat::wait_for_stop(turn) => Err(chat::STOPPED.into()),
+            result = &mut job.look => result.unwrap_or_else(|_| Err("The generation was interrupted.".into())),
+        };
+        tokio::spawn(async move { if let Ok(images) = job.previews.await { preview::remove(&images); } });
+        let Got::Made(bytes) = outcome? else { return Err("Gemini returned no media.".into()) };
+        let out = blocks.as_array_mut().ok_or("The reply cannot display the generated media.")?;
+        let id = preview::save_generated(chat, &bytes).ok_or("The generated media could not be kept.")?;
+        out.push(json!({"t":"p","c":[{"s":"Generation finished after Gemini answered. The result is here in the chat. It has not been saved to the project."}]}));
+        out.push(json!({"t":"img","id":id,"alt":"Generated media"}));
+    }
+    Ok(())
+}
+
 /// Release unclaimed media as soon as its turn ends, even if nobody calls another tool.
 pub(crate) fn turn_ended(turn: u64) {
     let mut pending = PENDING.lock().unwrap();
@@ -119,12 +145,20 @@ pub(crate) fn turn_ended(turn: u64) {
 /// The look waiting under `key` for this turn, after dropping those of turns that ended on a
 /// path that did not call `turn_ended`.
 fn take_pending(key: &str, turn: u64) -> Option<Pending> {
-    let mut pending = PENDING.lock().unwrap();
-    for stale in pending.extract_if(.., |p| !chat::turn_active(p.turn)).collect::<Vec<_>>() {
-        tokio::spawn(async move { if let Ok(images) = stale.previews.await { preview::remove(&images); } });
+    // Admission holds the turn lock before checking pending media. Never invert that order.
+    let turns: Vec<_> = PENDING.lock().unwrap().iter().map(|p| p.turn).collect();
+    for id in turns {
+        if !chat::turn_active(id) { turn_ended(id); }
     }
+    let mut pending = PENDING.lock().unwrap();
     let i = pending.iter().position(|p| p.key == key && p.turn == turn)?;
     Some(pending.swap_remove(i))
+}
+
+pub(crate) fn awaiting_generation(turn: u64, chat: &str, tool: &str, args: &Value) -> bool {
+    let Some(prompt) = args["prompt"].as_str() else { return false };
+    let key = look_key(chat, tool, args, prompt.trim());
+    PENDING.lock().unwrap().iter().any(|p| p.turn == turn && p.key == key)
 }
 
 fn look_key(chat: &str, tool: &str, args: &Value, question: &str) -> String {
@@ -162,6 +196,7 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
     let key = look_key(&a.dest.chat, tool, args, &question);
     let mut p = match take_pending(&key, a.dest.turn) {
         Some(p) => p,
+        None if a.collect_only => return Err("That generation was already collected or is being collected. Do not start another.".into()),
         None => start(a, tool, args, question, end, key).await?,
     };
     let answer = tokio::select! {
@@ -199,8 +234,8 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
             // Kept by the app either way: the reply shows it, and save_image can save it later.
             let kept = preview::save_generated(&a.dest.chat, &bytes);
             let saved = match path {
-                Some(path) => Some(crate::tools::save_generated(a, path, bytes).await?),
-                None => None,
+                Some(path) => crate::tools::save_generated(a, path, bytes).await.map(Some),
+                None => Ok(None),
             };
             return generated_result(tool, saved, kept);
         }
@@ -214,13 +249,21 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
     Ok(result)
 }
 
-fn generated_result(tool: &str, saved: Option<Value>, kept: Option<String>) -> Result<Value, String> {
+fn generated_result(tool: &str, saved: Result<Option<Value>, String>, kept: Option<String>) -> Result<Value, String> {
+    let saved = match saved {
+        Ok(file) => file,
+        Err(error) => {
+            let Some(image) = kept else { return Err(error) };
+            return Ok(json!({ "shown": true, "images": [image], "summary": "Generated, but the file was not saved",
+                "save_error": error, "note": "Tell the user the save failed. Use save_image with a valid path when permitted. Do not regenerate." }));
+        }
+    };
     let mut result = match saved {
         Some(file) => file,
         None if kept.is_none() => return Err("Gemini generated the media, but the app could not keep a preview. It was not shown or saved. Do not generate it again without asking.".into()),
-        None if tool == "generate_video" => json!({ "shown": true, "note": "The user sees the video under your reply. To use it in the project, call save_image with an .mp4 path in a later reply." }),
-        None if tool == "generate_music" => json!({ "shown": true, "note": "The user can play the track under your reply. To use it in the project, call save_image with an .mp3 path in a later reply." }),
-        None => json!({ "shown": true, "note": "The user sees the image under your reply. To use it in the project, call save_image in a later reply, or generate it again with path." }),
+        None if tool == "generate_video" => json!({ "shown": true, "note": "The user sees the video under your reply. To use it in the project, call save_image with an .mp4 path when permitted." }),
+        None if tool == "generate_music" => json!({ "shown": true, "note": "The user can play the track under your reply. To use it in the project, call save_image with an .mp3 path when permitted." }),
+        None => json!({ "shown": true, "note": "The user sees the image under your reply. To use it in the project, use save_image when permitted. Do not generate it again." }),
     };
     if let Some(image) = kept { result["images"] = json!([image]); }
     Ok(result)
@@ -264,7 +307,7 @@ async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Insta
             _ => ask(&app, page, &files, &question, t0, live).await.map(Got::Answer),
         }
     });
-    Ok(Pending { key, turn, look, cancel, previews, result, page, t0 })
+    Ok(Pending { generation: tool.starts_with("generate_"), key, turn, look, cancel, previews, result, page, t0 })
 }
 
 /// Ask Gemini `question` about `files` in a temporary chat on `page`; its answer as Markdown.
@@ -330,7 +373,7 @@ async fn imagine(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
     let Some(url) = res.generated_images.first() else {
         let said: String = res.text.trim().chars().take(400).collect();
         return Err(if said.is_empty() { "Gemini returned no image. Try another prompt.".into() }
-                   else { format!("Gemini returned no image. It said: {said}") });
+                   else { format!("Gemini returned no image: {said}") });
     };
     live()?;
     let media = hollow::fetch_media(app, url).await?;
@@ -459,10 +502,10 @@ async fn made(app: &tauri::AppHandle, conversation: &str, reply: Option<&str>, s
             }
             VideoState::Stopped(reason) => {
                 let why = if reason.trim().is_empty() { said.to_string() } else { reason };
-                return Err(if why.is_empty() { format!("Gemini made no {what}.") } else { format!("Gemini made no {what}. It said: {why}") });
+                return Err(if why.is_empty() { format!("Gemini made no {what}.") } else { format!("Gemini made no {what}: {why}") });
             }
             VideoState::Missing if t1.elapsed() > Duration::from_secs(45) =>
-                return Err(if said.is_empty() { format!("Gemini did not start the {what}.") } else { format!("Gemini did not start the {what}. It said: {said}") }),
+                return Err(if said.is_empty() { format!("Gemini did not start the {what}.") } else { format!("Gemini did not start the {what}: {said}") }),
             VideoState::Working if t1.elapsed() > Duration::from_secs(600) => return Err(format!("The {what} was not ready after 10 minutes.")),
             VideoState::Missing | VideoState::Working => tokio::time::sleep(Duration::from_secs(6)).await,
         }
@@ -750,12 +793,20 @@ async fn a_pending_generation_matches_its_references_and_is_released_with_its_tu
     let cancelled = Arc::new(AtomicBool::new(false));
     let turn = u64::MAX;
     PENDING.lock().unwrap().push(Pending {
-        key: key("first.png"), turn, look: tokio::spawn(async { Ok(Got::Made(vec![1])) }),
+        generation: true, key: key("first.png"), turn, look: tokio::spawn(async { Ok(Got::Made(vec![1])) }),
         cancel: Cancel(cancelled.clone()), previews: tokio::spawn(async { vec![] }),
         result: Value::Null, page: Page::EXTRA, t0: Instant::now(),
     });
     // Another reference image is another request (take_pending would also sweep this inactive turn).
     assert_ne!(key("first.png"), key("other.png"));
+    let args = json!({"images":["first.png"], "prompt":"edit"});
+    assert!(awaiting_generation(turn, "chat", "generate_image", &args));
+    assert!(!awaiting_generation(turn - 1, "chat", "generate_image", &args));
+    assert!(!awaiting_generation(turn, "chat", "generate_image", &json!({"prompt":"edit"})));
+    assert!(claim_generation(turn - 1).is_none());
+    let job = claim_generation(turn).unwrap();
+    assert!(claim_generation(turn).is_none());
+    PENDING.lock().unwrap().push(job);
     turn_ended(turn - 1);
     assert!(!cancelled.load(Ordering::SeqCst));
     turn_ended(turn);
@@ -766,10 +817,14 @@ async fn a_pending_generation_matches_its_references_and_is_released_with_its_tu
 #[test]
 fn generation_needs_a_preview_or_a_saved_file() {
     let tool = "generate_video";
-    assert!(generated_result(tool, None, None).is_err());
+    let partial = generated_result(tool, Err("File exists".into()), Some("chat/id".into())).unwrap();
+    assert_eq!(partial["images"][0], "chat/id");
+    assert_eq!(partial["save_error"], "File exists");
+    assert!(partial.get("path").is_none());
+    assert!(generated_result(tool, Ok(None), None).is_err());
     let saved = json!({ "path": "clip.mp4" });
-    assert_eq!(generated_result(tool, Some(saved.clone()), None).unwrap(), saved);
-    let shown = generated_result(tool, None, Some("chat/id".into())).unwrap();
+    assert_eq!(generated_result(tool, Ok(Some(saved.clone())), None).unwrap(), saved);
+    let shown = generated_result(tool, Ok(None), Some("chat/id".into())).unwrap();
     assert_eq!(shown["shown"], true);
     assert_eq!(shown["images"], json!(["chat/id"]));
 }

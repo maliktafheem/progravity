@@ -42,7 +42,7 @@ impl Scene {
     fn turn(&self, chat: Option<&str>, text: &str, permission: Permission) -> NewTurn {
         NewTurn {
             chat: chat.map(str::to_owned), project: self.project.clone(), text: text.into(), files: vec![], media: vec![],
-            mode: Some(sim::MODEL.into()), level: None, permission, worker: None, resend: None,
+            mode: Some(sim::MODEL.into()), level: None, permission, worker: None, confirmed_media: None, resend: None,
         }
     }
 
@@ -104,6 +104,7 @@ async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it()
     let title = entry_title(&scene, 0);
     let mut slow = Downlink::new();
     let mut silent = Downlink::new();
+    let mut stalled = Downlink::new();
     let sim = Sim::install(vec![
         Reply::Stream(vec![
             slow.chunk(&[frame()]),
@@ -120,6 +121,13 @@ async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it()
             Ev::Wait(Duration::from_secs(50)),
             silent.chunk(&[frame().text("Too late.").done()]),
         ]),
+        Reply::Stream(vec![
+            stalled.chunk(&[frame().text("Partial")]),
+            Ev::Wait(Duration::from_secs(200)),
+            stalled.chunk(&[frame(), frame().text("Partial")]),
+            Ev::Wait(Duration::from_secs(50)),
+            stalled.chunk(&[frame().text("Too late.").done()]),
+        ]),
     ]);
     let chat = scene.send(None, "First", Permission::Auto).await;
     assert_eq!(reply_text(&chat), "Ready.");
@@ -127,7 +135,10 @@ async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it()
     assert!(sim.calls()[0].1.to_string().contains("first line"));
     let chat = scene.send(Some(&chat.id), "Second", Permission::Auto).await;
     assert_eq!(chat.messages.last().unwrap().error.as_deref(), Some("Gemini sent no reply content within 240 s."));
-    assert_eq!(sim.sends().len(), 2);
+    let partial = scene.send(None, "Third", Permission::Auto).await;
+    assert!(partial.messages.last().unwrap().error.as_deref().unwrap().contains("incomplete"));
+    assert_eq!(reply_text(&partial), "Partial");
+    assert_eq!(sim.sends().len(), 3);
     assert_eq!(sim.open_streams(), 0);
 }
 
@@ -648,8 +659,9 @@ async fn a_subagent_runs_on_its_own_worker_page() {
             d.chunk(&[Frame::of("5c0ffee9", REPLY2).model(sim::MODEL).tool(1, &worker_title, 1)]),
             Ev::Call { entry: 1, tool: "read_file".into(), args: json!({ "path": "notes.txt" }) },
             d.chunk(&[Frame::of("5c0ffee9", REPLY2).tool(1, &worker_title, 4)]),
-            d.chunk(&[Frame::of("5c0ffee9", REPLY2).text("notes.txt says first line.").token("t9").done()]),
+            d.chunk(&[Frame::of("5c0ffee9", REPLY2).text("I could not read because this session started with zero remaining tool calls.").token("t9").done()]),
         ]),
+        answer("5c0ffee9", "notes.txt says first line."),
     ]);
     let parent = scene.send(None, "Read notes.txt with a subagent", Permission::Auto).await;
     crate::connect::status(&scene.app, "connected");
@@ -664,7 +676,9 @@ async fn a_subagent_runs_on_its_own_worker_page() {
     agents::test_clear();
 
     let sends = sim.sends();
-    assert_eq!(sends.len(), 2, "the parent's reply and the subagent's brief");
+    assert_eq!(sends.len(), 3, "the worker recovers in its own conversation");
+    assert!(sends[2].prompt.contains("first line"));
+    assert_eq!(sim.calls().len(), 1, "recovery reuses the read result");
     assert!(sends[1].prompt.contains("you are a subagent") && sends[1].prompt.contains("Read notes.txt"), "{}", sends[1].prompt);
     assert_eq!(sends[1].tool_mentions, 1, "the subagent's page names its own connector");
     assert!(sim.calls()[0].1.to_string().contains("first line"), "{}", sim.calls()[0].1);
@@ -2270,11 +2284,16 @@ async fn chats_go_into_their_projects_notebooks_and_a_moved_chat_takes_its_files
     let notebook = sim.notebooks().into_iter().find(|(_, n)| *n == format!("Progravity: {name}")).unwrap().0;
     let rest = store::conversations(|c| c.project == scene.project);
     assert_eq!(rest.len(), 4, "{rest:?}");
+    // A notebook outage must not block a user's separate conversation deletions.
+    crate::notebooks::pause_notebooks_for_test(&account, true);
     crate::notebooks::forget(&scene.app, rest.clone(), project, || store::remove_project(&scene.project, || {})).unwrap();
     notebooks_settled(&scene.app).await;
     for url in &rest {
         assert!(sim.deleted().contains(&url.replace("/app/", "c_")), "{url} in {:?}", sim.deleted());
     }
+    assert!(sim.notebooks().iter().any(|(id, _)| *id == notebook));
+    crate::notebooks::pause_notebooks_for_test(&account, false);
+    notebooks_settled(&scene.app).await;
     assert!(!sim.notebooks().iter().any(|(id, _)| *id == notebook), "{:?}", sim.notebooks());
     assert_eq!(sim.notebooks().len(), 1);
     assert_eq!(sim.notebooks()[0].1, "Progravity: Chats");

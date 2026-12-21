@@ -77,7 +77,12 @@ describe('liveSegments', () => {
   const p = { t: 'p' as const, c: [{ s: 'x' }] };
   it('places text only when it names the first steps shown, in order', () => {
     const seg = { work: [{ blocks: [p] }, { tool: 0 }, { tool: 1 }], answer: [p] };
-    expect(liveSegments(seg, 2)).toBe(seg);
+    const pending = { work: [...seg.work, { blocks: [p] }], answer: [] };
+    expect(liveSegments(seg, 2)).toEqual(pending);
+    expect(liveSegments(pending, 2)).toBe(pending);
+    expect(seg.answer).toEqual([p]); // The saved split still owns the final answer.
+    const plain = { work: [], answer: [p] };
+    expect(liveSegments(plain, 0)).toEqual({ work: [{ blocks: [p] }], answer: [] });
     expect(liveSegments(seg, 1)).toBeNull();
     // A step that arrived before the text caught up: the text so far is text between steps.
     expect(liveSegments(seg, 3)).toEqual({ work: [...seg.work, { blocks: [p] }, { tool: 2 }], answer: [] });

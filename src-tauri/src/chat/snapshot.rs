@@ -115,7 +115,7 @@ pub(super) fn reserve(
     }
     runs[page.i()] = Some(Run {
         harness: false,
-        snapshot: true,
+        snapshot: true, confirmed_media: None,
         turn,
         queued_id: None,
         project_id: c.project,

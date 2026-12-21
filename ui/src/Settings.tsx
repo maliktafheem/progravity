@@ -129,7 +129,7 @@ function Subagents() {
   const items = (['1', '2', '3'] as const).map(v => ({ value: v, label: v }));
   return (
     <Group title="Subagents">
-      <Row label="Subagents at once" text="How many subagents work at the same time; more wait their turn. Each sends its own prompts to Gemini, so more at once use your Gemini limit faster. They share Progravity's one hidden Gemini page and add little memory. Each gets its own connection to Progravity the first time it is needed.">
+      <Row label="Subagents at once" text="Progravity connects this many subagents in the background after sign-in. They share one hidden Gemini page. Running more at once uses your Gemini limit faster.">
         <Segmented label="Subagents at once" value={n} onChange={v => void setSubagents(Number(v))} items={items} />
       </Row>
       {note && <p role="status" className="px-4 py-3 text-xs leading-relaxed text-text-2">{note}</p>}

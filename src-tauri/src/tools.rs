@@ -224,8 +224,8 @@ fn replace(text: &str, edit: &Replacement) -> Result<(String, usize), String> {
     Ok((text.replace(old, new), n))
 }
 
-// ponytail: keep one edit per chat for the 32 most recent editors; older retry records expire.
-const MAX_EDIT_OWNERS: usize = 32;
+// Remember the latest edit per chat and file. Bound the total across all chats.
+const MAX_RECENT_EDITS: usize = 32;
 static LAST_EDIT: Mutex<VecDeque<Edit>> = Mutex::new(VecDeque::new());
 
 pub(crate) fn forget_file_version(file: &Path) {
@@ -902,8 +902,17 @@ pub(crate) async fn save_report(chat: String, root: PathBuf, msg: String, path: 
 }
 
 /// The kept images ("<chat>/<id>") of the newest reply that has any, in their order.
-fn newest_images(messages: &[crate::store::Message]) -> Vec<String> {
+// Generation tools persist their previews before the reply has final blocks.
+pub(crate) fn generated_media(tools: &[Value]) -> Vec<String> {
+    tools.iter()
+        .filter(|e| matches!(e["name"].as_str(), Some("generate_image" | "generate_video" | "generate_music")) && e["ok"] == true)
+        .flat_map(|e| e["images"].as_array().into_iter().flatten().filter_map(|i| i.as_str().map(str::to_owned)))
+        .collect()
+}
+
+fn newest_images(messages: &[crate::store::Message], current: &str) -> Vec<String> {
     messages.iter().rev().filter(|m| m.role == "gemini").map(|m| {
+        if m.id == current { return generated_media(&m.tools); }
         m.blocks.as_array().into_iter().flatten()
             .filter(|b| b["t"] == "img").filter_map(|b| b["id"].as_str().map(str::to_owned)).collect::<Vec<_>>()
     }).find(|images| !images.is_empty()).unwrap_or_default()
@@ -1103,7 +1112,7 @@ pub fn list() -> Value {
         {
             "name": "save_image",
             "title": "Save generated image",
-            "description": "Save an image, video or track shown earlier in this chat (from the user's /imagine, /video or /music or your own generation) as a new project file, so commands and tools can use it. It takes the newest earlier reply that has images, videos or tracks; image picks one of them (1-based, default 1). path is project-relative; its extension follows the file's format and a taken name gets a -2 sibling, so read path in the result. For a new image during this reply, use generate_image.",
+            "description": "Save an image, video or track shown earlier in this chat (from the user's /imagine, /video or /music or your own generation) as a new project file, so commands and tools can use it. It takes media already made by generation tools in this reply, otherwise the newest earlier reply with media; image picks one of them (1-based, default 1). path is project-relative; its extension follows the file's format and a taken name gets a -2 sibling, so read path in the result. Use generate_image only to make a new image.",
             "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string" }, "image": { "type": "integer" } } },
             "annotations": write
@@ -1429,15 +1438,17 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
             }
             let out = out.into_owned();
             let was_seen = seen_version(&f, FileVersion::of(modified, &text));
-            checkpoints::before_write(&f, Some(&text), &out)?;
-            if text != out { invalidate_checks()?; }
-            commit_edit(&f, &guard, &out)?;
+            if text != out {
+                checkpoints::before_write(&f, Some(&text), &out)?;
+                invalidate_checks()?;
+                commit_edit(&f, &guard, &out)?;
+            }
             if was_seen { mark_seen(&f, FileVersion::of(mtime(&f), &out)); }
             let diff = diff(path, &text, &out);
             {
                 let mut edits = LAST_EDIT.lock().unwrap();
-                edits.retain(|edit| edit.owner != owner);
-                if edits.len() == MAX_EDIT_OWNERS {
+                edits.retain(|edit| edit.owner != owner || edit.file != f);
+                if edits.len() == MAX_RECENT_EDITS {
                     edits.pop_front();
                 }
                 edits.push_back(Edit { owner, file: f, replacements: key, output: Sha256::digest(out.as_bytes()).into() });
@@ -1458,9 +1469,11 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
                 if !seen_version(&f, FileVersion::of(modified, &text)) {
                     return Err("You have not read this file's current version. Read it in full with read_file or read_many_files before replacing it.".into());
                 }
-                checkpoints::before_write(&f, Some(&text), content)?;
-                if text != content { invalidate_checks()?; }
-                commit_edit(&f, &guard, content)?;
+                if text != content {
+                    checkpoints::before_write(&f, Some(&text), content)?;
+                    invalidate_checks()?;
+                    commit_edit(&f, &guard, content)?;
+                }
                 text
             } else {
                 if let Some(p) = f.parent() {
@@ -1505,7 +1518,7 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
             if REPLY.try_with(|reply| crate::chat::streamed_images(&owner, reply)).unwrap_or(false) {
                 return Err("The image from this reply is saved when this reply ends. Finish this reply saying you will save it next, then call save_image in your next reply.".into());
             }
-            let images = crate::store::chat(&owner).map(|c| newest_images(&c.messages)).unwrap_or_default();
+            let images = crate::store::chat(&owner).map(|c| newest_images(&c.messages, &REPLY.with(String::clone))).unwrap_or_default();
             let Some(image) = images.get(n - 1) else {
                 return Err(match images.len() {
                     0 => "No image you generated in this chat is kept here.".into(),
@@ -2081,6 +2094,7 @@ mod tests {
         assert_eq!(call("edit_file", grow()).await.unwrap()["replaced"], 1);
         std::fs::write(root.join("other.txt"), "x").unwrap();
         call_as("chat-b", "edit_file", json!({ "path": "other.txt", "old_string": "x", "new_string": "y" })).await.unwrap();
+        call("edit_file", json!({ "path": "other.txt", "old_string": "y", "new_string": "z" })).await.unwrap();
         assert_eq!(call("edit_file", grow()).await.unwrap()["replaced"], 0);
         assert_eq!(std::fs::read_to_string(root.join("rep.txt")).unwrap(), "foobar");
         assert_eq!(call_as("chat-b", "edit_file", grow()).await.unwrap()["replaced"], 1);
@@ -2179,8 +2193,16 @@ mod tests {
         let reply = |role: &str, images: &[&str]| crate::store::Message { role: role.into(),
             blocks: json!(images.iter().map(|id| json!({ "t": "img", "id": id })).chain([json!({ "t": "p", "text": "x" })]).collect::<Vec<_>>()),
             ..Default::default() };
-        let messages = [reply("gemini", &["c/old"]), reply("gemini", &["c/a", "c/b"]), reply("user", &["c/user"]), reply("gemini", &[])];
-        assert_eq!(newest_images(&messages), ["c/a", "c/b"]);
-        assert!(newest_images(&messages[3..]).is_empty());
+        let mut messages = [reply("gemini", &["c/old"]), reply("gemini", &["c/a", "c/b"]), reply("user", &["c/user"]), reply("gemini", &[])];
+        messages[3].id = "live".into();
+        messages[3].tools = vec![
+            json!({"name":"view_media","ok":true,"images":["c/reference"]}),
+            json!({"name":"generate_image","ok":false,"images":["c/failed"]}),
+        ];
+        assert_eq!(newest_images(&messages, "live"), ["c/a", "c/b"]);
+        assert!(newest_images(&messages[3..], "live").is_empty());
+        messages[3].tools.push(json!({"name":"generate_image","ok":true,"images":["c/new"]}));
+        assert_eq!(newest_images(&messages, "live"), ["c/new"]);
+        assert_eq!(newest_images(&messages, "other"), ["c/a", "c/b"]);
     }
 }

@@ -14,7 +14,7 @@ import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
 import { GeneratedImage, LookStrip } from './Looks';
 import { FindingCards } from './Findings';
 import { extractFindings } from './review';
-import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, mdLink, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, typedText, mathStyle, type Line } from './logic';
+import { ago, mediaLabel, askView, ruleCoverage, blocksMarkdown, mdLink, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findQuery, foldText, PERM_ICON, PERM_TONE, PERMS, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, forYou, stepSummary, typedText, mathStyle, type Line } from './logic';
 import { addProject, approve, openCheck, openFile, openLink, openReplyDiff, send, setDraft, toggleBangEntry, toggleWrap, useApp, type Live } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
@@ -417,7 +417,7 @@ function Steered({ t }: { t: ToolEvent }) {
 
 /** While Gemini works, the newest steps stay in view and older ones gather into one row. */
 const LIVE_TAIL = 3;
-function Steps({ tools, live }: { tools: ToolEvent[]; live: boolean }) {
+function Steps({ tools, live, pending }: { tools: ToolEvent[]; live: boolean; pending: Block[] }) {
   const [all, setAll] = useState(false);
   const hidden = live && !all ? Math.max(0, tools.length - LIVE_TAIL) : 0;
   return (
@@ -430,11 +430,12 @@ function Steps({ tools, live }: { tools: ToolEvent[]; live: boolean }) {
         </li>
       )}
       {tools.slice(hidden).map((t, i) => <Step key={i + hidden} t={t} />)}
+      {live && pending.length > 0 && <li data-between className="py-1 pl-[26px]"><Blocks blocks={pending} /></li>}
     </ul>
   );
 }
 
-/** A finished reply's work in order: what Gemini wrote between its steps, then each step. */
+/** A reply's work in order: what Gemini wrote between its steps, then each step. */
 function Work({ work, tools }: { work: NonNullable<Message['segments']>['work']; tools: ToolEvent[] }) {
   return (
     <ul className="mb-1 flex flex-col">
@@ -735,7 +736,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
   useEffect(() => { setOverride(null); }, [expandedWork]);
   // A finished reply with text between its steps: that text goes in the fold, the rest is the answer.
   const seg = (live ? liveSegments(m.segments, tools.length) : m.segments) ?? undefined;
-  const answer = seg ? seg.answer : blocks;
+  const answer = live ? [] : seg?.answer ?? blocks;
   const parsedReview = useMemo(() => (live ? { findings: [], blocks: answer, cleanReview: false } : extractFindings(answer)), [live, answer]);
   // Find in chat opens the fold that holds a match (its steps are not on the page while it is shut).
   // Its text is read only while something is looked for, and the turn renders again only when the answer flips.
@@ -774,10 +775,11 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
         </div>
       )}
       {!live && (open || !hasWork) && <div className={cx(hasWork ? 'pl-[26px]' : 'mb-1.5')}><Searched m={m} /></div>}
-      {open && (seg ? <Work work={seg.work} tools={tools} /> : tools.length > 0 && <Steps tools={tools} live={live} />)}
+      {open && (seg ? <Work work={seg.work} tools={tools} /> : (tools.length > 0 || (live && blocks.length > 0)) && <Steps tools={tools} live={live} pending={blocks} />)}
       {/* A shut fold still shows what the user said while Gemini worked, and after which step. */}
       {!open && steers.length > 0 && <div className="pl-[26px]">{steers.map((x, i) => <SteerMark key={i} text={x.text} after={x.after} />)}</div>}
-      {live && !blocks.length && !m.ask && !m.offer && !request && !step && <p className="gem-text pl-[26px] text-[13px] font-medium">{m.status || 'Thinking'}</p>}
+      {live && m.reconnecting && !waiting && <p role="status" className="pl-[26px] text-[13px] text-muted">Connection interrupted. Reconnecting to the same reply…</p>}
+      {live && !m.reconnecting && !blocks.length && !m.ask && !m.offer && !request && !step && <p className="gem-text pl-[26px] text-[13px] font-medium">{pendingGeneration(tools.at(-1)) || m.status || 'Thinking'}</p>}
       {/* Under an open fold with text between steps, a wider gap sets the answer apart from that text. */}
       {parsedReview.blocks.length > 0 && <div data-answer className={cx(hasWork && 'pl-[26px]', hasWork && (open && seg ? 'mt-5' : 'mt-1.5'))}><Blocks blocks={parsedReview.blocks} /></div>}
       {!live && !!m.sources?.length && <Sources sources={m.sources} className={cx('mt-3', hasWork && 'pl-[26px]')} />}
@@ -788,7 +790,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
       {live && m.ask ? <Safe key={String(m.ask.id)} what="approval"><AskCard ask={m.ask} /></Safe> : null}
       {request && <div className={cx(hasWork && 'pl-[26px]')}><RequestCard req={request} /></div>}
       {step && <div className={cx(hasWork && 'pl-[26px]')}><StepCard key={step.id} req={step} /></div>}
-      {live && onStop && m.started != null && <QuietLine started={m.started} heard={m.heard ?? 0} waits={waiting} onStop={onStop} />}
+      {live && !m.reconnecting && onStop && m.started != null && <QuietLine started={m.started} heard={m.heard ?? 0} waits={waiting} onStop={onStop} />}
       {live && m.note && <AppNote className="mt-2 pl-[26px]">{m.note}</AppNote>}
       {/* Gemini's own skills apply to Progravity chats too (live 2026-12-19), so say when one did. */}
       {!live && m.skills && <AppNote className={cx('mt-2', hasWork && 'pl-[26px]')}>Gemini also used a skill from your Google account for this reply. You can turn skills off in Gemini under Customize, Skills.</AppNote>}

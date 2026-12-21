@@ -130,7 +130,7 @@ export function CommandPalette() {
         shortcut: 'Ctrl B', keywords: 'panel navigation',
         run: () => { close(); toggleSidebar(); },
       },
-      ...(project && developer ? [{
+      ...(project && project !== PLAIN && developer ? [{
         id: 'act-harness', group: 'Actions' as const, icon: FlaskConical,
         title: 'Tune the harness with this task',
         subtitle: chat ? 'Try edits to AGENTS.md and .agents on this chat\'s task, in a sandboxed copy' : 'Try edits to AGENTS.md and .agents on a task, in a sandboxed copy',

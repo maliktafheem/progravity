@@ -61,6 +61,26 @@ beforeAll(async () => {
   await store.start();
 });
 
+it('clears the connection wait on dispatch while retaining the worker chat', () => {
+  const { chat, agents } = store.useApp.getState();
+  store.useApp.setState({ chat: 'c', agents: [] });
+  try {
+    emit('agent', { parent: 'c', agent: { handle: 'agent-1', status: 'queued', waiting: 'Waiting for a free connection.' } });
+    expect(store.useApp.getState().agents[0].waiting).toBeTruthy();
+    emit('agent', { parent: 'c', agent: { handle: 'agent-1', status: 'running', chat: 'child' } });
+    emit('agent', { parent: 'c', agent: { handle: 'agent-1', status: 'done' } });
+    expect(store.useApp.getState().agents[0].waiting).toBeUndefined();
+    expect(store.useApp.getState().agents[0].chat).toBe('child');
+  } finally { store.useApp.setState({ chat, agents }); }
+});
+
+it('never opens or loads a project harness in folderless chats', async () => {
+  await store.loadHarnessRuns('chats');
+  await store.openHarnessStart(null, 'chats');
+  expect(calls.get('harness_run_list')).toBeUndefined();
+  expect(store.useApp.getState().harnessDialog).toBeNull();
+});
+
 it('a state read taken before a relay-info event never brings back its older notice', async () => {
   const { useApp } = store;
   // The core still reports an outdated relay when the read starts; the update finishes before it returns.
@@ -105,6 +125,7 @@ it('binds approvals, mode changes and the end of a reply to the acknowledged tur
   await store.send(); // a second send while the first waits is ignored
   expect(calls.get('chat_send')).toBe(1);
   expect(useApp.getState().sending).toBe(true);
+  expect(store.composerActivity(useApp.getState())).toBe('Sending');
 
   // An event that arrives before chat_send answers is queued, then applied to that turn.
   emit('chat-approval', { turn: 8, ask: { id: 1, kind: 'card', tool: 'write file', args: {} } });
@@ -112,6 +133,20 @@ it('binds approvals, mode changes and the end of a reply to the acknowledged tur
   pending.chat_send.resolve({ chat: 'c', turn: 8 });
   await sending;
   expect(useApp.getState().live?.ask?.id).toBe(1);
+  const state = useApp.getState();
+  expect(store.composerActivity(state)).toBeNull();
+  const active = { ...state, live: { ...state.live!, ask: undefined } };
+  expect(store.composerActivity(active)).toBe('Working');
+  const blocks = [{ t: 'p', c: [{ s: 'Partial' }] }];
+  emit('chat', { turn: 8, done: false, blocks });
+  const heard = useApp.getState().live?.heard;
+  emit('chat', { turn: 8, done: false, reconnecting: true });
+  expect(useApp.getState().live).toMatchObject({ blocks, heard, reconnecting: true });
+  expect(store.composerActivity({ ...active, live: { ...active.live, reconnecting: true } })).toBe('Reconnecting');
+  emit('chat', { turn: 8, done: false, reconnecting: false });
+  expect(useApp.getState().live).toMatchObject({ blocks, heard, reconnecting: false });
+  expect(store.composerActivity({ ...active, chat: 'other' })).toBeNull();
+  expect(store.composerActivity({ ...active, running: null })).toBeNull();
   expect(useApp.getState().draft).toBe('');
 
   await store.send();
@@ -254,6 +289,7 @@ it('attaches dropped files up to ten, sends their ids, and keeps them until a se
   expect((args.get('chat_send') as { files: string[] }).files).toHaveLength(10);
   pending.chat_send.reject('Gemini is not ready yet (connecting).');
   await failing;
+  expect(useApp.getState().notice).toBe('Gemini is not ready yet (connecting).');
   expect(useApp.getState().attachments).toHaveLength(10);
   store.removeAttachment('f0');
   expect(args.get('attach_remove')).toEqual({ id: 'f0' });
@@ -261,6 +297,7 @@ it('attaches dropped files up to ten, sends their ids, and keeps them until a se
   expect((args.get('chat_send') as { files: string[] }).files).toEqual(Array.from({ length: 9 }, (_, i) => `f${i + 1}`));
   pending.chat_send.resolve({ chat: 'c', turn: 30 });
   await sent;
+  expect(useApp.getState().notice).toBe('');
   expect(useApp.getState().attachments).toEqual([]);
   emit('chat', { chat: 'c', turn: 30, done: true });
   await flush();
@@ -650,6 +687,7 @@ it('requires explicit quota confirmation for /imagine and /video and blocks them
   const confirming = store.confirmMediaGen();
   expect(useApp.getState().pendingMediaGen).toBe(null);
   expect(calls.get('chat_send')).toBe(beforeCalls + 1);
+  expect(args.get('chat_send')).toMatchObject({ confirmedMedia: 'image' });
   expect((args.get('chat_send') as { text: string }).text).toContain('Generate an image with generate_image (with a path if the project needs it):\n\na watercolor diagram of a cache');
   pending.chat_send.resolve({ chat: 'c', queued: 'q-img' });
   await confirming;
@@ -749,9 +787,16 @@ it('opens Goal setup via /goal, starts a budgeted goal turn, and pauses if user 
   pending.chat_send.resolve({ chat: 'c', turn: 92 });
   await again;
   expect(useApp.getState().goals.c).toMatchObject({ objective: 'Fix the docs', status: 'active', turnsUsed: 1 });
-  store.dismissGoal('c');
+  useApp.setState({ running: null, turn: null, chat: null, archived: [{ ...chats[0], id: 'c', project: 'p', archived: true }] });
+  const denied = store.deleteChat('c');
+  pending.chat_delete.reject('busy');
+  await denied;
+  expect(useApp.getState().goals.c).toBeDefined();
+  const removing = store.removeProject('p');
+  pending.project_remove.resolve(null);
+  await removing;
   expect(useApp.getState().goals.c).toBeUndefined();
-  useApp.setState({ running: null, turn: null });
+  expect(useApp.getState().archived).toEqual([]);
 });
 
 it('creates, routes workspace calls for, hands off, and removes per-chat Git worktrees', async () => {
@@ -1136,4 +1181,19 @@ it('the open chat moved to another project takes the view with it; another chat 
   listeners.get('chat-organized')!({ payload: { id: 'c', project: 'p', title: 't', updated: 0 } });
   expect(useApp.getState().project).toBe('p');
   await flush();
+});
+
+it('keeps send errors in their own chat and retains global warnings', async () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', draft: 'hello', running: null, turn: null, live: null, sending: false, switching: false, attaching: 0, attachments: [] });
+  const attempt = store.send();
+  pending.chat_send.reject('Settle the uncertain delivery before sending another message in this chat.');
+  await attempt;
+  expect(useApp.getState().notice).toContain('uncertain delivery');
+  await store.newChat();
+  expect(useApp.getState().notice).toBe('');
+  store.showNotice('Could not save settings.');
+  await store.selectChat('c');
+  expect(useApp.getState().notice).toBe('Could not save settings.');
+  store.showNotice('');
 });

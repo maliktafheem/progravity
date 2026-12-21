@@ -43,6 +43,7 @@ export interface Live {
   ask?: (Ask & { due?: number }) | null;
   note?: string;
   started: number;
+  reconnecting?: boolean;
   /** When Gemini last did anything in this turn (text, a step, a card): the working line says when it goes quiet. */
   heard: number;
   /** The text between steps so far (provisional; null when the core cannot place it). Always set on a live
@@ -83,6 +84,7 @@ export interface State {
   notice: string;
   /** The notice is good news (an update installed, a change applied), not a problem. */
   noticeOk: boolean;
+  sendError?: boolean;
   draft: string;
   /** Files for the next message, in order; `preview` is an object URL for an image's thumbnail. */
   attachments: (Attachment & { preview?: string })[];
@@ -335,7 +337,19 @@ function clearDraftOf(chat: string | null, project: string | null, sent: (draft:
   saveDrafts();
   return true;
 }
-export const showNotice = (text: string, ok = false) => set({ notice: text, noticeOk: ok });
+export const showNotice = (text: string, ok = false) => set({ notice: text, noticeOk: ok, sendError: false });
+
+// A failed send belongs to the composer that submitted it. Keep global notices
+// (storage errors, update results) when changing chats or retrying.
+function sendFailed(e: unknown, chat: string | null, project: string | null) {
+  if (get().chat !== chat || get().project !== project) {
+    showNotice(`Could not send in the previous chat. ${err(e)}`);
+  } else set({ notice: err(e), noticeOk: false, sendError: true });
+}
+
+function clearSendError() {
+  if (get().sendError) showNotice('');
+}
 
 // ---------- projects and chats ----------
 // relay-info events seen so far. A state read started before one is older than it: the relay
@@ -362,6 +376,7 @@ export async function refresh() {
 export function selectProject(id: string | null) {
   prefs.set('progravity.project', id);
   const changed = id !== get().project;
+  if (changed) clearSendError();
   set({ project: id, ...(changed ? { git: null, gitError: '', gitSuggest: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, checks: null, panelCheck: null, harnessRuns: [], panelHarness: null } : {}) });
 }
 
@@ -448,6 +463,7 @@ export function activeWorktreeChat(s = get(), project = s.project): string | und
 }
 
 export async function selectChat(id: string | null) {
+  clearSendError();
   const prev = get();
   const prevWt = activeWorktreeChat(prev);
   const nextChat = id ? (prev.chats.find(c => c.id === id) ?? prev.archived?.find(c => c.id === id)) : undefined;
@@ -521,8 +537,20 @@ export async function openContextFolder(projectId: string, id: string) {
   }
 }
 
+/** Keep activity visible when the reply header has scrolled out of view. */
+export function composerActivity(s: State) {
+  if (!s.running) return s.sending && !s.queue?.items.length ? 'Sending' : null;
+  if (s.running !== s.chat || inputWaits(s.input) || waitingChats([], s.running, s.live).length) return null;
+  return s.live?.reconnecting ? 'Reconnecting' : 'Working';
+}
+
 export async function removeProject(id: string) {
   try { await bridge.invoke('project_remove', { id }); } catch (e) { showNotice(err(e)); return; }
+  const { chats, archived } = get();
+  for (const chat of [...chats, ...(archived ?? [])]) {
+    if (chat.project === id) dismissGoal(chat.id);
+  }
+  if (archived) set({ archived: archived.filter(c => c.project !== id) });
   if (get().project === id) selectProject(null);
   await refresh();
 }
@@ -611,6 +639,9 @@ export async function loadArchived() {
 
 export async function deleteChat(id: string) {
   try { await bridge.invoke('chat_delete', { id }); } catch (e) { showNotice(err(e)); return; }
+  dismissGoal(id);
+  const { archived } = get();
+  if (archived) set({ archived: archived.filter(c => c.id !== id) });
   if (get().chat === id) await selectChat(null);
   await refresh();
 }
@@ -681,6 +712,7 @@ export async function confirmMediaGen() {
     showNotice('Gemini is not connected yet.');
     return;
   }
+  clearSendError();
   set({ pendingMediaGen: null, sending: true });
   // An image goes through generate_image and a video through generate_video, as Codex's image tool
   // works inside a turn: Gemini saves it into the project when the work needs it, and carries on.
@@ -692,6 +724,7 @@ export async function confirmMediaGen() {
       chat: req.chat,
       project: req.project,
       text: explicit,
+      confirmedMedia: req.kind === 'research' ? undefined : req.kind,
       mode,
       level,
       permission: s.perm,
@@ -710,7 +743,7 @@ export async function confirmMediaGen() {
       await showStarted(result.chat, result.turn, req.chat, req.project, req.files, pending);
     }
   } catch (e) {
-    showNotice(err(e));
+    sendFailed(e, req.chat, req.project);
   } finally {
     if (queued === pending) { queued = null; set({ sending: false }); }
   }
@@ -1102,6 +1135,7 @@ export async function send(overrideText?: string) {
   const originalChat = s.chat, project = s.project;
   // Only the picked files still written as @path go along, as paths (Gemini reads them itself).
   const mentions = s.mentions.filter(p => text.includes('@' + p));
+  clearSendError();
   set({ sending: true });
   try {
     // A saved command ("/review the parser") goes as its expanded text.
@@ -1124,7 +1158,7 @@ export async function send(overrideText?: string) {
       await showStarted(result.chat, result.turn, originalChat, project, files, pending);
     }
   } catch (e) {
-    showNotice(err(e));
+    sendFailed(e, originalChat, project);
   } finally {
     // Only a send that failed before the core answered still owns the queue and the flag. After
     // that answer both were released, and a newer send may hold them by now.
@@ -1177,12 +1211,13 @@ export async function resendMessage(reply: string, files: number) {
   if (attached.length !== files) return showNotice('Attach the original files before resending this message.');
   const { mode, level } = sendChoice(s.modes, s.choice);
   const pending: (() => void)[] = (queued = []);
+  clearSendError();
   set({ sending: true });
   try {
     const { chat: id, turn } = await bridge.invoke('chat_resend', { chat, reply, confirmed: true, files: attached.map(a => a.id), ...(mode ? { model: { mode, level } } : {}) });
     await showStarted(id, turn, chat, project, attached, pending);
   } catch (e) {
-    showNotice(err(e));
+    sendFailed(e, chat, project);
   } finally {
     if (queued === pending) { queued = null; set({ sending: false }); }
   }
@@ -2100,7 +2135,7 @@ export async function setupRelay(token: string): Promise<void> {
   set({ relayBusy: true, relayStatus: 'Setting up the relay on your Cloudflare account' });
   try {
     await bridge.invoke('relay_setup', { token });
-    set({ relayStatus: 'All four relays are ready. Progravity links each extra entry the first time its page is needed.' });
+    set({ relayStatus: 'Cloudflare is ready. Progravity will connect your subagents in the background after sign-in.' });
     if (get().core?.settings.connectionChosen === false) await markConnectionChosen().then(e => { if (e) set({ relayStatus: e }); });
     else {
       // Set up later, from Settings: restart, so Gemini is linked at the new address on a clean start
@@ -2563,7 +2598,12 @@ export function listenToCore() {
   onTurn('chat', async p => {
     if (agentTurn(p.chat)) {
       if (p.done) void loadAgentChat(p.chat);
-      else set(s => ({ agentChat: { ...s.agentChat!, live: { ...(s.agentChat!.live ?? freshLive()), blocks: p.blocks ?? [], status: p.status || '' } } }));
+      else set(s => {
+        const live = s.agentChat!.live ?? freshLive();
+        const next = p.reconnecting != null ? { ...live, reconnecting: p.reconnecting }
+          : { ...live, blocks: p.blocks ?? [], status: p.status || '', segments: p.segments ?? null };
+        return { agentChat: { ...s.agentChat!, live: next } };
+      });
       return;
     }
     if (!activeTurn(p)) return;
@@ -2584,7 +2624,9 @@ export function listenToCore() {
       return;
     }
     const live = get().live!;
-    set({ live: { ...live, blocks: p.blocks ?? [], status: p.status || live.status, segments: p.segments ?? null, heard: Date.now() } });
+    // Transport changes never clear partial text or count as new reply content.
+    if (p.reconnecting != null) set({ live: { ...live, reconnecting: p.reconnecting } });
+    else set({ live: { ...live, blocks: p.blocks ?? [], status: p.status || live.status, segments: p.segments ?? null, heard: Date.now() } });
   });
   onTurn('chat-approval', p => {
     if (!activeTurn(p)) return;
@@ -2626,7 +2668,7 @@ export function listenToCore() {
     set(s => {
       const i = s.agents.findIndex(a => a.handle === agent.handle);
       // The event omits the subagent's chat; keep the one already known.
-      const agents = i < 0 ? [...s.agents, agent] : s.agents.map((a, j) => (j === i ? { ...a, ...agent, chat: agent.chat ?? a.chat } : a));
+      const agents = i < 0 ? [...s.agents, agent] : s.agents.map((a, j) => (j === i ? { ...a, ...agent, waiting: agent.waiting, chat: agent.chat ?? a.chat } : a));
       return { agents };
     });
     // A subagent shown in the panel that just started has a chat now: read it.
@@ -2786,18 +2828,18 @@ function applyHarnessRun(run: HarnessRun) {
 }
 
 export async function loadHarnessRuns(project = get().project) {
-  if (!project) return;
+  if (!project || project === PLAIN) return;
   try {
     const runs = await bridge.invoke('harness_run_list', { project });
     if (get().project === project) set({ harnessRuns: [...runs].sort((a, b) => b.created_at - a.created_at) });
   } catch (e) {
-    showNotice(err(e));
+    if (get().project === project) showNotice(err(e));
   }
 }
 
 /** Opens the start confirmation with the chat's last message of yours as the task. */
 export async function openHarnessStart(chatId = get().chat, project = get().project) {
-  if (!project) return;
+  if (!project || project === PLAIN) return;
   let task = '';
   if (chatId) {
     const messages = chatId === get().chat ? get().messages : (await bridge.invoke('chat_get', { id: chatId }).catch(() => null))?.messages ?? [];

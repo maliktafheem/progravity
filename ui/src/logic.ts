@@ -9,8 +9,8 @@ export const PERMS: Record<Perm, { label: string; short: string; text: string }>
   plan: { label: 'Plan', short: 'Reads and plans, changes nothing', text: 'Gemini can list files, read files, and update the plan. New file changes and commands are blocked.' },
   ask: { label: 'Ask first', short: 'Asks before every change or command', text: 'Gemini asks before changing files, running commands, reading web pages or taking screenshots.' },
   accept_edits: { label: 'Accept edits', short: 'Edits files, asks before commands', text: "Gemini edits files without asking, and you can undo a reply's edits. It asks before commands, web pages and screenshots. If this project has approved hooks or MCP servers, an edit can change what they run." },
-  auto: { label: 'Auto', short: 'Asks only before risky commands', text: 'Gemini works without asking, except before screenshots and commands that may delete files, discard Git changes, push, install software, change Git settings, touch secrets or Progravity\'s own settings, or do something unclear.' },
-  full_access: { label: 'Full access', short: 'Never asks', text: 'Gemini runs everything without asking, including commands that delete files, discard changes or push, and screenshots of your screen.' },
+  auto: { label: 'Auto', short: 'Asks before risky commands', text: 'Gemini works without asking, except before screenshots and commands that may delete files, discard Git changes, push, install software, change Git settings, touch secrets or Progravity\'s own settings, or do something unclear.' },
+  full_access: { label: 'Full access', short: 'Runs commands without asking', text: 'Gemini can delete files, discard changes, push and take screenshots without asking. Media generation still needs your confirmation.' },
 };
 export const PERM_ICON: Record<Perm, LucideIcon> = { plan: MapIcon, ask: ShieldCheck, accept_edits: FilePen, auto: Zap, full_access: ShieldOff };
 export const PERM_TONE: Record<Perm, string> = { plan: 'text-plan', ask: 'text-text-2', accept_edits: 'text-text-2', auto: 'text-auto', full_access: 'text-bad' };
@@ -88,8 +88,14 @@ const FAILED: Record<string, string> = {
 const looks = (t: ToolEvent) => t.name === 'view_media' && t.args?.attach !== true
   // Before looks existed every call queued the file; those saved steps have no answer.
   && (!t.ok || t.summary === 'answered');
-export const stepVerb = (t: ToolEvent) => looks(t) ? (t.ok ? 'Looked at' : 'Look at')
-  : t.ok && t.created ? 'Created' : (t.ok ? DONE : FAILED)[t.name] ?? t.name;
+export function pendingGeneration(t?: ToolEvent): string | undefined {
+  if (t?.summary !== 'still running') return;
+  if (t.name === 'generate_image') return 'Generating image';
+  if (t.name === 'generate_video') return 'Generating video';
+  if (t.name === 'generate_music') return 'Generating music';
+}
+export const stepVerb = (t: ToolEvent) => pendingGeneration(t) ?? (looks(t) ? (t.ok ? 'Looked at' : 'Look at')
+  : t.ok && t.created ? 'Created' : (t.ok ? DONE : FAILED)[t.name] ?? t.name);
 
 /** A URL as host and path, without the scheme ("example.com/docs/a"). */
 export const shortUrl = (u: string) => u.replace(/^https?:\/\//i, '').replace(/\/$/, '');
@@ -169,7 +175,7 @@ export function detailLines(t: ToolEvent): Line[] {
   });
 }
 
-const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image into a file', generate_video: 'generate a video into a file', generate_music: 'generate music into a file', deep_research: 'run a deep research and save its report into a file', save_image: 'save an image into a file',
+const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image', generate_video: 'generate a video', generate_music: 'generate music', deep_research: 'run a deep research and save its report into a file', save_image: 'save an image into a file',
   // Listing may start the local MCP servers (programs on this computer), so the card says so.
   mcp_list_tools: 'start your local MCP servers and list their tools' };
 
@@ -906,14 +912,13 @@ export function cleanOutput(text: string): string {
     .split('\n').map(line => line.slice(line.lastIndexOf('\r', line.length - 2) + 1).replace(/\r$/, '')).join('\n');
 }
 
-/** A live reply's text between steps, only when it names the first steps shown (in order, each once);
- *  otherwise null, and the reply shows its text under the steps as before. A step that arrived before
- *  the text caught up follows the text so far, which is then text between steps, not the answer. */
+/** While tools are running, the trailing text can still precede another step.
+ *  Keep it in the work list until the completed reply gives us the final split. */
 export function liveSegments(seg: Message['segments'] | null | undefined, tools: number): Message['segments'] | null {
   if (!seg) return null;
   const order = seg.work.flatMap(w => ('tool' in w ? [w.tool] : []));
   if (order.length > tools || !order.every((t, i) => t === i)) return null;
-  if (order.length === tools) return seg;
+  if (order.length === tools && !seg.answer.length) return seg;
   const rest = Array.from({ length: tools - order.length }, (_, i) => ({ tool: order.length + i }));
   return { work: [...seg.work, ...(seg.answer.length ? [{ blocks: seg.answer }] : []), ...rest], answer: [] };
 }

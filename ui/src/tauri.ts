@@ -592,7 +592,7 @@ export interface Commands {
   project_context_folder_open: [{ project: string; id: string }, void];
   project_remove: [{ id: string }, void];
   open_link: [{ url: string }, void];
-  chat_send: [{ chat: string | null; project: string; text: string; mode: string | null; level: string | null; permission: TurnPermission; files: string[]; mentions?: string[] }, SendResult];
+  chat_send: [{ confirmedMedia?: 'image' | 'video' | 'music'; chat: string | null; project: string; text: string; mode: string | null; level: string | null; permission: TurnPermission; files: string[]; mentions?: string[] }, SendResult];
   chat_resend: [{ chat: string; reply: string; confirmed: boolean; files?: string[]; model?: { mode: string; level?: string | null } }, { chat: string; turn: number; reply: string }];
   chat_mark_delivered: [{ chat: string; reply: string }, void];
   /** Show the original profile's conversation, or its history when no path was seen. */
@@ -785,7 +785,7 @@ export interface Events {
   'relay-info': RelayInfo;
   'update-status': UpdateStatus;
   startup: StartupState;
-  chat: { chat: string; turn: number; done: boolean; blocks?: Block[]; status?: string; segments?: Message['segments'] | null };
+  chat: { chat: string; turn: number; done: boolean; reconnecting?: boolean; blocks?: Block[]; status?: string; segments?: Message['segments'] | null };
   'chat-approval': { chat: string; turn: number; ask: Ask | null };
   'chat-tool': { chat: string; turn: number; tool: ToolEvent; segments?: Message['segments'] };
   /** A saved step changed after its turn (deep_research's progress and report). */

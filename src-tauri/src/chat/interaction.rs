@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 pub const TOOLS: [&str; 3] = ["ask_user", "exit_plan_mode", "step_for_you"];
 const QUEUE_LIMIT: usize = 20;
-const TEXT_LIMIT: usize = 32 * 1024;
+const PLAN_LIMIT: usize = 32 * 1024;
+const TEXT_LIMIT: usize = handoff::FORK_PREAMBLE_BYTES;
 /// Files Gemini asked to see (view_media) that go with one message: Gemini's upload limit.
 const MEDIA_LIMIT: usize = attach::MAX_FILES;
 pub(crate) const MEDIA_ROOT_ONLY: &str = "attach is available only in the root chat. Call view_media with a question instead, or name the file in your result so the parent chat can attach it.";
@@ -21,6 +22,8 @@ pub struct Input {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Queued {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_media: Option<String>,
     id: String,
     #[serde(default)]
     order: u64,
@@ -53,7 +56,7 @@ impl Queued {
     fn new(text: String, kind: Kind, config: Config) -> Self {
         Self {
             id: store::new_id(), order: NEXT_ITEM.fetch_add(1, Ordering::Relaxed), text,
-            kind, config, background: None, files: vec![], attachments: vec![], mentions: vec![], account: None,
+            kind, config, confirmed_media: None, background: None, files: vec![], attachments: vec![], mentions: vec![], account: None,
         }
     }
 
@@ -376,7 +379,7 @@ impl Prompt {
             let steps = args.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("plan")).and_then(plan_steps)
                 .ok_or("Provide plan as an array of 1 to 50 non-empty step strings.")?;
             let plan = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
-            if !bounded(&plan, TEXT_LIMIT) {
+            if !bounded(&plan, PLAN_LIMIT) {
                 return Err("Provide a plan of up to 32 KiB.".into());
             }
             return Ok(Self::Plan { plan });
@@ -872,7 +875,7 @@ pub(crate) fn check_queued_text(text: &str) -> Result<(), String> {
 fn enqueue(turn: u64, text: Option<String>, kind: Kind, queued_id: Option<&str>) -> Result<String, String> {
     let text = text.as_deref().map(str::trim);
     if queued_id.is_none() && !text.is_some_and(|text| bounded(text, TEXT_LIMIT)) {
-        return Err("Write a message of up to 32 KiB.".into());
+        return Err("Enter a message up to 120,000 bytes. Attach longer text as a file.".into());
     }
     if let Some(text) = text { check_queued_text(text)?; }
     let mut runs = RUN.lock().unwrap();
@@ -937,7 +940,7 @@ pub fn chat_queue_edit(webview: tauri::Webview, chat: String, id: String, text: 
         let i = queue.iter().position(|q| q.id == id).ok_or("That queued message is no longer waiting.")?;
         let text = text.trim();
         if !bounded(text, TEXT_LIMIT) {
-            return Err("Write a message of up to 32 KiB.".into());
+            return Err("Enter a message up to 120,000 bytes. Attach longer text as a file.".into());
         }
         check_queued_text(text)?;
         match queue[i].kind {
@@ -946,6 +949,7 @@ pub fn chat_queue_edit(webview: tauri::Webview, chat: String, id: String, text: 
             Kind::Message | Kind::Steer => {}
         }
         queue[i].text = text.into();
+        queue[i].confirmed_media = None;
         Ok(())
     })?;
     if let Some(app) = app() { queue_changed(&app); }
@@ -1280,7 +1284,7 @@ pub(super) fn enqueue_with_title(
     background: Option<BackgroundOrigin>,
 ) -> Result<Value, String> {
     if RESTARTING.load(Ordering::Relaxed) { return Err("Wait for the account change or restart before queueing a message.".into()); }
-    if t.text.len() > TEXT_LIMIT { return Err("Write a queued message of up to 32 KiB.".into()); }
+    if t.text.len() > TEXT_LIMIT { return Err("Queued messages can contain up to 120,000 bytes. Attach longer text as a file.".into()); }
     check_queued_text(&t.text)?;
     let existing = t.chat.as_deref().map(|id| store::chat(id).ok_or("That chat no longer exists.")).transpose()?;
     let project = existing.as_ref().map_or(t.project.as_str(), |c| c.project.as_str());
@@ -1292,6 +1296,7 @@ pub(super) fn enqueue_with_title(
     let root = crate::files::workspace_root(project, chat_id)?;
     crate::files::validate_mentions(&root, &mentions)?;
     let mut item = Queued::new(t.text, Kind::Message, Config { mode: t.mode, level: t.level, permission: Some(t.permission) });
+    item.confirmed_media = t.confirmed_media;
     item.background = background;
     bind_model(&mut item.config, &models())?;
     item.mentions = mentions;
@@ -1364,7 +1369,7 @@ impl Dispatch {
         Ok(NewTurn {
             chat: Some(self.chat.clone()), project: self.project.clone(), text: self.item.text.clone(),
             files: vec![], media: files, mode: Some(mode), level: self.item.config.level.clone(),
-            permission, worker: None, resend: None,
+            permission, worker: None, confirmed_media: self.item.confirmed_media.clone(), resend: None,
         })
     }
 
@@ -1745,6 +1750,8 @@ mod tests {
 
     #[test]
     fn queued_user_text_requires_media_commands_to_use_confirmation() {
+        assert!(bounded(&"x".repeat(35 * 1024), TEXT_LIMIT));
+        assert!(!bounded(&"x".repeat(TEXT_LIMIT + 1), TEXT_LIMIT));
         for text in ["/imagine", "  /IMAGINE\tline", "/Video\nscene", "/video\u{00a0}scene", "/Music lo-fi", "/DeepResearch toml crates"] {
             assert!(check_queued_text(text).unwrap_err().contains("confirm media generation"));
             assert!(enqueue(0, Some(text.into()), Kind::Message, None).unwrap_err().contains("confirm media generation"));

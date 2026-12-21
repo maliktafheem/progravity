@@ -627,7 +627,7 @@ async fn turn(
             level: Some(level.to_owned()),
             permission: chat::Permission::FullAccess,
             worker: None,
-            resend: None,
+            confirmed_media: None, resend: None,
         };
         match chat::start_turn(
             app,

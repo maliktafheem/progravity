@@ -54,6 +54,17 @@ async (step, a) => {
   };
   const state = (window.__pgHollow ||= { tokens: {}, streams: new Map(), reqId: 100000 });
   const { tokens, streams } = state;
+  // The host reads this narrow result ten times a second. Install it once per document.
+  if (!state.drain) Object.defineProperty(state, 'drain', { value: id => {
+    const entry = streams.get(String(id));
+    if (!entry) return { missing: true };
+    const data = entry.chunks.join('');
+    entry.chunks.length = 0;
+    const out = { data, done: entry.done, error: entry.error, status: entry.status,
+      polls: entry.polls, pollErrors: entry.pollErrors, reconnecting: !!entry.reconnecting };
+    if (entry.done) streams.delete(String(id));
+    return out;
+  } });
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   // A request that got no answer at all (offline, a dropped connection) rejects with a TypeError, which
@@ -632,6 +643,7 @@ async (step, a) => {
               if (done) break;
               if (value && value.byteLength) {
                 consecutiveErrors = 0;
+                entry.reconnecting = false;
                 const txt = dec.decode(value, { stream: true });
                 observeChunk(entry, txt);
                 if (entry.error) { await reader.cancel().catch(() => {}); break; }
@@ -648,11 +660,16 @@ async (step, a) => {
             if (controller.signal.aborted || entry.closed || entry.terminal) break;
             entry.pollErrors++;
             consecutiveErrors++;
-            if (consecutiveErrors >= 3) {
-              entry.error = errCode(err, true);
+            // Only retry the reader. Resume the same session at the last complete
+            // frame, never resend the prompt or an approval. Allow a brief outage
+            // (1 + 2 + 4 + 8 + 8 + 8 + 8 seconds) within the core's idle limit.
+            const code = errCode(err, true);
+            if (code !== 'fetch_failed' || consecutiveErrors >= 8) {
+              entry.error = code;
               break;
             }
-            await sleep(300 * consecutiveErrors);
+            entry.reconnecting = true;
+            await sleep(1000 * Math.min(8, 2 ** (consecutiveErrors - 1)));
           }
         }
       } finally {
@@ -833,6 +850,16 @@ async (step, a) => {
   };
   const NOTEBOOK_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const notebookId = v => typeof v === 'string' && NOTEBOOK_ID.test(v.replace(/^notebooks\//, '')) ? v.replace(/^notebooks\//, '') : null;
+  // CNgdBe omits the repeated notebook field for an empty account. Accept only
+  // the observed empty envelope with its metadata rows, never a failed RPC.
+  const notebookList = ({ body, status, error }) => {
+    if (status !== 200 || error != null || !Array.isArray(body)) return null;
+    if (Array.isArray(body[2])) return body[2];
+    if (body.length === 4 && body[0] === null && body[1] === null && body[2] === null &&
+        Array.isArray(body[3]) && body[3].length && body[3].every(row => Array.isArray(row) &&
+          typeof row[0] === 'number' && typeof row[1] === 'string' && typeof row[2] === 'string')) return [];
+    return null;
+  };
   // A notebook's chats from MaZiqc. Gemini answers a bare [] for an empty notebook (live 2026-12-21);
   // any shape but that and [_, _, [chats]] is null, never read as empty: deleting cascades to the chats.
   const notebookChats = body => Array.isArray(body) && body.length === 0 ? [] : Array.isArray(body?.[2]) ? body[2] : null;
@@ -1018,16 +1045,7 @@ async (step, a) => {
       return { ok: res.status === 200, status: res.status };
     }
 
-    case 'drain_stream': {
-      const entry = streams.get(String(a.id));
-      if (!entry) return { missing: true };
-      const data = entry.chunks.join('');
-      entry.chunks.length = 0;
-      const out = { data, done: entry.done, error: entry.error, status: entry.status,
-        polls: entry.polls, pollErrors: entry.pollErrors };
-      if (entry.done) streams.delete(String(a.id));
-      return out;
-    }
+    case 'drain_stream': return state.drain(a.id);
 
     case 'close_stream': {
       const id = String(a.id);
@@ -1116,7 +1134,15 @@ async (step, a) => {
       };
       if (index === 0) {
         const filename = String((a && a.filename) || 'file').replace(/[\r\n]/g, '_');
+        while (uploads.size >= UPLOAD_MAX_PENDING) {
+          const oldest = uploads.keys().next().value;
+          uploads.get(oldest).controller.abort();
+          uploads.delete(oldest);
+        }
+        up = { total, size, controller: new AbortController(), next: -1, touched: now };
+        uploads.set(id, up);
         const startRes = await fetch(UPLOAD_ENDPOINT, {
+          signal: up.controller.signal,
           method: 'POST',
           credentials: 'include',
           headers: {
@@ -1130,18 +1156,20 @@ async (step, a) => {
         });
         const url = startRes.headers.get('x-goog-upload-url') || '';
         if (!startRes.ok || !url.startsWith(UPLOAD_ENDPOINT)) {
+          uploads.delete(id);
           return { ok: false, stage: 'upload_start', status: startRes.status };
         }
         // Every part but the last must be a whole number of the server's chunk size.
         const granularity = Number(startRes.headers.get('x-goog-upload-chunk-granularity') || 0);
         if (total > 1 && granularity > 0 && UPLOAD_PART_BYTES % granularity !== 0) {
+          uploads.delete(id);
           return { ok: false, stage: 'upload_granularity', status: startRes.status, granularity };
         }
-        while (uploads.size >= UPLOAD_MAX_PENDING) uploads.delete(uploads.keys().next().value);
-        up = { total, size, url, next: 0, touched: now };
-        uploads.set(id, up);
+        up.url = url;
+        up.next = 0;
       }
       const res = await fetch(up.url, {
+        signal: up.controller.signal,
         method: 'POST',
         credentials: 'include',
         headers: {
@@ -1161,8 +1189,8 @@ async (step, a) => {
         up.touched = Date.now();
         return { ok: true, received: up.next };
       }
-      uploads.delete(id);
       const fileRef = (await res.text()).trim();
+      uploads.delete(id);
       if (!res.ok || !fileRef.startsWith('/contrib_service/')) {
         return { ok: false, stage: 'upload_finalize', status: res.status };
       }
@@ -1170,7 +1198,9 @@ async (step, a) => {
     }
 
     case 'upload_abort': {
-      if (state.uploads) state.uploads.delete(String((a && a.uploadId) || ''));
+      const id = String((a && a.uploadId) || '');
+      state.uploads?.get(id)?.controller.abort();
+      state.uploads?.delete(id);
       return { ok: true };
     }
 
@@ -1256,10 +1286,11 @@ async (step, a) => {
       }
       const shape = { turns: turns.length, cands: cands.length, status, working, said: reason.length };
       if (!url) {
-        // Status 1 is a turn still going (Veo renders after the reply; seen live 2026-12-15), and a
-        // reply marked finished (2) can still have its video rendering; only another status
-        // without progress has ended for good.
-        const going = working || status === 1 || status === 2;
+        // Status 1 is active. A finished reply (2) can still be rendering unless
+        // Gemini explicitly refused the request or reported a generation failure.
+        const exhausted = /^(?:you['’]re out of (?:videos|music tracks) for now|you(?:['’]ve| have) reached your (?:video|music) generation limit)\b/i.test(reason.trim());
+        const failed = /^(?:the (?:music|video) generation could not be completed|(?:i|we) (?:couldn['’]t|could not|can['’]t|cannot) (?:make|generate|create) (?:a |your |that |the )?(?:music|video)|something went wrong\b.*\btry again)/i.test(reason.trim());
+        const going = working || status === 1 || (status === 2 && !exhausted && !failed);
         return { ok: true, state: going ? 'working' : 'stopped', reason: going ? '' : reason.slice(0, 600), shape };
       }
       if (!/^https:\/\/[a-z0-9-]+\.usercontent\.google\.com\/download\?/.test(url)) return { ok: false, stage: 'url_not_allowed', shape };
@@ -1465,9 +1496,10 @@ async (step, a) => {
       const { name, before } = a || {};
       if (typeof name !== 'string' || !name || name.length > 100) return { ok: false, stage: 'invalid_name', status: 0 };
       const r = await callRpc('CNgdBe', [2, ['en-GB'], 0, null, [2]]);
-      if (!Array.isArray(r.body?.[2])) return { ok: false, stage: 'list_failed', status: r.status };
+      const list = notebookList(r);
+      if (!list) return { ok: false, stage: 'list_failed', status: r.status };
       const ids = [];
-      for (const nb of r.body[2]) {
+      for (const nb of list) {
         const id = notebookId(nb?.[0]);
         if (!id || typeof nb?.[1]?.[0] !== 'string') return { ok: false, stage: 'list_failed', status: r.status };
         if (nb[1][0] === name && !before?.includes(id)) ids.push(id);
@@ -1485,8 +1517,9 @@ async (step, a) => {
       const id = notebookId(String((a && a.notebookId) || ''));
       if (!id) return { ok: false, stage: 'invalid_arguments', status: 0 };
       const r = await callRpc('CNgdBe', [2, ['en-GB'], 0, null, [2]]);
-      if (!Array.isArray(r.body) || !Array.isArray(r.body[2])) return { ok: false, stage: 'list_failed', status: r.status };
-      return { ok: true, exists: r.body[2].some(nb => Array.isArray(nb) && notebookId(nb[0]) === id) };
+      const list = notebookList(r);
+      if (!list) return { ok: false, stage: 'list_failed', status: r.status };
+      return { ok: true, exists: list.some(nb => Array.isArray(nb) && notebookId(nb[0]) === id) };
     }
 
     case 'create_notebook': {

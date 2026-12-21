@@ -6,7 +6,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { Dialog } from '@base-ui/react/dialog';
 import { ArrowLeft, Check, ChevronRight, CircleAlert, CircleSlash, FlaskConical, Lightbulb, Minus, Pause, Play, Square, X } from 'lucide-react';
 import { bridge, type HarnessFileView, type HarnessLibrary, type HarnessRun } from './tauri';
-import { diffLines } from './logic';
+import { diffLines, PLAIN } from './logic';
 import { harnessEnded, harnessEstimate, harnessPanelRuns, harnessFileDiff, libraryRuns, harnessStatus, harnessSteps, harnessChats, harnessUsage, LABEL_NAME, PROMPT_FILE, type HarnessStep } from './harness';
 import {
   adoptHarnessFile, closeHarnessStart, controlHarnessRun, decideHarnessAttempt, loadHarnessRuns, openHarnessResult, setHarnessLimits, setHarnessModel,
@@ -372,12 +372,12 @@ export function HarnessLibrarySection({ project }: { project: string | null }) {
   const [open, setOpen] = useState(false);
   useEffect(() => {
     setLib(null);
-    if (!project) return;
+    if (!project || project === PLAIN) return;
     let stale = false;
     bridge.invoke('harness_library_get', { project }).then(l => { if (!stale) setLib(l); }, e => { if (!stale) showNotice(String(e)); });
     return () => { stale = true; };
   }, [project]);
-  if (!project) return null;
+  if (!project || project === PLAIN) return null;
   const empty = !lib?.experience.trim() && !lib?.index.trim();
   const runs = lib ? libraryRuns(lib.index, day => new Date(`${day}T00:00:00Z`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })) : [];
   return (

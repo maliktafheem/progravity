@@ -102,6 +102,8 @@ describe('connection', () => {
 
 describe('steps', () => {
   it('names a failed call with the plain verb', () => {
+    expect(stepVerb({ name: 'generate_video', ok: true, summary: 'still running' })).toBe('Generating video');
+    expect(stepVerb({ name: 'generate_video', ok: true, summary: 'done' })).toBe('Generated video');
     expect(stepVerb({ name: 'write_file', ok: true })).toBe('Wrote');
     expect(stepVerb({ name: 'write_file', ok: false })).toBe('Write');
     expect(stepVerb({ name: 'write_file', ok: true, created: true })).toBe('Created');

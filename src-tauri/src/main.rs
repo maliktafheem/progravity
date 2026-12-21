@@ -1074,6 +1074,9 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
         say(app, i, "connected");
         if i == 0 {
             accounts::linked(app);
+            // Prepare the configured slots after sign-in, without holding up the main chat.
+            let count = api::subagents();
+            conn.lock().unwrap().prepare_workers(count);
             report_relay_transport(app, i, up.borrow().as_ref().err().map(String::as_str), !*repair.borrow());
         }
         let refresh = refresh_connection(app);

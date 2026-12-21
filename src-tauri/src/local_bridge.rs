@@ -333,23 +333,35 @@ const EVENTS: [&str; 6] = ["chat-started", "chat", "chat-tool", "chat-approval",
 struct Stream {
     app: AppHandle,
     listener_ids: Vec<tauri::EventId>,
+    lost: Arc<tokio::sync::Notify>,
     events: mpsc::Receiver<(&'static str, Value)>,
 }
 
 impl Stream {
     fn new(app: &AppHandle, chat: &str) -> Self {
         let (sender, events) = mpsc::channel(32);
+        let lost = Arc::new(tokio::sync::Notify::new());
         let listener_ids = EVENTS.into_iter().map(|name| {
             let sender = sender.clone();
+            let lost = lost.clone();
             let chat = chat.to_owned();
             app.listen_any(name, move |event| {
-                if event.payload().len() > wire::MAX_FRAME { return; }
+                if event.payload().len() > wire::MAX_FRAME {
+                    #[derive(Deserialize)]
+                    struct Target<'a> { chat: &'a str }
+                    if serde_json::from_str::<Target>(event.payload()).is_ok_and(|t| t.chat == chat) {
+                        lost.notify_one();
+                    }
+                    return;
+                }
                 if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
-                    if payload["chat"].as_str() == Some(&chat) { let _ = sender.try_send((name, payload)); }
+                    if payload["chat"].as_str() == Some(&chat) && sender.try_send((name, payload)).is_err() {
+                        lost.notify_one();
+                    }
                 }
             })
         }).collect();
-        Self { app: app.clone(), listener_ids, events }
+        Self { app: app.clone(), listener_ids, events, lost }
     }
 }
 
@@ -369,7 +381,7 @@ async fn stream_request(app: &AppHandle, id: &str, params: Value, full_access: b
     let root = crate::files::workspace_root(&project.id, input.chat.as_deref())
         .map_err(|_| invalid("Choose an available project and chat."))?;
     let turn = chat::NewTurn { chat: input.chat, project: project.id.clone(), text: input.prompt, files: vec![], media: vec![],
-        mode: input.model, level: input.level, permission, worker: None, resend: None };
+        mode: input.model, level: input.level, permission, worker: None, confirmed_media: None, resend: None };
     let (state, mut stream) = chat::enqueue_background(app, turn, None, None, chat::interaction::BackgroundOrigin::Bridge, |state| {
         let chat = state["chat"].as_str().ok_or("The queued chat is unavailable.")?;
         Ok((state.clone(), Stream::new(app, chat)))
@@ -394,7 +406,11 @@ async fn stream_turn(stream: &mut Stream, writer: &mut Writer, id: &str, chat: &
     let mut reply = String::new();
     let mut last_text = String::new();
     loop {
-        let (event, payload) = stream.events.recv().await.ok_or_else(|| busy("The chat stream closed."))?;
+        let (event, payload) = tokio::select! {
+            biased;
+            _ = stream.lost.notified() => return Err(Error::new("internal", "Chat events were lost. The turn may still be running. Check the chat before retrying.")),
+            event = stream.events.recv() => event.ok_or_else(|| busy("The chat stream closed."))?,
+        };
         if payload["chat"].as_str() != Some(chat) { continue; }
         let turn = payload["turn"].as_u64();
         if event == "chat-started" && payload["id"].as_str() == Some(queued) {
@@ -468,6 +484,15 @@ async fn stream_turn(stream: &mut Stream, writer: &mut Writer, id: &str, chat: &
 mod tests {
     use super::*;
     use tokio::io::BufReader;
+
+    #[tokio::test]
+    async fn a_slow_reader_is_told_when_its_chat_overflows() {
+        use tauri::Emitter;
+        let app = crate::gemini::sim::app();
+        let stream = Stream::new(&app, "slow");
+        for _ in 0..33 { app.emit("chat", json!({"chat":"slow"})).unwrap(); }
+        timeout(Duration::from_secs(1), stream.lost.notified()).await.unwrap();
+    }
 
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // Test fixture owns the shared chat store until all callers exit.

@@ -339,6 +339,16 @@ pub async fn call(turn: u64, deadline: Instant, tool: &str, args: &Value) -> Res
     }
 }
 
+/// Advertise only the model and level labels observed on this account.
+pub(crate) fn model_options(menu: &Value) -> String {
+    menu["modes"].as_array().into_iter().flatten().filter_map(|mode| {
+        let name = mode["label"].as_str()?;
+        let levels = mode["levels"].as_array().into_iter().flatten()
+            .filter_map(|level| level["label"].as_str()).collect::<Vec<_>>().join(", ");
+        Some(if levels.is_empty() { name.to_string() } else { format!("{name} ({levels})") })
+    }).collect::<Vec<_>>().join(" / ")
+}
+
 /// Resolve a model and thinking level against Gemini's menu (`chat::models`). Names are matched
 /// exactly, ignoring case; an unknown one lists the valid ones and is never replaced by another.
 fn resolve_model(menu: &Value, mode: Option<&str>, level: Option<&str>) -> Result<(Option<String>, Option<String>), String> {
@@ -763,15 +773,15 @@ pub fn blocks_text(blocks: &Value) -> String {
 }
 
 /// What Gemini in `parent` should know at the start of the user's next message: subagents that
-/// finished unread, and those still queued or running. Each finished one is named once.
-pub fn note_for(parent: &str) -> (Option<String>, Vec<String>) {
+/// finished unread, and those still queued or running. A fresh conversation also needs the status of workers already reported.
+pub fn note_for(parent: &str, handoff: bool) -> (Option<String>, Vec<String>) {
     let g = JOBS.lock().unwrap();
     let mut finished = vec![];
     let mut parts = vec![];
     for j in g.list.iter().filter(|j| j.parent == parent) {
         if j.status.active() {
             parts.push(format!("{} is still {}", j.handle, if j.status == Status::Queued { "queued" } else { "running" }));
-        } else if !j.told && !j.noted {
+        } else if handoff || (!j.told && !j.noted) {
             finished.push(j.id.clone());
             parts.push(format!("{} {}", j.handle, match j.status { Status::Done => "finished", Status::Failed => "failed",
                                                                      Status::Cancelled => "was cancelled", _ => "was interrupted" }));
@@ -798,6 +808,29 @@ pub fn mark_noted(ids: &[String]) {
 const PREAMBLE: &str = "(Progravity: you are a subagent. Another Gemini chat gave you the task below in the user's project. \
 Work on it with the project tools attached to this message, then reply with what you found or changed; your reply goes back to that chat. \
 You cannot start subagents yourself.)";
+
+fn worker_instructions(definition: Option<&SelectedAgent>) -> String {
+    let mut note = PREAMBLE.to_owned();
+    if let Some(d) = definition {
+        if let Some(tools) = &d.tools {
+            let allowed = if tools.is_empty() { "none".into() } else { tools.join(", ") };
+            note.push_str(&format!("\nThis subagent can use only these project tools, subject to the current mode: {allowed}."));
+        }
+        note.push_str(&format!("\n\nSubagent instructions ({}):\n{}", d.name, d.body));
+    }
+    note
+}
+
+#[test]
+fn worker_prompt_names_only_the_configured_tools() {
+    let mut d = SelectedAgent { name: "reader".into(), body: "Inspect the change.".into(), tools: Some(vec!["read_file".into()]) };
+    assert!(worker_instructions(Some(&d)).contains("current mode: read_file."));
+    d.tools = Some(vec![]);
+    assert!(worker_instructions(Some(&d)).contains("current mode: none."));
+    d.tools = None;
+    assert!(!worker_instructions(Some(&d)).contains("only these"));
+    assert_eq!(worker_instructions(None), PREAMBLE);
+}
 
 /// Free physical memory in MB (None where it cannot be read).
 fn free_mb() -> Option<u64> {
@@ -838,11 +871,10 @@ fn dispatch(app: &AppHandle) {
         let worker = Worker { job: job.id.clone(), handle: job.handle.clone(), parent: job.parent.clone(),
             tools: job.definition.as_ref().and_then(|definition| definition.tools.clone()) };
         let t = NewTurn { chat: None, project: job.project.clone(), text: job.brief.clone(), files: vec![], media: vec![], mode: job.mode.clone(),
-                          level: job.level.clone(), permission: job.permission, worker: Some(worker), resend: None };
+                          level: job.level.clone(), permission: job.permission, worker: Some(worker), confirmed_media: None, resend: None };
         match chat::start_turn(app, t, Pick::Worker(n)) {
             Ok(started) => {
-                let note = job.definition.as_ref().map_or_else(|| PREAMBLE.into(), |d|
-                    format!("{PREAMBLE}\n\nSubagent instructions ({}):\n{}", d.name, d.body));
+                let note = worker_instructions(job.definition.as_ref());
                 tauri::async_runtime::spawn(chat::drive(app.clone(), started, Some(note)));
             }
             Err(Refused::Wait(why)) => set_waiting(&job.id, why),
@@ -964,6 +996,9 @@ mod tests {
 
     #[test]
     fn models_are_the_parents_unless_named_and_never_substituted() {
+        assert_eq!(model_options(&menu()), "4 Hydrogen (Low, High) / 4 Neon (High)");
+        assert!(model_options(&Value::Null).is_empty());
+        assert_eq!(model_options(&json!({"modes":[{"label":"Auto","levels":[]}]})), "Auto");
         let parent = json!({ "mode": "4 Hydrogen", "level": "Low" });
         assert_eq!(job_model(&menu(), Some(&parent), None, None).unwrap(), (Some("4 Hydrogen".into()), Some("Low".into())));
         assert_eq!(job_model(&menu(), Some(&parent), Some("4 neon"), Some("high")).unwrap(), (Some("4 Neon".into()), Some("High".into())), "case-insensitive, menu spelling");
@@ -1146,13 +1181,14 @@ mod tests {
         finished("t1/agent-1", Outcome { blocks: json!([]), error: Some("4 Neon is not available in Gemini right now (x)".into()), stopped: false, sent: true, seen: None });
         assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Failed, "a prompt that may have reached Gemini is not sent again");
         // Notes name a finished job once; queued ones every time.
-        let (n, ids) = note_for("t1");
+        let (n, ids) = note_for("t1", false);
         let n = n.unwrap();
-        assert_eq!(note_for("t1").1, ids, "a failed parent send leaves the note pending");
+        assert_eq!(note_for("t1", false).1, ids, "a failed parent send leaves the note pending");
         mark_noted(&ids);
         assert!(n.contains("agent-1 failed") && n.contains("agent-2 is still queued"), "{n}");
-        assert!(!note_for("t1").0.unwrap().contains("agent-1"));
-        assert!(note_for("nobody").0.is_none());
+        assert!(!note_for("t1", false).0.unwrap().contains("agent-1"));
+        assert!(note_for("nobody", false).0.is_none());
+        assert!(note_for("t1", true).0.unwrap().contains("agent-1 failed"));
         // Cancel: queued at once, finished stays, unknown and foreign handles refused.
         assert_eq!(cancel("t1", "agent-2").unwrap()["summary"], "agent-2 cancelled");
         assert_eq!(cancel("t1", "agent-2").unwrap()["summary"], "agent-2 already finished");

@@ -172,8 +172,14 @@ pub async fn call(a: &Admit, args: &Value) -> Result<Value, String> {
             }
             Err(_) if stop.load(Ordering::SeqCst) => forget(&app, &job),
             Err(e) => {
-                forget(&app, &job);
-                if started.send(Err(e.clone())).is_err() { fail(&app, &job, &e, false).await; }
+                // Start may have reached Gemini. Keep its conversation and reconcile as for a plan card.
+                let summary = "Checking whether research started";
+                let result = json!({ "summary": summary, "research": job.record("starting"),
+                    "note": "The start response was lost. Progravity is checking the original research. Do not start another." });
+                if started.send(Ok(result)).is_err() || !step_saved(&job) {
+                    set(&app, &job, "starting", |ev| ev["summary"] = json!(summary)).await;
+                }
+                recover_start(&app, job, &e).await;
             }
         }
     });

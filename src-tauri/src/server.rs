@@ -411,7 +411,14 @@ impl Inner {
         Ok(())
     }
 
-    /// Request the first link only when a turn needs this entry. The connection task owns linking.
+    /// Wake existing relay tasks. Only the connection task can verify a Gemini link.
+    pub fn prepare_workers(&self, count: usize) {
+        for i in 1..=count.min(ENTRIES - 1) {
+            self.request_relay(i);
+        }
+    }
+
+    /// An absent relay cannot be linked. Repeated requests leave an in-flight link alone.
     pub fn request_relay(&self, i: usize) -> bool {
         if self.saved.entry(i).relay.is_none() { return false; }
         self.live[i].wanted.send_if_modified(|wanted| {
@@ -1461,9 +1468,14 @@ mod tests {
         g.saved.entry_mut(1).relay = Some(serde_json::from_value(json!({"origin":"https://local.invalid","secret":"test"})).unwrap());
         assert!(!g.relay_ready(1));
         assert!(!*wanted.borrow());
-        assert!(g.request_relay(1));
+        g.saved.entry_mut(2).relay = g.saved.entry(1).relay.clone();
+        g.prepare_workers(1);
         assert!(*wanted.borrow_and_update());
-        assert!(g.request_relay(1));
+        assert!(!*g.live[2].wanted.borrow());
+        assert!(!g.relay_ready(1), "requesting a link is not proof");
+        g.prepare_workers(3);
+        assert!(*g.live[2].wanted.borrow());
+        assert!(!*g.live[3].wanted.borrow(), "no relay configured");
         assert!(!wanted.has_changed().unwrap(), "repeated requests do not restart the link");
         g.save_link(1, Some("https://local.invalid/mcp".into())).unwrap();
         assert!(g.relay_ready(1));

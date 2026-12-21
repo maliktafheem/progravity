@@ -637,6 +637,13 @@ test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and
   assert.equal((await read()).state, 'working', 'rendering');
   turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(2, null, false)]]]];
   assert.equal((await read()).state, 'working', 'a finished reply can still be rendering its video');
+  turns[0][3][0][0][1][0] = "You're out of videos for now. Try tomorrow.";
+  assert.equal((await read()).state, 'stopped', 'a quota refusal has no video to poll for');
+  const failure = 'The music generation could not be completed due to a technical issue. Please try again in a moment.';
+  turns[0][3][0][0][1][0] = failure;
+  const failed = await read();
+  assert.equal(failed.state, 'stopped');
+  assert.equal(failed.reason, failure);
   turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(1, null, false)]]]];
   assert.equal((await read()).state, 'working', 'status 1: Veo still going');
   turns = [[['c_0123456789abcdef', 'r_2'], null, null, [[cand(3, null, false)]]]];
@@ -751,6 +758,14 @@ test('hollow.js notebook steps check arguments without exposing private names', 
   assert.equal(JSON.stringify(await step('notebook_exists', { notebookId: NB })), JSON.stringify({ ok: true, exists: true }));
   const matches = before => step('notebook_matches', { name: 'Progravity: app', before });
   assert.equal((await matches()).stage, 'list_failed');
+  const populated = reply.CNgdBe;
+  reply.CNgdBe = [null, null, null, [[1, 'a', 'b'], [2, 'c', 'd']]];
+  assert.equal(JSON.stringify(await matches()), JSON.stringify({ ok: true, ids: [] }));
+  assert.equal((await step('notebook_exists', { notebookId: NB })).exists, false);
+  reply.CNgdBe = [null, null, null, [['unknown']]];
+  assert.equal((await matches()).stage, 'list_failed');
+  assert.equal((await step('notebook_exists', { notebookId: NB })).stage, 'list_failed');
+  reply.CNgdBe = populated;
   reply.CNgdBe[2].pop();
   assert.equal(JSON.stringify(await matches()), JSON.stringify({ ok: true, ids: [NB] }));
   assert.equal((await matches([NB])).ids.length, 0);
@@ -932,25 +947,30 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
   };
   const first = frame([[1, [[[99, 'nested']]]], [2, ['noop']]]);
   const last = frame([[3, ['close']]]);
+  const window = { __pgHollow: { streams, tokens: { d2zJAe: 'test' } } };
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
-    window: { __pgHollow: { streams, tokens: { d2zJAe: 'test' } } },
+    window,
     document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
     crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
     setTimeout: fn => queueMicrotask(fn),
     fetch: async (url, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
       polls.push(new URL(url).searchParams.get('AID'));
-      if (polls.length > 2) return { status: 500 };
+      if (polls.length > 1 && polls.length < 7) throw new TypeError('temporary outage');
+      if (polls.length > 7) return { status: 500 };
       return new Response(polls.length === 1 ? first + last.slice(0, 6) : last);
     },
   });
   assert.ok((await step('open_stream', { id: 'test' })).ok);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(polls, ['0', '2']);
-  const drained = await step('drain_stream', { id: 'test' });
+  assert.deepEqual(polls, ['0', '2', '2', '2', '2', '2', '2']);
+  const drained = window.__pgHollow.drain('test');
   assert.equal(drained.data, first + last);
-  assert.equal(drained.polls, 2);
-  assert.equal(drained.pollErrors, 0);
+  assert.equal(window.__pgHollow.drain('test').missing, true);
+  assert.deepEqual(Object.keys(drained).sort(), ['data', 'done', 'error', 'pollErrors', 'polls', 'reconnecting', 'status']);
+  assert.equal(drained.polls, 7);
+  assert.equal(drained.pollErrors, 5);
+  assert.equal(drained.reconnecting, false);
 });
 
 test('hollow ends the stream on a frame over the core\'s 2 MiB limit instead of buffering it', async () => {
@@ -1058,7 +1078,11 @@ test('hollow.js errors leave the page only as allowlisted codes, never the text 
     const streams = new Map();
     const state = { streams, tokens: { d2zJAe: 'test', PI9WOb: 'test' }, bgMgrKey: 'stub' };
     let uplinkThrows = true;
-    const step = page({ window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async () => '!mock' }) } } }, async (_, opts) => {
+    const delays = [];
+    const step = page({ setTimeout: (fn, ms) => {
+      if (ms >= 1000 && ms <= 8000) { delays.push(ms); return setTimeout(fn, 1); }
+      return setTimeout(fn, ms).unref();
+    }, window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async () => '!mock' }) } } }, async (_, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
       if (opts.method === 'GET') {
         if (downlink === 'throw') throw new TypeError(SECRET);
@@ -1081,6 +1105,7 @@ test('hollow.js errors leave the page only as allowlisted codes, never the text 
     }
     clean('drain_stream', drained);
     assert.equal(drained.error, downlink === 'throw' ? 'fetch_failed' : 'http_500');
+    assert.deepEqual(delays.slice(-7), downlink === 'throw' ? [1000, 2000, 4000, 8000, 8000, 8000, 8000] : []);
     await step('close_stream', { id: 't' });
   }
 
@@ -1128,6 +1153,14 @@ test('hollow.js sends an upload to Google part by part, in order, keeps no part,
     for (const bit of ['secret', 'SECRET', 'PUSHID', 'PCTX', 'upload_id']) assert.ok(!text.includes(bit), `${bit} in ${text}`);
   };
 
+  const stalled = run((_url, { signal }) => new Promise(resolve => {
+    signal.addEventListener('abort', () => resolve({ ok: false, status: 0, headers: new Map() }));
+  }));
+  const pending = stalled('upload_part', { uploadId: 'upload-stalled', index: 0, total: 1, size: 1, base64: 'YQ==' });
+  await stalled('upload_abort', { uploadId: 'upload-stalled' });
+  assert.equal((await pending).ok, false);
+  assert.equal(state.uploads.size, 0);
+
   // Part 0 opens the upload with the whole size; each part goes on at its offset as it arrives,
   // the last one finalizes, and only the file reference comes back.
   const done = await send('upload-one', parts);
@@ -1143,7 +1176,7 @@ test('hollow.js sends an upload to Google part by part, in order, keeps no part,
 
   // While an upload runs, the page keeps its address and offset, never a part.
   await send('upload-mid', parts.slice(0, 1), 3, sizeOf(parts));
-  assert.deepEqual(Object.keys(state.uploads.get('upload-mid')).sort(), ['next', 'size', 'total', 'touched', 'url']);
+  assert.deepEqual(Object.keys(state.uploads.get('upload-mid')).sort(), ['controller', 'next', 'size', 'total', 'touched', 'url']);
   assert.deepEqual({ ...await step('upload_abort', { uploadId: 'upload-mid' }) }, { ok: true });
   assert.equal(state.uploads.has('upload-mid'), false, 'abort forgets it');
 
@@ -1252,7 +1285,7 @@ test('smoke explains what to do when the DevTools port is unreachable or the app
       exit(code) { exitCode = code; throw new Error('__exit__'); },
     },
     console: { error(msg) { errors.push(msg); } },
-    fetch: async () => ({ ok: true, json: async () => [{ type: 'page', url: 'https://example.com/' }] }),
+    fetch: async () => ({ ok: true, json: async () => [{ type: 'page', url: 'https://tauri.localhost/?view=tray' }] }),
   });
   await assert.rejects(runMissing(), /__exit__/);
   assert.equal(exitCode, 1);
@@ -1264,10 +1297,10 @@ test('smoke explains what to do when the DevTools port is unreachable or the app
 
 test('the readiness probe distinguishes failed, signed-out and signed-in documents without navigating', async () => {
   let location = new URL('chrome-error://chromewebdata/');
-  let signedIn = true;
+  let signedIn = true, editor = 'rich-textarea';
   const link = 'https://accounts.google.com/ServiceLogin';
   const document = { querySelector: selector => {
-    if (selector === 'rich-textarea') return {};
+    if (selector === 'rich-textarea' || selector.startsWith('[role="textbox"]')) return selector === editor ? {} : null;
     if (selector.startsWith('a[aria-label')) return signedIn
       ? { getAttribute: () => 'Google Account: Test User (test@example.com)' }
       : null;
@@ -1288,6 +1321,10 @@ test('the readiness probe distinguishes failed, signed-out and signed-in documen
   const signed = await ready('ready', {});
   assert.equal(signed.signedIn, true);
   assert.equal(signed.accountLabel, 'Google Account: Test User (test@example.com)');
+  editor = '[role="textbox"][contenteditable="true"][aria-label="Ask Gemini"]';
+  assert.equal((await ready('ready', {})).signedIn, true);
+  editor = '';
+  assert.equal((await ready('ready', {})).signedIn, false, 'an account alone is not a loaded editor');
   context.location = new URL(link);
   assert.equal((await ready('ready', {})).googleAccounts, true);
   context.location = new URL('https://www.google.com/sorry/index');
@@ -1298,13 +1335,13 @@ test('smoke clicks Stop at the quiet cutoff or total cap', async () => {
   const script = smoke();
   for (const [hasStep, elapsed, reason] of [[false, 1, 'no activity'], [true, 300, 'total time limit']]) {
     let now = 0, stopped = 0;
-    const state = { conn: 'connected', perm: 'ask', running: null, attachments: [] };
+    const state = { conn: 'connected', perm: 'ask', running: null, attachments: [], messages: [{ role: 'gemini', done: true, id: 'old' }] };
     const ui = vm.createContext({
       progravity: { state: () => state, setPerm() {}, newChat() {}, setDraft() {} },
       document: {
         querySelector(selector) {
           if (selector === '[data-conn]') return { dataset: { conn: 'ok' } };
-          if (selector.includes('aria-label="Send"')) return { click() { state.running = 1; } };
+          if (selector.includes('aria-label="Send"')) return { click() { state.sending = true; } };
           if (selector.includes('aria-label="Stop"')) return { click() { stopped++; state.running = null; } };
           if (selector === 'article[data-live]') return state.running ? {} : null;
           if (selector.includes('[data-step]')) return state.running && hasStep ? {} : null;
@@ -1325,7 +1362,12 @@ test('smoke clicks Stop at the quiet cutoff or total cap', async () => {
         }
       },
       Date: { now: () => now },
-      setTimeout(done, ms) { now += ms; done(); },
+      setTimeout(done, ms) {
+        now += ms;
+        if (state.sending) state.sending = false; // idle with only the previous answer
+        else if (now === 1300) state.running = 1;
+        done();
+      },
       console: { log() {} },
     });
     await assert.rejects(run(), { message: `Cut after ${elapsed} s (${reason}). Stop took` });

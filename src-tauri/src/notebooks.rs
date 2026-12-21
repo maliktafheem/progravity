@@ -57,8 +57,10 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 static AGAIN: AtomicBool = AtomicBool::new(false);
 /// Every read-change-write of the file, so the sync and a deletion never undo each other.
 static FILE_LOCK: Mutex<()> = Mutex::new(());
-/// Accounts left alone until then (their notebooks failed).
-static HELD: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+// Notebook management can be unavailable on an account that still supports chat deletion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pause { Notebooks, All }
+static HELD: Mutex<Option<HashMap<String, (Instant, Pause)>>> = Mutex::new(None);
 /// Conversations Gemini would not move in this run (a deleted failed attempt, say): not retried.
 static FAILED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// Scenario tests count every engine step; only the notebook tests turn the sync on.
@@ -137,12 +139,19 @@ pub fn kick(app: &AppHandle) {
 #[cfg(test)]
 pub(crate) fn idle() -> bool { !RUNNING.load(Ordering::SeqCst) }
 
-fn held(account: &str) -> bool {
-    HELD.lock().unwrap().get_or_insert_default().get(account).is_some_and(|until| Instant::now() < *until)
+fn held(account: &str) -> Option<Pause> {
+    HELD.lock().unwrap().get_or_insert_default().get(account)
+        .filter(|(until, _)| Instant::now() < *until).map(|(_, pause)| *pause)
 }
 
-fn hold(account: &str) {
-    HELD.lock().unwrap().get_or_insert_default().insert(account.into(), Instant::now() + BACKOFF);
+fn hold(account: &str, pause: Pause) {
+    HELD.lock().unwrap().get_or_insert_default().insert(account.into(), (Instant::now() + BACKOFF, pause));
+}
+
+#[cfg(test)]
+pub(crate) fn pause_notebooks_for_test(account: &str, pause: bool) {
+    if pause { hold(account, Pause::Notebooks); }
+    else { HELD.lock().unwrap().get_or_insert_default().remove(account); }
 }
 
 fn failed(url: &str) -> bool {
@@ -193,7 +202,7 @@ fn reconcile(path: &Path, account: &str) -> Result<Saved, String> {
 /// The active account's work: first what Progravity deleted, then the moves (only with the switch on).
 async fn sync(app: &AppHandle) -> Result<(), String> {
     let account = crate::accounts::active_id(app);
-    if held(&account) { return Ok(()); }
+    if held(&account) == Some(Pause::All) { return Ok(()); }
     let path = path()?;
     let mut saved = load(&path)?;
     // An account removed from Progravity takes its unfinished deletions with it.
@@ -204,24 +213,29 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
             s.drop.retain(|a, _| accounts.contains(a));
         })?;
     }
-    if let Some(pending) = saved.creating.get(&account) {
-        let _account = crate::accounts::PROFILE_OPERATION.read().await;
-        if crate::accounts::active_id(app) != account { return Ok(()); }
-        let ids = hollow::notebook_matches(app, &pending.name, Some(&pending.before)).await.inspect_err(|_| hold(&account))?;
-        saved = finish_creation(&path, &account, &pending.project, ids.first())?;
-    }
-    if saved.delete.get(&account).is_some_and(|v| !v.is_empty()) || saved.drop.get(&account).is_some_and(|v| !v.is_empty()) {
+    if saved.delete.get(&account).is_some_and(|v| !v.is_empty()) {
         saved = reconcile(&path, &account)?;
     }
     for url in saved.delete.get(&account).cloned().unwrap_or_default() {
         let _account = crate::accounts::PROFILE_OPERATION.read().await;
         if crate::accounts::active_id(app) != account { return Ok(()); }
         if let Err(e) = hollow::delete_conversation(app, &url).await {
-            hold(&account);
+            hold(&account, Pause::All);
             return Err(format!("a deleted chat's Gemini conversation stays for now ({e})"));
         }
         update(&path, |s| { s.delete.get_mut(&account).map(|set| set.remove(&url)); })?;
         tokio::time::sleep(GAP).await;
+    }
+    if held(&account).is_some() { return Ok(()); }
+    if let Some(pending) = saved.creating.get(&account) {
+        let _account = crate::accounts::PROFILE_OPERATION.read().await;
+        if crate::accounts::active_id(app) != account { return Ok(()); }
+        let ids = hollow::notebook_matches(app, &pending.name, Some(&pending.before)).await.inspect_err(|_| hold(&account, Pause::Notebooks))?;
+        saved = finish_creation(&path, &account, &pending.project, ids.first())?;
+    }
+    // Creation recovery can reload a newer queue. Recheck ownership before any notebook deletion.
+    if saved.drop.get(&account).is_some_and(|v| !v.is_empty()) {
+        saved = reconcile(&path, &account)?;
     }
     for id in saved.drop.get(&account).cloned().unwrap_or_default() {
         let _account = crate::accounts::PROFILE_OPERATION.read().await;
@@ -232,7 +246,7 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
             Ok(false) => continue,
             Err(e) => {
                 if exists(app, &account, &id).await? {
-                    hold(&account);
+                    hold(&account, Pause::Notebooks);
                     return Err(format!("a removed project's notebook stays for now ({e})"));
                 }
             }
@@ -308,17 +322,17 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
 }
 
 async fn exists(app: &AppHandle, account: &str, id: &str) -> Result<bool, String> {
-    hollow::notebook_exists(app, id).await.inspect_err(|_| hold(account))
+    hollow::notebook_exists(app, id).await.inspect_err(|_| hold(account, Pause::Notebooks))
 }
 
 /// Exclude even empty namesakes that were already there before our request.
 async fn ensure(app: &AppHandle, account: &str, project: &store::Project, path: &Path) -> Result<String, String> {
     let name = name(project, &store::projects());
-    let before = hollow::notebook_matches(app, &name, None).await.inspect_err(|_| hold(account))?;
+    let before = hollow::notebook_matches(app, &name, None).await.inspect_err(|_| hold(account, Pause::Notebooks))?;
     update(path, |s| {
         s.creating.insert(account.into(), Creation { project: project.id.clone(), name: name.clone(), before });
     })?;
-    let id = hollow::create_notebook(app, &name).await.inspect_err(|_| hold(account))?;
+    let id = hollow::create_notebook(app, &name).await.inspect_err(|_| hold(account, Pause::Notebooks))?;
     finish_creation(path, account, &project.id, Some(&id))?;
     Ok(id)
 }

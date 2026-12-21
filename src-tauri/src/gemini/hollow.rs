@@ -311,6 +311,7 @@ pub struct HollowMedia {
 /// Incremental non-secret progress update emitted during a streaming hollow turn.
 #[derive(Clone, Debug, Default)]
 pub struct HollowProgress {
+    pub reconnecting: Option<bool>,
     pub text: Option<String>,
     pub thoughts: Option<String>,
     pub generated_images: Vec<String>,
@@ -749,11 +750,13 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
         let _guard = OPEN_LOCK.lock().await;
         wake_if_suspended(app).await?;
     }
-    let expr = format!(
-        "({HOLLOW_SCRIPT})({}, {})",
-        serde_json::to_string(step).map_err(|e| e.to_string())?,
-        args
-    );
+    // The opener has installed the drain in the same document. Avoid sending the
+    // whole bridge over CDP at 10 Hz per stream. A lost document must fail the read.
+    let expr = if step == "drain_stream" {
+        format!("window.__pgHollow.drain({})", args["id"])
+    } else {
+        format!("({HOLLOW_SCRIPT})({}, {})", json!(step), args)
+    };
     let crash_wait = HOLLOW_CRASH_NOTIFY.notified();
     if HOLLOW_CRASHED.load(Ordering::SeqCst) {
         return Err("Gemini's hollow host crashed and was reset; retry when ready.".into());
@@ -1210,7 +1213,13 @@ async fn upload_once<R: std::io::Read + std::io::Seek>(
             if index == 0 {
                 args["filename"] = json!(filename);
             }
-            let res = run_step(app, "upload_part", args).await?;
+            // Stop also interrupts a stalled handshake or part. The cleanup below aborts its fetch.
+            let res = tokio::select! {
+                result = run_step(app, "upload_part", args) => result?,
+                _ = async {
+                    while !should_stop() { tokio::time::sleep(Duration::from_millis(100)).await; }
+                } => return Err(UPLOAD_STOPPED.into()),
+            };
             if res.get("ok").and_then(Value::as_bool) != Some(true) || index + 1 == total {
                 return Ok(res);
             }
@@ -1611,16 +1620,17 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut raw_text = String::new();
     let mut step_breaks: Vec<String> = Vec::new();
     let mut tools_seen = ToolsSeen::default();
+    let mut last_announcement = None;
     // A healthy first reply can take over a minute. Give it the same budget as a pause
     // mid-reply, but never extend the initial deadline for metadata or keepalives.
     let idle_limit = Duration::from_secs(req.timeout_secs.unwrap_or(180).clamp(15, 600));
-    let first_content_deadline = tokio::time::Instant::now() + idle_limit;
-    let mut last_activity = Instant::now();
+    let mut content_deadline = tokio::time::Instant::now() + idle_limit;
     let mut saw_content = false;
     let mut first_content_ms: Option<u64> = None;
     let mut total_bytes: usize = 0;
     let mut polls = 0;
     let mut poll_errors = 0;
+    let mut reconnecting = false;
     // Frames whose shape this parser does not recognise (task 30): the count, and how many each
     // check caught (`protocol::unrecognised_why`, fixed codes only).
     let mut unrecognised: u32 = 0;
@@ -1634,7 +1644,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     };
     let mut stream_done = false;
 
-    while !saw_content || last_activity.elapsed() < idle_limit {
+    loop {
         if should_stop() {
             stopped = true;
             break;
@@ -1644,12 +1654,12 @@ pub(crate) async fn run_turn_streaming_with_id(
             // A stalled page must not delay an already completed reply past the grace period.
             let Ok(result) = tokio::time::timeout_at(done + finish_grace, drain).await else { break };
             result
-        } else if saw_content {
-            drain.await
         } else {
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(first_content_deadline) => Err(no_content_reason(idle_limit)),
+                _ = tokio::time::sleep_until(content_deadline) => Err(if saw_content {
+                    format!("Gemini sent no further reply content for {} s. The reply is incomplete. Check the steps before continuing.", idle_limit.as_secs())
+                } else { no_content_reason(idle_limit) }),
                 result = drain => result,
             }
         };
@@ -1663,10 +1673,14 @@ pub(crate) async fn run_turn_streaming_with_id(
         };
         polls = drained["polls"].as_u64().unwrap_or(polls);
         poll_errors = drained["pollErrors"].as_u64().unwrap_or(poll_errors);
+        let retrying = drained["reconnecting"] == true && drained["done"] != true;
+        if retrying != reconnecting {
+            reconnecting = retrying;
+            on_progress(&HollowProgress { reconnecting: Some(retrying), ..Default::default() });
+        }
         if let Some(chunk) = drained.get("data").and_then(Value::as_str) {
             if !chunk.is_empty() {
                 total_bytes += chunk.len();
-                last_activity = Instant::now();
                 if let Err(e) = parser.feed(chunk.as_bytes(), |ev| match ev {
                     WebChannelEvent::Ack => {}
                     WebChannelEvent::Unrecognised => {
@@ -1685,10 +1699,20 @@ pub(crate) async fn run_turn_streaming_with_id(
                             unrecognised += 1;
                             note_why(&mut unrecognised_why);
                         }
-                        if frame.has_turn_content() {
+                        // A reconnected poll can replay the last cumulative answer. Only
+                        // changed payloads count, even if the frame counter advances.
+                        let fresh = frame.text.as_ref().is_some_and(|s| !s.trim().is_empty() && s != &raw_text)
+                            || frame.thoughts.as_ref().is_some_and(|s| !s.trim().is_empty() && s != &thoughts)
+                            || (!frame.generated_images.is_empty() && frame.generated_images != generated_images)
+                            || (!frame.tool_calls.is_empty() && frame.tool_calls != tool_calls)
+                            || (frame.consent_card.is_some() && frame.consent_card != consent_card)
+                            || (frame.tool_announcement.is_some() && frame.tool_announcement != last_announcement);
+                        if fresh && frame.has_turn_content() {
                             if !saw_content {
                                 first_content_ms = Some(started.elapsed().as_millis() as u64);
                             }
+                            // Acknowledgements and metadata must not keep a stalled worker alive.
+                            content_deadline = tokio::time::Instant::now() + idle_limit;
                             saw_content = true;
                         }
                         #[cfg(debug_assertions)]
@@ -1704,6 +1728,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                             }
                         }
                         let new_call = tools_seen.new_call(&frame);
+                        if frame.tool_announcement.is_some() { last_announcement = frame.tool_announcement; }
                         let mut progress = HollowProgress::default();
                         let mut changed = false;
                         if let Some(c) = frame.conversation {
@@ -1848,6 +1873,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     let err = match status_error.as_deref() {
         None => "none",
         Some(e) if e.starts_with("Gemini sent no reply content within ") => "no_content",
+        Some(e) if e.starts_with("Gemini sent no further reply content") => "stalled",
         Some(super::protocol::CHANGED_SHAPE_REASON) => "changed_shape",
         Some(super::protocol::CUT_FRAME_REASON) => "cut_frame",
         Some(_) if page_error.is_some() => "page",

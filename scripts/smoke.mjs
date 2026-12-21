@@ -68,7 +68,7 @@ try {
     { cause: err },
   );
 }
-const main = targets.find(t => t.type === 'page' && /^(?:https?:\/\/tauri\.localhost|tauri:\/\/localhost)(?:\/|$)/.test(t.url));
+const main = targets.find(t => t.type === 'page' && /^(?:https?:\/\/tauri\.localhost|tauri:\/\/localhost)(?:\/|$)/.test(t.url) && !/[?&]view=tray(?:&|$)/.test(t.url));
 if (!main) {
   console.error(`App window not found on DevTools port 127.0.0.1:${PORT} (no tauri.localhost page target). ${devtoolsHint}`);
   process.exit(1);
@@ -175,6 +175,7 @@ if (turnCmd) {
     })()`);
     if (JSON.stringify(names) !== JSON.stringify(items.map(f => f.name))) throw new Error(`Not attached: ${await ev('progravity.state().notice') || names.join(', ')}`);
   }
+  const previous = await ev(`progravity.state().messages.at(-1)?.id ?? null`);
   await ev(`progravity.setDraft(${JSON.stringify(a)})`);
   await sleep(300);
   // Send with the real button, as a user would.
@@ -202,7 +203,17 @@ if (turnCmd) {
         if (!btn) return null; btn.click(); return ask.querySelector('h3')?.textContent; })()`);
       if (title) asks.push(`${title} -> ${label}`);
     }
-    if (await idle()) break;
+    // Submission and dispatch can be separated by an idle interval during compaction.
+    if (await idle()) {
+      const saved = await ev(`(() => {
+        const messages = progravity.state().messages;
+        const reply = messages.at(-1);
+        if (reply?.role !== 'gemini' || !reply.done || !reply.id || reply.id === ${JSON.stringify(previous)}) return false;
+        return (messages.at(-2)?.text ?? '').trim() === ${JSON.stringify(a.trim())} ? true : 'different prompt';
+      })()`);
+      if (saved === true) break;
+      if (saved || await ev(`!!document.querySelector('[role=alert]')`)) throw new Error('No matching saved reply for this prompt');
+    }
     activity ||= asks.length > 0 || await ev(`!!document.querySelector('article[data-live] [data-step], article[data-live] [data-ask]')
       || [...document.querySelectorAll('article[data-live] .prose')].some(el => el.innerText.trim())`);
     const elapsed = Date.now() - sent;
@@ -240,6 +251,9 @@ if (turnCmd) {
   if (!turn.answer || turn.error || turn.notice) throw new Error(JSON.stringify(turn));
   // Gemini's generic failure, shown as its answer, is not an answer (seen after successful tool
   // calls, 2026-12-02); a run must never count it as a pass.
+  if (turn.steps.length && /(?:because (?:no|zero|0) tool calls (?:were|are) available|session started with (?:zero|0) remaining tool calls)/i.test(turn.answer)) {
+    throw new Error('Gemini denied tool access despite recorded steps');
+  }
   if (turn.plain && geminiFailed(turn.answer)) {
     throw new Error(`Gemini answered with an error: ${JSON.stringify(turn)}`);
   }
