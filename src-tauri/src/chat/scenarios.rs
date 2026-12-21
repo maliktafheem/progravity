@@ -98,6 +98,53 @@ fn frame() -> Frame {
     Frame::of(CONV, REPLY)
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it() {
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let mut slow = Downlink::new();
+    let mut silent = Downlink::new();
+    let sim = Sim::install(vec![
+        Reply::Stream(vec![
+            slow.chunk(&[frame()]),
+            Ev::Wait(Duration::from_secs(140)),
+            slow.chunk(&[frame().tool(0, &title, 1)]),
+            Ev::Call { entry: 0, tool: "read_file".into(), args: json!({ "path": "notes.txt" }) },
+            slow.chunk(&[frame().tool(0, &title, 4)]),
+            slow.chunk(&[frame().text("Ready.").token("t1").done()]),
+        ]),
+        Reply::Stream(vec![
+            silent.chunk(&[frame()]),
+            Ev::Wait(Duration::from_secs(200)),
+            silent.chunk(&[frame()]),
+            Ev::Wait(Duration::from_secs(50)),
+            silent.chunk(&[frame().text("Too late.").done()]),
+        ]),
+    ]);
+    let chat = scene.send(None, "First", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "Ready.");
+    assert_eq!(sim.calls().len(), 1);
+    assert!(sim.calls()[0].1.to_string().contains("first line"));
+    let chat = scene.send(Some(&chat.id), "Second", Permission::Auto).await;
+    assert_eq!(chat.messages.last().unwrap().error.as_deref(), Some("Gemini sent no reply content within 240 s."));
+    assert_eq!(sim.sends().len(), 2);
+    assert_eq!(sim.open_streams(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn completed_reply_does_not_wait_for_a_stalled_final_drain() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![Reply::Stream(vec![
+        Downlink::new().chunk(&[frame().text("Done.").done()]),
+        Ev::Wait(Duration::from_secs(30)),
+        Ev::Fail("late".into()),
+    ])]);
+    let chat = scene.send(None, "First", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "Done.");
+    assert_eq!(chat.messages.last().unwrap().error, None);
+    assert_eq!(sim.open_streams(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plain_answer_takes_one_request() {
     let scene = Scene::new().await;
@@ -1208,6 +1255,19 @@ async fn a_chat_past_the_threshold_hands_off_to_a_new_conversation() {
     let ring = crate::tokens::chat(store::context_share(&first.id).unwrap().0, false);
     assert!(ring["tokens"].as_u64().unwrap() < 100_000, "the ring counts from the handoff: {ring}");
     assert_eq!(ring["window"], before["window"]);
+}
+
+#[tokio::test]
+async fn a_profile_change_excludes_model_and_post_turn_usage_reads() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![]);
+    let change = crate::accounts::PROFILE_OPERATION.write().await;
+    read_usage_hollow(&scene.app).await;
+    assert!(read_models_hollow(&scene.app, false).await.is_err());
+    assert!(sim.steps().is_empty());
+    drop(change);
+    read_usage_hollow(&scene.app).await;
+    assert!(sim.steps().iter().any(|s| s == "fetch_usage"));
 }
 
 /// Live check: an account switch while messages wait. The queued message never goes on the

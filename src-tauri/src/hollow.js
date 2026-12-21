@@ -593,6 +593,8 @@ async (step, a) => {
       rid,
       aid: 0,
       chunks: [],
+      polls: 0,
+      pollErrors: 0,
       acked: false,
       terminal: false,
       closed: false,
@@ -605,10 +607,10 @@ async (step, a) => {
     // Start downlink long-poll reader in-page; reconnect on ~60s idle closes until terminal.
     const sess = `gsessionid=${encodeURIComponent(gsid)}&SID=${encodeURIComponent(sid)}`;
     (async () => {
-      let reconnects = 0;
       let consecutiveErrors = 0;
       try {
-        while (!entry.closed && !entry.terminal && !entry.error && !controller.signal.aborted && reconnects < 40) {
+        while (!entry.closed && !entry.terminal && !entry.error && !controller.signal.aborted && entry.polls < 40) {
+          entry.polls++;
           try {
             const dlUrl = `${ENDPOINT}?${sess}&VER=8&RID=rpc&AID=${entry.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
             const res = await fetch(dlUrl, {
@@ -641,16 +643,15 @@ async (step, a) => {
               observeChunk(entry, tail);
             }
             if (entry.closed || entry.terminal || entry.error || controller.signal.aborted) break;
-            reconnects++;
             await sleep(100);
           } catch (err) {
             if (controller.signal.aborted || entry.closed || entry.terminal) break;
+            entry.pollErrors++;
             consecutiveErrors++;
             if (consecutiveErrors >= 3) {
               entry.error = errCode(err, true);
               break;
             }
-            reconnects++;
             await sleep(300 * consecutiveErrors);
           }
         }
@@ -672,7 +673,8 @@ async (step, a) => {
       attSlot = opts.attachments
         .filter(att => att && typeof att.fileRef === 'string' && att.fileRef.startsWith('/contrib_service/'))
         .map(att => [
-          [att.fileRef, 1, null, att.mime || 'application/octet-stream', att.uuid || crypto.randomUUID()],
+          // Field 2 is Gemini's file kind (1 image, 3 text, 16 code, 11 PDF...; Rust's file_kind).
+          [att.fileRef, Number.isInteger(att.kind) ? att.kind : 1, null, att.mime || 'application/octet-stream', att.uuid || crypto.randomUUID()],
           att.filename || 'file',
           null, null, null, null, null, null,
           [0],
@@ -1021,7 +1023,8 @@ async (step, a) => {
       if (!entry) return { missing: true };
       const data = entry.chunks.join('');
       entry.chunks.length = 0;
-      const out = { data, done: entry.done, error: entry.error, status: entry.status };
+      const out = { data, done: entry.done, error: entry.error, status: entry.status,
+        polls: entry.polls, pollErrors: entry.pollErrors };
       if (entry.done) streams.delete(String(a.id));
       return out;
     }

@@ -1,5 +1,6 @@
 //! Public HTTPS address for the local server via a Cloudflare quick tunnel (no account needed).
-use crate::{log, startup::{self, Reason, Step}};
+use crate::{log, startup::{self, Reason}};
+use crate::gemini::hollow::append_hollow_log;
 use tauri::{AppHandle, Manager};
 use std::{path::{Path, PathBuf}, process::Stdio, sync::Mutex, time::Duration};
 use tokio::{io::{AsyncBufReadExt, BufReader}, process::{Child, Command}};
@@ -25,7 +26,8 @@ pub fn command(app: &AppHandle) -> Result<Command, Reason> {
 /// Start cloudflared for `port`. Returns the public origin (https://<random>.trycloudflare.com)
 /// and a task that finishes when cloudflared exits.
 pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::JoinHandle<()>), Reason> {
-    startup::work(app, Step::Tools, "Starting the quick tunnel", 60);
+    append_hollow_log("tunnel e1 connect");
+    startup::work(app, startup::connection_step(app), "Starting the quick tunnel", 60);
     let mut cmd = command(app)?;
     let host = format!("127.0.0.1:{port}");
     cmd.args(["tunnel", "--no-autoupdate", "--url", &format!("http://{host}"), "--http-host-header", &host])
@@ -72,7 +74,7 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     // The URL is printed before the tunnel is registered, and a new address can take a few more
     // seconds to answer. Google refuses an address it cannot reach ("The MCP server could not be
     // reached"), so wait for the registration and then for our own server to answer from outside.
-    startup::work(app, Step::Tools, "Waiting for the quick tunnel to register", 60);
+    startup::work(app, startup::connection_step(app), "Waiting for the quick tunnel to register", 60);
     let registered = async {
         while let Ok(Some(l)) = rest.next_line().await {
             if l.contains("Registered tunnel connection") { return true; }
@@ -82,7 +84,7 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     let printed = t0.elapsed().as_secs_f32();
     let registered = tokio::time::timeout(Duration::from_secs(30), registered).await.unwrap_or(false);
     let after_register = t0.elapsed().as_secs_f32();
-    startup::work(app, Step::Tools, "Checking the quick tunnel from outside", 60);
+    startup::work(app, startup::connection_step(app), "Checking the quick tunnel from outside", 60);
     let reachable = reachable(&origin).await;
     // Outcomes with the times, so a failed step never reads like a measurement.
     log::add(format!(
@@ -99,9 +101,9 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
         while let Ok(Some(l)) = rest.next_line().await {
             if l.contains(" ERR ") { log::add("tunnel: cloudflared reported an error".into()); }
         }
-        log::add("tunnel: exited".into());
+        append_hollow_log("tunnel e1 drop");
     });
-    log::add(format!("tunnel ready: {origin}"));
+    append_hollow_log("tunnel e1 up");
     Ok((origin, exited))
 }
 
@@ -172,6 +174,10 @@ async fn reachable(origin: &str) -> bool {
 /// not keep Cloudflare's limit going.
 pub fn retry_pause(reason: Reason) -> u64 {
     if reason == Reason::TunnelRateLimited { 60 } else { 15 }
+}
+
+pub fn running() -> bool {
+    CHILD.lock().unwrap().as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None)))
 }
 
 pub fn stop() {

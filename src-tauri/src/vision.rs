@@ -426,8 +426,8 @@ async fn compose(app: &tauri::AppHandle, page: Page, prompt: &str, t0: Instant,
     let result = async {
         check_reply(&res)?;
         let said: String = res.text.trim().chars().take(400).collect();
-        hollow::append_hollow_log(&format!("music: asked on {} in {} ms, reply {} chars, model {}", page.label(), t0.elapsed().as_millis(),
-            res.text.len(), res.model_name.as_deref().unwrap_or("?")));
+        hollow::append_hollow_log(&format!("music: asked on {} in {} ms, reply {} chars, model_seen={}", page.label(), t0.elapsed().as_millis(),
+            res.text.len(), res.model_name.is_some()));
         made(app, &conversation, res.reply_id.as_deref(), None, &said, Made::MUSIC, t0, live).await
     }.await;
     forget(app, &conversation, "music").await;
@@ -473,8 +473,8 @@ async fn made(app: &tauri::AppHandle, conversation: &str, reply: Option<&str>, s
 /// when it failed.
 pub(crate) async fn forget(app: &tauri::AppHandle, conversation: &str, what: &str) {
     let path = format!("/app/{}", conversation.trim_start_matches("c_"));
-    if let Err(e) = crate::gemini::hollow::delete_failed_attempt(app, &path).await {
-        crate::gemini::hollow::append_hollow_log(&format!("{what}: its chat was not deleted ({})", e.chars().take(80).collect::<String>()));
+    if crate::gemini::hollow::delete_failed_attempt(app, &path).await.is_err() {
+        crate::gemini::hollow::append_hollow_log(&format!("{what}: delete_failed"));
     }
 }
 

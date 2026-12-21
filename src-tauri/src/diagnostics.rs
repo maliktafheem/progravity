@@ -68,7 +68,7 @@ fn write_app_state(
     report: &mut String,
     connection: Option<Connection>,
     settings: Option<&Settings>,
-    steps: &[(startup::Step, startup::DiagnosticState, u128); 4],
+    steps: &[(startup::Step, startup::DiagnosticState, u128); 5],
     active_mode: Option<Permission>,
     events: &[(u64, Event)],
 ) {
@@ -297,6 +297,7 @@ mod tests {
             ..Settings::default()
         };
         let steps = [
+            (startup::Step::Connection, startup::DiagnosticState::Done, 50),
             (startup::Step::Engine, startup::DiagnosticState::Done, 100),
             (
                 startup::Step::Signin,

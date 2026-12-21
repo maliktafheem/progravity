@@ -39,6 +39,7 @@ static ACTIVE_ACCOUNT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_HOLLOW_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HOLLOW_CRASHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+// Set before TrySuspend. A timeout or cancellation still needs a confirmed Resume.
 static HOLLOW_SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOLLOW_PRIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOLLOW_CRASH_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -180,6 +181,8 @@ pub(crate) fn append_hollow_log(line: &str) {
     // The simulator's turns must not land in the user's own log: `cargo test` wrote 694 of them
     // into ~/.progravity/hollow.log, among the real turns a problem report is read from (2026-12-14).
     if cfg!(test) { return; }
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = WRITER.lock().unwrap();
     let Ok(dir) = crate::store::data_dir() else { return; };
     let path = dir.join("hollow.log");
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
@@ -247,6 +250,51 @@ pub struct HollowAttachment {
     pub filename: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uuid: Option<String>,
+}
+
+/// The file kind Gemini's page sends with an attachment (field 2 of the file reference), as its
+/// own code picks it (read from the page 2026-12-21, `_.zD`/`_.Pld`): code and markup by extension
+/// first, then a table by type, then by the type's family. Sending 1 (image) for every file made
+/// Gemini fail on text and code files ("I encountered an error") or never answer; with the page's
+/// numbers .txt, .py, .csv, .md, .json, .docx and .pdf were all read (live, 2026-12-21).
+pub(crate) fn file_kind(mime: &str, filename: &str) -> u8 {
+    // Gemini's list of code and markup extensions, verbatim; BUILD and makefile count by name.
+    const CODE: &str = "asm asset bib boo c c++ cc ccc clang-format class cls coffee conf config cpp cql cs csh css cu cuh curl cxx d dart el erl es ets flake8 gitignore go gv h h++ hh hpp hrl hs htc htm html hxx in ini ipynb jad java js json json5 jsx jtd kt ktm lhs local lsp ltx lua m manifest map md meta metal mjs mm mo n3 p pas patch php pie pl pm po properties ps1 py r rb rmd rs s sample sass sc scala scm scss sgm sgml sh shaclc shex shtml si sl sos spo sql sty swift symbols t tag tcl tk tm toml tr ts tsx ttl types uri uris vue wgsl wml wmls xml yaml yml zone zsh";
+    let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let ext = match name.rfind('.') { Some(i) if i > 0 => name[i + 1..].to_lowercase(), _ => String::new() };
+    if name == "BUILD" || name == "makefile" || (!ext.is_empty() && CODE.split(' ').any(|e| e == ext)) { return 16; }
+    // The page's table, for the types mime_for_attachment sends that differ from their family.
+    match mime {
+        "application/pdf" => 11,
+        "application/msword" | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        | "application/vnd.openxmlformats-officedocument.wordprocessingml.template" => 10,
+        "application/vnd.ms-excel" | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => 7,
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => 12,
+        "application/json" => 5,
+        "application/rtf" => 3,
+        m if m.starts_with("text/") => 3,
+        m if m.starts_with("image/") => 1,
+        m if m.starts_with("audio/") => 4,
+        m if m.starts_with("video/") => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn file_kinds_match_what_geminis_page_sends() {
+    // Captured from Gemini's own page on 2026-12-21.
+    for (mime, name, kind) in [("text/plain", "note.txt", 3), ("text/plain", "a.py", 16), ("text/csv", "b.csv", 3),
+        ("text/plain", "c.md", 16), ("application/json", "d.json", 16),
+        ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "e.docx", 10),
+        ("application/pdf", "f.pdf", 11), ("image/png", "g.png", 1)] {
+        assert_eq!(file_kind(mime, name), kind, "{name}");
+    }
+    assert_eq!(file_kind("video/mp4", "clip.mp4"), 2);
+    assert_eq!(file_kind("audio/mpeg", "song.mp3"), 4);
+    assert_eq!(file_kind("text/plain", r"C:\dir.v2\makefile"), 16);
+    assert_eq!(file_kind("text/plain", ".env"), 3);
+    assert_eq!(file_kind("application/octet-stream", "blob.bin"), 0);
 }
 
 /// Result of downloading an allowlisted Gemini-generated media URL inside `hollow.js`.
@@ -336,7 +384,7 @@ pub async fn open(app: &AppHandle) -> Result<(), String> {
                 .as_deref()
                 == Some(account_id.as_str());
         if same_account {
-            wake_if_suspended(app).await;
+            wake_if_suspended(app).await?;
             touch_activity();
             return Ok(());
         }
@@ -450,60 +498,78 @@ pub async fn suspend_if_idle(app: &AppHandle, suspend_secs: u64) -> Result<bool,
     }
     #[cfg(windows)]
     if let Some(w) = app.get_webview_window(HOLLOW_LABEL) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = w.with_webview(move |wv| {
-            use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
-            use windows::core::Interface;
-            let ok = (|| -> windows::core::Result<()> {
-                unsafe {
-                    let ctrl = wv.controller();
-                    ctrl.SetIsVisible(false)?;
-                    let core3 = ctrl.CoreWebView2()?.cast::<ICoreWebView2_3>()?;
-                    let tx = std::sync::Mutex::new(Some(tx));
-                    let handler = TrySuspendCompletedHandler::create(Box::new(move |err, suspended| {
-                        if let Some(tx) = tx.lock().unwrap().take() {
-                            let _ = tx.send(err.is_ok() && suspended);
-                        }
-                        Ok(())
-                    }));
-                    core3.TrySuspend(&handler)
-                }
-            })();
-            if ok.is_err() {
-                // tx may have been moved; if not, channel drops and rx returns Err.
-            }
-        });
-        if matches!(tokio::time::timeout(Duration::from_secs(3), rx).await, Ok(Ok(true))) {
-            HOLLOW_SUSPENDED.store(true, Ordering::SeqCst);
-            return Ok(true);
-        }
+        if suspend_host(&w).await { return Ok(true); }
+        wake_if_suspended(app).await?;
     }
     Ok(false)
 }
 
-async fn wake_if_suspended(app: &AppHandle) {
-    if !HOLLOW_SUSPENDED.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    #[cfg(windows)]
-    if let Some(w) = app.get_webview_window(HOLLOW_LABEL) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = w.with_webview(move |wv| {
-            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
-            use windows::core::Interface;
+#[cfg(windows)]
+async fn suspend_host(w: &tauri::WebviewWindow) -> bool {
+    HOLLOW_SUSPENDED.store(true, Ordering::SeqCst);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = w.with_webview(move |wv| {
+        use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
+        use windows::core::Interface;
+        let _ = (|| -> windows::core::Result<()> {
             unsafe {
                 let ctrl = wv.controller();
-                if let Ok(core) = ctrl.CoreWebView2() {
-                    if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                        let _ = core3.Resume();
+                ctrl.SetIsVisible(false)?;
+                let core3 = ctrl.CoreWebView2()?.cast::<ICoreWebView2_3>()?;
+                let tx = std::sync::Mutex::new(Some(tx));
+                let handler = TrySuspendCompletedHandler::create(Box::new(move |err, suspended| {
+                    if let Some(tx) = tx.lock().unwrap().take() {
+                        let _ = tx.send(err.is_ok() && suspended);
                     }
-                }
-                let _ = ctrl.SetIsVisible(true);
+                    Ok(())
+                }));
+                core3.TrySuspend(&handler)
             }
-            let _ = tx.send(());
-        });
-        let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        })();
+    });
+    matches!(tokio::time::timeout(Duration::from_secs(3), rx).await, Ok(Ok(true)))
+}
+
+// OPEN_LOCK serializes suspend, resume and destruction. Never clear the flag on a failed wake.
+async fn wake_if_suspended(app: &AppHandle) -> Result<(), String> {
+    if !HOLLOW_SUSPENDED.load(Ordering::SeqCst) { return Ok(()); }
+    #[cfg(windows)]
+    {
+        let failed = "Gemini’s hollow host could not resume.";
+        let w = app.get_webview_window(HOLLOW_LABEL).ok_or(failed)?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        w.with_webview(move |wv| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+            use windows::core::Interface;
+            let resumed = (|| -> windows::core::Result<()> {
+                unsafe {
+                    let ctrl = wv.controller();
+                    ctrl.CoreWebView2()?.cast::<ICoreWebView2_3>()?.Resume()?;
+                    ctrl.SetIsVisible(true)
+                }
+            })();
+            let _ = tx.send(resumed.is_ok());
+        }).map_err(|_| failed)?;
+        if !matches!(tokio::time::timeout(Duration::from_secs(3), rx).await, Ok(Ok(true))) {
+            append_hollow_log("host resume_failed");
+            return Err(failed.into());
+        }
     }
+    #[cfg(not(windows))]
+    let _ = app;
+    HOLLOW_SUSPENDED.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn a_failed_resume_still_requires_a_wake() {
+    let _scene = super::sim::SCENARIO.lock().await;
+    let app = super::sim::app(); // no host window
+    HOLLOW_SUSPENDED.store(true, Ordering::SeqCst);
+    let result = wake_if_suspended(&app).await;
+    assert!(HOLLOW_SUSPENDED.swap(false, Ordering::SeqCst));
+    assert!(result.is_err());
 }
 
 /// Destroy the hollow host window cleanly.
@@ -678,19 +744,20 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
     if super::sim::active() {
         return super::sim::step(app, step, &args).await;
     }
-    if step != "ping" {
-        wake_if_suspended(app).await;
-    }
     let _step_guard = StepGuard::enter(step != "ping");
+    if step != "ping" {
+        let _guard = OPEN_LOCK.lock().await;
+        wake_if_suspended(app).await?;
+    }
     let expr = format!(
         "({HOLLOW_SCRIPT})({}, {})",
         serde_json::to_string(step).map_err(|e| e.to_string())?,
         args
     );
+    let crash_wait = HOLLOW_CRASH_NOTIFY.notified();
     if HOLLOW_CRASHED.load(Ordering::SeqCst) {
         return Err("Gemini's hollow host crashed and was reset; retry when ready.".into());
     }
-    let crash_wait = HOLLOW_CRASH_NOTIFY.notified();
     let v = tokio::select! {
         biased;
         _ = crash_wait => return Err("Gemini's hollow host crashed and was reset; retry when ready.".into()),
@@ -829,51 +896,19 @@ fn whole_numbers_from_javascript_read_as_integers() {
 
 /// Prime a newly loaded hollow host with one brief suspend/resume visibility cycle so BotGuard
 /// receives a real `visibilitychange` transition before the very first cold-start turn.
-async fn prime_host_once(app: &AppHandle) {
-    if HOLLOW_PRIMED.swap(true, Ordering::SeqCst) {
-        return;
-    }
+async fn prime_host_once(app: &AppHandle) -> Result<(), String> {
+    let _guard = OPEN_LOCK.lock().await;
+    if HOLLOW_PRIMED.load(Ordering::SeqCst) { return Ok(()); }
     #[cfg(windows)]
     if let Some(w) = app.get_webview_window(HOLLOW_LABEL) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = w.with_webview(move |wv| {
-            use webview2_com::{Microsoft::Web::WebView2::Win32::ICoreWebView2_3, TrySuspendCompletedHandler};
-            use windows::core::Interface;
-            let _ = (|| -> windows::core::Result<()> {
-                unsafe {
-                    let ctrl = wv.controller();
-                    ctrl.SetIsVisible(false)?;
-                    let core3 = ctrl.CoreWebView2()?.cast::<ICoreWebView2_3>()?;
-                    let tx = std::sync::Mutex::new(Some(tx));
-                    let handler = TrySuspendCompletedHandler::create(Box::new(move |err, suspended| {
-                        if let Some(tx) = tx.lock().unwrap().take() {
-                            let _ = tx.send(err.is_ok() && suspended);
-                        }
-                        Ok(())
-                    }));
-                    core3.TrySuspend(&handler)
-                }
-            })();
-        });
-        let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        suspend_host(&w).await;
         tokio::time::sleep(Duration::from_millis(120)).await;
-        let (tx2, rx2) = tokio::sync::oneshot::channel();
-        let _ = w.with_webview(move |wv| {
-            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
-            use windows::core::Interface;
-            unsafe {
-                let ctrl = wv.controller();
-                if let Ok(core) = ctrl.CoreWebView2() {
-                    if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
-                        let _ = core3.Resume();
-                    }
-                }
-                let _ = ctrl.SetIsVisible(true);
-            }
-            let _ = tx2.send(());
-        });
-        let _ = tokio::time::timeout(Duration::from_secs(3), rx2).await;
+        wake_if_suspended(app).await?;
     }
+    #[cfg(not(windows))]
+    let _ = app;
+    HOLLOW_PRIMED.store(true, Ordering::SeqCst);
+    Ok(())
 }
 
 /// Fetch `GET /app` as plain text inside the hollow origin and store `WIZ_global_data`
@@ -882,7 +917,7 @@ pub async fn bootstrap(app: &AppHandle) -> Result<Value, String> {
     open(app).await?;
     let res = run_step(app, "bootstrap", json!({})).await?;
     if res.get("bgReady").and_then(Value::as_bool) == Some(true) {
-        prime_host_once(app).await;
+        prime_host_once(app).await?;
     }
     Ok(res)
 }
@@ -1425,11 +1460,14 @@ pub(crate) async fn run_turn_streaming_with_id(
         let boot = bootstrap(app).await?;
         if let Some(problem) = bootstrap_problem(&boot, "starting a hollow turn") { return Err(problem); }
     }
-    let titles: [String; crate::server::ENTRIES] = {
-        let state = app.state::<crate::server::Shared>();
+    let state = app.state::<crate::server::Shared>();
+    let (titles, before, transport) = {
         let g = state.lock().unwrap();
-        std::array::from_fn(|i| g.saved.entry(i).title(i))
+        (std::array::from_fn::<_, { crate::server::ENTRIES }, _>(|i| g.saved.entry(i).title(i)), g.traffic(), g.transport_summary(None))
     };
+    let request = format!("follow={} continuation={} parent={} index={} mentions={} attachments={}",
+        req.conversation_id.is_some(), req.continuation_token.is_some(), req.parent_response_id.is_some(),
+        req.turn_index, req.tool_mentions.len(), req.attachments.len());
 
     let started = Instant::now();
     let start_args = json!({
@@ -1447,7 +1485,11 @@ pub(crate) async fn run_turn_streaming_with_id(
         "turnIndex": req.turn_index,
         "temporary": req.temporary,
         "mediaTool": req.media_tool,
-        "attachments": req.attachments,
+        "attachments": req.attachments.iter().map(|a| {
+            let mut v = json!(a);
+            v["kind"] = json!(file_kind(&a.mime, &a.filename));
+            v
+        }).collect::<Vec<_>>(),
         "preRequest": req.pre_request.unwrap_or_else(|| EXPERIMENT_PRE_REQUEST.load(Ordering::Relaxed)),
         "batchOfs01": req.batch_ofs01.unwrap_or_else(|| EXPERIMENT_BATCH_OFS01.load(Ordering::Relaxed)),
     });
@@ -1470,14 +1512,36 @@ pub(crate) async fn run_turn_streaming_with_id(
         let bg_ok = v.get("bgOk").and_then(Value::as_bool).unwrap_or(false);
         let bg_stage = v.get("bgStage").and_then(Value::as_str).unwrap_or("-");
         append_hollow_log(&format!(
-            "start {stream_id} ok={ok} stage={stage} ofs0={ofs0} ofs1={ofs1} bg_ok={bg_ok} bg_stage={bg_stage}"
+            "start {stream_id} ok={ok} stage={stage} ofs0={ofs0} ofs1={ofs1} bg_ok={bg_ok} bg_stage={bg_stage} {request}{transport}"
         ));
         if v.get("bgOk").and_then(Value::as_bool) == Some(false) {
             crate::log::add(format!("hollow: botguard unavailable on {stream_id} ({bg_stage})"));
         }
-    } else if let Err(ref e) = start_res {
-        append_hollow_log(&format!("start {stream_id} err={e}"));
+    } else {
+        append_hollow_log(&format!("start {stream_id} err=step {request}{transport}"));
     }
+    // A cancelled future still records the traffic seen before cancellation.
+    struct EndLine<'a> {
+        id: &'a str,
+        started: Instant,
+        state: &'a crate::server::Shared,
+        before: Vec<crate::server::Traffic>,
+        written: bool,
+    }
+    impl EndLine<'_> {
+        fn write(&mut self, fields: &str) {
+            let traffic = self.state.lock().unwrap().transport_summary(Some(&self.before));
+            append_hollow_log(&format!("end {} {fields} elapsed={}ms{traffic}", self.id, self.started.elapsed().as_millis()));
+            self.written = true;
+        }
+    }
+    impl Drop for EndLine<'_> {
+        fn drop(&mut self) {
+            if !self.written { self.write("cancelled"); }
+        }
+    }
+    let mut end_line = EndLine { id: stream_id, started, state: &state, before, written: false };
+    if !matches!(&start_res, Ok(v) if v["ok"] == true) { end_line.write("start_failed"); }
     match start_res {
         Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {}
         Ok(v)
@@ -1517,18 +1581,6 @@ pub(crate) async fn run_turn_streaming_with_id(
         Err(e) => return Err(e),
     }
 
-    // A turn whose future is dropped (Stop, or a snapshot cut off) never reaches the end line below,
-    // which left hollow.log with a start and no end (live 2026-12-14). Say so when that happens.
-    struct EndLine<'a> { id: &'a str, started: Instant, written: bool }
-    impl Drop for EndLine<'_> {
-        fn drop(&mut self) {
-            if !self.written {
-                append_hollow_log(&format!("end {} cancelled elapsed={}ms", self.id, self.started.elapsed().as_millis()));
-            }
-        }
-    }
-    let mut end_line = EndLine { id: stream_id, started, written: false };
-
     let mut parser = WebChannelParser::new();
     let mut text = String::new();
     let mut thoughts = String::new();
@@ -1549,7 +1601,8 @@ pub(crate) async fn run_turn_streaming_with_id(
     // person reads `page_error_text` instead.
     let mut page_error: Option<String> = None;
     let mut finished_sent = false;
-    let mut done_at: Option<Instant> = None;
+    let mut done_at: Option<tokio::time::Instant> = None;
+    let finish_grace = Duration::from_secs(5);
     let mut ended = false;
     let mut stopped = false;
     let mut first_text_ms: Option<u64> = None;
@@ -1558,14 +1611,16 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut raw_text = String::new();
     let mut step_breaks: Vec<String> = Vec::new();
     let mut tools_seen = ToolsSeen::default();
-    // Metadata can arrive before any real turn content. It must not reset the first-content clock.
+    // A healthy first reply can take over a minute. Give it the same budget as a pause
+    // mid-reply, but never extend the initial deadline for metadata or keepalives.
     let idle_limit = Duration::from_secs(req.timeout_secs.unwrap_or(180).clamp(15, 600));
-    let first_content_limit = Duration::from_secs(60).min(idle_limit);
-    let first_content_deadline = tokio::time::Instant::now() + first_content_limit;
+    let first_content_deadline = tokio::time::Instant::now() + idle_limit;
     let mut last_activity = Instant::now();
     let mut saw_content = false;
     let mut first_content_ms: Option<u64> = None;
     let mut total_bytes: usize = 0;
+    let mut polls = 0;
+    let mut poll_errors = 0;
     // Frames whose shape this parser does not recognise (task 30): the count, and how many each
     // check caught (`protocol::unrecognised_why`, fixed codes only).
     let mut unrecognised: u32 = 0;
@@ -1585,12 +1640,16 @@ pub(crate) async fn run_turn_streaming_with_id(
             break;
         }
         let drain = run_step(app, "drain_stream", json!({ "id": stream_id }));
-        let drain_result = if saw_content {
+        let drain_result = if let Some(done) = done_at {
+            // A stalled page must not delay an already completed reply past the grace period.
+            let Ok(result) = tokio::time::timeout_at(done + finish_grace, drain).await else { break };
+            result
+        } else if saw_content {
             drain.await
         } else {
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(first_content_deadline) => Err(no_content_reason(first_content_limit)),
+                _ = tokio::time::sleep_until(first_content_deadline) => Err(no_content_reason(idle_limit)),
                 result = drain => result,
             }
         };
@@ -1602,6 +1661,8 @@ pub(crate) async fn run_turn_streaming_with_id(
                 break;
             }
         };
+        polls = drained["polls"].as_u64().unwrap_or(polls);
+        poll_errors = drained["pollErrors"].as_u64().unwrap_or(poll_errors);
         if let Some(chunk) = drained.get("data").and_then(Value::as_str) {
             if !chunk.is_empty() {
                 total_bytes += chunk.len();
@@ -1725,7 +1786,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                             tool_calls = frame.tool_calls;
                         }
                         if frame.done && done_at.is_none() {
-                            done_at = Some(Instant::now());
+                            done_at = Some(tokio::time::Instant::now());
                             progress.done = true;
                             changed = true;
                         }
@@ -1739,9 +1800,10 @@ pub(crate) async fn run_turn_streaming_with_id(
                 }
             }
         }
-        if done_at.is_some() && !finished_sent && !ended {
+        if let Some(done) = done_at.filter(|_| !finished_sent && !ended) {
             finished_sent = true;
-            let _ = run_step(app, "finish_turn", json!({ "id": stream_id })).await;
+            let finish = run_step(app, "finish_turn", json!({ "id": stream_id }));
+            let _ = tokio::time::timeout_at(done + finish_grace, finish).await;
         }
         if let Some(err) = drained.get("error").and_then(Value::as_str) {
             if status_error.is_none() {
@@ -1759,7 +1821,7 @@ pub(crate) async fn run_turn_streaming_with_id(
         if ended {
             break;
         }
-        if done_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(5)) {
+        if done_at.is_some_and(|t| t.elapsed() >= finish_grace) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1783,21 +1845,20 @@ pub(crate) async fn run_turn_streaming_with_id(
         }
     }
     let why = unrecognised_why.iter().map(|(c, n)| format!("{c}:{n}")).collect::<Vec<_>>().join(",");
+    let err = match status_error.as_deref() {
+        None => "none",
+        Some(e) if e.starts_with("Gemini sent no reply content within ") => "no_content",
+        Some(super::protocol::CHANGED_SHAPE_REASON) => "changed_shape",
+        Some(super::protocol::CUT_FRAME_REASON) => "cut_frame",
+        Some(_) if page_error.is_some() => "page",
+        Some(_) => "stream",
+    };
     let summary = format!(
-        "end {stream_id} stopped={stopped} done={} ended={ended} card={} err={:?} page_err={} unrecognised={unrecognised} why={why} bytes={total_bytes} first_content_ms={:?} first_text_ms={:?} text_updates={text_updates} chars={} conv={:?} elapsed={}ms",
-        done_at.is_some(),
-        consent_card.is_some(),
-        status_error,
-        page_error.as_deref().unwrap_or("-"),
-        first_content_ms,
-        first_text_ms,
-        text.len(),
-        conversation_id,
-        started.elapsed().as_millis()
+        "stopped={stopped} done={} ended={ended} card={} err={err} page_err={} unrecognised={unrecognised} why={why} bytes={total_bytes} polls={polls} poll_errors={poll_errors} first_content_ms={first_content_ms:?} first_text_ms={first_text_ms:?} text_updates={text_updates} chars={} conv={}",
+        done_at.is_some(), consent_card.is_some(), page_error.as_deref().unwrap_or("-"), text.len(), conversation_id.is_some()
     );
-    append_hollow_log(&summary);
-    end_line.written = true;
-    crate::log::add(format!("hollow: {summary}"));
+    end_line.write(&summary);
+    crate::log::add(format!("hollow: end {stream_id} {summary}"));
     let usage_limit = super::protocol::detect_usage_limit(status_error.as_deref(), &text);
 
     Ok(HollowTurnResult {

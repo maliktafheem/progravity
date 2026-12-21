@@ -2,7 +2,7 @@
 //! from the app with an API token kept in the protected connection file for future upgrades.
 //! The app answers relayed requests over a WebSocket with its own router.
 //! Design and limits: docs/research/stable-address.md.
-use crate::{log, server, winhttp::WebSocket};
+use crate::{gemini::hollow::append_hollow_log, log, server, winhttp::WebSocket};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{sync::Arc, time::{Duration, Instant}};
@@ -450,13 +450,13 @@ fn credential_for_update(saved: &server::Saved) -> Result<Credential, crate::sta
 }
 
 pub async fn update_outdated(app: &AppHandle, changed: &tokio::sync::watch::Receiver<()>) -> Result<(), crate::startup::Reason> {
-    use crate::startup::{self, Reason, Step};
+    use crate::startup::{self, Reason};
     let guard = SetupReservation(Some(SETUP.try_lock().map_err(|_| Reason::RelayUpdateFailed)?));
     if changed.has_changed().unwrap_or(false) { return Ok(()); }
     let state = app.state::<server::Shared>().inner().clone();
     let credential = credential_for_update(&state.lock().unwrap().saved)?;
     crate::chat::check_relay_idle().map_err(|_| Reason::RelayUpdateFailed)?;
-    startup::work(app, Step::Tools, "Updating the stable address", 33);
+    startup::work(app, startup::connection_step(app), "Updating the stable address", 33);
     crate::connect::status(app, "Updating the stable address");
     let handle = app.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -529,7 +529,7 @@ pub(crate) const REPLY_LIMIT: usize = 4 << 20;
 
 /// Serve one connection until it drops: requests run concurrently, answers go back as they finish.
 async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch::Sender<Result<(), String>>,
-               slots: &Arc<tokio::sync::Semaphore>) {
+               slots: &Arc<tokio::sync::Semaphore>, state: &server::Shared, i: usize) {
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let reader = {
         let ws = ws.clone();
@@ -553,7 +553,7 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
             _ = up.closed() => break,
             _ = &mut writer => break,
             _ = tokio::time::sleep_until((heard + Duration::from_secs(50)).into()) => {
-                log::add("relay: no answer to the heartbeat".into());
+                append_hollow_log(&format!("relay e{} heartbeat_timeout", i + 1));
                 break;
             }
             m = rx.recv() => {
@@ -562,6 +562,7 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
                 if m == "pong" { continue; }
                 let Ok(request) = serde_json::from_str::<Request>(&m) else { continue };
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    state.lock().unwrap().record_status(i, 503);
                     let busy = json!({ "id": request.id, "status": 503, "body": "App busy." }).to_string();
                     if send.try_send(busy).is_err() { break; }
                     continue;
@@ -579,6 +580,9 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
             }
         }
     }
+    // Invalidate readiness before waiting for WinHTTP's pending I/O to unwind.
+    let _ = up.send_replace(Err("the connection to the relay dropped".into()));
+    append_hollow_log(&format!("relay e{} drop", i + 1));
     drop(rx);
     let close = ws.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -610,9 +614,7 @@ fn connect_error(error: String, set_up_at: Option<u64>, now: u64) -> (String, bo
 pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up: Arc<tokio::sync::watch::Sender<Result<(), String>>>,
                   slots: Arc<tokio::sync::Semaphore>) {
     let host = conf.origin.trim_start_matches("https://").to_string();
-    // Which entry's relay, in the log (entry 1's lines stay as they were).
-    let who = host.split('.').next().unwrap_or("").to_string();
-    let tag = if who == SCRIPT { String::new() } else { format!(" [{who}]") };
+    let entry = i + 1;
     let mut retry = crate::startup::retries(&app, crate::startup::Step::Tools);
     let (mut pause, mut last_err) = (1u64, String::new());
     loop {
@@ -620,13 +622,14 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
         retry.borrow_and_update();
         let (h, s) = (host.clone(), conf.secret.clone());
         let t0 = Instant::now();
+        append_hollow_log(&format!("relay e{entry} connect"));
         let ws = tokio::task::spawn_blocking(move || WebSocket::connect(&h, "/connect", &format!("Authorization: Bearer {s}\r\n")))
             .await.unwrap_or_else(|e| Err(e.to_string()));
         if up.is_closed() { return; }
         match ws {
             Ok(ws) => {
                 let version = ws.relay_version.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0);
-                log::add(format!("relay: connected in {} ms, version {version}{tag}", t0.elapsed().as_millis()));
+                append_hollow_log(&format!("relay e{entry} socket version={version} ms={}", t0.elapsed().as_millis()));
                 let changed = {
                     let state = app.state::<server::Shared>();
                     let mut g = state.lock().unwrap();
@@ -636,6 +639,7 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
                 if changed { let _ = app.emit("relay-info", current(&app)); }
                 if version != VERSION {
                     let publishing = publishing(conf.published_at(), crate::store::now());
+                    append_hollow_log(&format!("relay e{entry} drop outdated publishing={publishing}"));
                     let _ = up.send_replace(Err(if publishing { PUBLISHING } else { OUTDATED }.into()));
                     let _ = tokio::task::spawn_blocking(move || ws.shutdown()).await;
                     if !publishing {
@@ -645,22 +649,23 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
                     (pause, last_err) = (1, PUBLISHING.into());
                 } else {
                     (pause, last_err) = (1, String::new());
+                    append_hollow_log(&format!("relay e{entry} up"));
                     let _ = up.send_replace(Ok(()));
-                    serve(Arc::new(ws), router.clone(), &up, &slots).await;
+                    serve(Arc::new(ws), router.clone(), &up, &slots, &app.state::<server::Shared>(), i).await;
                     if up.is_closed() { return; }
-                    let _ = up.send_replace(Err("the connection to the relay dropped".into()));
-                    log::add(format!("relay: connection lost, reconnecting{tag}"));
                 }
             }
             Err(e) => {
                 let (why, publishing) = connect_error(e, conf.published_at(), crate::store::now());
+                let code = if publishing { "publishing" } else if why == SETUP_AGAIN { "refused" } else { "unavailable" };
+                append_hollow_log(&format!("relay e{entry} failed={code}"));
                 if publishing {
                     pause = 1; // try again every second until the new version answers
                 }
-                // The HTTP status stays 403 when the publishing grace period ends.
+                // Retry clears the failure in the UI, so even an identical result must wake it.
+                let _ = up.send_replace(Err(why.clone()));
                 if why != last_err {
-                    log::add(format!("relay: cannot connect: {why}{tag}"));
-                    let _ = up.send_replace(Err(why.clone()));
+                    log::add(format!("relay e{entry}: cannot connect: {code}"));
                     last_err = why;
                 }
             }

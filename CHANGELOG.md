@@ -2,6 +2,19 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.0.11
+
+- **Slow answers are no longer cut off.** Gemini sometimes takes more than a minute to start a reply, especially on big tasks. Before, Progravity gave up after 60 s with "Gemini sent no reply content within 60 s", even though Gemini was still working, and later messages could fail the same way. Now a slow start gets the same time as any pause in a reply.
+- **Attached files reach Gemini.** Text, code, PDF, Word, Excel, PowerPoint and other files now work. Before, every file was sent as if it were a picture, so Gemini went quiet or answered "I encountered an error". Pictures were not affected.
+- **Start-up in the right order.** The launch screen now connects to Cloudflare first, then signs in to Gemini, and only then connects the project tools. Before, the project tools could fail while sign-in was still going, and your first message in a project could fail with them.
+- **Retry shows what it does.** Pressing Retry on the launch screen shows that it is retrying, and if it fails again, it says so.
+- **Plans finish properly.** Before its final answer, Gemini now ticks off the plan steps it finished and says which steps are left and why, so a plan no longer stops at "2 of 4" without a word.
+- **Project tools stay connected.** After a Cloudflare drop, the connection tells Gemini again that it is back. If a tool sign-in expires in the middle of a request, it is renewed. With your own stable address the link is checked the same way.
+- **Update check on slow networks.** Settings › About now waits up to 45 s for the update server instead of 15 s, which a slow connection can need, before it says "Could not check for updates".
+- Code that Gemini ran shows its language, such as "python", as its label, instead of a long tag.
+- A finished reply no longer waits on a stalled Gemini page, and usage and model reads after a reply stay with the account that ran it.
+- The app's log (`hollow.log`) now records how the connection and the project tools did in each reply, as counts and codes only, never your messages or files.
+
 ## 1.0.10
 
 - **Maths shows as maths.** Formulas Gemini writes now appear as real formulas, with fractions, symbols, subscripts and aligned equations, instead of raw code like `\frac{2}{0.27}` in grey boxes. A number between dollar signs, such as $4$, no longer shows its dollar signs. Point at a formula to see its LaTeX.

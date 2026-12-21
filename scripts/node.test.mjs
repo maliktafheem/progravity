@@ -947,7 +947,10 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
   assert.ok((await step('open_stream', { id: 'test' })).ok);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(polls, ['0', '2']);
-  assert.equal((await step('drain_stream', { id: 'test' })).data, first + last);
+  const drained = await step('drain_stream', { id: 'test' });
+  assert.equal(drained.data, first + last);
+  assert.equal(drained.polls, 2);
+  assert.equal(drained.pollErrors, 0);
 });
 
 test('hollow ends the stream on a frame over the core\'s 2 MiB limit instead of buffering it', async () => {

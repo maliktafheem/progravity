@@ -703,7 +703,7 @@ fn show_main(app: &AppHandle) {
 /// a new tunnel (new URL) means a new entry.
 async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: tokio::sync::mpsc::Receiver<accounts::Request>) -> Result<(), Reason> {
     connect::status(app, "starting");
-    startup::work(app, Step::Tools, "Starting the local tool server", 5);
+    startup::work(app, startup::connection_step(app), "Starting the local tool server", 5);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|_| Reason::LocalServerFailed)?;
     let port = listener.local_addr().map_err(|_| Reason::LocalServerFailed)?.port();
     let router = server::loopback_router(conn.clone(), port);
@@ -722,10 +722,6 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
     let slots: [_; server::ENTRIES] = std::array::from_fn(|_| Arc::new(tokio::sync::Semaphore::new(8)));
     loop {
         recovered.borrow_and_update();
-        // The tunnel takes a while to come up; meanwhile get Gemini's settings ready. The connect
-        // flow holds the engine lock, so it never navigates the page during a turn.
-        // A tunnel error ends the join at once, dropping the preparation and its engine lock,
-        // instead of waiting behind a sign-in or robot check.
         let (relays, update_pending) = {
             let mut g = conn.lock().unwrap();
             // Setup publishes the change under this same lock.
@@ -768,7 +764,7 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
                 }
                 _ = changed.changed() => {
                     update_attempted = false;
-                    startup::work(app, Step::Tools, "Applying the connection settings", 5);
+                    startup::work(app, startup::connection_step(app), "Applying the connection settings", 5);
                     Ok(())
                 },
                 _ = std::future::ready(()), if update_pending => Err(Reason::RelayOutdated),
@@ -839,7 +835,7 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
                 accounts::apply(app, &conn, request).await;
             }
             _ = changed.changed() => {
-                startup::work(app, Step::Tools, "Applying the connection settings", 5);
+                startup::work(app, startup::connection_step(app), "Applying the connection settings", 5);
                 tunnel::stop();
             }
             result = run_tunnel(app, &conn, port) => result?,
@@ -853,40 +849,13 @@ async fn run_tunnel(app: &AppHandle, conn: &server::Shared, port: u16) -> Result
     loop {
         retry.borrow_and_update();
         recovered.borrow_and_update();
-        let joined = async {
-            let prepare = async {
-                let engine = Arc::new(chat::settings_engine().await);
-                engine.check().map_err(|_| Reason::EngineWakeFailed)?;
-                let prepared = connect::prepare(&engine, app, 0).await;
-                Ok::<_, Reason>((engine, prepared))
-            };
-            let transport = tunnel::start(app, port);
-            tokio::pin!(prepare, transport);
-            let (origin, exited, engine, prepared) = tokio::select! {
-                result = &mut transport => {
-                    let (origin, mut exited) = result?;
-                    let (engine, prepared) = tokio::select! {
-                        _ = &mut exited => return Err(Reason::TunnelClosed),
-                        result = &mut prepare => result?,
-                    };
-                    (origin, exited, engine, prepared)
-                }
-                result = &mut prepare => {
-                    let (engine, prepared) = result?;
-                    let (origin, exited) = transport.await?;
-                    (origin, exited, engine, prepared)
-                }
-            };
-            Ok((origin, exited, engine, prepared))
-        }.await;
-        let (origin, mut exited, engine, prepared) = match joined {
-            Ok(joined) => joined,
+        let (origin, mut exited) = match tunnel::start(app, port).await {
+            Ok(transport) => { startup::set(app, Step::Connection, Progress::Done); transport }
             Err(reason) => {
                 tunnel::stop();
+                gemini::hollow::append_hollow_log(&format!("tunnel e1 failed={reason:?}"));
                 report_connection_issue(app, 0, reason);
-                if matches!(reason, Reason::EngineOpenFailed | Reason::EngineWakeFailed) {
-                    recovered.changed().await.map_err(|_| Reason::ConnectionStopped)?;
-                } else if reason.retryable() {
+                if reason.retryable() {
                     startup::pause(&mut retry, tunnel::retry_pause(reason)).await;
                 } else {
                     return std::future::pending().await;
@@ -894,6 +863,15 @@ async fn run_tunnel(app: &AppHandle, conn: &server::Shared, port: u16) -> Result
                 continue;
             }
         };
+        // Let sign-in finish even if cloudflared exits. Observe its exit before touching settings.
+        if let Err(reason) = sign_in(app).await {
+            tunnel::stop();
+            if reason == Reason::EngineOpenFailed {
+                recovered.changed().await.map_err(|_| Reason::ConnectionStopped)?;
+                continue;
+            }
+            return Err(reason);
+        }
         let (id, secret) = {
             let mut g = conn.lock().unwrap();
             if let Err(e) = g.set_tunnel_origin(origin.clone()) {
@@ -903,19 +881,17 @@ async fn run_tunnel(app: &AppHandle, conn: &server::Shared, port: u16) -> Result
             (g.saved.entry(0).client_id.clone(), g.saved.entry(0).client_secret.clone())
         };
         let url = format!("{origin}/mcp");
-        let mut first = Some((engine, prepared));
+        let mut repair = conn.lock().unwrap().live[0].repair.subscribe();
         let mut link_verified = None;
         for round in 0usize.. {
             retry.borrow_and_update();
             let attempt = async {
-                let (engine, prepared) = match first.take() {
-                    Some((engine, prepared)) => (engine, prepared.map(|_| true)),
-                    None => (Arc::new(chat::settings_engine().await), Ok(false)),
-                };
+                let engine = Arc::new(chat::settings_engine().await);
                 engine.check().map_err(|_| Reason::EngineWakeFailed)?;
-                connect_gemini(&engine, app, 0, &url, (&id, &secret), prepared, &mut link_verified).await
+                connect_gemini(&engine, app, 0, &url, (&id, &secret), &mut link_verified).await
             };
             let result = tokio::select! {
+                biased;
                 _ = &mut exited => break,
                 result = attempt => result,
             };
@@ -923,10 +899,10 @@ async fn run_tunnel(app: &AppHandle, conn: &server::Shared, port: u16) -> Result
                 Ok(()) => {
                     startup::set(app, Step::Tools, Progress::Done);
                     connect::status(app, "connected");
-                    chat::refresh_account(app).await;
-                    notebooks::kick(app);
-                    let _ = (&mut exited).await;
-                    break;
+                    if !tunnel_needs_repair(&mut exited, &mut repair, refresh_connection(app)).await? { break; }
+                    gemini::hollow::append_hollow_log("link e1 repair");
+                    connect::status(app, "repairing Gemini’s custom app");
+                    link_verified = None;
                 }
                 Err(reason) => {
                     report_connection_issue(app, 0, reason);
@@ -957,6 +933,41 @@ async fn run_tunnel(app: &AppHandle, conn: &server::Shared, port: u16) -> Result
     }
 }
 
+async fn refresh_connection(app: &AppHandle) {
+    chat::refresh_account(app).await;
+    notebooks::kick(app);
+}
+
+// Keep watching the public address while the model and usage requests are outstanding.
+async fn tunnel_needs_repair(
+    exited: &mut tokio::task::JoinHandle<()>,
+    repair: &mut tokio::sync::watch::Receiver<bool>,
+    refresh: impl std::future::Future<Output = ()>,
+) -> Result<bool, Reason> {
+    tokio::pin!(refresh);
+    let mut refreshed = false;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut *exited => return Ok(false),
+            result = repair.wait_for(|pending| *pending) => return result.map(|_| true).map_err(|_| Reason::ConnectionStopped),
+            _ = &mut refresh, if !refreshed => refreshed = true,
+        }
+    }
+}
+
+#[tokio::test]
+async fn tunnel_observes_grant_rejection_and_exit_even_during_a_stalled_refresh() {
+    let (grant, mut repair) = tokio::sync::watch::channel(false);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let mut exited = tokio::spawn(async move { stopped.await.unwrap(); });
+    let refresh = async { grant.send_replace(true); std::future::pending().await };
+    assert_eq!(tunnel_needs_repair(&mut exited, &mut repair, refresh).await, Ok(true));
+    grant.send_replace(false);
+    stop.send(()).unwrap();
+    assert_eq!(tunnel_needs_repair(&mut exited, &mut repair, async {}).await, Ok(false));
+}
+
 /// What entry `i`'s connection is doing: the app's connection status for entry 1, a log line for
 /// the others (each entry has its own readiness).
 fn say(app: &AppHandle, i: usize, s: &str) {
@@ -970,7 +981,13 @@ fn report_connection_issue(app: &AppHandle, i: usize, reason: Reason) {
         _ => format!("failed: {}", reason.detail()),
     };
     say(app, i, &status);
-    if i == 0 { startup::fail(app, Step::Tools, reason); }
+    if i == 0 { startup::fail(app, startup::connection_step(app), reason); }
+}
+
+async fn sign_in(app: &AppHandle) -> Result<(), Reason> {
+    startup::set(app, Step::Tools, Progress::Waiting);
+    let engine = Arc::new(chat::engine().await);
+    connect::signed_in(&engine, app).await
 }
 
 /// Stable address of entry `i`: its relay connection keeps itself up, and its entry is linked
@@ -988,18 +1005,10 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
         wanted.wait_for(|want| *want).await.map_err(|_| Reason::ConnectionStopped)?;
     }
     if i == 0 {
-        // Chats need the engine open and signed in; the relay comes up meanwhile.
-        tokio::try_join!(
-            // The sign-in check only reads the page, which works asleep too, and shows the window
-            // (waking it) when the user must act; a failed wake must not end the connection.
-            async { let engine = Arc::new(chat::engine().await); connect::signed_in(&engine, app).await },
-            async {
-                wait_up(app, i, &mut up).await?;
-                if linked { startup::set(app, Step::Tools, Progress::Done); }
-                else { startup::work(app, Step::Tools, "Waiting for Gemini before linking the custom app", 60); }
-                Ok(())
-            },
-        )?;
+        wait_up(app, i, &mut up).await?;
+        startup::set(app, Step::Connection, Progress::Done);
+        sign_in(app).await?;
+        // Recheck after the user finishes. No transport event can interrupt sign-in.
     }
     let mut retry = startup::retries(app, Step::Tools);
     loop {
@@ -1026,11 +1035,11 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
                         g.save_link(i, None).map_err(|e| Reason::saved_state(&e))?;
                         link_verified = None;
                         linked = false;
-                        log::add(format!("connect: repairing an expired or missing access grant for entry {}", i + 1));
+                        gemini::hollow::append_hollow_log(&format!("link e{} repair", i + 1));
                     }
                     (g.saved.entry(i).client_id.clone(), g.saved.entry(i).client_secret.clone())
                 };
-                connect_gemini(&engine, app, i, &url, (&id, &secret), Ok(false), &mut link_verified).await.map(Some)
+                connect_gemini(&engine, app, i, &url, (&id, &secret), &mut link_verified).await.map(Some)
             };
             // A dropped transport must be reported even while Google is waiting for sign-in or OAuth.
             // Dispatched page steps keep their guard until WebView2 finishes them.
@@ -1066,13 +1075,15 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
         if i == 0 {
             accounts::linked(app);
             report_relay_transport(app, i, up.borrow().as_ref().err().map(String::as_str), !*repair.borrow());
-            chat::refresh_account(app).await;
-            notebooks::kick(app);
         }
+        let refresh = refresh_connection(app);
+        tokio::pin!(refresh);
+        let mut refreshed = i != 0;
         // Google does not refresh after a 401 (seen 2026-11-30). The server signals when its
         // latest access token is refused.
         loop {
             tokio::select! {
+                _ = &mut refresh, if !refreshed => refreshed = true,
                 changed = up.changed() => {
                     changed.map_err(|_| Reason::ConnectionStopped)?;
                     let now = up.borrow_and_update().clone();
@@ -1124,11 +1135,11 @@ fn report_relay_transport(app: &AppHandle, i: usize, error: Option<&str>, linked
     }
     match error {
         Some(relay::PUBLISHING) if i == 0 => {
-            startup::work(app, Step::Tools, "Waiting for Cloudflare to publish the stable address", 33);
+            startup::work(app, startup::connection_step(app), "Waiting for Cloudflare to publish the stable address", 33);
             say(app, i, relay::PUBLISHING);
         }
-        _ if i == 0 && linked => startup::set(app, Step::Tools, Progress::Done),
-        _ if i == 0 => startup::work(app, Step::Tools, "Connecting to the stable address", 5),
+        None if i == 0 && linked => startup::set(app, Step::Tools, Progress::Done),
+        _ if i == 0 => startup::work(app, startup::connection_step(app), "Connecting to the stable address", 5),
         _ => {}
     }
 }
@@ -1143,7 +1154,8 @@ fn startup_distinguishes_relay_setup_from_an_outage() {
 }
 
 /// Link entry `i`, save the proof, then close the temporary real Gemini page.
-async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, url: &str, credentials: (&str, &str), prepared: Result<bool, Reason>, link_verified: &mut Option<u64>) -> Result<(), Reason> {
+async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, url: &str, credentials: (&str, &str), link_verified: &mut Option<u64>) -> Result<(), Reason> {
+    gemini::hollow::append_hollow_log(&format!("link e{} start", i + 1));
     let result: Result<(), Reason> = async {
         let (id, secret) = credentials;
         say(app, i, "connecting Gemini");
@@ -1153,14 +1165,14 @@ async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, u
             attempt
         } else {
             let first = async {
-                if !prepared? { connect::prepare(engine, app, i).await?; }
+                connect::prepare(engine, app, i).await?;
                 connect::add(engine, app, i, url, id, secret).await
             }.await;
             let attempt = match first {
                 Ok(attempt) => attempt,
                 Err(reason) if matches!(reason, Reason::CustomAppRefused | Reason::CustomAppLinkFailed) => {
                     // One retry from a fresh page clears half-finished dialogs.
-                    log::add(format!("connect attempt failed: {reason:?}"));
+                    gemini::hollow::append_hollow_log(&format!("link e{} retry={reason:?}", i + 1));
                     if i == 0 { startup::work(app, Step::Tools, "Retrying Gemini’s custom app setup", 60); }
                     gemini::eval_on(app, page, "location.href = 'https://gemini.google.com/app'".into(), None).await.ok();
                     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -1184,6 +1196,7 @@ async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, u
     }.await;
     match result {
         Ok(()) => {
+            gemini::hollow::append_hollow_log(&format!("link e{} verified", i + 1));
             // Close the temporary real Gemini page now that the custom app is linked, and clear
             // hollow connector caches so cYRIkd discovers the newly linked connector immediately.
             gemini::hollow::clear_caches();
@@ -1191,6 +1204,7 @@ async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, u
             Ok(())
         }
         Err(reason) => {
+            gemini::hollow::append_hollow_log(&format!("link e{} failed={reason:?}", i + 1));
             if !matches!(reason, Reason::SignInRequired | Reason::RobotCheck) {
                 let _ = gemini::close_real_pages(app).await;
             }

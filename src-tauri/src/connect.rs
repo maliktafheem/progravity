@@ -137,10 +137,6 @@ async fn click(engine: &Arc<Engine>, app: &AppHandle, v: &Value, (dx, dy): (f64,
 /// pages (ADR 0023). Opens the real Gemini page only on demand for Google sign-in, and closes it
 /// once sign-in finishes.
 pub async fn signed_in(engine: &Arc<Engine>, app: &AppHandle) -> Result<(), Reason> {
-    signed_in_inner(engine, app, false).await
-}
-
-async fn signed_in_inner(engine: &Arc<Engine>, app: &AppHandle, keep_open_for_setup: bool) -> Result<(), Reason> {
     if !crate::accounts::needs_sign_in(app) {
         startup::work(app, Step::Engine, "Opening Gemini’s hollow host", 5);
         startup::begin_signin(app);
@@ -176,14 +172,9 @@ async fn signed_in_inner(engine: &Arc<Engine>, app: &AppHandle, keep_open_for_se
     res?;
     gemini::hollow::clear_caches();
     // Gemini may show a one-time welcome, terms or age page that only this window can show.
-    let mut window = SignInWindow { app, page: engine.page(), shown_by_us: false };
+    let mut window = SignInWindow { app, page: engine.page() };
     wait_for_gemini_setup(&mut window, SETUP_WAIT).await;
-    if !keep_open_for_setup {
-        let _ = gemini::close_real_pages(app).await;
-    } else if window.shown_by_us {
-        // Connected Apps setup goes on in the hidden page.
-        let _ = gemini::open_on(app, engine.page(), false, false).await;
-    }
+    let _ = gemini::close_real_pages(app).await;
     Ok(())
 }
 
@@ -258,8 +249,6 @@ async fn wait_for_gemini_setup(window: &mut impl SetupWindow, wait: SetupWait) {
 struct SignInWindow<'a> {
     app: &'a AppHandle,
     page: Page,
-    /// The wait showed the window, so a kept page is hidden again afterwards.
-    shown_by_us: bool,
 }
 
 impl SetupWindow for SignInWindow<'_> {
@@ -268,7 +257,6 @@ impl SetupWindow for SignInWindow<'_> {
     async fn show(&mut self) {
         if gemini::shown_on(self.page) { return; }
         if gemini::open_on(self.app, self.page, true, false).await.is_ok() {
-            self.shown_by_us = true;
             // The welcome page needs the images that were dropped while the window was hidden.
             if gemini::restore_images(self.app).await.is_err() {
                 log::add("connect: could not restore Gemini’s images".into());
@@ -293,9 +281,6 @@ impl SetupWindow for SignInWindow<'_> {
 /// Wait for sign-in, open Connected Apps and remove this entry's exact title.
 /// During a relay rename, entry 1 also removes the four former titles.
 pub async fn prepare(engine: &Arc<Engine>, app: &AppHandle, entry: usize) -> Result<(), Reason> {
-    if entry == 0 {
-        signed_in_inner(engine, app, true).await?;
-    }
     // Connected Apps setup requires a real Gemini page: open it on demand here and close it
     // once connect_gemini finishes linking.
     if app.get_webview_window(engine.page().label()).is_none() {

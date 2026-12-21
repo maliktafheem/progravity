@@ -12,6 +12,8 @@ use crate::log::{self, Event};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Step {
+    /// Cloudflare: the quick tunnel or the stable address, before anything goes to Google.
+    Connection,
     Engine,
     Signin,
     Tools,
@@ -218,7 +220,7 @@ struct Fatal {
 
 #[derive(Clone, Serialize)]
 pub struct Snapshot {
-    steps: [Row; 4],
+    steps: [Row; 5],
     ready: bool,
     started_ms: u64,
     #[serde(skip)]
@@ -230,13 +232,36 @@ pub struct Snapshot {
 impl Snapshot {
     fn new(started_ms: u64) -> Self {
         Self {
-            steps: [Step::Engine, Step::Signin, Step::Tools, Step::Models]
+            steps: [Step::Connection, Step::Engine, Step::Signin, Step::Tools, Step::Models]
                 .map(|id| Row { id, progress: Progress::Waiting, timing: None, changed_ms: 0 }),
             ready: false,
             started_ms,
             started: Instant::now(),
             fatal: None,
         }
+    }
+
+    // Cloudflare comes first, then Google sign-in; the project tools row waits for sign-in.
+    // A later transport problem shows on the project tools row.
+    fn connection_step(&self) -> Step {
+        if self.steps[Step::Signin as usize].progress == Progress::Done { Step::Tools } else { Step::Connection }
+    }
+
+    fn retry(&mut self, step: Step) -> Result<Step, String> {
+        let Progress::Failed { issue } = self.steps[step as usize].progress else {
+            return Err("This step is no longer waiting for a retry.".into());
+        };
+        if self.fatal.is_some() || !issue.reason.retryable() {
+            return Err("This step is no longer waiting for a retry.".into());
+        }
+        self.work(step, "Retrying", 5, Instant::now());
+        // The transport listens on Tools throughout its lifetime, including before sign-in.
+        Ok(match issue.reason {
+            Reason::RelayUnavailable | Reason::RelayUpdateFailed | Reason::TunnelUnavailable
+            | Reason::TunnelClosed | Reason::TunnelRateLimited | Reason::TunnelNoNetwork => Step::Tools,
+            _ if step == Step::Connection => Step::Tools,
+            _ => step,
+        })
     }
 
     fn update(&mut self, step: Step, progress: Progress) -> bool {
@@ -249,6 +274,9 @@ impl Snapshot {
             // The clock's detail changes every second; only a new state is a diagnostic event.
             row.changed_ms = self.started.elapsed().as_millis();
             log::record(Event::Startup(step, state));
+            if matches!(state, DiagnosticState::Failed(_) | DiagnosticState::NeedsUser(_)) {
+                crate::gemini::hollow::append_hollow_log(&format!("startup {step:?} {state:?}"));
+            }
         }
         row.progress = progress;
         self.ready = self.steps.iter().all(|row| row.progress == Progress::Done);
@@ -273,7 +301,7 @@ impl Snapshot {
 pub struct Startup {
     snapshot: Mutex<Snapshot>,
     initialized: AtomicBool,
-    retry: [watch::Sender<()>; 4],
+    retry: [watch::Sender<()>; 5],
     running: Notify,
 }
 
@@ -301,10 +329,11 @@ pub fn fatal(app: &AppHandle, title: &'static str, reason: Reason) {
     let mut snapshot = startup.snapshot.lock().unwrap();
     snapshot.fail(title, reason);
     log::record(Event::Fatal(reason));
+    crate::gemini::hollow::append_hollow_log(&format!("startup fatal {reason:?}"));
     emit(app, &snapshot);
 }
 
-pub fn diagnostics(startup: &Startup) -> [(Step, DiagnosticState, u128); 4] {
+pub fn diagnostics(startup: &Startup) -> [(Step, DiagnosticState, u128); 5] {
     startup.snapshot.lock().unwrap().steps.clone()
         .map(|row| (row.id, row.progress.diagnostic_state(), row.changed_ms))
 }
@@ -328,15 +357,12 @@ pub async fn startup_restart(app: AppHandle, startup: tauri::State<'_, Startup>)
 }
 
 #[tauri::command]
-pub fn startup_retry(startup: tauri::State<'_, Startup>, step: Step) -> Result<(), String> {
-    let snapshot = startup.snapshot.lock().unwrap();
-    if snapshot.fatal.is_some() || !matches!(
-        snapshot.steps[step as usize].progress,
-        Progress::Failed { issue } if issue.action == Action::Retry
-    ) {
-        return Err("This step is no longer waiting for a retry.".into());
-    }
-    startup.retry[step as usize].send_replace(());
+pub fn startup_retry(app: AppHandle, startup: tauri::State<'_, Startup>, step: Step) -> Result<(), String> {
+    let mut snapshot = startup.snapshot.lock().unwrap();
+    let listener = snapshot.retry(step)?;
+    emit(&app, &snapshot);
+    startup.running.notify_one();
+    startup.retry[listener as usize].send_replace(());
     Ok(())
 }
 
@@ -360,6 +386,10 @@ pub fn startup_get(webview: Webview, startup: tauri::State<'_, Startup>) -> Resu
 fn emit(app: &AppHandle, snapshot: &Snapshot) {
     // Keep concurrent changes and their emissions in the same order.
     let _ = app.emit_to("main", "startup", snapshot);
+}
+
+pub fn connection_step(app: &AppHandle) -> Step {
+    app.state::<Startup>().snapshot.lock().unwrap().connection_step()
 }
 
 pub fn set(app: &AppHandle, step: Step, progress: Progress) {
@@ -412,7 +442,7 @@ pub async fn report_slow_steps(app: AppHandle) {
             let now = Instant::now();
             let mut changed = false;
             let mut running = false;
-            for step in [Step::Engine, Step::Signin, Step::Tools, Step::Models] {
+            for step in [Step::Connection, Step::Engine, Step::Signin, Step::Tools, Step::Models] {
                 if let Some(timing) = snapshot.steps[step as usize].timing {
                     changed |= snapshot.update(step, timing.progress(now));
                     running = true;
@@ -456,14 +486,14 @@ mod tests {
     #[test]
     fn failure_has_one_action_and_keeps_the_existing_snapshot_shape() {
         let mut snapshot = Snapshot::new(123);
-        for step in [Step::Engine, Step::Signin, Step::Tools, Step::Models] {
+        for step in [Step::Connection, Step::Engine, Step::Signin, Step::Tools, Step::Models] {
             snapshot.update(step, Progress::Done);
         }
         assert!(snapshot.ready);
         snapshot.update(Step::Tools, Reason::RelayOutdated.progress());
         let value = to_value(&snapshot).unwrap();
         assert_eq!(value["ready"], false);
-        assert_eq!(value["steps"][2], json!({
+        assert_eq!(value["steps"][3], json!({
             "id": "tools", "status": "needs_user", "reason": "relay_outdated", "action": "setup",
             "detail": Reason::RelayOutdated.issue().detail
         }));
@@ -495,9 +525,27 @@ mod tests {
         let start = Instant::now();
         snapshot.work(Step::Tools, "Starting the quick tunnel", 60, start);
         snapshot.work(Step::Tools, "Linking Gemini", 60, start + Duration::from_secs(61));
-        assert_eq!(to_value(&snapshot).unwrap()["steps"][2]["detail"], "Linking Gemini (61 seconds so far)");
+        assert_eq!(to_value(&snapshot).unwrap()["steps"][3]["detail"], "Linking Gemini (61 seconds so far)");
         snapshot.update(Step::Tools, Reason::TunnelClosed.progress());
-        assert!(snapshot.steps[2].timing.is_none());
+        assert!(snapshot.steps[3].timing.is_none());
+    }
+
+    #[test]
+    fn transport_precedes_signin_and_retry_wakes_the_connection_in_both_phases() {
+        let mut s = Snapshot::new(0);
+        for step in [Step::Connection, Step::Tools] {
+            assert_eq!(s.connection_step(), step);
+            s.update(step, Reason::RelayUnavailable.progress());
+            assert_eq!(s.retry(step), Ok(Step::Tools));
+            assert!(matches!(s.steps[step as usize].progress, Progress::Running { .. }));
+            assert!(s.retry(step).is_err());
+            if step == Step::Connection {
+                s.update(step, Progress::Done);
+                s.work(Step::Signin, "Checking", 5, Instant::now());
+                assert_eq!(s.steps[Step::Tools as usize].progress, Progress::Waiting);
+                s.update(Step::Signin, Progress::Done);
+            }
+        }
     }
 
     #[tokio::test]

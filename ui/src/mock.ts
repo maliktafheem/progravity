@@ -412,8 +412,8 @@ const handlers: Record<string, (args: never) => unknown> = {
   startup_get: () => {
     const l = params.get('launch');
     if (!l) return null;
-    const at = l === 'signin' || l === 'robot' ? 1 : l === 'setup' || l === 'failed' ? 2 : l === 'line' ? 3 : 2;
-    const ids = ['engine', 'signin', 'tools', 'models'] as const;
+    const at = l === 'signin' || l === 'robot' ? 2 : l === 'setup' || l === 'failed' ? 3 : l === 'line' ? 4 : 3;
+    const ids = ['connection', 'engine', 'signin', 'tools', 'models'] as const;
     return {
       ready: false, started_ms: l === 'line' ? Date.now() - 10_000 : Date.now() + 600_000,
       ...(l === 'fatal' ? { fatal: { title: 'Could not restart Progravity', detail: 'Progravity could not finish waiting for its previous browser, so restart Progravity when that browser closes.', reason: 'previous_browser_running' as const, action: 'restart' as const } } : {}),

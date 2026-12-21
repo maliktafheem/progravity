@@ -104,7 +104,9 @@ pub async fn update_check(app: AppHandle) -> Result<Status, &'static str> {
 }
 
 async fn check(app: &AppHandle) -> Result<Option<Update>, &'static str> {
-    let updater = builder(app, Duration::from_secs(15))
+    // A slow network took several seconds in a browser for latest.json and failed the 15 s check
+    // (a tester's report, 2026-12-21). It runs in the background, so waiting longer costs nothing.
+    let updater = builder(app, Duration::from_secs(45))
         .build().map_err(error_reason)?;
     let candidate = updater.check().await.map_err(error_reason)?;
     if let Some(update) = &candidate {
@@ -118,9 +120,9 @@ async fn check(app: &AppHandle) -> Result<Option<Update>, &'static str> {
 
 /// GitHub sends the download to a host with four addresses, and some networks cannot reach one of them
 /// (seen 2026-12-15: 185.199.109.133 dropped every packet). Without a connect timeout the request waits on
-/// that address until the whole check times out; with one, each address gets its share (8 s over four
-/// addresses is 2 s each) and the next is tried.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// that address until the whole check times out; with one, each address gets its share (20 s over four
+/// addresses is 5 s each, enough for a slow but working path) and the next is tried.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn builder(app: &AppHandle, timeout: Duration) -> UpdaterBuilder {
     app.updater_builder().timeout(timeout).configure_client(|client| client.https_only(true).connect_timeout(CONNECT_TIMEOUT))

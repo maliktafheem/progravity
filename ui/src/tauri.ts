@@ -484,7 +484,7 @@ export interface AgentFilesStatus {
 export interface RelayInfo { relay: string | null; relayNotice: 'rename' | 'update' | null; tokenKept: boolean }
 /** `developer`: started with PROGRAVITY_DEVELOPER=1; only then Harness², the team's own tool, shows. */
 export interface AppState extends RelayInfo { projects: Project[]; chats: ChatSummary[]; connection: string; developer: boolean }
-export type StartupStepId = 'engine' | 'signin' | 'tools' | 'models';
+export type StartupStepId = 'connection' | 'engine' | 'signin' | 'tools' | 'models';
 export type StartupReason =
   | 'sign_in_required'
   | 'robot_check'

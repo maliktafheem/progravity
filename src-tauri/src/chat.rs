@@ -1548,6 +1548,8 @@ pub fn schedule_sleep_on(app: &AppHandle, page: Page) {
 }
 
 async fn read_usage_hollow(app: &AppHandle) {
+    // Post-turn reads outlive the running turn. Keep the profile through record_usage.
+    let Ok(_profile) = crate::accounts::PROFILE_OPERATION.try_read() else { return };
     match crate::gemini::hollow::usage(app).await {
         Ok(v) => {
             crate::accounts::record_usage(app, &v);
@@ -1795,6 +1797,7 @@ fn models_failure(error: &str) -> startup::Reason {
 
 async fn read_models_hollow(app: &AppHandle, prefetched: bool) -> Result<Value, String> {
     use startup::{Progress, Step};
+    let _profile = crate::accounts::PROFILE_OPERATION.try_read().map_err(|_| "The account is changing.")?;
     let first_read = MODELS.lock().unwrap().value.is_null();
     if first_read { startup::work(app, Step::Models, "Reading Gemini’s models", 15); }
     let menu = crate::gemini::hollow::models_menu(app, None)
@@ -3596,7 +3599,7 @@ async fn wait_for_interactive_card(page: Page, turn_id: u64, tool: &str, card: &
                 Ok(Some(allow)) => Some(allow),
                 Ok(None) => None,
                 Err(error) => {
-                    crate::gemini::hollow::append_hollow_log(&format!("card for {tool} not opened: {error}"));
+                    crate::gemini::hollow::append_hollow_log("card open_failed");
                     r.card_error = Some(error);
                     Some(true)
                 }
@@ -3963,10 +3966,8 @@ async fn turn_hollow(
                     if card.entry_title == entry_title {
                         let (card_tool_name, card_val) = consent_card_to_value(&card, hop);
                         let interactive = interaction::TOOLS.contains(&card_tool_name.as_str());
-                        // The label only (Gemini's name for the tool), never the card's arguments.
-                        // The tool's name only, or Gemini's sentence when no tool matched; never the card's arguments.
-                        let named = if card_tool(&card.prompt_text).is_some() { card_tool_name.clone() } else { format!("unknown: {}", card.prompt_text.chars().take(160).collect::<String>()) };
-                        hollow::append_hollow_log(&format!("card tool '{named}' interactive={interactive} options={:?}", card.options));
+                        let named = card_tool(&card.prompt_text).unwrap_or_else(|| "unknown".into());
+                        hollow::append_hollow_log(&format!("card tool={named} interactive={interactive} options={}", card.options.len()));
                         let allow = if harness && (harness_refusal(&card_tool_name, &Value::Null).is_some()
                             || crate::harness::role_refusal(chat, &card_tool_name).is_some()) {
                             false
@@ -3979,7 +3980,7 @@ async fn turn_hollow(
                             true
                         };
                         cards_answered += 1;
-                        let known = card_tool(&card.prompt_text).is_some();
+                        let known = named != "unknown";
                         req.prompt = card_answer(allow, interactive || !known, &card.options).into();
                         req.tool_mentions.clear();
                         req.attachments.clear();
@@ -3994,8 +3995,7 @@ async fn turn_hollow(
                         // everything the same."). Allowed once, the call reaches that entry's server,
                         // which refuses it, runs nothing, and names this turn's connector
                         // (server.rs refusal_text), so Gemini calls again through it.
-                        hollow::append_hollow_log(&format!("card for entry '{}' passed to its server in a turn on '{entry_title}': {}", card.entry_title,
-                            card.prompt_text.chars().take(160).collect::<String>()));
+                        hollow::append_hollow_log("card other_entry");
                         req.prompt = "Allow once".into();
                         req.tool_mentions.clear();
                         req.attachments.clear();

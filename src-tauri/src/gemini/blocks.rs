@@ -331,7 +331,8 @@ impl Builder<'_> {
             Tag::TableCell => self.run = Some((Run::Cell, Vec::new())),
             Tag::CodeBlock(kind) => {
                 let lang = match kind {
-                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").to_owned(),
+                    // Code Gemini ran is tagged "python?code_reference&code_event_index=1": the language is before "?".
+                    CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or("").split('?').next().unwrap_or("").to_owned(),
                     CodeBlockKind::Indented => String::new(),
                 };
                 self.code = Some((lang, String::new()));
@@ -1103,6 +1104,8 @@ $$";
         assert_eq!(parse_inline(r"bad $\notacommand x$ here")[1], json!({ "s": r"\notacommand x", "code": true }));
         let fence = markdown_to_blocks("```powershell\n$a = 1; $b = 2\n```");
         assert_eq!(fence, json!([{ "t": "code", "lang": "powershell", "s": "$a = 1; $b = 2" }]), "dollar signs in code are code");
+        let ran = markdown_to_blocks("```python?code_reference&code_event_index=1\nprint(1)\n```");
+        assert_eq!(ran[0]["lang"], "python", "code Gemini ran keeps only its language");
         let follow = markdown_to_blocks("```\n<FollowUp label=\"x\" query=\"y\"/>\nhttp://googleusercontent.com/image_generation_content/0\n```");
         assert_eq!(follow[0]["s"], "<FollowUp label=\"x\" query=\"y\"/>\nhttp://googleusercontent.com/image_generation_content/0", "placeholders inside code are code");
     }

@@ -1,4 +1,4 @@
-// The launch screen: the four startup steps live, until all are done or 2.5 s have passed (a first
+// The launch screen: the five startup steps live, until all are done or 2.5 s have passed (a first
 // run waits for all of them, owner 2026-12-14; otherwise the rest
 // then shows in the composer). A step that needs the user takes the whole window with one action.
 import { useShallow } from 'zustand/react/shallow';
@@ -9,6 +9,7 @@ import { cancelPendingSend, openSettings, showGemini, showNotice, useApp } from 
 import { Button, cx, Mark, SetupSteps } from './ui';
 
 export const STEP_LABEL: Record<StartupStep['id'], { doing: string; done: string }> = {
+  connection: { doing: 'Connecting to Cloudflare', done: 'Connected to Cloudflare' },
   engine: { doing: 'Starting the browser engine', done: 'Browser engine started' },
   signin: { doing: 'Checking your Google sign-in', done: 'Signed in to Google' },
   tools: { doing: 'Connecting the project tools', done: 'Project tools connected' },

@@ -226,8 +226,20 @@ pub struct Inner {
     pub live: Vec<Live>,
 }
 
+/// Cumulative counts, sampled at both ends of a stream. Concurrent streams can overlap.
+#[derive(Clone, Default)]
+pub(crate) struct Traffic {
+    init: u64,
+    authorize: u64,
+    token: u64,
+    list: u64,
+    call: u64,
+    errors: std::collections::BTreeMap<u16, u64>,
+}
+
 /// An entry's state for this run.
 pub struct Live {
+    traffic: Traffic,
     pub origin: Option<String>,
     pub transport: std::sync::Weak<tokio::sync::watch::Sender<Result<(), String>>>,
     pub repair: tokio::sync::watch::Sender<bool>,
@@ -341,6 +353,7 @@ pub fn load(save_path: PathBuf) -> Result<Shared, String> {
         if let Some(relay) = &mut saved.entry_mut(i).relay { relay.migrate_title(i); }
     }
     let live = (0..=saved.more.len()).map(|_| Live {
+        traffic: Traffic::default(),
         origin: None, transport: Default::default(), repair: tokio::sync::watch::channel(false).0, codes: HashMap::new(), attempt: 0, linking_until: None,
         wanted: tokio::sync::watch::channel(false).0, relay_version: None,
         linked: HashMap::new(), refreshed: HashMap::new(), listed: None,
@@ -354,6 +367,42 @@ pub fn load(save_path: PathBuf) -> Result<Shared, String> {
 }
 
 impl Inner {
+    pub fn traffic(&self) -> Vec<Traffic> {
+        self.live.iter().map(|l| l.traffic.clone()).collect()
+    }
+
+    pub fn record_status(&mut self, i: usize, status: u16) {
+        *self.live[i].traffic.errors.entry(status).or_default() += 1;
+    }
+
+    pub fn transport_summary(&self, before: Option<&[Traffic]>) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for (i, live) in self.live.iter().enumerate() {
+            let state = if self.saved.entry(i).relay.is_some() {
+                if !live.transport.upgrade().is_some_and(|up| !up.is_closed() && up.borrow().is_ok()) { "relay_down" }
+                else if *live.repair.borrow() { "repair" }
+                else if self.relay_ready(i) { "relay_up" }
+                else { "unlinked" }
+            } else if i == 0 && crate::tunnel::running() { "tunnel_up" }
+            else if i == 0 { "tunnel_down" }
+            else { continue };
+            let _ = write!(out, " e{}={state}", i + 1);
+            if let Some(old) = before.and_then(|v| v.get(i)) {
+                let t = &live.traffic;
+                let _ = write!(out, ",init:{},list:{},call:{}", t.init - old.init, t.list - old.list, t.call - old.call);
+                if t.authorize != old.authorize || t.token != old.token {
+                    let _ = write!(out, ",authorize:{},token:{}", t.authorize - old.authorize, t.token - old.token);
+                }
+                for (code, count) in &t.errors {
+                    let delta = count - old.errors.get(code).copied().unwrap_or_default();
+                    if delta > 0 { let _ = write!(out, ",http{code}:{delta}"); }
+                }
+            }
+        }
+        out
+    }
+
     pub fn activate(&mut self, id: Option<&str>, new: Option<crate::accounts::Account>) -> Result<(), String> {
         self.update_saved(|s| s.activate(id, new))?;
         for i in 0..ENTRIES {
@@ -562,7 +611,21 @@ pub fn router(state: Shared, entry: usize) -> Router {
         .layer(middleware::from_fn_with_state(
             Arc::new(tokio::sync::Semaphore::new(8)), check_request,
         ))
+        .layer(middleware::from_fn_with_state(At { s: state.clone(), i: entry }, count_status))
         .with_state(At { s: state, i: entry })
+}
+
+async fn count_status(State(a): State<At>, req: Request, next: Next) -> Response {
+    match req.uri().path() {
+        "/authorize" => a.s.lock().unwrap().live[a.i].traffic.authorize += 1,
+        "/token" => a.s.lock().unwrap().live[a.i].traffic.token += 1,
+        _ => {}
+    }
+    let res = next.run(req).await;
+    if !res.status().is_success() {
+        a.s.lock().unwrap().record_status(a.i, res.status().as_u16());
+    }
+    res
 }
 
 pub fn loopback_router(state: Shared, port: u16) -> Router {
@@ -864,38 +927,45 @@ async fn mcp_request(a: At, request: Request) -> Response {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_string);
-    let rejected_at = {
+    // The current grant can expire while a body is arriving. Both checks must signal repair
+    // and return the same challenge. An unknown or superseded grant must never start a link.
+    let unauthorized = || {
         let g = s.lock().unwrap();
-        if bearer.as_deref().is_some_and(|t| g.access_ok(i, t)) {
-            None
-        } else {
-            if bearer.as_deref().is_some_and(|t| g.can_relink(i, t)) {
-                g.live[i].repair.send_if_modified(|pending| {
-                    if *pending { return false; }
-                    *pending = true;
-                    true
-                });
-            }
-            Some(g.live[i].origin.clone().unwrap_or_default())
+        if bearer.as_deref().is_some_and(|t| g.access_ok(i, t)) { return None; }
+        if bearer.as_deref().is_some_and(|t| g.can_relink(i, t)) {
+            g.live[i].repair.send_if_modified(|pending| {
+                if *pending { return false; }
+                *pending = true;
+                true
+            });
         }
-    };
-    if let Some(o) = rejected_at {
+        let o = g.live[i].origin.clone().unwrap_or_default();
+        drop(g);
         log::add(format!("mcp 401 ({}){}", if bearer.is_some() { "expired or unknown token" } else { "no token" }, tag(i)));
         // Google asks for reauthorization even with the RFC 6750 invalid_token challenge.
         let error = if bearer.is_some() { ", error=\"invalid_token\"" } else { "" };
         let challenge = format!("Bearer resource_metadata=\"{o}/.well-known/oauth-protected-resource/mcp\"{error}");
-        return (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)]).into_response();
-    }
+        Some((StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)]).into_response())
+    };
+    if let Some(response) = unauthorized() { return response; }
     let body = match tokio::time::timeout(BODY_TIMEOUT, String::from_request(request, &())).await {
         Ok(Ok(body)) => body,
         Ok(Err(e)) => return e.into_response(),
         Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
     };
-    if !bearer.as_deref().is_some_and(|t| s.lock().unwrap().access_ok(i, t)) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+    if let Some(response) = unauthorized() { return response; }
     let Ok(req) = serde_json::from_str::<Value>(&body) else { return rpc_err(Value::Null, -32700, "Parse error") };
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    {
+        let mut g = s.lock().unwrap();
+        let t = &mut g.live[i].traffic;
+        match method {
+            "initialize" => t.init += 1,
+            "tools/list" => t.list += 1,
+            "tools/call" => t.call += 1,
+            _ => {}
+        }
+    }
     let tool = req.pointer("/params/name").and_then(Value::as_str).unwrap_or("");
     let logged_method = match method {
         "initialize" | "ping" | "tools/list" | "tools/call" | "notifications/initialized" => method,
@@ -1423,6 +1493,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_token_expiring_during_body_extraction_also_wakes_repair() {
+        // String::from_request drops the request parts after the initial bearer check.
+        #[derive(Clone)]
+        struct Expire(Shared);
+        impl Drop for Expire {
+            fn drop(&mut self) { self.0.lock().unwrap().saved.entry_mut(0).access_hashes.clear(); }
+        }
+        let dir = crate::agent_files::tests::Fixture::new();
+        let state = load(dir.0.join("connection.json")).unwrap();
+        let token = test_access(&state, 0);
+        let request = Request::builder().header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .extension(Expire(state.clone())).body(axum::body::Body::from("{}")).unwrap();
+        let response = mcp(State(At { s: state.clone(), i: 0 }), request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(*state.lock().unwrap().live[0].repair.borrow());
+    }
+
+    #[tokio::test]
     async fn only_rejection_of_the_current_token_leaves_a_pending_repair() {
         let dir = std::env::temp_dir().join(format!("progravity-repair-{}", std::process::id()));
         let state = load(dir.join("connection.json")).unwrap();
@@ -1581,6 +1670,28 @@ mod tests {
         let (status, headers) = (res.status(), res.headers().clone());
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         (status, headers, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn stream_counts_only_new_traffic_per_entry_without_request_values() {
+        let dir = crate::agent_files::tests::Fixture::new();
+        let state = load(dir.0.join("connection.json")).unwrap();
+        let _main = test_relay(&state, 0);
+        let _extra = test_relay(&state, 1);
+        let server = router(state.clone(), 1);
+        let token = format!("Bearer {}", test_access(&state, 1));
+        let post = |method: &str| json!({"method":method, "params":{"private":"secret"}}).to_string();
+        send(&server, "POST", "/mcp", &[], post("tools/call")).await;
+        let before = state.lock().unwrap().traffic();
+        for method in ["initialize", "tools/list", "tools/call", "private"] {
+            send(&server, "POST", "/mcp", &[("authorization", &token)], post(method)).await;
+        }
+        send(&server, "POST", "/mcp", &[], post("tools/list")).await;
+        // A relay with no local origin yet rejects authorization before reading its parameters.
+        assert_eq!(send(&server, "GET", "/authorize", &[], String::new()).await.0, StatusCode::SERVICE_UNAVAILABLE);
+        let summary = state.lock().unwrap().transport_summary(Some(&before));
+        assert_eq!(summary,
+            " e1=relay_up,init:0,list:0,call:0 e2=relay_up,init:1,list:1,call:1,authorize:1,token:0,http401:1,http503:1");
     }
 
     #[tokio::test]
