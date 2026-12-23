@@ -1,4 +1,4 @@
-use crate::{api, attach, chat::Permission, shell::approval, store};
+use crate::{api, attach, chat::Permission, shell::{approval, asks}, store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Webview};
@@ -22,10 +22,27 @@ pub struct PermissionRule {
     pub pattern: String,
 }
 
+/// Saved rules. One with an effect this version does not know (a newer one wrote it) denies. One it cannot
+/// read at all is left out, and the user is told: it never allows anything, and cannot be applied.
+pub(crate) fn saved_rules<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PermissionRule>, D::Error> {
+    let mut unread = 0;
+    let rules = Vec::<Value>::deserialize(d)?.into_iter().filter_map(|mut rule| {
+        if !matches!(rule["effect"].as_str(), Some("allow" | "deny")) && rule.is_object() { rule["effect"] = "deny".into(); }
+        serde_json::from_value(rule).map_err(|_| unread += 1).ok()
+    }).collect();
+    if unread > 0 {
+        store::notify(&format!("{unread} permission rule{} made in a newer version of Progravity cannot be read by this one and {} not apply. Check Settings, Permissions.",
+            if unread == 1 { "" } else { "s" }, if unread == 1 { "does" } else { "do" }));
+    }
+    Ok(rules)
+}
+
 #[derive(Serialize)]
 pub struct PermissionRulesSnapshot {
     global: Vec<PermissionRule>,
     project: Vec<PermissionRule>,
+    /// The programs Auto asked about in this project and the user allowed.
+    programs: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -102,12 +119,52 @@ fn command_matches<'a>(pattern: &str, words: impl IntoIterator<Item = &'a str>) 
         && expected.all(|want| words.next().is_some_and(|word| word.eq_ignore_ascii_case(want)))
 }
 
-fn denied_segment(pattern: &str, words: &[String]) -> bool {
-    let Some((head, args)) = words.split_first() else { return false };
-    command_matches(pattern, words.iter().map(String::as_str))
-        || (approval::executable_name(head) == "git"
-            && command_matches(pattern, std::iter::once(head.as_str())
-                .chain(approval::git_command_args(args).iter().map(String::as_str))))
+/// Whether a Deny rule covers this command. Options, and the word each may take as its value, can
+/// stand before every word of the rule (`git -c a=b push`, `gh -R me/app pr merge`). `opaque` text was
+/// split at `=` too, so a value there can be two words.
+fn denied_words(pattern: &str, words: &[&str], opaque: bool) -> bool {
+    let mut expected = pattern.split(' ');
+    let head = expected.next().unwrap_or("");
+    let Some((program, args)) = words.split_first() else { return false };
+    if !approval::executable_name(program).eq_ignore_ascii_case(head) { return false; }
+    let mut args = args.iter();
+    expected.enumerate().all(|(i, want)| {
+        // Git's own options are known, so `git --no-pager log push` still names no push.
+        let git = i == 0 && head.eq_ignore_ascii_case("git");
+        let mut values = 0;
+        for word in args.by_ref() {
+            if (values == 0 || !git || opaque) && word.eq_ignore_ascii_case(want) { return true; }
+            if word.starts_with(['-', '+']) {
+                let takes = word.starts_with('-') && !word.contains('=')
+                    && (!git || matches!(*word, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" | "--super-prefix"));
+                values = match (takes, opaque) { (false, _) => 0, (true, false) => 1, (true, true) => 2 };
+            } else if values > 0 {
+                values -= 1;
+            } else {
+                return false;
+            }
+        }
+        false
+    })
+}
+
+/// A rule covers a command that Auto asks about only when its own words say what asks, whatever
+/// follows them: `git push` does, `gh pr` and `python` do not. A protected file must be named too.
+fn covers_risk(pattern: &str, words: &[String]) -> bool {
+    let mut rule: Vec<String> = pattern.split(' ').map(str::to_owned).collect();
+    if asks::names_protected(words) && !asks::names_protected(&rule) { return false; }
+    ["a", "list", "ls", "view", "show", "status", "get", "query"].iter().all(|next| {
+        rule.push((*next).into());
+        let asks = approval::segment_needs_approval(&rule);
+        rule.pop();
+        asks
+    })
+}
+
+/// A rule that ends at `nohup` or `time` says nothing about the program behind it.
+fn starts_any(pattern: &str, words: &[String]) -> bool {
+    let rule: Vec<String> = pattern.split(' ').map(str::to_owned).collect();
+    crate::shell::programs::only_starts(&rule) && !crate::shell::programs::only_starts(words)
 }
 
 fn allow_executable(head: &str) -> bool {
@@ -123,8 +180,7 @@ fn visible_denied_command(pattern: &str, command: &str) -> bool {
         || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '"' | '\''
             | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}' | '$' | '#' | ',' | '='))
             .filter(|word| !word.is_empty() && *word != "--%").collect();
-        let count = pattern.split(' ').count();
-        words.windows(count).any(|prefix| command_matches(pattern, prefix.iter().copied()))
+        (0..words.len()).any(|start| denied_words(pattern, &words[start..], true))
     })
 }
 
@@ -162,6 +218,10 @@ impl Rules {
         Self { global: api::global_permission_rules(), project: store::project_permission_rules(project).unwrap_or_default() }
     }
 
+    /// Tests only: these rules, as if saved for the project.
+    #[cfg(test)]
+    pub(crate) fn of(project: Vec<PermissionRule>) -> Self { Self { global: vec![], project } }
+
     fn iter(&self, effect: RuleEffect) -> impl Iterator<Item = &PermissionRule> {
         self.global.iter().chain(&self.project).filter(move |rule| rule.effect == effect)
     }
@@ -173,22 +233,29 @@ impl Rules {
             if rule.kind != RuleKind::Command { return matches_noncommand(rule, tool, args); }
             command.is_some_and(|cmd| {
                 let Some(segments) = &parsed else { return visible_denied_command(&rule.pattern, cmd) };
-                segments.iter().any(|seg| denied_segment(&rule.pattern, seg))
+                segments.iter().any(|seg| denied_words(&rule.pattern, &seg.iter().map(String::as_str).collect::<Vec<_>>(), false))
                     || (segments.iter().any(|seg| approval::shell_wrapper(&approval::executable_name(&seg[0])))
                         && visible_denied_command(&rule.pattern, cmd))
             })
         }).map(|rule| rule.pattern.as_str())
     }
 
+    /// Whether an Allow rule covers this one command of a line.
+    pub(crate) fn covers(&self, words: &[String]) -> bool {
+        words.first().is_some_and(|head| allow_executable(head))
+            && self.iter(RuleEffect::Allow).filter(|r| r.kind == RuleKind::Command)
+                .any(|rule| command_matches(&rule.pattern, words.iter().map(String::as_str)) && !starts_any(&rule.pattern, words)
+                    && (!approval::segment_needs_approval(words) || covers_risk(&rule.pattern, words)))
+    }
+
     pub(crate) fn allows(&self, tool: &str, args: &Value) -> bool {
         let tool_allowed = self.iter(RuleEffect::Allow).any(|rule| matches_noncommand(rule, tool, args));
         if tool != "exec_command" { return tool_allowed; }
-        args["cmd"].as_str().and_then(approval::command_segments).is_some_and(|segments| {
+        let Some(cmd) = args["cmd"].as_str() else { return false };
+        if asks::names_ignore_rules(cmd, args["workdir"].as_str().unwrap_or("")) { return false; }
+        approval::command_segments(cmd).is_some_and(|segments| {
             !segments.is_empty() && segments.iter().all(|seg| {
-                allow_executable(&seg[0])
-                    && ((tool_allowed && segments.len() == 1)
-                        || self.iter(RuleEffect::Allow).filter(|r| r.kind == RuleKind::Command)
-                            .any(|rule| command_matches(&rule.pattern, seg.iter().map(String::as_str))))
+                (tool_allowed && segments.len() == 1 && allow_executable(&seg[0])) || self.covers(seg)
             })
         })
     }
@@ -199,7 +266,7 @@ pub(crate) fn suggest_rule(mode: Permission, tool: &str, args: &Value) -> Option
         "exec_command" => {
             let segments = approval::command_segments(args["cmd"].as_str()?)?;
             let [segment] = segments.as_slice() else { return None };
-            if !allow_executable(&segment[0]) { return None; }
+            if !allow_executable(&segment[0]) || crate::shell::programs::started(segment)?.len() < segment.len() { return None; }
             let name = approval::executable_name(&segment[0]);
             let lower: Vec<_> = segment.iter().map(|word| word.to_ascii_lowercase()).collect();
             let verb = lower.get(1).map(String::as_str);
@@ -250,7 +317,8 @@ fn snapshot(project: Option<&str>) -> Result<PermissionRulesSnapshot, String> {
         Some(id) => store::project_permission_rules(id).ok_or("That project no longer exists.")?,
         None => Vec::new(),
     };
-    Ok(PermissionRulesSnapshot { global: api::global_permission_rules(), project: local })
+    let programs = project.map(store::known_programs).unwrap_or_default();
+    Ok(PermissionRulesSnapshot { global: api::global_permission_rules(), project: local, programs })
 }
 
 fn change(
@@ -306,6 +374,19 @@ pub fn permission_rule_remove(
     })
 }
 
+/// Auto asks about this program again the next time Gemini starts it here.
+#[tauri::command]
+pub fn permission_program_forget(app: AppHandle, webview: Webview, project: String, program: String) -> Result<PermissionRulesSnapshot, String> {
+    attach::main_only(&webview)?;
+    store::update_known_programs(&project, |known| {
+        let before = known.len();
+        known.retain(|name| *name != program);
+        known.len() != before
+    })?;
+    changed(&app, Some(&project));
+    snapshot(Some(&project))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,6 +428,57 @@ mod tests {
         assert!(!tool_rule.allows("exec_command", &json!({"cmd": "powershell -NoProfile"})));
         let status = Rules { global: vec![rule(Deny, Command, "git status")], project: vec![] };
         assert_eq!(status.deny("exec_command", &json!({"cmd": "git --no-pager status"})), Some("git status"));
+    }
+
+    #[test]
+    fn a_deny_rule_sees_past_the_options_before_the_verb() {
+        let denied = |pattern: &str, cmd: &str| Rules { global: vec![rule(Deny, Command, pattern)], project: vec![] }
+            .deny("exec_command", &json!({"cmd": cmd})).is_some();
+        for (pattern, cmd) in [
+            ("git push", "git -c push.default=current push"), ("git push", "git --no-optional-locks push"), ("git push", "git -C ui -c a=b push x"),
+            ("git commit", "git -c user.name=Bot -c user.email=b@x commit -m x"), ("npm install", "npm --prefix ui install left-pad"),
+            ("npm publish", "npm --access public publish"), ("cargo publish", "cargo +nightly publish"), ("cargo publish", "cargo --locked publish"),
+            ("kubectl delete", "kubectl -n prod delete pod x"), ("gh pr merge", "gh -R me/app pr merge 3"), ("gh pr merge", "gh pr -R me/app merge 3"),
+            ("git push --force", "git push -q --force"), ("git push", "powershell -Command 'git -c a=b push'"), ("git push", "git -C ui push > log.txt"),
+        ] {
+            assert!(denied(pattern, cmd), "{pattern}: {cmd}");
+        }
+        for (pattern, cmd) in [
+            ("git push", "git log --grep push"), ("git push", "git --no-pager log --grep push"), ("git push", "git -C push status"),
+            ("git push", "git log push"), ("npm publish", "npm run publish-docs"), ("npm publish", "npm test publish"),
+            ("cargo publish", "cargo test publish"), ("gh pr merge", "gh pr view merge"), ("git", "gh pr view"),
+        ] {
+            assert!(!denied(pattern, cmd), "{pattern}: {cmd}");
+        }
+    }
+
+    #[test]
+    fn an_allow_rule_leaves_out_what_would_ask_unless_it_says_so() {
+        let allowed = |pattern: &str, args: Value| Rules { global: vec![], project: vec![rule(Allow, Command, pattern)] }.allows("exec_command", &args);
+        for (approved, then) in [
+            ("Get-Content README.md", "Get-Content .env"), ("Get-Content README.md", "Get-Content C:/Users/me/.ssh/id_ed25519"),
+            ("git branch --list", "git branch -D main"), ("git stash list", "git stash clear"), ("git config user.name", "git config core.hooksPath ./h"),
+            ("node ./check.mjs", "node -e 'x'"), ("python tool.py", "python -c 'x'"), ("gh pr list", "gh pr merge 3"), ("terraform plan", "terraform destroy"),
+        ] {
+            let pattern = suggest_rule(Permission::Ask, "exec_command", &json!({"cmd": approved})).unwrap().pattern;
+            assert!(allowed(&pattern, json!({"cmd": approved})), "{pattern}: {approved}");
+            assert!(!allowed(&pattern, json!({"cmd": then})), "{pattern}: {then}");
+        }
+        // A rule the owner wrote for the risky command itself keeps working.
+        for (pattern, cmd) in [("git push", "git push origin main"), ("npm install", "npm install left-pad"), ("rm", "rm scratch"),
+            ("gh pr merge", "gh pr merge 3"), ("terraform apply", "terraform apply -auto-approve"), ("python -c", "python -c 'x'"),
+            ("set-content", "Set-Content a.txt x"), ("get-content .env", "Get-Content .env"), ("ssh", "ssh host uptime")]
+        {
+            assert!(allowed(pattern, json!({"cmd": cmd})), "{pattern}: {cmd}");
+        }
+        assert!(!allowed("set-content", json!({"cmd": "Set-Content .env x"})));
+        assert!(!allowed("get-content", json!({"cmd": "Get-Content ignore", "workdir": ".agents"})));
+        // One that ends at a command like nohup says nothing about what that starts, so none is offered.
+        for (pattern, cmd) in [("nohup", "nohup rm scratch"), ("nohup", "nohup npm run dev"), ("time", "time cargo test"), ("xargs", "xargs wc")] {
+            assert!(!allowed(pattern, json!({"cmd": cmd})), "{pattern}: {cmd}");
+            assert!(suggest_rule(Permission::Ask, "exec_command", &json!({"cmd": cmd})).is_none(), "{cmd}");
+        }
+        assert!(allowed("nohup npm run", json!({"cmd": "nohup npm run dev"})) && !allowed("nohup npm", json!({"cmd": "nohup npm ci"})));
     }
 
     #[test]

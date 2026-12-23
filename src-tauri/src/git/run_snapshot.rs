@@ -20,6 +20,7 @@ pub(crate) async fn worktree(
     harness: &Path,
     title: &str,
 ) -> Result<(PathBuf, Snapshot, Vec<PathBuf>), String> {
+    let _commit = super::COMMITTING.lock().await;
     let _git = super::wait_for_mutation().await;
     let source = crate::files::project_root(project)?;
     let source_git = source_git_dirs(&source).await?;

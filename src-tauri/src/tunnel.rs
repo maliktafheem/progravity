@@ -14,7 +14,7 @@ fn bundled_path(resource_dir: &Path) -> Result<PathBuf, &'static str> {
     Ok(resource_dir.join("bin").join("cloudflared.exe"))
 }
 
-/// The bundled cloudflared (ADR 0017), by its exact path in every build: never one from PATH.
+/// The bundled cloudflared, by its exact path in every build: never one from PATH.
 pub fn command(app: &AppHandle) -> Result<Command, Reason> {
     let resources = app.path().resource_dir().map_err(|_| Reason::CloudflaredMissing)?;
     let mut cmd = Command::new(bundled_path(&resources).map_err(|_| Reason::CloudflaredMissing)?);
@@ -32,7 +32,7 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     let host = format!("127.0.0.1:{port}");
     cmd.args(["tunnel", "--no-autoupdate", "--url", &format!("http://{host}"), "--http-host-header", &host])
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).kill_on_drop(true);
-    // Without this a killed or crashed app leaves cloudflared running on Linux (plan-mac-linux.md section 4).
+    // Without this a killed or crashed app leaves cloudflared running on Linux.
     // start runs on a tokio worker thread, which lives as long as the app.
     #[cfg(target_os = "linux")]
     unsafe { cmd.pre_exec(crate::shell::die_with_parent()); }

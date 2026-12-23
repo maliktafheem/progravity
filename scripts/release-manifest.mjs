@@ -3,7 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 
-/** Releases are published in the public code repository from v1.0.1 on (owner 2026-12-13). */
+/** Releases are published in the public code repository from v1.0.1 on. */
 export const repository = 'maliktafheem/progravity';
 /**
  * v1.0.0 reads its updates from this repository and downloads only from it (`update.rs`), so the

@@ -3,7 +3,7 @@
 # cloudflared processes are left out).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\memory.ps1
 # MB = private working set (Task Manager's "Memory"); CommitMB = private bytes. Quote commit:
-# Windows trims the working set of a suspended page to almost nothing (docs/development.md).
+# Windows trims the working set of a suspended page to almost nothing.
 $all = Get-CimInstance Win32_Process
 $app = @($all | Where-Object { $_.Name -eq 'progravity.exe' } | ForEach-Object { $_.ProcessId })
 $procs = $all | Where-Object {

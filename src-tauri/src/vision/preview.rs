@@ -1,8 +1,7 @@
-//! Small copies of what a look showed Gemini, so the chat's trace can show them too (owner,
-//! 2026-12-04: "when looked at a screenshot/scan, it should also show that scan/screenshot or
-//! multiple of those"). An image or screenshot becomes one JPEG, a PDF its first pages. They are
-//! drawn with Windows' own decoders and PDF renderer, kept in `looks/<chat>/` beside chats.json and
-//! removed once their chat is gone (`sweep`).
+//! Small copies of what a look showed Gemini, so the chat's trace can show them too.
+//! An image or screenshot becomes one JPEG, a PDF its first pages. They are
+//! drawn with Windows' own decoders and PDF renderer, kept in `looks/<chat>/` beside the chats' files
+//! and removed once their chat is gone (`sweep`).
 use crate::attach::Attachment;
 use std::path::PathBuf;
 
@@ -14,7 +13,7 @@ const PAGE_WIDTH: u32 = 1000;
 const MAX_PAGES: u32 = 6;
 
 fn dir() -> Result<PathBuf, String> {
-    crate::store::data_dir().map(|d| d.join("looks"))
+    crate::store::data_dir().map(|d| crate::store::beside(&d).join("looks"))
 }
 
 /// An id the store made: letters and digits only, so it can never leave the folder.
@@ -81,8 +80,9 @@ pub fn format(bytes: &[u8]) -> Option<&'static str> {
 /// or track (.mp3).
 fn kept(image: &str) -> Option<PathBuf> {
     let (chat, id) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i))?;
-    let folder = dir().ok()?.join(chat);
-    ["jpg", "mp4", "mp3"].iter().map(|ext| folder.join(format!("{id}.{ext}"))).find(|p| p.is_file())
+    // Also where it was kept before the chats had files of their own.
+    let folders = [dir().ok()?, crate::store::data_dir().ok()?.join("looks")];
+    folders.iter().flat_map(|dir| ["jpg", "mp4", "mp3"].map(|ext| dir.join(chat).join(format!("{id}.{ext}")))).find(|p| p.is_file())
 }
 
 /// A kept generated image's or video's bytes ("<chat>/<id>" as `save_generated` returned it).
@@ -106,14 +106,25 @@ pub fn remove(images: &[String]) {
     }
 }
 
-/// Remove the previews of chats that no longer exist (deleted, evicted at the history limit, or
-/// removed with their project).
+/// Remove a chat's previews (it left the bin for good).
+pub fn remove_chat(root: &std::path::Path, chat: &str) {
+    if !plain_id(chat) { return; }
+    for home in [crate::store::beside(root), root.into()] {
+        match std::fs::remove_dir_all(home.join("looks").join(chat)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => crate::log::add(format!("look: could not remove a chat's previews ({e})")),
+            _ => {}
+        }
+    }
+}
+
+/// Remove the previews of chats the app no longer has (chats in the bin keep theirs), where this version
+/// keeps them: those beside chats.json are the older version's.
 pub fn sweep() {
     let Ok(root) = dir() else { return };
     let Ok(entries) = std::fs::read_dir(&root) else { return };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if crate::store::chat_project(&name).is_none() {
+        if !crate::store::leavings_kept(&name) {
             if let Err(err) = std::fs::remove_dir_all(e.path()) { crate::log::add(format!("look: could not remove old previews ({err})")); }
         }
     }

@@ -168,12 +168,17 @@ fn ext(name: &str) -> String {
     Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default()
 }
 
+fn is_video(name: &str) -> bool { VIDEO.contains(&ext(name).as_str()) }
+
+/// The most bytes Gemini takes of a file with this name.
+fn limit(name: &str) -> u64 { if is_video(name) { MAX_VIDEO_BYTES } else { MAX_BYTES } }
+
 /// Why Gemini would refuse a file of this name and size, if it would.
 fn refusal(name: &str, size: u64, pasted: bool) -> Option<String> {
+    if size == 0 { return Some(format!("{name} is empty.")); }
     if pasted && size > MAX_BYTES { return Some(format!("{name} exceeds the 100 MB paste limit.")); }
-    let video = VIDEO.contains(&ext(name).as_str());
-    let max = if video { MAX_VIDEO_BYTES } else { MAX_BYTES };
-    (size > max).then(|| format!("{name} is larger than Gemini takes ({} per {}).", if video { "2 GB" } else { "100 MB" },
+    let video = is_video(name);
+    (size > limit(name)).then(|| format!("{name} is larger than Gemini takes ({} per {}).", if video { "2 GB" } else { "100 MB" },
                                   if video { "video" } else { "file" }))
 }
 
@@ -265,7 +270,7 @@ impl MediaUploads {
         let mut batch = Self { files: vec![], staged: vec![] };
         for mut a in files {
             if a.media_root.is_some() {
-                let mut source = open(&a)?.take(MAX_BYTES + 1);
+                let mut source = open(&a)?.take(limit(&a.name) + 1); // One more shows a file that grew past it.
                 fs::create_dir_all(root).map_err(|e| e.to_string())?;
                 let dir = root.join(&a.id);
                 fs::create_dir(&dir).map_err(|e| e.to_string())?;
@@ -483,6 +488,31 @@ mod tests {
         assert!(refusal("clip.MP4", MAX_BYTES + 1, false).is_none());
         assert!(refusal("clip.MP4", MAX_BYTES + 1, true).is_some());
         assert!(refusal("clip.mp4", MAX_VIDEO_BYTES + 1, false).is_some());
+    }
+
+    #[test]
+    fn an_empty_file_is_refused_by_name_when_it_is_attached() {
+        let project = crate::agent_files::tests::Fixture::new();
+        project.write("notes.txt", "");
+        project.write("shot.png", "");
+        assert_eq!(file(project.0.join("notes.txt"), false).err().unwrap(), "notes.txt is empty.");
+        assert_eq!(media(&project.0, project.0.join("shot.png")).err().unwrap(), "shot.png is empty.");
+        // Emptied after it was attached: the upload names it too.
+        project.write("notes.txt", "text");
+        let attached = file(project.0.join("notes.txt"), false).unwrap();
+        project.write("notes.txt", "");
+        assert_eq!(open_for_upload(&attached).err().unwrap(), "notes.txt is empty.");
+    }
+
+    #[test]
+    fn a_video_past_100_mb_reaches_the_upload_whole() {
+        let project = crate::agent_files::tests::Fixture::new();
+        let cache = crate::agent_files::tests::Fixture::new();
+        let path = project.0.join("talk.mp4");
+        File::create(&path).unwrap().set_len(MAX_BYTES + 100).unwrap(); // Holds no data on disk.
+        let batch = MediaUploads::stage_in(vec![source(&project.0, path).unwrap()], &cache.0).unwrap();
+        assert_eq!(batch.files[0].size, MAX_BYTES + 100);
+        assert_eq!(fs::metadata(&batch.files[0].path).unwrap().len(), MAX_BYTES + 100);
     }
 
     #[test]

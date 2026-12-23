@@ -193,7 +193,7 @@ export const PROMPT_FILE = 'progravity/system-prompt.md';
 
 /** The cost note on the start dialog, from Gemini's last usage reading and the run's pause limits. */
 export function harnessEstimate(usage: Usage | null, window = 90, weekly = 95, model = 'Helium High'): { text: string; waits: boolean } {
-  // Measured 2026-12-12 on 4 Neon High, both accounts (status.md): about 0.9 point per small prompt,
+  // Measured 2026-12-12 on 4 Neon High, both accounts: about 0.9 point per small prompt,
   // about 4 per coding task. Each run now records what it really used (harnessUsage).
   const cost = `A full run usually sends 4 to 9 ${model} prompts, and one more each time an answer is sent back to be fixed or an unfinished turn is continued. The runs measured so far each used about a quarter to a half of the 5-hour window; the run shows the usage it saw.`;
   const now = usage?.current?.used;
@@ -209,8 +209,8 @@ export function harnessEstimate(usage: Usage | null, window = 90, weekly = 95, m
 }
 
 /** The task a run would tune with: the chat's last message of the owner's own. */
-export function harnessTask(messages: { role: string; text?: string }[]): string {
-  return [...messages].reverse().find(m => m.role === 'user' && m.text?.trim())?.text?.trim() ?? '';
+export function harnessTask(messages: { role: string; text?: string; wake?: unknown }[]): string {
+  return [...messages].reverse().find(m => m.role === 'user' && !m.wake && m.text?.trim())?.text?.trim() ?? '';
 }
 
 /** A unified diff of one harness file, for the review: every line, marked kept, removed or added.

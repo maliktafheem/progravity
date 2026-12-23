@@ -1,8 +1,8 @@
-//! Chat turns. One turn at a time per engine page (ADR 0006: the main page for the user's chats,
+//! Chat turns. One turn at a time per engine page (the main page for the user's chats,
 //! extra pages for subagents (agents.rs) and, in experiments, a second chat):
-//! open the chat in that page, pick mode and thinking level, mention the page's own custom-app
-//! entry, type the prompt, send, then stream the reply to the UI. Google sends no chat ID: a tool
-//! call belongs to the running turn of the page that showed its entry (binding.rs).
+//! save the user's message, send it with the chat's continuation data through the hollow host
+//! (gemini/hollow.rs), answer Gemini's cards, then stream the reply to the UI and save it. Google
+//! sends no chat ID: a tool call belongs to the running turn whose stream announced it (binding.rs).
 use crate::{agent_files, agents, attach, connect, gemini::{self, FilterOpen, Page, PAGES}, log, startup, store, tools};
 use serde_json::{json, Value};
 use std::{
@@ -15,8 +15,13 @@ use tauri::{AppHandle, Emitter, Manager};
 pub mod interaction;
 pub mod handoff;
 pub(crate) mod recall;
+pub(crate) mod bin;
+mod thought;
+pub(crate) mod search;
 mod reply_trace;
 mod snapshot;
+mod chosen;
+pub(crate) mod wake;
 pub(crate) mod receipt;
 #[cfg(test)]
 mod scenarios;
@@ -142,10 +147,15 @@ enum Policy { Allow, Ask, Deny, RuleDenied(String) }
 /// such a step later instead of failing (harness.rs).
 pub(crate) const GEMINI_GAVE_UP: &str = "Gemini returned an error without an answer.";
 
+/// How a turn's error starts when Gemini's usage limit ended it. Queues, subagents and Harness² runs wait
+/// for the reset on it.
+pub(crate) const USAGE_LIMIT: &str = "Gemini usage limit: ";
+
 fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
-    // Full access means everything (owner 2026-12-15); every other mode asks for each screenshot.
+    // Full access means everything; every other mode asks for each screenshot.
     if tool == "screenshot" { return if p == Permission::FullAccess { Policy::Allow } else { Policy::Ask }; }
     if tool == "run_action" { return action_policy(p, false); }
+    if global_note(tool, args) { return if p == Permission::FullAccess { Policy::Allow } else { Policy::Ask }; }
     // Without a path generate_image only makes and shows an image, as a look only reads.
     if matches!(tool, "generate_image" | "generate_video" | "generate_music") && args.get("path").is_none() { return Policy::Allow; }
     if matches!(tool, "mcp_list_tools" | "mcp_call") {
@@ -169,6 +179,10 @@ fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
     }
 }
 
+/// A memory note that Gemini reads in every project from then on, so one it wrote on its own, or because a
+/// file or page told it to, would reach work it has nothing to do with. The user sees it first.
+fn global_note(tool: &str, args: &Value) -> bool { tool == "remember" && args["scope"] != "project" }
+
 fn action_policy(permission: Permission, granted: bool) -> Policy {
     match permission {
         Permission::Plan => Policy::Deny,
@@ -183,15 +197,27 @@ fn policy_with_rules(rules: &crate::permissions::Rules, mode: Permission, tool: 
         return Policy::RuleDenied(pattern.to_owned());
     }
     let base = policy(mode, tool, args);
-    if mode != Permission::Plan && tool != "screenshot" && base == Policy::Ask && rules.allows(tool, args) {
+    if mode != Permission::Plan && tool != "screenshot" && !global_note(tool, args) && base == Policy::Ask && rules.allows(tool, args) {
         return Policy::Allow;
     }
     base
 }
 
 fn run_policy(r: &Run, tool: &str, args: &Value) -> Policy {
-    policy_in_workspace(&crate::permissions::Rules::active(&r.project_id), r.permission,
-        r.harness, tool, args)
+    let rules = crate::permissions::Rules::active(&r.project_id);
+    let policy = policy_in_workspace(&rules, r.permission, r.harness, tool, args);
+    ask_first_uses(policy, &rules, r.permission, (&r.project_id, &r.project), tool, args)
+}
+
+fn ask_first_uses(policy: Policy, rules: &crate::permissions::Rules, mode: Permission, place: (&str, &std::path::Path), tool: &str, args: &Value) -> Policy {
+    if policy == Policy::Allow && !first_uses(rules, mode, place, tool, args).is_empty() { Policy::Ask } else { policy }
+}
+
+/// The programs a call would start for the first time in its project: Auto asks about them once, and
+/// remembers an Allow. A rule that allows the command goes before.
+fn first_uses(rules: &crate::permissions::Rules, mode: Permission, (project, root): (&str, &std::path::Path), tool: &str, args: &Value) -> Vec<String> {
+    if mode != Permission::Auto || tool != "exec_command" || rules.allows(tool, args) { return vec![]; }
+    crate::shell::programs::first_uses(args, root, &store::known_programs(project), |command| rules.covers(command))
 }
 
 fn policy_in_workspace(rules: &crate::permissions::Rules, mode: Permission, harness: bool, tool: &str, args: &Value) -> Policy {
@@ -258,8 +284,17 @@ fn prepare_admission(
             return Err(reason.into());
         }
     }
+    crate::shell::check_background(tool, args, r.worker.is_some() || r.harness)?;
+    if tool == "remember" && !matches!(args["scope"].as_str(), Some("project" | "global")) {
+        return Err("Memory scope must be project or global.".into());
+    }
     let mut policy = run_policy(r, tool, args);
     policy_refusal(r, &policy, tool, false)?;
+    if tool == "exec_command" && r.tools.iter().take(r.trace.recovered_steps).any(|event|
+        event["name"] == tool && event["args"]["cmd"].as_str().map(str::trim) == args["cmd"].as_str().map(str::trim))
+    {
+        return Err("This command already completed before recovery. Use its recorded result.".into());
+    }
     // Only the composer can grant one generation. A prompt or project rule cannot grant it.
     let mut collect_only = false;
     if let Some(kind) = generation_kind(tool) {
@@ -290,7 +325,7 @@ fn prepare_admission(
 
 fn shell_approval(tool: &str, args: &Value) -> bool {
     match tool {
-        "exec_command" => args["cmd"].as_str().is_none_or(crate::shell::command_needs_approval),
+        "exec_command" => crate::shell::asks::call_needs_approval(args),
         // Each call can complete a partial command or confirm a destructive action.
         // Only a typed kill flag makes the actual call ignore its chars.
         "write_stdin" => args["kill"] != true
@@ -303,15 +338,16 @@ fn plan_refusal(tool: &str) -> String {
     format!("Plan mode blocked {tool}. You can use {}, web_fetch or screenshot with approval, and generate_image, generate_video or generate_music without path for an image, video or music the user asked for. Investigate with those, then submit the final plan with exit_plan_mode.", tools::READ_ONLY.join(", "))
 }
 
-const PLAN_NOTE: &str = "(Plan mode: investigate with read-only tools (list, search and read project files). If the task needs changes, submit your final plan using exit_plan_mode; if it is a question or a review, just answer. Web research with web_fetch and screen capture with screenshot require user approval for each request. An image, video or music the user asks for can still be made with generate_image, generate_video or generate_music without path, to show only. Use ask_user if you need clarification. Do not try to change files or run commands while in Plan mode.)";
+const PLAN_NOTE: &str = "(Plan mode: investigate with read-only tools (list, search and read project files). If the task needs changes, submit your final plan using exit_plan_mode; if it is a question or a review, just answer. Web research with web_fetch, screen capture with screenshot and a memory note for every project (remember, scope global) require user approval for each request. An image, video or music the user asks for can still be made with generate_image, generate_video or generate_music without path, to show only. Use ask_user if you need clarification. Do not try to change files or run commands while in Plan mode.)";
 
 fn mode_note(permission: Permission, worker: bool) -> &'static str {
     match permission {
-        Permission::Plan if worker => "(Plan mode: investigate with read-only tools and return your findings to the parent. Web fetches and screenshots require user approval.)",
+        Permission::Plan if worker => "(Plan mode: investigate with read-only tools and return your findings to the parent. Web fetches, screenshots and global memory notes require user approval.)",
         Permission::Plan => PLAN_NOTE,
-        Permission::Ask => "(Ask first mode: read project files freely. The app asks before edits, shell commands, web fetches, screenshots and other MCP servers' tools. Project actions require a current grant or approval.)",
-        Permission::AcceptEdits => "(Accept edits mode: read project files and change or create them freely (edit_file, write_file, save_image and deep_research). Media generation needs user confirmation. The app asks before shell commands, web fetches, screenshots and other MCP servers' tools. Project actions require a current grant or approval.)",
-        Permission::Auto => "(Auto mode: the app asks before screenshots, other MCP servers' tools, and shell commands that may delete files, discard Git changes, push, install software, change Git settings, touch .env, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects. Command input also asks. Ask with ask_user before using exec_command for a script or program you know would do those things. Project actions require a current grant or approval.)",
+        Permission::Ask => "(Ask first mode: read project files freely. The app asks before edits, shell commands, web fetches, screenshots, global memory notes and other MCP servers' tools. Project actions require a current grant or approval.)",
+        Permission::AcceptEdits => "(Accept edits mode: read project files and change or create them freely (edit_file, write_file, save_image and deep_research). Media generation needs user confirmation. The app asks before shell commands, web fetches, screenshots, global memory notes and other MCP servers' tools. Project actions require a current grant or approval.)",
+        Permission::Auto if worker => "(Auto mode: the app asks before screenshots, global memory notes, other MCP servers' tools, and shell commands that may delete or overwrite files, discard Git changes, push, publish, deploy, install software, change system or Git settings, touch .env, keys, cloud logins, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects, and once before a program that is new to this project. Command input also asks. Do not run a script or program you know would do those things: say in your reply what it needs. Project actions require a current grant or approval.)",
+        Permission::Auto => "(Auto mode: the app asks before screenshots, global memory notes, other MCP servers' tools, and shell commands that may delete or overwrite files, discard Git changes, push, publish, deploy, install software, change system or Git settings, touch .env, keys, cloud logins, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects, and once before a program that is new to this project. Command input also asks. Ask with ask_user before using exec_command for a script or program you know would do those things. Project actions require a current grant or approval.)",
         Permission::FullAccess => "(Full access mode: project tools and screenshots run without app approval. Media generation needs user confirmation. Commit or push with Git only when the user asks.)",
     }
 }
@@ -481,29 +517,73 @@ fn own_ask(r: &Run) -> Option<Value> {
     let a = r.asks.first()?;
     let mut ask = json!({ "id": a.id, "kind": "call", "tool": a.tool, "args": a.args,
                           "left_ms": a.due.saturating_duration_since(Instant::now()).as_millis() as u64 });
-    if let Some(rule) = crate::permissions::suggest_rule(r.permission, &a.tool, &a.args) {
+    let new = first_uses(&crate::permissions::Rules::active(&r.project_id), r.permission, (&r.project_id, &r.project), &a.tool, &a.args);
+    if !new.is_empty() {
+        ask["new_programs"] = json!(new);
+    } else if let Some(rule) = crate::permissions::suggest_rule(r.permission, &a.tool, &a.args) {
         ask["suggest_rule"] = json!(rule);
     }
     if let Some(w) = &r.worker { ask["worker"] = json!(w.handle); }
     Some(ask)
 }
 
-/// Show the UI what waits for the user in the reply on `page`. A subagent's question is shown in
-/// its parent chat's running reply (the parent's own question first), where the user is looking.
-/// With no parent reply running, it waits unseen until it expires (step 5 adds one inbox).
+/// What the UI shows for the reply on `page`, as a `chat-approval` event. A subagent's question shows in
+/// its parent chat's running reply (the parent's own question first), where the user is looking. With no
+/// reply running there it stands alone in the parent chat, under the subagent's own turn (`detached`).
+fn approval_event(runs: &[Option<Run>], page: Page) -> Option<Value> {
+    let r = runs[page.i()].as_ref()?;
+    let shown = match &r.worker {
+        Some(w) => match running_parent(runs, &w.parent) {
+            Some(parent) => parent,
+            None => return Some(detached_ask(&w.parent, r.turn, own_ask(r))),
+        },
+        None => r,
+    };
+    Some(json!({ "chat": shown.chat, "turn": shown.turn, "ask": running_ask(runs, shown) }))
+}
+
+/// The question a running main reply shows: its own first, then a subagent's.
+fn running_ask(runs: &[Option<Run>], shown: &Run) -> Option<Value> {
+    own_ask(shown).or_else(|| workers_of(runs, &shown.chat).find_map(own_ask))
+}
+
+/// The user's reply that runs now, as `{chat, turn}`, for a window that was loaded in the middle of it.
+pub(crate) fn running_reply() -> Option<Value> {
+    RUN.lock().unwrap().iter().flatten().find(|r| r.worker.is_none() && !r.snapshot && !r.harness)
+        .map(|r| json!({ "chat": r.chat, "turn": r.turn }))
+}
+
+/// `ask`: None takes the card away.
+fn detached_ask(parent: &str, turn: u64, ask: Option<Value>) -> Value {
+    json!({ "chat": parent, "turn": turn, "ask": ask, "detached": true })
+}
+
+fn running_parent<'a>(runs: &'a [Option<Run>], chat: &str) -> Option<&'a Run> {
+    runs.iter().flatten().find(|r| r.worker.is_none() && !r.snapshot && r.chat == chat)
+}
+
+fn workers_of<'a>(runs: &'a [Option<Run>], parent: &'a str) -> impl Iterator<Item = &'a Run> {
+    runs.iter().flatten().filter(move |r| r.worker.as_ref().is_some_and(|w| w.parent == parent))
+}
+
+/// The approvals open in `chat` now, for a chat being loaded (`chat_get`): the one its running reply shows,
+/// or the subagents' questions that stand alone (`detached`).
+pub(crate) fn open_asks(chat: &str) -> Vec<Value> {
+    let runs = RUN.lock().unwrap();
+    if let Some(parent) = running_parent(&*runs, chat) {
+        return running_ask(&*runs, parent).map(|ask| json!({ "chat": chat, "turn": parent.turn, "ask": ask })).into_iter().collect();
+    }
+    workers_of(&*runs, chat).filter_map(|r| Some(detached_ask(chat, r.turn, Some(own_ask(r)?)))).collect()
+}
+
+fn emit_approval(event: Value) {
+    if let Some(app) = APP.get() { let _ = app.emit_to("main", "chat-approval", event); }
+}
+
+/// Show the UI what waits for the user in the reply on `page`.
 fn show_ask_in(runs: &[Option<Run>], page: Page) {
     if let Some(app) = APP.get() { attention_changed(app); }
-    let Some(r) = runs[page.i()].as_ref() else { return };
-    let target = match &r.worker {
-        Some(w) => runs.iter().flatten().find(|p| p.worker.is_none() && p.chat == w.parent),
-        None => Some(r),
-    };
-    let Some(t) = target else { return };
-    let ask = own_ask(t).or_else(|| runs.iter().flatten()
-        .filter(|w| w.worker.as_ref().is_some_and(|wk| wk.parent == t.chat)).find_map(own_ask));
-    if let Some(app) = APP.get() {
-        let _ = app.emit_to("main", "chat-approval", json!({ "chat": t.chat, "turn": t.turn, "ask": ask }));
-    }
+    if let Some(event) = approval_event(runs, page) { emit_approval(event); }
 }
 
 /// `show_ask_in` for every page (after a change that can touch several turns).
@@ -545,9 +625,6 @@ fn answer(r: &mut Run, id: u64, allow: bool, reason: Option<&str>, remember: boo
 /// The turn running on each page (`Page as usize`).
 static RUN: Mutex<[Option<Run>; PAGES]> = Mutex::new([const { None }; PAGES]);
 
-/// Active hollow-origin turns keyed by their dedicated `HollowCapture` stream ID (ADR 0023).
-static HOLLOW_RUNS: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, Run>>> =
-    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 static HOLLOW_IN_FLIGHT: std::sync::LazyLock<Mutex<std::collections::HashMap<u64, usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 /// Maps a hollow stream ID running inside `drive_turn` (`RUN[page.i()]`) back to its `Page` slot.
@@ -590,16 +667,15 @@ pub async fn authorize_caller(
         crate::binding::Caller::Page(page) => {
             authorize_in(page, dest, denial_reason, tool, args, arrived).await
         }
-        crate::binding::Caller::Hollow(stream_id) => {
-            authorize_hollow(stream_id, dest, denial_reason, tool, args, arrived).await
+        crate::binding::Caller::Hollow(_) => {
+            return Err("No Progravity hollow chat turn is running, so this call was refused.".into())
         }
         crate::binding::Caller::Nobody => Err(no_running_chat(Page::MAIN)),
     }?;
     let turn = admit.dest.turn;
     let check = |failure: Option<String>| {
         let mut pages = RUN.lock().unwrap();
-        let mut hollow = HOLLOW_RUNS.lock().unwrap();
-        let run = pages.iter_mut().flatten().chain(hollow.values_mut())
+        let run = pages.iter_mut().flatten()
             .find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
         if let Some(error) = failure {
             run.blocked = true;
@@ -633,150 +709,6 @@ fn recheck_hook_admission(run: &mut Run, admit: &Admit, tool: &str, args: &Value
     Ok(())
 }
 
-#[cfg(debug_assertions)]
-fn finish_hollow_run(stream: u64) {
-    if let Some(run) = HOLLOW_RUNS.lock().unwrap().remove(&stream) {
-        crate::vision::turn_ended(run.turn);
-        if !run.snapshot && run.worker.is_none() && !run.harness { crate::hooks::stop(run.hook_scope()); }
-    }
-    STOP_SIGNAL.notify_waiters();
-}
-
-fn show_ask_hollow(runs: &std::collections::HashMap<u64, Run>, stream_id: u64) {
-    if let Some(app) = APP.get() {
-        attention_changed(app);
-    }
-    let Some(r) = runs.get(&stream_id) else { return };
-    let target = match &r.worker {
-        Some(w) => runs.values().find(|p| p.worker.is_none() && p.chat == w.parent),
-        None => Some(r),
-    };
-    let Some(t) = target else { return };
-    let ask = own_ask(t).or_else(|| {
-        runs.values()
-            .filter(|w| w.worker.as_ref().is_some_and(|wk| wk.parent == t.chat))
-            .find_map(own_ask)
-    });
-    if let Some(app) = APP.get() {
-        let _ = app.emit_to("main", "chat-approval", json!({ "chat": t.chat, "turn": t.turn, "ask": ask }));
-    }
-}
-
-async fn authorize_hollow(
-    stream_id: u64,
-    dest: &mut Option<Dest>,
-    denial_reason: &mut Option<String>,
-    tool: &str,
-    args: &Value,
-    arrived: Instant,
-) -> Result<Admit, String> {
-    loop {
-        let (id, answer, mut admit) = {
-            let mut g = HOLLOW_RUNS.lock().unwrap();
-            let Some(r) = g
-                .get_mut(&stream_id)
-                .filter(|r| dest.as_ref().is_none_or(|d| d.turn == r.turn))
-            else {
-                return Err("No Progravity hollow chat turn is running, so this call was refused.".into());
-            };
-            if r.snapshot {
-                return Err("Context snapshots cannot use tools.".into());
-            }
-            if r.sent.is_none_or(|start| arrived < start) {
-                return Err(if r.stop {
-                    STOPPED.into()
-                } else {
-                    "This call came before Progravity sent its prompt, so it may belong to an earlier chat and was refused.".into()
-                });
-            }
-            let dest = dest.get_or_insert_with(|| Dest {
-                turn: r.turn,
-                chat: r.chat.clone(),
-                msg: r.msg.clone(),
-                worker: r.worker.clone(),
-            });
-            if r.stop {
-                return Err(STOPPED.into());
-            }
-            if r.worker
-                .as_ref()
-                .and_then(|worker| worker.tools.as_ref())
-                .is_some_and(|allowed| !allowed.iter().any(|name| name == tool))
-            {
-                return Err(format!("This subagent's tool allowlist blocked {tool}."));
-            }
-            let (admit, policy) = prepare_admission(r, dest, tool, args, arrived)?;
-            if policy == Policy::Allow { return Ok(admit); }
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            let id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
-            if Instant::now() >= arrived + ASK_WINDOW {
-                return Err(ASK_TIMEOUT.into());
-            }
-            let shown = admit
-                .action
-                .as_ref()
-                .map_or_else(|| args.clone(), |(action, _)| action.preview().clone());
-            r.asks.push(Ask {
-                id,
-                tool: tool.to_string(),
-                args: shown,
-                due: arrived + ASK_WINDOW,
-                answer: tx,
-            });
-            notify_approval(r, tool);
-            show_ask_hollow(&g, stream_id);
-            (id, rx, admit)
-        };
-
-        struct PendingHollow(u64, u64);
-        impl Drop for PendingHollow {
-            fn drop(&mut self) {
-                let mut g = HOLLOW_RUNS.lock().unwrap();
-                if let Some(r) = g.get_mut(&self.0) {
-                    let n = r.asks.len();
-                    r.asks.retain(|a| a.id != self.1);
-                    if r.asks.len() != n {
-                        show_ask_hollow(&g, self.0);
-                    }
-                }
-            }
-        }
-        let _pending = PendingHollow(stream_id, id);
-        let window = (arrived + ASK_WINDOW).saturating_duration_since(Instant::now());
-        let answered = tokio::time::timeout(window, answer).await;
-        let decision = answered.map_err(|_| ASK_TIMEOUT)?.map_err(|_| STOPPED)?;
-        let mut g = HOLLOW_RUNS.lock().unwrap();
-        let r = g
-            .get_mut(&stream_id)
-            .filter(|r| r.turn == admit.dest.turn && r.sent.is_some_and(|start| arrived >= start) && !r.stop)
-            .ok_or(STOPPED)?;
-        let current = run_policy(r, tool, args);
-        policy_refusal(r, &current, tool, matches!(decision, Err(Refusal::User(Some(_)))))?;
-        let (version, remember) = decision.map_err(|refusal| match refusal {
-            Refusal::User(reason) => {
-                *denial_reason = reason;
-                denial_message(denial_reason.as_deref())
-            }
-            Refusal::Message(message) => message,
-        })?;
-        if current == Policy::Ask && version != r.permission_version {
-            continue;
-        }
-        admit.permission_version = r.permission_version;
-        admit.approved = current == Policy::Ask;
-        if let Some((_, approval)) = &mut admit.action {
-            *approval = if remember && version == r.permission_version {
-                crate::actions::Approval::Remember(version)
-            } else if r.permission == Permission::FullAccess {
-                crate::actions::Approval::FullAccess
-            } else {
-                crate::actions::Approval::Once(version)
-            };
-        }
-        return Ok(admit);
-    }
-}
-
 /// Record a tool event for either a real Gemini page or a dedicated hollow stream.
 pub async fn tool_event_caller(
     caller: crate::binding::Caller,
@@ -790,553 +722,17 @@ pub async fn tool_event_caller(
     match caller {
         crate::binding::Caller::Hollow(stream_id) => {
             let Some(dest) = dest else { return };
+            // The destination names the exact reply, so a call that outlasts its stream (a reply waits
+            // 10 s for calls in flight) is saved there all the same.
             let mapped = HOLLOW_PAGE_SLOT.lock().unwrap().get(&stream_id).copied();
-            if let Some(page) = mapped {
-                let sent = RUN.lock().unwrap()[page.i()]
-                    .as_ref()
-                    .filter(|r| r.turn == dest.turn && !r.stop)
-                    .and_then(|r| r.sent);
-                record_tool_event(dest, ev, result, steer_rpc_id, tokens, sent, None);
-            } else {
-                let mut runs = HOLLOW_RUNS.lock().unwrap();
-                if let Some(r) = runs.get_mut(&stream_id).filter(|r| r.turn == dest.turn) {
-                    let shown: String = result.to_string().chars().take(6000).collect();
-                    r.results.push(format!("{} {}\n{shown}", ev["name"].as_str().unwrap_or(""), ev["args"]));
-                    r.tools.push(ev);
-                }
-            }
+            let sent = mapped.and_then(|page| {
+                let runs = RUN.lock().unwrap();
+                runs[page.i()].as_ref().filter(|r| r.turn == dest.turn && !r.stop).and_then(|r| r.sent)
+            });
+            record_tool_event(dest, ev, result, steer_rpc_id, tokens, sent, None);
         }
         _ => tool_event(page_fallback, dest, ev, result, steer_rpc_id, tokens).await,
     }
-}
-
-/// Execute a real Progravity chat turn over the hollow-origin `processSession` host with its
-/// own dedicated `HollowCapture` binding slot and `HOLLOW_RUNS` entry (ADR 0023 Phase 2).
-#[cfg(debug_assertions)]
-pub async fn run_hollow_chat_turn(app: &AppHandle, body: &Value) -> Result<Value, String> {
-    use base64::Engine as _;
-    use crate::binding::HollowCapture;
-    use crate::gemini::hollow::{self, HollowAttachment, HollowTurnRequest};
-
-    let existing_chat_id = body["chatId"].as_str().map(String::from);
-    let persist_chat = body["persistChat"].as_bool().unwrap_or(existing_chat_id.is_some());
-    let existing_chat = existing_chat_id
-        .as_deref()
-        .map(|id| store::chat(id).filter(|c| c.harness_run.is_none()).ok_or_else(|| format!("chat '{id}' not found")))
-        .transpose()?;
-
-    let project_raw = if let Some(ref c) = existing_chat {
-        store::chat_project_effective(&c.id)
-            .map(|p| p.path)
-            .ok_or_else(|| format!("project '{}' for chat '{}' not found", c.project, c.id))?
-    } else if let Some(p) = body["project"].as_str() {
-        p.to_string()
-    } else {
-        return Err("missing project folder path".into());
-    };
-    let project = std::fs::canonicalize(&project_raw)
-        .map_err(|e| format!("invalid project folder '{project_raw}': {e}"))?;
-    if existing_chat.is_none() { tools::check_project_root(&project)?; }
-    let prompt = body["prompt"]
-        .as_str()
-        .ok_or("missing prompt")?
-        .to_string();
-    let permission: Permission = body
-        .get("permission")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("invalid permission: {e}"))?
-        .unwrap_or(Permission::AcceptEdits);
-    let mut tool_mentions: Vec<[String; 2]> = body
-        .get("toolMentions")
-        .cloned()
-        .map(serde_json::from_value)
-        .transpose()
-        .map_err(|e| format!("invalid toolMentions: {e}"))?
-        .unwrap_or_default();
-    if tool_mentions.is_empty() {
-        if let Some(entry_title) = body["entryTitle"].as_str().filter(|s| !s.trim().is_empty()) {
-            tool_mentions.push(hollow::resolve_connector(app, entry_title).await?);
-        }
-    }
-    let mut model_hex_id = body["modelHexId"].as_str().unwrap_or("").to_string();
-    let mut mode = body["mode"].as_u64().unwrap_or(0) as u32;
-    let mut think = body["think"].as_u64().unwrap_or(0) as u32;
-    let mode_label = body["modeLabel"].as_str();
-    let level_label = body["levelLabel"].as_str();
-    if model_hex_id.is_empty() {
-        let catalog = hollow::models(app).await?;
-        let (hex, m, th) =
-            crate::gemini::protocol::resolve_model_choice(&catalog, mode_label, level_label)?;
-        model_hex_id = hex;
-        mode = m;
-        think = th;
-    }
-    let auto_allow_cards = body["autoAllowCards"].as_bool().unwrap_or(true);
-    let expected_entry_title = tool_mentions
-        .first()
-        .map(|pair| pair[1].clone())
-        .unwrap_or_else(|| crate::server::title(app, 0));
-
-    // Upload any inline attachments ({ filename, mime, base64 } or { path, mime }) via hollow.js,
-    // or accept pre-uploaded { fileRef, mime, filename } objects directly.
-    let mut attachments: Vec<HollowAttachment> = Vec::new();
-    if let Some(items) = body.get("attachments").and_then(Value::as_array) {
-        for item in items {
-            if let Some(file_ref) = item["fileRef"].as_str() {
-                attachments.push(HollowAttachment {
-                    file_ref: file_ref.to_string(),
-                    mime: item["mime"].as_str().unwrap_or("application/octet-stream").to_string(),
-                    filename: item["filename"].as_str().unwrap_or("file").to_string(),
-                    uuid: item["uuid"].as_str().map(String::from),
-                });
-            } else {
-                let filename = item["filename"].as_str().unwrap_or("upload.bin");
-                let mime = item["mime"].as_str().unwrap_or("application/octet-stream");
-                let bytes = if let Some(b64) = item["base64"].as_str() {
-                    base64::engine::general_purpose::STANDARD
-                        .decode(b64)
-                        .map_err(|e| format!("invalid attachment base64: {e}"))?
-                } else if let Some(path) = item["path"].as_str() {
-                    std::fs::read(path).map_err(|e| format!("cannot read attachment '{path}': {e}"))?
-                } else {
-                    return Err("attachment requires fileRef, base64, or path".into());
-                };
-                attachments.push(hollow::upload_bytes(app, filename, mime, &bytes).await?);
-            }
-        }
-    }
-
-    let stream_id = hollow::next_stream_id();
-    let turn = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
-    let started = Instant::now();
-    let stamp = store::now();
-
-    let admissions = RUN.lock().unwrap();
-    let existing_chat = existing_chat_id.as_deref().map(|id| {
-        store::chat(id).ok_or("That chat no longer exists.")
-    }).transpose()?;
-    let account = crate::accounts::active_id(app);
-    let pending_handoff = existing_chat.as_ref().filter(|c| c.fork_preamble.is_some())
-        .and_then(|c| handoff::prepare(c, None, true, &account, &project));
-    let fresh_conversation = pending_handoff.is_some();
-    let bangs = existing_chat.as_ref().filter(|_| persist_chat)
-        .and_then(|c| bang_context(&c.pending_bangs, &project));
-    let mut preamble = pending_handoff.as_ref().map(|h| h.preamble.clone()).unwrap_or_default();
-    add_bang_context(&mut preamble, bangs.as_deref());
-    let request_prompt = turn_prompt(preamble, &prompt, None, &[]);
-    if let Some(chat) = &existing_chat {
-        if !persist_chat && store::chat_worktree(&chat.id).is_some() {
-            return Err("Use a saved turn to run this chat in its worktree.".into());
-        }
-        if workspace_mutating(&chat.project) {
-            return Err(WORKSPACE_BUSY.into());
-        }
-        let current = crate::files::workspace_root(&chat.project, Some(&chat.id))?;
-        if current != project { return Err("The chat's project folder changed.".into()); }
-    }
-    let (project_id, chat_id, msg_id) = if persist_chat {
-        let proj = match &existing_chat {
-            Some(chat) => store::project(&chat.project).ok_or("That project no longer exists.")?,
-            None => store::add_project(crate::browse::display_path(&project)),
-        };
-        if workspace_mutating(&proj.id) { return Err(WORKSPACE_BUSY.into()); }
-        let reply_id = store::new_id();
-        let active: Vec<String> = HOLLOW_RUNS
-            .lock()
-            .unwrap()
-            .values()
-            .map(|r| r.chat.clone())
-            .collect();
-        let user_msg = store::Message {
-            time: Some(stamp),
-            role: "user".into(),
-            text: prompt.clone(),
-            handoff: pending_handoff,
-            bang_context: bangs,
-            ..Default::default()
-        };
-        let reply_msg = store::Message {
-            time: Some(stamp),
-            id: reply_id.clone(),
-            role: "gemini".into(),
-            mode: Some(permission.label().into()),
-            receipt: Some(receipt::Receipt::new(permission, &prompt)),
-            ..Default::default()
-        };
-        let title_seed = prompt.chars().take(60).collect::<String>();
-        let cid = store::start_turn_for_account(
-            existing_chat_id.as_deref(),
-            &active,
-            None,
-            &proj.id,
-            &title_seed,
-            [user_msg, reply_msg],
-            (None, &account),
-        )?;
-        if let Some(c) = store::chat(&cid) {
-            let _ = app.emit("chat-organized", c.summary());
-        }
-        (proj.id, cid, reply_id)
-    } else {
-        // Alphanumeric-only IDs (checkpoints::id_ok rejects `_`) with a timestamp so
-        // ephemeral test turns cannot collide across app restarts.
-        let known_project = existing_chat.as_ref().map(|c| c.project.clone()).or_else(|| {
-            store::projects().into_iter().find(|p| {
-                std::path::Path::new(&p.path).canonicalize().is_ok_and(|root| root == project)
-            }).map(|p| p.id)
-        });
-        (
-            known_project.unwrap_or_else(|| format!("hollowproj{stamp}{turn}")),
-            format!("hollowchat{stamp}{turn}"),
-            format!("hollowmsg{stamp}{turn}"),
-        )
-    };
-
-    // Derive conversationId, continuationToken, and turnIndex from the persisted chat on follow-ups
-    // unless explicitly overridden in the request body.
-    let saved_conv = existing_chat.as_ref().and_then(|c| {
-        c.url.as_deref().and_then(|u| {
-            u.strip_prefix("/app/")
-                .filter(|h| !h.is_empty())
-                .map(|h| format!("c_{h}"))
-        })
-    });
-    let initial_conv = (!fresh_conversation).then(|| body["conversationId"]
-        .as_str()
-        .map(String::from)
-        .or(saved_conv)).flatten();
-    let initial_tok = (!fresh_conversation).then(|| body["continuationToken"]
-        .as_str()
-        .map(String::from)
-        .or_else(|| existing_chat.as_ref().and_then(|c| c.hollow_token.clone()))).flatten();
-    let base_turn_index = if fresh_conversation { 0 } else { body["turnIndex"]
-        .as_u64()
-        .map(|n| n as u32)
-        .unwrap_or_else(|| existing_chat.as_ref().map_or(0, |c| c.hollow_turn_index)) };
-
-    {
-        let mut runs = HOLLOW_RUNS.lock().unwrap();
-        runs.insert(
-            stream_id,
-            Run {
-                harness: false,
-                snapshot: false, confirmed_media: None,
-                turn,
-                queued_id: None,
-                project_id,
-                project,
-                chat: chat_id.clone(),
-                tools: Vec::new(),
-                trace: reply_trace::Trace::default(),
-                stop: false,
-                page_failed: false, generated: vec![],
-                sent: Some(started),
-                chosen: permission,
-                permission,
-                permission_version: 1,
-                msg: msg_id.clone(),
-                blocked: false,
-                asks: Vec::new(),
-                results: Vec::new(),
-                choice: None,
-                seen: None,
-                ever_sent: true,
-                worker: None,
-                gate: None,
-                card_error: None,
-                question_keys: std::collections::HashSet::new(),
-                has_input: false,
-                steering: false,
-            },
-        );
-    }
-    drop(admissions);
-
-    let capture = HollowCapture::open(stream_id, crate::server::entry_titled(app, &expected_entry_title));
-    let cap_path = initial_conv
-        .as_deref()
-        .and_then(|c| c.strip_prefix("c_").or(Some(c)))
-        .map(|h| format!("/app/{h}"));
-    capture.begin(started, cap_path.as_deref());
-
-    let uploaded_attachments = attachments.clone();
-    let mut req = HollowTurnRequest {
-        prompt: request_prompt,
-        model_hex_id,
-        mode,
-        think,
-        auth_user: body["authUser"].as_u64().unwrap_or(0) as u32,
-        locale: body["locale"].as_str().map(String::from),
-        tool_mentions,
-        conversation_id: initial_conv,
-        continuation_token: initial_tok,
-        turn_index: base_turn_index,
-        temporary: body["temporary"].as_bool().unwrap_or(false),
-        attachments,
-        timeout_secs: body["timeoutSecs"].as_u64(),
-        parent_response_id: None,
-        pre_request: body["preRequest"].as_bool(),
-        batch_ofs01: body["batchOfs01"].as_bool(),
-        media_tool: 0,
-    };
-
-    let mut cards_answered = 0u32;
-    let mut cards_declined = 0u32;
-    let mut last_res = None;
-    let mut final_turn_index = base_turn_index;
-
-    for hop in 0..64u32 {
-        final_turn_index = req.turn_index;
-        let res = hollow::run_turn_streaming(
-            app,
-            req.clone(),
-            Some((capture, started)),
-            |progress| {
-                if persist_chat && (progress.text.is_some() || progress.thoughts.is_some()) {
-                    let live_blocks = progress
-                        .text
-                        .as_deref()
-                        .map(crate::gemini::blocks::markdown_to_blocks)
-                        .unwrap_or_else(|| json!([]));
-                    let _ = app.emit(
-                        "chat",
-                        json!({
-                            "chat": chat_id,
-                            "turn": turn,
-                            "done": false,
-                            "blocks": live_blocks,
-                            "thoughts": progress.thoughts,
-                        }),
-                    );
-                }
-            },
-            || HOLLOW_RUNS.lock().unwrap().get(&stream_id).is_none_or(|r| r.stop),
-        )
-        .await;
-        match res {
-            Ok(turn_res) => {
-                if turn_res.stopped {
-                    last_res = Some(turn_res);
-                    break;
-                }
-                let maybe_card = turn_res.consent_card.clone();
-                let conv = turn_res.conversation_id.clone();
-                let tok = turn_res.continuation_token.clone();
-                last_res = Some(turn_res);
-                if let (Some(card), Some(cid), Some(ctok)) = (maybe_card, conv, tok) {
-                    if auto_allow_cards && card.entry_title == expected_entry_title {
-                        cards_answered += 1;
-                        req.prompt = "Allow once".into();
-                        req.tool_mentions.clear();
-                        req.attachments.clear();
-                        req.conversation_id = Some(cid);
-                        req.continuation_token = Some(ctok);
-                        if let Some(ref rid) = last_res.as_ref().and_then(|r| r.reply_id.clone()) { req.parent_response_id = Some(rid.clone()); }
-                        req.turn_index = base_turn_index + hop + 1;
-                        continue;
-                    } else if auto_allow_cards {
-                        // Gemini retried on a different connected entry (e.g. "Progravity 3"): decline cleanly.
-                        cards_declined += 1;
-                        req.prompt = "Don't allow".into();
-                        req.tool_mentions.clear();
-                        req.attachments.clear();
-                        req.conversation_id = Some(cid);
-                        req.continuation_token = Some(ctok);
-                        if let Some(ref rid) = last_res.as_ref().and_then(|r| r.reply_id.clone()) { req.parent_response_id = Some(rid.clone()); }
-                        req.turn_index = base_turn_index + hop + 1;
-                        continue;
-                    }
-                }
-                break;
-            }
-            Err(e) => {
-                capture.close(false);
-                if persist_chat {
-                    let err_msg = e.clone();
-                    let _ = store::update_chat_atomic(&chat_id, |c| {
-                        if let Ok(reply) = c.reply(&msg_id) {
-                            reply.error = Some(err_msg);
-                            if let Some(r) = reply.receipt.as_mut() {
-                                r.delivery = receipt::Delivery::NotSent;
-                            }
-                        }
-                        c.updated = store::now();
-                        Ok(())
-                    });
-                    let _ = app.emit(
-                        "chat",
-                        json!({ "chat": chat_id, "turn": turn, "done": true, "blocks": [], "error": e }),
-                    );
-                }
-                finish_hollow_run(stream_id);
-                return Err(e);
-            }
-        }
-    }
-
-    // If the last hop after an "Allow once" closed empty (no text, no card, no error),
-    // keep the run and binding registered for a 10 s grace window in case Gemini dispatches
-    // an approved call right after closing the hop stream (seen in sample1, 2026-12-06).
-    let empty_after_allow = cards_answered > 0
-        && last_res.as_ref().is_some_and(|r| {
-            r.text.is_empty() && r.consent_card.is_none() && r.status_error.is_none()
-        });
-    if empty_after_allow {
-        let grace_deadline = Instant::now() + Duration::from_secs(10);
-        let initial_tools = HOLLOW_RUNS
-            .lock()
-            .unwrap()
-            .get(&stream_id)
-            .map_or(0, |r| r.tools.len());
-        while Instant::now() < grace_deadline {
-            let in_flight = HOLLOW_IN_FLIGHT
-                .lock()
-                .unwrap()
-                .get(&stream_id)
-                .copied()
-                .unwrap_or(0);
-            let now_tools = HOLLOW_RUNS
-                .lock()
-                .unwrap()
-                .get(&stream_id)
-                .map_or(0, |r| r.tools.len());
-            if in_flight > 0 || now_tools > initial_tools {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    // Wait while any MCP tool call is still finishing on this stream.
-    let drain_deadline = Instant::now() + Duration::from_secs(10);
-    while HOLLOW_IN_FLIGHT.lock().unwrap().get(&stream_id).copied().unwrap_or(0) > 0
-        && Instant::now() < drain_deadline
-    {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
-    capture.close(last_res.as_ref().is_some_and(|r| r.done));
-    let executed_tools = HOLLOW_RUNS
-        .lock()
-        .unwrap()
-        .get(&stream_id)
-        .map(|r| r.tools.clone())
-        .unwrap_or_default();
-
-    let Some(res) = last_res else {
-        finish_hollow_run(stream_id);
-        return Err("hollow_chat_turn produced no result".into());
-    };
-    let model_downgraded = mode_label.is_some_and(|want| {
-        res.model_name
-            .as_deref()
-            .is_some_and(|got| !got.to_lowercase().starts_with(&want.to_lowercase()))
-    });
-    if res.usage_limit.is_some() && persist_chat {
-        crate::accounts::mark_limit(app, res.model_name.as_deref());
-    }
-    let next_turn_index = final_turn_index.saturating_add(1);
-    let blocks = crate::gemini::blocks::markdown_to_blocks(&crate::gemini::blocks::cite(&res.text, &res.web.citations));
-    let delivery = if res.ok {
-        receipt::Delivery::Delivered
-    } else if res.uplink_sent {
-        receipt::Delivery::Uncertain
-    } else {
-        receipt::Delivery::NotSent
-    };
-    if persist_chat {
-        let conv_url = res
-            .conversation_id
-            .as_deref()
-            .and_then(|c| c.strip_prefix("c_"))
-            .map(|h| format!("/app/{h}"));
-        let tok_save = res.continuation_token.clone();
-        let title_save = res.chat_title.clone();
-        let text_save = res.text.clone();
-        let blocks_save = blocks.clone();
-        let err_save = res.status_error.clone();
-        let tools_save = executed_tools.clone();
-        let model_save = res.model_name.clone();
-        let _ = store::update_chat_atomic(&chat_id, |c| {
-            if let Some(u) = conv_url {
-                c.url = Some(u);
-            }
-            if res.ok {
-                if let Some(t) = tok_save {
-                    c.hollow_token = Some(t);
-                }
-                c.hollow_turn_index = next_turn_index;
-            }
-            if let Some(t) = title_save {
-                c.save_gemini_title(&t);
-            }
-            if let Ok(reply) = c.reply(&msg_id) {
-                reply.text = text_save;
-                reply.blocks = blocks_save;
-                reply.format = crate::gemini::blocks::FORMAT;
-                reply.tools = tools_save;
-                reply.error = err_save;
-                reply.done = Some(store::now());
-                if let Some(m) = model_save {
-                    reply.mode = Some(format!("{m} · {}", permission.label()));
-                }
-                if let Some(r) = reply.receipt.as_mut() {
-                    r.delivery = delivery;
-                }
-            }
-            c.updated = store::now();
-            Ok(c.summary())
-        });
-        if let Some(c) = store::chat(&chat_id) {
-            let _ = app.emit("chat-organized", c.summary());
-        }
-        let _ = app.emit(
-            "chat",
-            json!({
-                "chat": chat_id,
-                "turn": turn,
-                "done": true,
-                "blocks": blocks,
-                "error": res.status_error,
-            }),
-        );
-    }
-    finish_hollow_run(stream_id);
-    Ok(json!({
-        "ok": res.ok,
-        "stopped": res.stopped,
-        "uplinkSent": res.uplink_sent,
-        "delivery": delivery,
-        "turn": turn,
-        "streamId": stream_id,
-        "chatId": chat_id,
-        "msgId": msg_id,
-        "turnIndex": final_turn_index,
-        "nextTurnIndex": next_turn_index,
-        "uploadedAttachments": uploaded_attachments,
-        "blocks": blocks,
-        "text": res.text,
-        "thoughts": res.thoughts,
-        "generatedImages": res.generated_images,
-        "conversationId": res.conversation_id,
-        "replyId": res.reply_id,
-        "continuationToken": res.continuation_token,
-        "consentCard": res.consent_card,
-        "modelName": res.model_name,
-        "chatTitle": res.chat_title,
-        "linkedConnectors": res.linked_connectors,
-        "toolCalls": res.tool_calls,
-        "announcedEntries": res.announced_entries,
-        "executedTools": executed_tools,
-        "cardsAnswered": cards_answered,
-        "cardsDeclined": cards_declined,
-        "modelDowngraded": model_downgraded,
-        "statusError": res.status_error,
-        "usageLimit": res.usage_limit,
-        "elapsedMs": started.elapsed().as_millis() as u64,
-    }))
 }
 
 pub(crate) fn reply_is_running(reply: &str) -> bool {
@@ -1345,8 +741,8 @@ pub(crate) fn reply_is_running(reply: &str) -> bool {
 
 /// Hold every running turn to the strictest mode any of them chose. A token names an entry, not
 /// the page that chose it, so a confused page can call the other page's entry; with overlapping
-/// turns in one project (checked at send) and one enforced mode, such a call gains nothing
-/// (ADR 0006). When the enforced mode changes, old Allows are retired and held calls are checked
+/// turns in one project (checked at send) and one enforced mode, such a call gains
+/// nothing. When the enforced mode changes, old Allows are retired and held calls are checked
 /// against the new mode. An already-clicked card refusal stays attached to its request.
 fn rebalance(runs: &mut [Option<Run>; PAGES]) {
     let regular = |r: &Run| !r.snapshot && !r.harness;
@@ -1368,7 +764,8 @@ fn apply_mode(r: &mut Run, permission: Permission) {
         let mut pending = Vec::new();
         for ask in r.asks.drain(..) {
             if Instant::now() < ask.due {
-                let decision = policy_with_rules(&rules, permission, &ask.tool, &ask.args);
+                let decision = ask_first_uses(policy_with_rules(&rules, permission, &ask.tool, &ask.args),
+                    &rules, permission, (&r.project_id, &r.project), &ask.tool, &ask.args);
                 if decision == Policy::Allow && generation_kind(&ask.tool).is_some() {
                     pending.push(ask);
                     continue;
@@ -1624,7 +1021,6 @@ pub fn init(app: &AppHandle) {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let busy = RUN.lock().unwrap().iter().any(Option::is_some)
-                || !HOLLOW_RUNS.lock().unwrap().is_empty()
                 || crate::agents::queued();
             if !busy {
                 // Suspend the asset-stripped host after 30 s idle (keeps BotGuard VM warm while
@@ -1644,12 +1040,10 @@ pub fn app() -> Option<AppHandle> {
 /// The binding decision uses one snapshot of the active turns and their streams.
 pub(crate) fn sent_callers() -> (Vec<Page>, Vec<u64>) {
     let runs = RUN.lock().unwrap();
-    let hollow = HOLLOW_RUNS.lock().unwrap();
     let slots = HOLLOW_PAGE_SLOT.lock().unwrap();
     let sent = |page: Page| runs[page.i()].as_ref().is_some_and(|r| r.sent.is_some());
     let pages = Page::all().filter(|&page| sent(page) && !slots.values().any(|&p| p == page)).collect();
-    let streams = hollow.iter().filter(|(_, r)| r.sent.is_some()).map(|(&id, _)| id)
-        .chain(slots.iter().filter(|(_, page)| sent(**page)).map(|(&id, _)| id)).collect();
+    let streams = slots.iter().filter(|(_, page)| sent(**page)).map(|(&id, _)| id).collect();
     (pages, streams)
 }
 
@@ -1694,23 +1088,30 @@ fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id
     if let Some(id) = request {
         ev["requestId"] = id.clone();
     }
+    // Recovery gives Gemini the whole call back; the saved step leaves the file text out.
+    let call = format!("{} {}", ev["name"].as_str().unwrap_or(""), ev["args"]);
+    store::slim_step(&dest.chat, &mut ev);
     let mut runs = RUN.lock().unwrap();
     let mut run = runs.iter_mut().flatten().find(|r| r.turn == dest.turn);
     let mut segments = None;
+    let mut text = None;
     if let Some(r) = &mut run {
         r.trace.record(&mut ev, anchor.filter(|_| sent.is_some() && r.sent == sent));
+        text = r.trace.live_text();
         segments = r.trace.live_split();
     }
     let steer = steer_rpc_id.filter(|_| run.as_ref().is_some_and(|r| r.steering && !r.stop));
     let saved = if let Some(id) = steer {
-        interaction::record_tool(&dest, &mut ev, result, id, tokens)
+        interaction::record_tool(&dest, &mut ev, result, id, tokens, text.clone())
+            // Not delivered, so the steering keeps waiting. The step itself is kept in memory.
+            .or_else(|e| store::add_step(&dest.chat, &dest.msg, ev.clone(), tokens, text).and(Err(e)))
     } else {
-        store::add_tool(&dest.chat, &dest.msg, ev.clone(), tokens)
+        store::add_step(&dest.chat, &dest.msg, ev.clone(), tokens, text)
     };
     if let Some(r) = run {
         if ev.get("steered").is_some() && saved.is_ok() { r.steering = false; }
         let shown: String = result.to_string().chars().take(6000).collect();
-        r.results.push(format!("{} {}\n{shown}", ev["name"].as_str().unwrap_or(""), ev["args"]));
+        r.results.push(format!("{call}\n{shown}"));
         r.tools.push(ev.clone());
     }
     if let Some(app) = APP.get() {
@@ -1734,6 +1135,52 @@ fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id
 /// Tell the UI that chats could not be saved (the tool calls themselves did run).
 fn store_failed(app: &AppHandle, e: &str) {
     let _ = app.emit("store-error", format!("Chats could not be saved ({e}). What ran is shown, but may be missing after a restart."));
+}
+
+/// When a finished reply could not be written, the write is tried again after these waits. Any other
+/// save in between writes it too.
+const SAVE_AGAIN: [Duration; 4] = if cfg!(test) { [Duration::from_millis(300); 4] }
+    else { [Duration::from_secs(2), Duration::from_secs(8), Duration::from_secs(30), Duration::from_secs(60)] };
+
+/// During a long answer without steps its text so far is saved this often.
+const KEEP_TEXT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(20) };
+
+/// Save the text of the reply on `page` every `KEEP_TEXT` while it grows (steps save it too). Never ends:
+/// the turn drops it when its stream does.
+async fn keep_text(page: Page, turn: u64) {
+    let mut kept = Value::Null;
+    loop {
+        tokio::time::sleep(KEEP_TEXT).await;
+        let text = RUN.lock().unwrap()[page.i()].as_ref().filter(|r| r.turn == turn)
+            .and_then(|r| Some((r.chat.clone(), r.msg.clone(), r.trace.live_text()?)));
+        let Some((chat, msg, text)) = text.filter(|(.., text)| text.0 != kept) else { continue };
+        kept = text.0.clone();
+        // A write takes a while in a long history, so not on the runtime. One that lands after the
+        // reply ended changes nothing (`keep_text`).
+        let _ = tokio::task::spawn_blocking(move || store::update_chat(&chat, |c| { c.reply(&msg)?.keep_text(text); Ok(()) })).await;
+    }
+}
+
+/// Before the app quits: every running reply keeps its text so far.
+pub(crate) fn keep_all_text() {
+    let runs = RUN.lock().unwrap();
+    for (chat, msg, text) in runs.iter().flatten().filter_map(|r| Some((&r.chat, &r.msg, r.trace.live_text()?))) {
+        let _ = store::update_chat(chat, |c| { c.reply(msg)?.keep_text(text); Ok(()) });
+    }
+}
+
+/// The reply is complete and stays in memory: say so, and save it as soon as the file can be written.
+fn reply_not_saved(app: &AppHandle, e: &str) {
+    static TRYING: AtomicBool = AtomicBool::new(false);
+    let _ = app.emit("store-error", format!("The reply could not be saved ({e}). It stays here while the app is open, and saving is tried again."));
+    if TRYING.swap(true, Ordering::SeqCst) { return; }
+    tauri::async_runtime::spawn(async {
+        for wait in SAVE_AGAIN {
+            tokio::time::sleep(wait).await;
+            if tokio::task::spawn_blocking(store::save_chats).await.is_ok_and(|r| r.is_ok()) { break; }
+        }
+        TRYING.store(false, Ordering::SeqCst);
+    });
 }
 
 // Read and change this flag only while holding RUN, so restart and turn admission are exclusive.
@@ -1904,7 +1351,7 @@ impl From<Refused> for String {
 pub enum Pick {
     User,
     Worker(usize),
-    #[cfg(windows)]
+    #[cfg(harness)]
     Harness(usize),
 }
 
@@ -1925,9 +1372,9 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     // An existing chat always works in its own project, whatever the UI sent.
     let existing = t.chat.as_deref().map(|id| store::chat(id).ok_or(Fail("That chat no longer exists.".into()))).transpose()?;
     let harness = existing.as_ref().is_some_and(|c| c.harness_run.is_some());
-    #[cfg(windows)]
+    #[cfg(harness)]
     let harness_pick = matches!(pick, Pick::Harness(_));
-    #[cfg(not(windows))]
+    #[cfg(not(harness))]
     let harness_pick = false;
     if harness_pick != harness || harness && t.permission != Permission::FullAccess {
         return Err(Fail("Harness chats can only start through their run.".into()));
@@ -1935,7 +1382,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     if harness && existing.as_ref().is_some_and(|c| c.account_id != crate::accounts::active_id(app)) {
         return Err(Fail("The active Gemini account changed.".into()));
     }
-    #[cfg(windows)]
+    #[cfg(harness)]
     let pick = match pick { Pick::Harness(n) => Pick::Worker(n), other => other };
     if let Some(chat) = &existing {
         if receipt::unresolved(chat) != t.resend.as_deref() { return Err(Fail(receipt::SETTLE.into())); }
@@ -1965,13 +1412,18 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     if t.chat.as_ref().is_some_and(|c| g.iter().flatten().any(|r| r.chat == *c)) {
         return Err(Fail("Gemini is still answering in this chat. Wait or stop it first.".into()));
     }
-    // Overlapping turns share one project and one mode (ADR 0006). Check before requesting a link.
+    // Overlapping turns share one project and one mode. Check before requesting a link.
     for r in g.iter().flatten() {
         if harness || r.harness { continue; }
         let who = if r.worker.is_some() { "A subagent" } else { "Another chat" };
         let refuse = |e: String| Wait(format!("Waiting: {e}"));
         if r.project_id != p.id || r.project != root { return Err(refuse(format!("{who} is running in a different project. Wait for it or stop it first."))); }
         if r.permission != t.permission { return Err(refuse(format!("{who} is running in {}. Use the same mode, or wait for it.", r.permission.label()))); }
+    }
+    // Subagents run beside their own chat's reply only. A second chat waits until they are done.
+    if matches!(pick, Pick::User) && !extra_enabled()
+        && g.iter().flatten().any(|r| r.worker.as_ref().is_some_and(|w| t.chat.as_ref() != Some(&w.parent))) {
+        return Err(Wait("Waiting: Subagents of another chat are still working. Wait for them or stop them first.".into()));
     }
     if mixes_harness(extra_enabled(), g.iter().flatten().map(|r| (r.harness, r.snapshot)), harness) {
         return Err(Wait(if harness { "Waiting for the running chat to finish." } else { "Waiting for the Harness² run's current step to finish." }.into()));
@@ -1994,6 +1446,12 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         }
         Pick::User => return Err(Wait("Gemini is still answering. Wait or stop it first.".into())),
         Pick::Worker(n) => {
+            // While no main reply runs, the next turn is the message that waits in the queue, so no new
+            // subagent goes ahead of it. Beside a running main reply both have their place: that reply may
+            // be waiting for this job.
+            if !harness && !g.iter().flatten().any(|r| r.worker.is_none() && !r.harness && !r.snapshot) && interaction::message_ready() {
+                return Err(Wait("Waiting for your message to go first.".into()));
+            }
             if g.iter().flatten().filter(|r| r.worker.is_some() || r.harness).count() >= n {
                 return Err(Wait(format!("Waiting for a free subagent page ({n} at once, Settings → General).")));
             }
@@ -2001,8 +1459,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
             let free: Vec<usize> = pages.iter().copied().filter(|&p| g[p.i()].is_none() && !lent(p) && !p.unavailable()).map(Page::entry).collect();
             if free.is_empty() { return Err(Wait(format!("Waiting for a free subagent page ({n} at once, Settings → General)."))); }
             // A page whose last turn was stopped mid-reply rests first, and the page idle longest
-            // goes first, so a call Gemini still sends for an old turn cannot reach this one
-            // (docs/research/tool-call-attribution.md, Subagents in release builds).
+            // goes first, so a call Gemini still sends for an old turn cannot reach this one.
             let free: Vec<Page> = crate::binding::rank_for_new_turn(&free, Instant::now())
                 .map_err(|wait| Wait(format!("Waiting {} s for a subagent page to settle after a stop.", wait.as_secs().max(1))))?
                 .into_iter().map(Page::from_entry).collect();
@@ -2018,7 +1475,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
                 }
             }
         }
-        #[cfg(windows)]
+        #[cfg(harness)]
         Pick::Harness(_) => unreachable!(),
     };
     let active = active_chats(g);
@@ -2048,11 +1505,22 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         preamble.insert_str(0, "The project folder for this chat changed. Inspect the current folder before using paths from earlier turns.\n\n");
     }
     let switched = handoff.is_some();
-    let resume_workers = matches!(handoff.as_ref().map(|h| h.reason), Some(handoff::Reason::Auto | handoff::Reason::Compact | handoff::Reason::Account));
-    if let Some(h) = &handoff { preamble.push_str(&h.preamble); }
+    let resume_workers = matches!(handoff.as_ref().map(|h| h.reason), Some(handoff::Reason::Auto | handoff::Reason::Recovery | handoff::Reason::Compact | handoff::Reason::Account));
+    if let Some(h) = &handoff {
+        preamble.push_str(&h.preamble);
+        if let Some(list) = existing.as_ref().and_then(|c| crate::shell::still_running(&c.id)) { preamble.push_str(&list); }
+    }
+    // A recovery summary can omit the tail of a partial reply and individual tool results.
+    if let Some(note) = existing.as_ref().filter(|_| handoff.as_ref().is_none_or(|h| h.reason == handoff::Reason::Recovery))
+        .and_then(|c| handoff::cut_off(c, &root)) {
+        if !preamble.is_empty() && !preamble.ends_with("\n\n") { preamble.push_str("\n\n"); }
+        preamble.push_str(&note);
+    }
     let bangs = existing.as_ref().and_then(|chat| {
         if let Some(reply) = &t.resend {
             receipt::retry_source(chat, reply).ok().and_then(|(user, _)| user.bang_context.clone())
+        } else if !chat.input.takes_shell_output(queued) {
+            None
         } else {
             bang_context(&chat.pending_bangs, &root)
         }
@@ -2060,15 +1528,21 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     add_bang_context(&mut preamble, bangs.as_deref());
     let mut receipt = receipt::Receipt::new(t.permission, &t.text);
     receipt.resend_of = t.resend.clone();
+    let wake = existing.as_ref().and_then(|c| match &t.resend {
+        Some(reply) => receipt::retry_source(c, reply).ok().map(|(asked, _)| asked.wake.clone()),
+        None => c.input.wake_of(queued).map(<[_]>::to_vec),
+    }).unwrap_or_default();
+    // Its hooks changed since the user approved them: said once, above the first reply they do not check.
+    let hooks_note = if harness || t.worker.is_some() { None } else { crate::hooks::paused_notice(&p, &root) };
     let create = || attach::claim(&t.files, |files| {
         let name = if !t.text.trim().is_empty() { t.text.as_str() }
             else { files.first().map_or("Mentioned files", |file| file.name.as_str()) };
         // The other running chats must not be evicted at the history limit.
         store::start_turn_for_account(t.chat.as_deref().or(reserved), &active, parent, &p.id, &title(name), [
             store::Message { role: "user".into(), text: t.text.clone(), files: files.iter().chain(&media).map(attach::Attachment::record).collect(),
-                             mentions: mentions.clone(), instructions: included, handoff, bang_context: bangs, ..Default::default() },
+                             mentions: mentions.clone(), instructions: included, handoff, bang_context: bangs, wake, ..Default::default() },
             store::Message { id: msg.clone(), role: "gemini".into(), mode: Some(label), tokens: Some(0),
-                             receipt: Some(receipt), ..Default::default() },
+                             account_note: hooks_note.map(Into::into), receipt: Some(receipt), ..Default::default() },
         ], (queued, &account)).map_err(|e| format!("Your message was not sent: chats could not be saved ({e})."))
     });
     let (id, mut files) = match &t.worker {
@@ -2085,9 +1559,21 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
                     gate: None, card_error: None, question_keys: Default::default(), has_input: store::chat(&id).is_some_and(|c| c.input.has_pending()), steering: false });
     crate::awake::set_running(app, true);
     rebalance(g);
-    if g.iter().flatten().any(|r| r.worker.as_ref().is_some_and(|w| w.parent == id)) { show_ask_in(g, page); }
+    // Its subagents' questions move into this reply.
+    let alone: Vec<u64> = workers_of(g, &id).map(|r| r.turn).collect();
+    for &turn in &alone { emit_approval(detached_ask(&id, turn, None)); }
+    if !alone.is_empty() { show_ask_in(g, page); }
     if switched { let _ = app.emit("context", json!({ "chat": id })); }
     Ok(Started { chat: id, turn, page, msg, text: t.text, preamble, files, mentions, choice, continued: t.resend.is_some(), resume_workers, engine: None })
+}
+
+/// The chat whose subagents are all that runs, and the mode they work in. Its next message may start on
+/// the main page beside them, as they ran beside the reply that started them. None when nothing runs, or
+/// anything else does.
+fn only_subagents(runs: &[Option<Run>]) -> Option<(&str, Permission)> {
+    let mut all = runs.iter().flatten().map(|r| r.worker.as_ref().map(|w| (w.parent.as_str(), r.permission)));
+    let first = all.next()??;
+    all.all(|other| other.is_some_and(|(parent, _)| parent == first.0)).then_some(first)
 }
 
 fn active_chats(runs: &[Option<Run>]) -> Vec<String> {
@@ -2096,7 +1582,7 @@ fn active_chats(runs: &[Option<Run>]) -> Vec<String> {
 
 fn background_busy(runs: &[Option<Run>], chat: &str) -> bool {
     let matches = |run: &Run| run.chat == chat || run.worker.as_ref().is_some_and(|worker| worker.parent == chat);
-    runs.iter().flatten().any(matches) || HOLLOW_RUNS.lock().unwrap().values().any(matches)
+    runs.iter().flatten().any(matches)
         || store::chat(chat).is_some_and(|chat| chat.input.has_pending())
 }
 
@@ -2115,7 +1601,7 @@ pub(crate) fn enqueue_background<T>(
         return Err("The previous scheduled run is still active or queued.".into());
     }
     let fresh = turn.chat.is_none();
-    let queued = interaction::enqueue_with_title(app, turn, vec![], &mut runs, title, Some(origin))?;
+    let queued = interaction::enqueue_with_title(app, turn, vec![], &mut runs, title, Some(origin), false)?;
     let result = accepted(&queued);
     if result.is_err() && fresh {
         if let Some(chat) = queued["chat"].as_str() {
@@ -2156,8 +1642,7 @@ pub async fn chat_bang_run(
     let title: String = name.chars().take(100).collect();
     let summary = {
         let runs = RUN.lock().unwrap();
-        let mut active = active_chats(&*runs);
-        active.extend(HOLLOW_RUNS.lock().unwrap().values().map(|run| run.chat.clone()));
+        let active = active_chats(&*runs);
         store::save_bang(chat.as_deref(), &project, &format!("! {title}"), &crate::accounts::active_id(&app),
             &active, entry.clone()).map_err(|error| format!("The command ran, but its result could not be saved. {error}"))?
     };
@@ -2165,7 +1650,7 @@ pub async fn chat_bang_run(
     Ok(BangRunResult { chat: summary.id, entry })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_bang_toggle(webview: tauri::Webview, chat: String, id: String, included: bool) -> Result<Vec<store::BangEntry>, String> {
     attach::main_only(&webview)?;
     let _admission = RUN.lock().unwrap();
@@ -2207,7 +1692,7 @@ fn add_bang_context(preamble: &mut String, bangs: Option<&str>) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_compact(app: AppHandle, webview: tauri::Webview, chat: String, notes: Option<String>) -> Result<(), String> {
     attach::main_only(&webview)?;
     let notes = notes.unwrap_or_default();
@@ -2229,7 +1714,7 @@ pub fn chat_compact(app: AppHandle, webview: tauri::Webview, chat: String, notes
 }
 
 /// Preview the structured handoff summary that /compact or Fork would pass to a fresh Gemini conversation.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_handoff_preview(
     webview: tauri::Webview,
     chat: String,
@@ -2250,7 +1735,7 @@ pub fn chat_handoff_preview(
 }
 
 /// Fork a chat into a brand-new chat in the same project carrying a user-reviewed handoff summary.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_fork(
     app: AppHandle,
     webview: tauri::Webview,
@@ -2282,19 +1767,16 @@ pub(crate) fn fork_at(saved: &store::Chat, preamble: String, title: Option<Strin
         .unwrap_or_else(|| {
             let base = saved.title.trim();
             let base = if base.is_empty() { "Untitled chat" } else { base };
-            let mut candidate = format!("{base} (fork)");
+            let mut candidate = format!("{base} (continued)");
             if candidate.chars().count() > 160 {
-                let keep: String = base.chars().take(153).collect();
-                candidate = format!("{} (fork)", keep.trim_end());
+                let keep: String = base.chars().take(148).collect();
+                candidate = format!("{} (continued)", keep.trim_end());
             }
             candidate
         });
     let from_tokens = crate::tokens::conversation(saved.context_share().0);
     let runs = RUN.lock().unwrap();
     let mut active = active_chats(&*runs);
-    active.extend(HOLLOW_RUNS.lock().unwrap().values().flat_map(|r| {
-        std::iter::once(r.chat.clone()).chain(r.worker.as_ref().map(|w| w.parent.clone()))
-    }));
     active.push(saved.id.clone());
     store::fork_chat(&saved.id, &active, raw_title, preamble, saved.url.clone(), from_tokens)
 }
@@ -2303,7 +1785,8 @@ pub(crate) fn fork_at(saved: &store::Chat, preamble: String, title: Option<Strin
 #[expect(clippy::too_many_arguments, reason = "the named arguments are the existing flat Tauri IPC contract")]
 pub async fn chat_send(app: AppHandle, webview: tauri::Webview, chat: Option<String>, project: String, text: String,
                        mode: Option<String>, level: Option<String>, permission: Permission,
-                       files: Option<Vec<String>>, mentions: Option<Vec<String>>, confirmed_media: Option<String>) -> Result<Value, String> {
+                       files: Option<Vec<String>>, mentions: Option<Vec<String>>, confirmed_media: Option<String>,
+                       after_agents: Option<bool>) -> Result<Value, String> {
     attach::main_only(&webview)?;
     ready()?;
     let files = files.unwrap_or_default();
@@ -2311,29 +1794,45 @@ pub async fn chat_send(app: AppHandle, webview: tauri::Webview, chat: Option<Str
     if text.trim().is_empty() && files.is_empty() && mentions.is_empty() {
         return Err("Write a message first.".into());
     }
+    let t = NewTurn { chat, project, text, files, media: vec![], mode, level, permission, worker: None, confirmed_media, resend: None };
+    send_or_queue(&app, t, mentions, after_agents.unwrap_or(false))
+}
+
+/// The mode for a message that was given `mode` earlier: never looser than what the user chose for the chat since.
+fn held_to_chat(chat: Option<&str>, mode: Permission) -> Permission {
+    chat.and_then(|id| store::read_chat(id, |c| c.held(mode))).unwrap_or(mode)
+}
+
+/// Start the message now, or put it in the queue. It starts when no turn runs, and also when the only ones
+/// that do are its own chat's subagents, in its mode (`start_turn` checks project and mode). `alone`: a
+/// message the app sends by itself (a goal's next step) waits for those too.
+fn send_or_queue(app: &AppHandle, mut t: NewTurn, mentions: Vec<String>, alone: bool) -> Result<Value, String> {
     let started = {
         let mut runs = RUN.lock().unwrap();
-        let t = NewTurn { chat, project, text, files, media: vec![], mode, level, permission, worker: None, confirmed_media, resend: None };
+        // The user may have made the chat stricter since the goal began.
+        if alone { t.permission = held_to_chat(t.chat.as_deref(), t.permission); }
+        let beside = !alone && only_subagents(&*runs).is_some_and(|(parent, _)| t.chat.as_deref() == Some(parent));
         let queue = interaction::has_queue() || interaction::holding()
-            || runs.iter().flatten().any(|r| t.chat.as_ref() == Some(&r.chat) || !extra_enabled());
-        if queue { return interaction::enqueue_send(&app, t, mentions, &mut runs); }
+            || runs.iter().flatten().any(|r| t.chat.as_ref() == Some(&r.chat) || !(beside || extra_enabled()));
+        if queue { return interaction::enqueue_send(app, t, mentions, &mut runs, alone); }
         let main = if runs[0].is_none() {
             let Ok(guard) = engine_lock(Page::MAIN).try_lock() else {
-                return interaction::enqueue_send(&app, t, mentions, &mut runs);
+                return interaction::enqueue_send(app, t, mentions, &mut runs, alone);
             };
             Some(guard)
         } else { None };
-        match start_turn_with_mentions(&app, t.clone(), Pick::User, &mut runs, None, mentions.clone()) {
+        match start_turn_with_mentions(app, t.clone(), Pick::User, &mut runs, None, mentions.clone()) {
             Ok(mut started) => {
                 started.engine = main.map(|guard| Engine::new(Page::MAIN, guard));
+                if !alone { wake::user_wrote(&started.chat, started.turn); }
                 started
             }
-            Err(Refused::Wait(_)) => return interaction::enqueue_send(&app, t, mentions, &mut runs),
+            Err(Refused::Wait(_)) => return interaction::enqueue_send(app, t, mentions, &mut runs, alone),
             Err(Refused::Fail(e)) => return Err(e),
         }
     };
     let out = json!({ "chat": started.chat, "turn": started.turn, "reply": started.msg });
-    tauri::async_runtime::spawn(drive(app, started, None));
+    tauri::async_runtime::spawn(drive(app.clone(), started, None));
     Ok(out)
 }
 
@@ -2357,17 +1856,19 @@ pub async fn chat_resend(app: AppHandle, webview: tauri::Webview, chat: String, 
         }
         let selected = previous.original_attempt().and_then(|a| a.model.clone()).or(model)
             .ok_or("Choose a model before resending this message.")?;
-        start_turn_with_mentions(&app, NewTurn {
+        let started = start_turn_with_mentions(&app, NewTurn {
             chat: Some(chat), project: saved.project.clone(), text: input.text.clone(), files, media: vec![],
-            mode: Some(selected.mode), level: selected.level, permission: previous.mode, worker: None, confirmed_media: None, resend: Some(reply),
-        }, Pick::User, &mut runs, None, input.mentions.clone())?
+            mode: Some(selected.mode), level: selected.level, permission: saved.held(previous.mode), worker: None, confirmed_media: None, resend: Some(reply),
+        }, Pick::User, &mut runs, None, input.mentions.clone())?;
+        wake::user_wrote(&started.chat, started.turn);
+        started
     };
     let result = json!({ "chat": started.chat, "turn": started.turn, "reply": started.msg });
     tauri::async_runtime::spawn(drive(app, started, None));
     Ok(result)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_mark_delivered(app: AppHandle, webview: tauri::Webview, chat: String, reply: String) -> Result<(), String> {
     attach::main_only(&webview)?;
     if store::chat_harness(&chat).is_some() { return Err("That chat no longer exists.".into()); }
@@ -2463,10 +1964,9 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     };
     // Researches that ended since the last message: where their reports are (research.rs).
     let (research, reports) = if harness { Default::default() } else { crate::research::note_for(&chat_id) };
-    let note = match (note, research) {
-        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
-        (a, b) => a.or(b),
-    };
+    // Background commands that ended with the app.
+    let (lost, lost_ids) = if harness { Default::default() } else { wake::note_for(&chat_id) };
+    let note = [note, research, lost].into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"));
     let prompt = turn_prompt(preamble, &text, note.as_deref(), &mentions);
     // Unpacked while the page gets ready, so counting never waits for it.
     drop(tauri::async_runtime::spawn_blocking(crate::tokens::warm));
@@ -2496,14 +1996,50 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     } else { None };
     let uploads = staged.as_ref().map_or(files.as_slice(), |s| s.files.as_slice());
     log::add(format!("chat: {} ready in {} ms", page.label(), woke.elapsed().as_millis()));
+    // What commands of this chat had to tell when the message went out. It counts as told once Gemini has worked
+    // with it, and goes along again when the message does.
+    let mut news = None;
     let mut result = match ready {
-        Ok(()) => turn_hollow(&app, page, &chat_id, url.clone(), &prompt, uploads, choice.as_ref(), false).await,
+        Ok(()) => turn_hollow(&app, page, &chat_id, url.clone(), &prompt, uploads, choice.as_ref(), &mut news, false).await,
         Err(e) => Err((Value::Array(vec![]), e)),
     };
+    let mut marked = false;
+    // One continuation for an acknowledged, silent user turn. A transport
+    // failure, uncertain send or partial answer never enters this path.
+    let mut recovered = false;
+    if !continued && !harness && page.is_main() && queued.is_none() && uploads.is_empty()
+        && matches!(&result, Err((b, e)) if b.as_array().is_some_and(Vec::is_empty) && gemini::hollow::reply_timed_out(e))
+        && can_resume_stall(turn_id)
+    {
+        let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": false, "blocks": [],
+            "status": "Gemini stopped responding. Refreshing the connection and continuing once…" }));
+        tokio::select! {
+            biased;
+            _ = wait_for_stop(turn_id) => result = Err((json!([]), STOPPED.into())),
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {
+                if can_resume_stall(turn_id) {
+                    match gemini::hollow::sleep_if_idle(&app, 1).await {
+                        Ok(true) => gemini::hollow::append_hollow_log("recovery host refreshed"),
+                        Ok(false) => gemini::hollow::append_hollow_log("recovery host retained"),
+                        Err(_) => log::add("chat: could not refresh the idle host".into()),
+                    }
+                    if let Ok(preamble) = prepare_fresh_retry(&app, &chat_id, &msg, None) {
+                        recovered = true;
+                        let recovery = turn_prompt(preamble, &text, note.as_deref(), &mentions);
+                        let _ = app.emit("context", json!({ "chat": chat_id }));
+                        result = turn_hollow(&app, page, &chat_id, None, &recovery, &[], choice.as_ref(), &mut news, true).await;
+                    }
+                }
+            }
+        }
+    }
     if let Err((_, error)) = &result {
-        if let Some(reset) = error.strip_prefix("Gemini usage limit: ").map(str::to_string) {
+        if let Some(reset) = error.strip_prefix(USAGE_LIMIT).map(str::to_string) {
             let model = choice.as_ref().and_then(|c| c["mode"].as_str());
             crate::accounts::mark_limit(&app, model);
+            marked = true;
+            // Not told: another account's message takes it, or the next one here.
+            drop(news.take());
             let can_continue = !page.failed() && RUN.lock().unwrap()[slot].as_ref()
                 .is_some_and(|r| !r.stop && !r.ever_sent && r.worker.is_none());
             let action = crate::accounts::limit_action(continued, crate::api::settings().auto_switch_account)
@@ -2512,7 +2048,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
                 // Hollow engine holds no per-page WebView2 guard.
                 let resume = crate::accounts::continue_at_limit(&app, &chat_id, turn_id, model, &reset, action).await;
                 match resume {
-                    Ok(Some(note)) => match prepare_account_retry(&app, &chat_id, &msg, &note) {
+                    Ok(Some(note)) => match prepare_fresh_retry(&app, &chat_id, &msg, Some(&note)) {
                         Ok(preamble) => {
                             if !page.is_main() { app.state::<crate::server::Shared>().lock().unwrap().request_relay(page.entry()); }
                             let _ = app.emit_to("main", "account-continued", json!({ "chat": chat_id, "turn": turn_id, "note": note }));
@@ -2528,9 +2064,6 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
             }
         }
     }
-    // No other account took the turn: hold the queue until Gemini's reset (flow feature 5).
-    let limited = !harness && matches!(&result, Err((_, e)) if e.starts_with("Gemini usage limit: "));
-    if limited { interaction::hold_at_limit(); }
     if result.is_ok() { agents::mark_noted(&finished_jobs); }
     // Some models (seen with 4 Neon) sometimes answer as if they had no tools ("I can't access
     // your local files"), often right after calling them. Up to twice:
@@ -2541,7 +2074,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     //   ongoing chat a short follow-up asks for the tools.
     let (mut failed, mut note) = (vec![], None);
     for attempt in 1..=3 {
-        if page.failed() { break; }
+        if page.failed() || recovered { break; }
         let Ok((blocks, gemini_url)) = &result else { break };
         let (used, blocked) = RUN.lock().unwrap()[slot].as_ref()
             .map_or((false, false), |r| (!r.tools.is_empty(), r.blocked));
@@ -2592,7 +2125,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
                 let Some(run) = runs[slot].as_ref().filter(|r| r.turn == turn_id) else { break };
                 results_prompt(&run.results)
             };
-            result = turn_hollow(&app, page, &chat_id, Some(gemini_url.clone()), &recovery, &[], choice.as_ref(), true).await;
+            result = turn_hollow(&app, page, &chat_id, Some(gemini_url.clone()), &recovery, &[], choice.as_ref(), &mut news, true).await;
             continue;
         }
         let why = if gave_up { "answered with an error" } else { "answered as if it had no tools" };
@@ -2604,12 +2137,20 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         result = match &url {
             None => {
                 failed.push(gemini_url.clone());
-                turn_hollow(&app, page, &chat_id, None, &prompt, uploads, choice.as_ref(), true).await
+                turn_hollow(&app, page, &chat_id, None, &prompt, uploads, choice.as_ref(), &mut news, true).await
             }
             Some(u) => turn_hollow(&app, page, &chat_id, Some(u.clone()),
-                &format!("Use the {} tools to answer my previous message.", crate::server::title(&app, page.entry())), &[], choice.as_ref(), true).await,
+                &format!("Use the {} tools to answer my previous message.", crate::server::title(&app, page.entry())), &[], choice.as_ref(), &mut news, true).await,
         };
     }
+    drop(news);
+    // At the usage limit, met by the message or by one of its retries, with no other account to take the
+    // turn: hold the queue until Gemini's reset (flow feature 5).
+    let limited = matches!(&result, Err((_, e)) if e.starts_with(USAGE_LIMIT));
+    if limited && !marked { crate::accounts::mark_limit(&app, choice.as_ref().and_then(|c| c["mode"].as_str())); }
+    let refused = limited;
+    let limited = limited && !harness;
+    if limited { interaction::hold_at_limit(); }
     // Cleanup can navigate to older chats after the last prompt has finished.
     if let Some(r) = RUN.lock().unwrap()[slot].as_mut() { r.sent = None; }
     drop(staged);
@@ -2647,13 +2188,16 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     // they moved to another chat, or away from the app, is unread until they come back to it.
     let seen = crate::notifications::viewed_chat(&chat_id) && crate::notifications::main_focused();
     let mut delivery = None;
-    let saved = store::update_chat_atomic(&chat_id, |c| {
+    let open_work = crate::shell::open_work(&chat_id);
+    let saved = store::update_chat_kept(&chat_id, |c| {
         let m = c.reply(&msg)?;
         let same_tools = m.tools == recorded;
         m.blocks = blocks.clone();
+        m.partial = false;
         m.format = crate::gemini::blocks::FORMAT;
         m.segments = trace.finish(&mut m.blocks, &mut m.tools, same_tools);
         m.error = error.clone();
+        m.continued = m.error.is_some() && url.is_some();
         m.done = Some(store::now());
         m.add_tokens(reply_tokens);
         if error.is_none() { c.project_context_pending = false; c.prompt_version = crate::prompt::VERSION; }
@@ -2668,11 +2212,15 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         if c.url.is_none() { c.url = failed.iter().rev().find(|u| u.starts_with("/app/")).cloned(); }
         delivery = if crashed { receipt::finish_page_failure(c, &msg)? } else { receipt::finish(c, &msg)? };
         receipt::settle_predecessor(c, &msg, delivery);
-        if delivery == Some(receipt::Delivery::Delivered) { crate::research::mark_noted(c, &reports); }
+        // A message that the usage limit refused told Gemini nothing, though its conversation has it.
+        let told = delivery == Some(receipt::Delivery::Delivered) && !refused;
+        if told { crate::research::mark_noted(c, &reports); }
+        wake::settle(c, &open_work, &lost_ids, told);
         c.updated = store::now();
         let changed = !harness && c.parent.is_none() && c.finish_reply(c.updated, seen);
         Ok(changed.then(|| c.summary()))
     });
+    let (saved, written) = match saved { Ok((summary, written)) => (Ok(summary), written), Err(e) => (Err(e), Ok(())) };
     if let Ok(Some(summary)) = &saved { let _ = app.emit("chat-organized", summary); }
     if saved.is_err() { delivery = None; }
     if let Some(delivery) = delivery { emit_delivery(&app, &chat_id, &msg, delivery); }
@@ -2680,6 +2228,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         error = Some(receipt::UNCERTAIN.into());
         if let Some(c) = store::chat(&chat_id) { interaction::emit_input(&app, &chat_id, &c.input); }
     }
+    if let Err(e) = &written { reply_not_saved(&app, e); }
     if let Err(e) = &saved { store_failed(&app, e); }
     else if let Some(kept) = store::chat(&chat_id).and_then(|c| c.url).filter(|_| !crashed) {
         for u in failed.iter().filter(|u| u.starts_with("/app/") && **u != kept) {
@@ -2701,11 +2250,18 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         notifications::show(&app, &chat_id, failure.map_or(Event::Finished, Event::Failed));
     }
     attach::release(&files);
-    let snapshot = (!harness && !crashed && saved.is_ok() && ended.as_ref().is_some_and(|r| !r.stopped && r.worker.is_none()))
+    let snapshot = (!harness && !crashed && saved.is_ok() && written.is_ok() && ended.as_ref().is_some_and(|r| !r.stopped && r.worker.is_none()))
         .then(|| snapshot::reserve(&app, page, &chat_id, choice.clone())).flatten();
     let ran_snapshot = snapshot.is_some();
     if let Some(snapshot) = snapshot { snapshot::drive(&app, page, snapshot).await; }
     let worker = ended.as_ref().is_some_and(|r| r.worker.is_some());
+    // Stop ends the main reply only: say which subagents work on, so the user can stop them too.
+    if ended.as_ref().is_some_and(|r| r.stopped && r.worker.is_none()) {
+        let (running, queued) = agents::working(&chat_id);
+        if running + queued > 0 {
+            let _ = app.emit_to("main", "chat-agents-left", json!({ "chat": chat_id, "turn": turn_id, "running": running, "queued": queued }));
+        }
+    }
     // A subagent's result is saved before anyone is told it finished.
     if let Some(FinishedRun { worker: Some(w), stopped, sent, seen, .. }) = ended {
         agents::finished(&w.job, Outcome { blocks, error, stopped: stopped || crashed, sent, seen });
@@ -2714,8 +2270,8 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     // The turn used some of the limits; reading them also leaves the engine on a new chat,
     // so the next turn starts clean. A subagent page with another job queued goes straight to
     // it (measured: the read held the next job 1.5 s); the limits are the account's, and the
-    // parent's reply reads them when it ends.
-    if !crashed && !worker && !(ran_snapshot && interaction::has_queue()) {
+    // parent's reply reads them when it ends. At a limit the read tells when it resets.
+    if !crashed && (!worker || limited) && !(ran_snapshot && interaction::has_queue()) {
         read_usage_hollow(&app).await;
     }
     if limited {
@@ -2725,30 +2281,68 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     interaction::wake_queue();
 }
 
-fn prepare_account_retry(app: &AppHandle, chat: &str, reply: &str, note: &str) -> Result<String, String> {
+fn can_resume_stall(turn: u64) -> bool {
+    let runs = RUN.lock().unwrap();
+    let mut active = runs.iter().flatten();
+    let Some(r) = active.next().filter(|r| r.turn == turn) else { return false };
+    active.next().is_none() && !Page::all().any(lent)
+        && !r.stop && !r.page_failed && !r.blocked && r.worker.is_none() && !r.has_input && !r.steering
+        && r.confirmed_media.is_none() && r.generated.is_empty() && r.asks.is_empty() && r.gate.is_none()
+        && r.tools.len() == r.results.len() && r.tools.iter().all(|t| {
+            let name = t["name"].as_str().unwrap_or("");
+            t["ok"] == true && t.get("steered").is_none() && !interaction::TOOLS.contains(&name)
+                && (tools::read_only(name) || name == "list_agents"
+                    || (name == "exec_command" && t["summary"] == "exit 0" && t["args"]["cmd"].is_string()))
+        })
+}
+
+// An account switch supplies its note. A timeout keeps the same account,
+// records both attempts on the same reply and hands back completed results.
+fn prepare_fresh_retry(app: &AppHandle, chat: &str, reply: &str, note: Option<&str>) -> Result<String, String> {
     let account = crate::accounts::active_id(app);
-    let prior_root = RUN.lock().unwrap().iter().flatten()
+    let (prior_root, results) = RUN.lock().unwrap().iter_mut().flatten()
         .find(|r| r.chat == chat && r.msg == reply && !r.stop)
-        .map(|r| r.project.clone()).ok_or(STOPPED)?;
+        .map(|r| {
+            if note.is_none() { r.trace.recovered_steps = r.tools.len(); }
+            (r.project.clone(), (!r.results.is_empty()).then(|| results_prompt(&r.results)))
+        }).ok_or(STOPPED)?;
     let project = store::chat_project_effective(chat).ok_or("The project's chat workspace is unavailable.")?;
     let root = crate::files::workspace_root(&project.id, Some(chat))?;
     if prior_root != root { return Err("The project folder changed.".into()); }
     let (mut preamble, instructions) = agent_files::first_message(&root, &project, agents::enabled());
+    let running = crate::shell::still_running(chat);
     store::update_chat_atomic(chat, |c| {
-        if c.messages.len() < 2 || c.messages.last().is_none_or(|m| m.id != reply || m.tokens != Some(0)) {
+        // The refused prompt is already counted in this reply. Only a step would mean that work was done.
+        if c.messages.len() < 2 || c.messages.last().is_none_or(|m| m.id != reply || (note.is_some() && !m.tools.is_empty())) {
             return Err("The original turn is no longer available to retry.".into());
         }
+        if note.is_none() && (c.account_id != account || c.url.is_none() || c.messages.last().and_then(|m| m.receipt.as_ref())
+            .is_none_or(|r| r.delivery != receipt::Delivery::Delivered || r.resend_of.is_some() || r.attempts.len() != 1
+                || r.attempts[0].conversation_path != c.url)) {
+            return Err("Could not confirm this turn's delivery.".into());
+        }
         let mut pair = c.messages.split_off(c.messages.len() - 2);
-        let existing = if c.url.is_none() { pair[0].handoff.take() } else { None };
+        let existing = pair[0].handoff.take();
         let handoff = match existing {
             Some(mut handoff) => {
-                handoff.reason = handoff::Reason::Account;
+                if note.is_some() { handoff.reason = handoff::Reason::Account; }
                 Some(handoff)
             }
+            None if note.is_none() => Some(handoff::recovery(c, &root)),
+            None if !c.has_conversation() => None,
             None => handoff::prepare(c, None, true, &account, &root),
         };
         if let Some(handoff) = &handoff { preamble.push_str(&handoff.preamble); }
+        add_bang_context(&mut preamble, pair[0].bang_context.as_deref());
+        if note.is_none() {
+            if let Some(results) = results { preamble.push_str(&results); }
+        }
+        if let Some(list) = running.filter(|_| handoff.is_some()) { preamble.push_str(&list); }
         if let Some(url) = c.url.take() { c.previous_urls.push(url); }
+        c.hollow_token = None;
+        c.hollow_reply_id = None;
+        c.hollow_turn_index = 0;
+        c.turn_choice = None;
         c.account_id = account;
         c.compact_notes = None;
         c.fork_preamble = None;
@@ -2761,7 +2355,9 @@ fn prepare_account_retry(app: &AppHandle, chat: &str, reply: &str, note: &str) -
         c.tokens_trimmed_estimated = false;
         pair[0].instructions = instructions;
         pair[0].handoff = handoff;
-        pair[1].account_note = Some(note.into());
+        pair[1].account_note = Some(note.unwrap_or("Gemini stopped responding. Progravity continued once in a fresh conversation.").into());
+        if note.is_some() { pair[1].tokens = Some(0); }
+        (pair[1].blocks, pair[1].segments, pair[1].partial) = (Value::Null, None, false);
         c.messages.extend(pair);
         Ok(preamble)
     })
@@ -2793,7 +2389,7 @@ async fn finish_run(page: Page, failed: bool) -> Option<FinishedRun> {
     let mut g = RUN.lock().unwrap();
     let r = g[page.i()].take()?;
     let harness = r.harness;
-    crate::shell::turn_ended(r.turn);
+    crate::shell::turn_ended(r.turn, &interaction::Config::from(&r));
     crate::vision::turn_ended(r.turn);
     log::record(log::Event::Turn { mode: r.permission, main: page.is_main(), failed });
     refresh_awake(&g);
@@ -2803,10 +2399,11 @@ async fn finish_run(page: Page, failed: bool) -> Option<FinishedRun> {
         else if r.worker.is_none() { interaction::pause("The turn was stopped."); }
     }
     rebalance(&mut g);
-    // A subagent's question shown in its parent's reply goes with it.
+    // A subagent's question goes with it, from its parent's reply or from the parent chat.
     if let Some(w) = &r.worker {
-        if let Some(parent) = Page::all().find(|p| g[p.i()].as_ref().is_some_and(|p| p.worker.is_none() && p.chat == w.parent)) {
-            show_ask_in(&*g, parent);
+        match running_parent(&*g, &w.parent).map(|p| p.turn) {
+            Some(turn) => for page in Page::all().filter(|p| g[p.i()].as_ref().is_some_and(|r| r.turn == turn)) { show_ask_in(&*g, page); },
+            None => emit_approval(detached_ask(&w.parent, r.turn, None)),
         }
     } else if let Some(app) = app().filter(|_| !harness) {
         if !r.snapshot { crate::hooks::stop(r.hook_scope()); }
@@ -2814,6 +2411,9 @@ async fn finish_run(page: Page, failed: bool) -> Option<FinishedRun> {
             if r.stop && !r.page_failed { "stopped" } else if failed { "failed" } else { "finished" });
         // Publish Done before any command can claim this chat for another turn.
         let _ = app.emit("chat", json!({ "chat": r.chat, "turn": r.turn, "done": true }));
+        // The questions of subagents that work on now stand alone in the chat.
+        for page in Page::all().filter(|p| g[p.i()].as_ref().is_some_and(|w| !w.asks.is_empty()
+            && w.worker.as_ref().is_some_and(|w| w.parent == r.chat))) { show_ask_in(&*g, page); }
     }
     if let Some(app) = app() {
         interaction::queue_changed(&app);
@@ -2830,7 +2430,7 @@ pub fn while_idle<T>(matches: impl Fn(&str, &str) -> bool, busy: &str, action: i
     let runs = RUN.lock().unwrap();
     let active = |r: &Run| matches(&r.chat, &r.project_id)
         || r.worker.as_ref().is_some_and(|w| matches(&w.parent, &r.project_id));
-    if runs.iter().flatten().any(active) || HOLLOW_RUNS.lock().unwrap().values().any(active) {
+    if runs.iter().flatten().any(active) {
         return Err(busy.into());
     }
     Ok(action())
@@ -2870,7 +2470,7 @@ impl Drop for WorkspaceMutation {
 
 pub fn move_chat(id: &str, project: &str) -> Result<Value, String> {
     if store::project(project).is_some_and(|p| p.plain) { return Err("A chat in a project cannot leave it for Chats.".into()); }
-    // A chat without a project takes the files it made along (owner, 2026-12-19: "Move to project").
+    // A chat without a project takes the files it made along when it moves to one.
     let from_plain = store::chat_project(id).as_deref() == Some(store::PLAIN);
     let copy = if from_plain { Some((store::chat_folder(id)?, crate::files::project_root(project)?)) } else { None };
     let summary = while_idle(|chat, _| chat == id, "Stop this chat or wait for it to finish before moving it.", || {
@@ -2886,6 +2486,7 @@ pub fn move_chat(id: &str, project: &str) -> Result<Value, String> {
             if chat.project != project {
                 if workspace_mutating(&chat.project) || workspace_mutating(project) { return Err(WORKSPACE_BUSY.into()); }
                 if chat.worktree.is_some() { return Err("Remove this chat's Git worktree before moving it.".into()); }
+                chat.input.set_wake(None);
                 chat.input.check_move()?;
                 if let Some((dir, root)) = copy.as_ref().filter(|_| chat.project == store::PLAIN) { copied = store::copy_plain_files(dir, root)?; }
                 chat.project = project.into();
@@ -2903,6 +2504,7 @@ pub fn move_chat(id: &str, project: &str) -> Result<Value, String> {
             log::add(format!("checks: could not forget a moved chat's runs ({e})"));
         }
     }
+    if let Ok(root) = crate::files::workspace_root(project, Some(id)) { crate::shell::moved(id, &root); }
     // Its Gemini conversations follow it into the project's notebook.
     if let Some(app) = app() { crate::notebooks::kick(&app); }
     Ok(summary)
@@ -2911,13 +2513,18 @@ pub fn move_chat(id: &str, project: &str) -> Result<Value, String> {
 pub fn organize_archive(id: &str, archived: bool) -> Result<Value, String> {
     let _runs = RUN.lock().unwrap();
     let summary = store::organize_chat(id, |c| {
+        if archived { c.input.set_wake(None); }
         if archived && !c.archived && c.input.has_queue() {
             return Err("Resolve queued messages before archiving this chat.".into());
         }
         c.archived = archived;
         Ok(())
     })?;
-    if archived { crate::shell::stop_owned(id); }
+    if archived {
+        crate::shell::stop_owned(id);
+        // What ended before stays quiet too, also once the chat is back.
+        crate::shell::hush(id);
+    }
     Ok(summary)
 }
 
@@ -2940,7 +2547,7 @@ pub fn waiting_chats() -> Vec<WaitingChat> {
         Some(r.turn) == account,
     )).map(|r| r.worker.as_ref().map_or(r.chat.as_str(), |w| w.parent.as_str())).collect();
     store::inspect_chats(|chats, _| {
-        let mut waiting: Vec<_> = chats.iter().filter(|c| c.parent.is_none() && c.harness_run.is_none() && (c.input.waits() || live.contains(c.id.as_str()))).collect();
+        let mut waiting: Vec<_> = chats.iter().filter(|c| c.parent.is_none() && c.harness_run.is_none() && (c.input.waits() || wake::waits(&c.id) || live.contains(c.id.as_str()))).collect();
         waiting.sort_by_key(|c| (std::cmp::Reverse(c.updated), &c.id));
         waiting.into_iter().map(|c| WaitingChat { chat: c.id.clone(), title: c.title.clone() }).collect()
     })
@@ -2951,7 +2558,7 @@ pub fn attention_changed(app: &AppHandle) {
 }
 
 /// Whether a second chat may start on an extra page. Off until the UI can show two running
-/// chats (ADR 0006 step 5); debug builds with PROGRAVITY_EXPERIMENT can use it for live checks.
+/// chats; debug builds with PROGRAVITY_EXPERIMENT can use it for live checks.
 /// While overlapping turns are gated (release builds), a Harness² run step and an ordinary turn
 /// never run at once, in either start order (repo review 2026-12-12: the queue waited for a run,
 /// but a run step could start beside a running chat). Snapshots send no tools.
@@ -2979,29 +2586,13 @@ fn extra_enabled() -> bool {
 #[tauri::command]
 pub fn chat_stop(turn: Option<u64>) {
     let mut g = RUN.lock().unwrap();
-    let mut h = HOLLOW_RUNS.lock().unwrap();
-    let any_active = g.iter().flatten().any(|r| !r.harness && r.worker.is_none() && !r.stop)
-        || h.values().any(|r| !r.harness && r.worker.is_none() && !r.stop);
+    let any_active = g.iter().flatten().any(|r| !r.harness && r.worker.is_none() && !r.stop);
     if turn.is_none() && !any_active {
         interaction::pause("The queue was stopped.");
     }
     for r in g.iter_mut().flatten().filter(|r| turn.map_or(!r.harness, |t| t == r.turn)) {
         stop_run(r);
     }
-    let h_ids: Vec<u64> = h
-        .iter()
-        .filter(|(_, r)| turn.map_or(!r.harness, |t| t == r.turn))
-        .map(|(&id, _)| id)
-        .collect();
-    for id in &h_ids {
-        if let Some(r) = h.get_mut(id) {
-            stop_run(r);
-        }
-    }
-    for id in h_ids {
-        show_ask_hollow(&h, id);
-    }
-    drop(h);
     STOP_SIGNAL.notify_waiters();
     refresh_awake(&g);
     show_asks(&*g);
@@ -3010,21 +2601,13 @@ pub fn chat_stop(turn: Option<u64>) {
 #[cfg(windows)]
 pub(crate) fn stop_bridge_turn(chat: &str, turn: Option<u64>, queued: Option<&str>) -> Result<(), String> {
     let mut runs = RUN.lock().unwrap();
-    let mut hollow = HOLLOW_RUNS.lock().unwrap();
     let matches = |r: &Run| !r.harness && r.chat == chat && !r.stop && r.worker.is_none() && turn.is_none_or(|t| r.turn == t)
         && queued.is_none_or(|id| r.queued_id.as_deref() == Some(id));
     if let Some(run) = runs.iter_mut().flatten().find(|r| matches(r)) {
         stop_run(run);
-        drop(hollow);
         STOP_SIGNAL.notify_waiters();
         refresh_awake(&runs);
         show_asks(&*runs);
-        return Ok(());
-    }
-    if let Some((&stream, run)) = hollow.iter_mut().find(|(_, r)| matches(r)) {
-        stop_run(run);
-        STOP_SIGNAL.notify_waiters();
-        show_ask_hollow(&hollow, stream);
         return Ok(());
     }
     queued.map_or_else(|| Err("That reply has already finished.".into()), |id| interaction::remove_bridge_queue_item(chat, id))
@@ -3050,6 +2633,10 @@ pub(crate) fn interrupt_page(page: Page) {
 fn stop_run(r: &mut Run) {
     if r.stop { return; }
     cancel_run(r);
+    if !r.snapshot && !r.harness && r.worker.is_none() {
+        let (chat, since) = (r.chat.clone(), wake::stopped(&r.chat));
+        tauri::async_runtime::spawn(async move { crate::shell::stop_background(&chat, since) });
+    }
     if !r.snapshot && !r.harness { interaction::finish(r, false); }
 }
 
@@ -3058,7 +2645,7 @@ fn cancel_run(r: &mut Run) {
     r.asks.clear(); // their calls end as stopped
     r.gate = None;
     STOP_SIGNAL.notify_waiters(); // a wait inside its tool calls ends now
-    // Stop ends the commands this turn started (owner 2026-12-03); a wait ends its own command.
+    // Stop ends the commands this turn started; a wait ends its own command.
     if !r.snapshot { tauri::async_runtime::spawn(crate::shell::kill_turn(r.turn)); }
 }
 
@@ -3068,41 +2655,41 @@ pub static STOP_SIGNAL: std::sync::LazyLock<tokio::sync::Notify> = std::sync::La
 /// The turn of `chat` that was stopped and is still ending.
 pub fn stopped_turn(chat: &str) -> Option<u64> {
     RUN.lock().unwrap().iter().flatten().find(|r| r.chat == chat && r.stop).map(|r| r.turn)
-        .or_else(|| HOLLOW_RUNS.lock().unwrap().values().find(|r| r.chat == chat && r.stop).map(|r| r.turn))
 }
 
 /// The turn `chat` is running, unless it was stopped.
 pub fn running_turn(chat: &str) -> Option<u64> {
     RUN.lock().unwrap().iter().flatten().find(|r| r.chat == chat && !r.stop).map(|r| r.turn)
-        .or_else(|| HOLLOW_RUNS.lock().unwrap().values().find(|r| r.chat == chat && !r.stop).map(|r| r.turn))
+}
+
+/// How many chats Gemini works in now. A subagent's turn counts for the chat that started it.
+pub(crate) fn working_chats() -> usize {
+    let runs = RUN.lock().unwrap();
+    let chats: std::collections::HashSet<&str> = runs.iter().flatten().filter(|r| !r.stop && !r.snapshot)
+        .map(|r| r.worker.as_ref().map_or(r.chat.as_str(), |w| w.parent.as_str())).collect();
+    chats.len()
 }
 
 pub(crate) fn chat_has_run(chat: &str) -> bool {
-    let run = |r: &Run| r.chat == chat || r.worker.as_ref().is_some_and(|w| w.parent == chat);
-    RUN.lock().unwrap().iter().flatten().any(run)
-        || HOLLOW_RUNS.lock().unwrap().values().any(run)
+    RUN.lock().unwrap().iter().flatten()
+        .any(|r| r.chat == chat || r.worker.as_ref().is_some_and(|w| w.parent == chat))
 }
 
 pub(crate) fn turn_active(turn: u64) -> bool {
     RUN.lock().unwrap().iter().flatten().any(|r| r.turn == turn && !r.stop)
-        || HOLLOW_RUNS.lock().unwrap().values().any(|r| r.turn == turn && !r.stop)
 }
 
 /// Keep admission and registration in the same critical section as Stop.
 pub(crate) fn with_shell_admission<T>(turn: u64, start: impl FnOnce(bool) -> Result<T, String>) -> Result<T, String> {
     let runs = RUN.lock().unwrap();
-    let hollow = HOLLOW_RUNS.lock().unwrap();
-    let run = runs.iter().flatten().chain(hollow.values())
+    let run = runs.iter().flatten()
         .find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
     start(run.harness)
 }
 
 pub(crate) fn command_completions(turn: u64, direct: Option<&str>) -> Option<crate::shell::Completions> {
-    if let Some(run) = RUN.lock().unwrap().iter().flatten().find(|r| r.turn == turn && (direct.is_some() || !r.stop)) {
-        return Some(crate::shell::completions(&run.chat, &run.project, direct));
-    }
-    let hollow = HOLLOW_RUNS.lock().unwrap();
-    let run = hollow.values().find(|r| r.turn == turn && (direct.is_some() || !r.stop))?;
+    let runs = RUN.lock().unwrap();
+    let run = runs.iter().flatten().find(|r| r.turn == turn && (direct.is_some() || !r.stop))?;
     Some(crate::shell::completions(&run.chat, &run.project, direct))
 }
 
@@ -3166,15 +2753,7 @@ pub fn run_info(turn: u64) -> Option<RunInfo> {
 // Keep admission through a durable start, so a mode change or Stop cannot race enqueue.
 pub fn with_run_info<T>(turn: u64, f: impl FnOnce(RunInfo) -> T) -> Option<T> {
     let runs = RUN.lock().unwrap();
-    if let Some(r) = runs.iter().flatten().find(|r| r.turn == turn) {
-        return Some(f(RunInfo {
-            chat: r.chat.clone(), project_id: r.project_id.clone(), permission: r.permission,
-            choice: r.seen.as_ref().map(|(m, l)| json!({ "mode": m, "level": l })).or_else(|| r.choice.clone()),
-            worker: r.worker.clone(), stop: r.stop,
-        }));
-    }
-    let hollow = HOLLOW_RUNS.lock().unwrap();
-    hollow.values().find(|r| r.turn == turn).map(|r| f(RunInfo {
+    runs.iter().flatten().find(|r| r.turn == turn).map(|r| f(RunInfo {
         chat: r.chat.clone(), project_id: r.project_id.clone(), permission: r.permission,
         choice: r.seen.as_ref().map(|(m, l)| json!({ "mode": m, "level": l })).or_else(|| r.choice.clone()),
         worker: r.worker.clone(), stop: r.stop,
@@ -3250,6 +2829,28 @@ fn approve_held(id: u64, allow: bool, reason: Option<&str>, remember: bool) -> R
     approve_held_for(None, id, allow, reason, remember)
 }
 
+/// The programs a call the user allows starts for the first time: Auto asks no more about them in this project,
+/// and calls held for nothing else go on. Allowed all the same when they cannot be saved, and asked again then.
+fn remember_first_uses(g: &mut [Option<Run>; PAGES], id: u64) -> Option<String> {
+    let r = g.iter().flatten().find(|r| !r.stop && r.asks.iter().any(|ask| ask.id == id && Instant::now() < ask.due))?;
+    let ask = r.asks.iter().find(|ask| ask.id == id)?;
+    let new = first_uses(&crate::permissions::Rules::active(&r.project_id), r.permission, (&r.project_id, &r.project), &ask.tool, &ask.args);
+    if new.is_empty() { return None; }
+    let project = r.project_id.clone();
+    if let Err(error) = crate::shell::programs::remember(&project, &new) {
+        store::report_error(&format!("{} could not be remembered for this project, so Auto will ask again. {error}", new.join(", ")));
+        return None;
+    }
+    for page in Page::all() {
+        let Some(r) = g[page.i()].as_mut().filter(|r| r.project_id == project && !r.stop) else { continue };
+        let free: Vec<u64> = r.asks.iter().filter(|ask| ask.id != id && ask.tool == "exec_command" && run_policy(r, &ask.tool, &ask.args) == Policy::Allow)
+            .map(|ask| ask.id).collect();
+        for &id in &free { answer(r, id, true, None, false); }
+        if !free.is_empty() { show_ask_in(&*g, page); }
+    }
+    Some(project)
+}
+
 fn approve_held_for(chat: Option<&str>, id: u64, allow: bool, reason: Option<&str>, remember: bool) -> Result<Option<String>, String> {
     let owns = |r: &Run| {
         !r.stop && chat.is_some_and(|chat| r.chat == chat || r.worker.as_ref().is_some_and(|worker| worker.parent == chat))
@@ -3260,24 +2861,15 @@ fn approve_held_for(chat: Option<&str>, id: u64, allow: bool, reason: Option<&st
         let Some(r) = g[page.i()].as_mut() else { continue };
         if chat.is_some() && !owns(r) { continue; }
         let scoped = chat.is_some();
-        let changed = remember_approval(r, id, allow, remember)?;
+        let mut changed = remember_approval(r, id, allow, remember)?;
+        // Only the user's own Allow in the app is remembered, not one a program gave through the local bridge.
+        if allow && !scoped && r.asks.iter().any(|ask| ask.id == id) { changed = remember_first_uses(&mut g, id).or(changed); }
+        let Some(r) = g[page.i()].as_mut() else { continue };
         if answer(r, id, allow, reason, remember) || scoped {
             show_ask_in(&*g, page);
             return Ok(changed);
         }
         if let Some(app) = app() { attention_changed(&app); }
-    }
-    drop(g);
-    let mut h = HOLLOW_RUNS.lock().unwrap();
-    let h_ids: Vec<u64> = h.keys().copied().collect();
-    for sid in h_ids {
-        if let Some(r) = h.get_mut(&sid) {
-            if chat.is_some() && !owns(r) { continue; }
-            let changed = remember_approval(r, id, allow, remember)?;
-            if !answer(r, id, allow, reason, remember) && chat.is_none() { continue; }
-            show_ask_hollow(&h, sid);
-            return Ok(changed);
-        }
     }
     if chat.is_some() { return Err("That approval is no longer active in this chat.".into()); }
     Ok(None)
@@ -3291,35 +2883,11 @@ fn approve_held_for(chat: Option<&str>, id: u64, allow: bool, reason: Option<&st
 pub async fn chat_set_permission(turn: u64, permission: Permission) -> Result<(), String> {
     // Every page's clicks, in page order: the change can reach any turn.
     let _clicks = lock_card_clicks().await;
-    {
-        let mut g = RUN.lock().unwrap();
-        if let Some(r) = g.iter_mut().flatten().find(|r| r.turn == turn && !r.snapshot) {
-            if r.chosen == permission { return Ok(()); }
-            interaction::change_request_mode(r, permission)?;
-            return set_permission_locked(&mut g, turn, permission);
-        }
-    }
-    let mut h = HOLLOW_RUNS.lock().unwrap();
-    let Some((&sid, _)) = h.iter().find(|(_, r)| r.turn == turn && !r.snapshot) else {
-        return Err("That reply has already finished.".into());
-    };
-    let r = h.get_mut(&sid).unwrap();
+    let mut g = RUN.lock().unwrap();
+    let r = g.iter_mut().flatten().find(|r| r.turn == turn && !r.snapshot).ok_or("That reply has already finished.")?;
     if r.chosen == permission { return Ok(()); }
     interaction::change_request_mode(r, permission)?;
-    if app().is_some() && store::chat(&r.chat).is_some() {
-        store::update_chat_atomic(&r.chat, |c| {
-            if let Ok(reply) = c.reply(&r.msg) {
-                if let Some(receipt) = reply.receipt.as_mut() { receipt.mode = permission; }
-                if let Some(label) = reply.mode.as_mut() { *label = relabel(label, permission); }
-            }
-            Ok(())
-        })?;
-    }
-    r.chosen = permission;
-    apply_mode(r, permission);
-    show_ask_hollow(&h, sid);
-    log::add(format!("chat: hollow mode changed to {} during the reply", permission.label()));
-    Ok(())
+    set_permission_locked(&mut g, turn, permission)
 }
 
 async fn lock_card_clicks() -> Vec<tokio::sync::MutexGuard<'static, ()>> {
@@ -3340,26 +2908,42 @@ fn set_permission_locked(g: &mut [Option<Run>; PAGES], turn: u64, permission: Pe
     let r = g.iter_mut().flatten().find(|r| r.turn == turn).ok_or("That reply has already finished.")?;
     if r.harness { return Err("Harness runs keep their sandbox permissions for the step.".into()); }
     if r.chosen == permission { return Ok(()); }
-    if app().is_some() {
+    if app().is_some() || store::chat(&r.chat).is_some() {
         store::update_chat_atomic(&r.chat, |c| {
             let reply = c.reply(&r.msg)?;
             if let Some(receipt) = reply.receipt.as_mut() { receipt.mode = permission; }
             // The reply's label names the mode it now runs in (a plan approved into Auto says Auto).
             if let Some(label) = reply.mode.as_mut() { *label = relabel(label, permission); }
+            if c.parent.is_none() { c.choose_mode(permission); }
             Ok(())
         })?;
     }
     r.chosen = permission;
-    if r.worker.is_none() {
-        let parent = r.chat.clone();
-        agents::restrict(&parent, permission);
-        for worker in g.iter_mut().flatten().filter(|r| r.worker.as_ref().is_some_and(|w| w.parent == parent)) {
-            if worker.chosen.rank() > permission.rank() { worker.chosen = permission; }
-        }
-    }
+    let parent = r.worker.is_none().then(|| r.chat.clone());
     log::add(format!("chat: mode changed to {} during the reply", permission.label()));
+    if let Some(parent) = parent { hold_subagents(g, &parent, permission); }
     rebalance(g);
     Ok(())
+}
+
+/// The chat's subagents, those at work and those that wait, never do more than its mode allows now.
+fn hold_subagents(g: &mut [Option<Run>; PAGES], parent: &str, permission: Permission) {
+    agents::restrict(parent, permission);
+    for worker in g.iter_mut().flatten().filter(|r| r.worker.as_ref().is_some_and(|w| w.parent == parent)) {
+        if worker.chosen.rank() > permission.rank() { worker.chosen = permission; }
+    }
+}
+
+/// The user chose a mode for a chat that runs no reply of its own. Its subagents may still work.
+pub(crate) fn choose_permission(chat: &str, permission: Permission) -> Result<Value, String> {
+    let mut runs = RUN.lock().unwrap();
+    // A reply that started just now runs in the new mode as well.
+    let own = runs.iter().flatten().find(|r| r.chat == chat && r.worker.is_none()).map(|r| r.turn);
+    if let Some(turn) = own { set_permission_locked(&mut runs, turn, permission)?; }
+    let summary = store::organize_chat(chat, |c| { c.choose_mode(permission); Ok(()) })?;
+    hold_subagents(&mut runs, chat, permission);
+    rebalance(&mut runs);
+    Ok(summary)
 }
 
 // A mode change and a card click take effect in the same order on the page and on the server.
@@ -3599,8 +3183,8 @@ fn consent_card_to_value(card: &crate::gemini::protocol::ConsentCard, hop: u32) 
 }
 
 /// The advertised tool a card's sentence names. Gemini writes the name with spaces, in bold
-/// ("Let Gemini use **ask user**?") or in quotes ("Let Gemini use "read file" from Progravity",
-/// docs/gemini-ui.md), and may write the title ("Ask the user"). The longest name or title that
+/// ("Let Gemini use **ask user**?") or in quotes ("Let Gemini use "read file" from Progravity"),
+/// and may write the title ("Ask the user"). The longest name or title that
 /// appears as whole words wins. A question whose card was read as an ordinary tool was answered at
 /// once and never shown (live 2026-12-15, installed 1.0.5).
 fn card_tool(text: &str) -> Option<String> {
@@ -3674,8 +3258,9 @@ async fn wait_for_interactive_card(page: Page, turn_id: u64, tool: &str, card: &
 }
 
 /// Execute a real app turn (`chat_send`, `chat_resend`, or `agents.rs` subagent) over the
-/// hollow-origin `processSession` host without opening a real Gemini WebView2 page (ADR 0023).
+/// hollow-origin `processSession` host without opening a real Gemini WebView2 page.
 /// `follow_up`: a prompt the app sends by itself after the user's message (a retry).
+/// `news`: what commands of the chat had to tell when the user's message went out. A retry keeps it.
 #[expect(clippy::too_many_arguments, reason = "one turn's fixed inputs")]
 async fn turn_hollow(
     app: &AppHandle,
@@ -3685,6 +3270,7 @@ async fn turn_hollow(
     text: &str,
     files: &[attach::Attachment],
     choice: Option<&Value>,
+    news: &mut Option<crate::shell::Completions>,
     follow_up: bool,
 ) -> Result<(Value, String), (Value, String)> {
     use crate::binding::HollowCapture;
@@ -3703,6 +3289,8 @@ async fn turn_hollow(
         (r.turn, r.tools.len(), r.msg.clone(), (!r.harness && r.worker.is_none()).then(|| r.msg.clone()), r.permission, r.harness)
     };
 
+    // A first message sent again in a new conversation, because the first one answered with a refusal.
+    let fresh_retry = follow_up && url.is_none();
     let mut journal = Journal::new(app, chat, &msg, mode, text, url.as_deref());
     journal.attempt.tools_before = previous_tools;
     let tools_after_send = || RUN.lock().unwrap()[slot].as_ref().is_some_and(|r| r.tools.len() > previous_tools);
@@ -3783,7 +3371,8 @@ async fn turn_hollow(
             if hollow::upload_part_count(size) > 1 {
                 status(0);
             }
-            let mime = mime_for_attachment(&f.name, f.image);
+            let mime = mime_of(&f.name, f.image, &mut guard)
+                .map_err(|e| fail(format!("Could not read attachment '{}': {e}", f.name)))?;
             match hollow::upload_from(app, &f.name, mime, size, &mut guard, status, stopped).await {
                 Ok(attachment) => hollow_attachments.push(attachment),
                 Err(e) if e == hollow::UPLOAD_STOPPED || stopped() => return Err(fail(STOPPED.into())),
@@ -3801,8 +3390,11 @@ async fn turn_hollow(
     if let Some(prefix) = request_prefix {
         prompt_text = format!("({} {prefix} followed by a dash and a fresh number for each card.) {prompt_text}", crate::store::CARD_KEY_NOTE);
     }
-    let mut completions = if follow_up { None } else { command_completions(turn_id, None) };
-    if let Some(notice) = completions.as_ref().and_then(crate::shell::Completions::text) {
+    // Asked again in the same conversation, Gemini has it already.
+    let with_news = !follow_up || url.is_none();
+    if !follow_up { *news = command_completions(turn_id, None); }
+    if let Some(batch) = news.as_mut().filter(|_| with_news) { batch.untold(); }
+    if let Some(notice) = news.as_ref().filter(|_| with_news).and_then(crate::shell::Completions::text) {
         prompt_text = format!("{notice}\n\n{prompt_text}");
     }
     let full_prompt = format!("@{entry_title} {prompt_text}");
@@ -3825,7 +3417,7 @@ async fn turn_hollow(
         (None, 0)
     };
 
-    #[cfg(windows)]
+    #[cfg(harness)]
     if harness {
         crate::harness::check_turn_usage(app, chat).await.map_err(fail)?;
     }
@@ -3869,6 +3461,7 @@ async fn turn_hollow(
     let mut last_res = None;
     let mut final_turn_index = base_turn_index;
     let mut stream_err = None;
+    let mut stopped_between = false; // Stop while no stream ran: at a card, or before the next request
     let mut best_title: Option<String> = None;
     let mut best_conv_id: Option<String> = None;
     let mut best_reply_id: Option<String> = None;
@@ -3876,6 +3469,7 @@ async fn turn_hollow(
     let mut skills = false;
     let mut best_token: Option<String> = None;
     let mut live_text = String::new();
+    let mut thinking = thought::Thinking::default();
 
     // Immediately transition UI out of "Sending" into "Thinking" as the stream opens.
     let _ = app.emit(
@@ -3885,9 +3479,10 @@ async fn turn_hollow(
 
     for hop in 0..64u32 {
         if RUN.lock().unwrap()[slot].as_ref().is_none_or(|r| r.turn != turn_id || r.stop) {
+            stopped_between = true;
             break;
         }
-        #[cfg(windows)]
+        #[cfg(harness)]
         if harness && hop > 0 {
             if let Err(error) = crate::harness::check_turn_usage(app, chat).await {
                 stream_err = Some(error);
@@ -3897,6 +3492,7 @@ async fn turn_hollow(
         }
         final_turn_index = req.turn_index;
         let hop_stream_id = format!("h{}", hollow::next_stream_id());
+        thinking.over(); // after a card Gemini's new reply repeats its thoughts so far
         let run_fut = hollow::run_turn_streaming_with_id(
             app,
             &hop_stream_id,
@@ -3915,7 +3511,7 @@ async fn turn_hollow(
                             journal.attempt.conversation_path = Some(path.clone());
                             journal.evidence(Evidence::Reply);
                             if let Err(error) = store::update_chat_atomic(chat, |c| {
-                                if harness || c.url.is_none() { c.url = Some(path.clone()); }
+                                if harness { c.url = Some(path.clone()); } else { keep_address(c, &path, fresh_retry); }
                                 Ok(())
                             }) {
                                 store_failed(app, &error);
@@ -3948,11 +3544,15 @@ async fn turn_hollow(
                         json!([])
                     };
                     // The text between steps goes in the fold as it streams, not only once the reply ends.
-                    let segments = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id).and_then(|r| {
+                    let (segments, steps) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id).map_or((None, 0), |r| {
                         r.trace.set_live(&live_blocks);
-                        r.trace.live(&live_blocks, 0)
+                        (r.trace.live(&live_blocks, 0), r.tools.len())
                     });
-                    let status = if !live_text.is_empty() { "Writing" } else { "Thinking" };
+                    // Without new text Gemini thinks, also between two steps.
+                    let writing = progress.text.is_some() && live_blocks.as_array().is_some_and(|b| !b.is_empty());
+                    let thought = thinking.read(progress.thoughts.as_deref().unwrap_or_default(), steps);
+                    let thought = if writing { thinking.over(); None } else { thought };
+                    let status = if writing { "Writing" } else { "Thinking" };
                     let _ = app.emit(
                         "chat",
                         json!({
@@ -3962,7 +3562,7 @@ async fn turn_hollow(
                             "blocks": live_blocks,
                             "status": status,
                             "segments": segments,
-                            "thoughts": progress.thoughts,
+                            "thought": thought,
                         }),
                     );
                 }
@@ -3970,7 +3570,7 @@ async fn turn_hollow(
             || RUN.lock().unwrap()[slot].as_ref().is_none_or(|r| r.turn != turn_id || r.stop),
         );
         let mut cancelled_by_stop = false;
-        let res = tokio::select! {
+        let mut res = tokio::select! {
             biased;
             _ = wait_for_stop(turn_id) => {
                 cancelled_by_stop = true;
@@ -3999,10 +3599,13 @@ async fn turn_hollow(
                 })
             }
             r = run_fut => r,
+            () = keep_text(page, turn_id) => unreachable!(),
         };
         if cancelled_by_stop {
             log::add(format!("hollow: stop cancelled turn {turn_id}, closing stream {hop_stream_id}"));
-            hollow::close_stream(app, &hop_stream_id).await;
+            // A Stop before the page posted the message: Gemini never got it, so its delivery is no question.
+            let posted = hollow::close_stream(app, &hop_stream_id).await.unwrap_or(true);
+            if let Ok(stopped) = &mut res { stopped.uplink_sent = posted || hop > 0 || best_conv_id.is_some(); }
             log::add(format!("hollow: stop closed stream {hop_stream_id} for turn {turn_id}"));
         }
         match res {
@@ -4034,7 +3637,10 @@ async fn turn_hollow(
                         } else if interactive {
                             match wait_for_interactive_card(page, turn_id, &card_tool_name, &card_val).await {
                                 Some(allow) => allow,
-                                None => break,
+                                None => {
+                                    stopped_between = true;
+                                    break;
+                                }
                             }
                         } else {
                             true
@@ -4086,7 +3692,8 @@ async fn turn_hollow(
         while Instant::now() < grace_deadline {
             let in_flight = HOLLOW_IN_FLIGHT.lock().unwrap().get(&stream_id).copied().unwrap_or(0);
             let now_tools = RUN.lock().unwrap()[slot].as_ref().map_or(0, |r| r.tools.len());
-            if in_flight > 0 || now_tools > initial_tools {
+            if in_flight > 0 || now_tools > initial_tools || !turn_active(turn_id) {
+                stopped_between |= !turn_active(turn_id);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -4129,7 +3736,7 @@ async fn turn_hollow(
             if seen_path.is_some() || tools_after_send() {
                 journal.evidence(if tools_after_send() { Evidence::Tool } else { Evidence::Reply });
                 save_continuation(chat, "conversation link", |c| {
-                    if c.url.is_none() && !partial_path.is_empty() { c.url = Some(partial_path.clone()); }
+                    if !partial_path.is_empty() { keep_address(c, &partial_path, fresh_retry); }
                     if let Some(title) = best_title.as_deref() { c.save_gemini_title(title); }
                     Ok(())
                 });
@@ -4139,26 +3746,27 @@ async fn turn_hollow(
         } else {
             journal.evidence(Evidence::Rejected);
         }
-        return Err(fail(err));
+        return Err((crate::gemini::blocks::markdown_to_blocks(&live_text), err));
     }
-    let res = last_res.ok_or_else(|| fail("Hollow turn produced no result.".into()))?;
+    let mut res = last_res.ok_or_else(|| fail(if stopped_between { STOPPED } else { "Hollow turn produced no result." }.into()))?;
+    res.stopped |= stopped_between;
+    // The hop after consent can fail without repeating text streamed before the card.
+    if (!res.ok || res.stopped) && res.text.is_empty() { res.text = live_text; }
     let mut saved_images: Vec<String> = Vec::new();
     // The images generate_image made in this reply show in its answer too: the work fold closes
     // when the reply ends, and save_image finds them there.
     let made: Vec<String> = RUN.lock().unwrap()[slot].as_ref().filter(|r| r.turn == turn_id).map(|r| tools::generated_media(&r.tools)).unwrap_or_default();
     for url in res.generated_images.iter().take(if harness { 0 } else { 4 }) {
-        match hollow::fetch_media(app, url).await {
-            Ok(media) if !media.base64.is_empty() => {
+        let saved = match hollow::fetch_media(app, url).await {
+            Ok(media) => {
                 use base64::Engine as _;
-                if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&media.base64) {
-                    if let Some(id) = crate::vision::preview::save_generated(chat, &raw) {
-                        saved_images.push(id);
-                    }
-                }
+                base64::engine::general_purpose::STANDARD.decode(&media.base64).ok()
+                    .and_then(|raw| crate::vision::preview::save_generated(chat, &raw))
             }
-            Ok(_) => {}
-            Err(e) => log::add(format!("hollow: generated image fetch skipped: {e}")),
-        }
+            Err(e) => { log::add(format!("hollow: generated image fetch skipped: {e}")); None }
+        };
+        // None keeps its place, so the reply says so there and the next image does not move up.
+        saved_images.push(saved.unwrap_or_default());
     }
     // After Gemini's own images, whose placeholders count from 0; these join at the end.
     saved_images.extend(made);
@@ -4179,7 +3787,11 @@ async fn turn_hollow(
         journal.attempt.conversation_path = (!conv_path.is_empty()).then_some(conv_path.clone());
         if has_delivery_proof {
             journal.evidence(if tools_after_send() { Evidence::Tool } else { Evidence::Reply });
-            if let Some(batch) = &mut completions { batch.delivered(); }
+            // At the usage limit Gemini did not work with it.
+            if let Some(batch) = news.as_mut().filter(|_| with_news && res.usage_limit.is_none()) { batch.delivered(); }
+        } else if res.usage_limit.is_some() {
+            // Gemini refused it at the limit: that is an answer, not an unknown delivery.
+            journal.evidence(Evidence::Rejected);
         } else {
             journal.evidence(Evidence::Pending);
         }
@@ -4190,7 +3802,7 @@ async fn turn_hollow(
     // Save known conversation URL even on Stop so the user can check or continue the chat.
     if !conv_path.is_empty() && (res.stopped || !res.ok) {
         save_continuation(chat, "conversation link", |c| {
-            if c.url.is_none() { c.url = Some(conv_path.clone()); }
+            keep_address(c, &conv_path, fresh_retry);
             if let Some(title) = best_title.as_deref() { c.save_gemini_title(title); }
             Ok(())
         });
@@ -4200,7 +3812,7 @@ async fn turn_hollow(
         if let Some(r) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id && r.tools.is_empty()) {
             r.ever_sent = false;
         }
-        return Err((blocks, format!("Gemini usage limit: {limit}")));
+        return Err((blocks, format!("{USAGE_LIMIT}{limit}")));
     }
     if res.stopped {
         return Err((blocks, STOPPED.into()));
@@ -4219,6 +3831,38 @@ async fn turn_hollow(
         }
     }
     if !res.ok {
+        if res.status_error.as_deref().is_some_and(hollow::reply_timed_out)
+            && blocks.as_array().is_some_and(Vec::is_empty) && !harness
+        {
+            if let Some(cid) = &res.conversation_id {
+                let original = (page.is_main() && req.parent_response_id.is_none() && cards_answered == 0).then_some(&full_prompt);
+                let read = hollow::run_step(app, "saved_answer", json!({ "conversationId": cid, "replyId": res.reply_id, "turnPrompt": original }));
+                let saved = tokio::select! {
+                    biased;
+                    _ = wait_for_stop(turn_id) => return Err((blocks, STOPPED.into())),
+                    value = tokio::time::timeout(Duration::from_secs(8), read) => value,
+                };
+                if let Ok(Ok(answer)) = saved {
+                    let state = answer["state"].as_str().filter(|s| matches!(*s,
+                        "answered" | "card" | "unsupported" | "missing" | "unfinished" | "unavailable")).unwrap_or("unknown");
+                    hollow::append_hollow_log(&format!("recovery history={state} reply_id={}", res.reply_id.is_some()));
+                    if answer["state"] == "answered" {
+                        if let Some(text) = answer["text"].as_str() {
+                            // The old continuation precedes this reply. A later
+                            // message needs the local handoff to see this answer.
+                            save_continuation(chat, "recovered answer", |c| {
+                                c.hollow_token = None;
+                                Ok(())
+                            });
+                            return Ok((crate::gemini::blocks::markdown_to_blocks(text), conv_path));
+                        }
+                    }
+                    if answer["state"] == "unsupported" {
+                        return Err((blocks, "Gemini saved a reply that Progravity could not display. Check the conversation in Gemini before continuing.".into()));
+                    }
+                }
+            }
+        }
         return Err((
             blocks,
             res.status_error.unwrap_or_else(|| "Gemini did not finish the reply.".into()),
@@ -4269,6 +3913,18 @@ async fn turn_hollow(
     });
 
     Ok((blocks, conv_path))
+}
+
+/// The first conversation a chat's reply shows is the chat's own. A retry that starts a new one on
+/// purpose (`replace`) moves the chat there, where the work is, without the old one's continuation.
+fn keep_address(c: &mut store::Chat, path: &str, replace: bool) {
+    if c.url.is_some() {
+        if !replace || c.url.as_deref() == Some(path) { return; }
+        c.hollow_token = None;
+        c.hollow_reply_id = None;
+        c.hollow_turn_index = 0;
+    }
+    c.url = Some(path.into());
 }
 
 /// Where the next turn continues. An atomic save rolls the change back when the file cannot be
@@ -4336,6 +3992,51 @@ pub(crate) fn mime_for_attachment(name: &str, image: bool) -> &'static str {
     }
 }
 
+/// The type Gemini is told an open file has: by its name, or, when the name says nothing (Dockerfile,
+/// .svelte, .diff, no extension at all), plain text if it starts as text. `file` is back at its start.
+pub(crate) fn mime_of(name: &str, image: bool, file: &mut (impl std::io::Read + std::io::Seek)) -> std::io::Result<&'static str> {
+    use std::io::Read;
+    let mime = mime_for_attachment(name, image);
+    if mime != "application/octet-stream" { return Ok(mime); }
+    let mut start = Vec::with_capacity(TEXT_SAMPLE);
+    file.rewind()?;
+    file.by_ref().take(TEXT_SAMPLE as u64).read_to_end(&mut start)?;
+    file.rewind()?;
+    Ok(if starts_as_text(&start) { "text/plain" } else { mime })
+}
+
+const TEXT_SAMPLE: usize = 8 * 1024;
+
+/// Whether a file's first bytes are text: UTF-8 without a zero byte. The last character may be cut.
+fn starts_as_text(start: &[u8]) -> bool {
+    !start.is_empty() && !start.contains(&0)
+        && std::str::from_utf8(start).map_or_else(|e| e.error_len().is_none() && start.len() == TEXT_SAMPLE, |_| true)
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_whose_name_says_nothing_goes_as_text_when_it_is_text() {
+    use std::io::{Cursor, Read};
+    let mime = |name: &str, bytes: &[u8]| {
+        let mut file = Cursor::new(bytes.to_vec());
+        let mime = mime_of(name, false, &mut file).unwrap();
+        let mut rest = vec![];
+        file.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, bytes, "the upload still starts at the first byte");
+        mime
+    };
+    for name in ["Dockerfile", "App.svelte", "fix.diff", "log.jsonl", "Cargo.lock", "LICENSE"] {
+        assert_eq!(mime(name, b"FROM node:22\n"), "text/plain", "{name}");
+        assert_eq!(crate::gemini::hollow::file_kind("text/plain", name), 3, "{name}");
+    }
+    let cut = format!("{}\u{e9}", "x".repeat(TEXT_SAMPLE - 1));
+    assert_eq!(mime("notes", cut.as_bytes()), "text/plain", "the sample ends inside a character");
+    assert_eq!(mime("blob", b"PK\x03\x04\0\0"), "application/octet-stream");
+    assert_eq!(mime("blob", b"\xff\xfe\xfd"), "application/octet-stream");
+    assert_eq!(mime("empty", b""), "application/octet-stream");
+    assert_eq!(mime("clip.mp4", b"text"), "video/mp4", "a known name decides");
+}
+
 #[cfg(test)]
 #[test]
 fn every_kind_of_file_gemini_takes_is_sent_with_its_type() {
@@ -4397,7 +4098,7 @@ pub mod tests {
             "I cannot access the project.",
             "I cannot call update_plan or execute PowerShell commands because no planning or shell-execution tools are available here.",
             "Those tools are not available to me in this chat.",
-            // 4 Neon High after exec_command, and the earlier connector name in research/gemini-mcp.md.
+            // 4 Neon High after exec_command, and the earlier connector name.
             "I cannot run any additional tool calls in this turn, so I cannot poll session 18660.",
             "I cannot invoke additional tool calls in this turn.",
             "I cannot call update_plan or execute shell commands … those tools are not available here",
@@ -4510,7 +4211,7 @@ pub mod tests {
         let titled = crate::gemini::protocol::ConsentCard { prompt_text: "Let Gemini use **Ask the user**?".into(), ..card.clone() };
         assert_eq!(super::consent_card_to_value(&titled, 2).0, "ask_user", "a title names the tool too");
         let quoted = crate::gemini::protocol::ConsentCard { prompt_text: "Let Gemini use \"ask user\" from Progravity".into(), ..card.clone() };
-        assert_eq!(super::consent_card_to_value(&quoted, 2).0, "ask_user", "the quoted form (docs/gemini-ui.md)");
+        assert_eq!(super::consent_card_to_value(&quoted, 2).0, "ask_user", "the quoted form");
         let plain = crate::gemini::protocol::ConsentCard { prompt_text: "Let Gemini use step for you?".into(), ..card.clone() };
         assert_eq!(super::consent_card_to_value(&plain, 2).0, "step_for_you", "no bold or quotes");
         assert_eq!(super::card_tool("Let Gemini use **Run command**?").as_deref(), Some("exec_command"));
@@ -4632,6 +4333,16 @@ pub mod tests {
     }
 
     #[test]
+    fn a_recovered_turn_cannot_repeat_a_completed_command() {
+        let mut r = run(Permission::FullAccess);
+        let dest = Dest { turn: r.turn, chat: r.chat.clone(), msg: r.msg.clone(), worker: None };
+        r.tools.push(json!({"name":"exec_command","args":{"cmd":"echo check"},"summary":"exit 0","ok":true}));
+        r.trace.recovered_steps = 1;
+        assert!(prepare_admission(&mut r, &dest, "exec_command", &json!({"cmd":" echo check "}), Instant::now()).is_err());
+        assert!(prepare_admission(&mut r, &dest, "exec_command", &json!({"cmd":"echo next"}), Instant::now()).is_ok());
+    }
+
+    #[test]
     fn a_generation_confirmation_is_scoped_to_one_matching_call() {
         let mut r = run(Permission::FullAccess);
         let dest = Dest { turn: r.turn, chat: r.chat.clone(), msg: r.msg.clone(), worker: None };
@@ -4687,6 +4398,8 @@ pub mod tests {
         let restricted = [
             ("exec_command", json!({ "cmd": "git push" })),
             ("exec_command", json!({ "cmd": "Invoke-Expression 'x'" })),
+            // The folder counts: in .agents, `ignore` is the file that hides others from Gemini.
+            ("exec_command", json!({ "cmd": "Get-Content ignore", "workdir": ".agents" })),
             ("write_stdin", json!({ "chars": "git clean -fd\n" })),
             ("write_stdin", json!({ "chars": "\n" })),
             ("write_stdin", json!({ "chars": "\n", "kill": "true" })),
@@ -4696,12 +4409,14 @@ pub mod tests {
                 assert_eq!(policy(mode, tool, &args), expected, "{tool} in {mode:?}");
             }
         }
+        assert_eq!(policy(Auto, "exec_command", &json!({ "cmd": "Get-Content ignore", "workdir": "src" })), Policy::Allow);
         assert_eq!(policy(Auto, "write_stdin", &json!({ "chars": "", "session_id": 3 })), Policy::Allow);
         assert_eq!(policy(Auto, "write_stdin", &json!({ "chars": "anything", "kill": true })), Policy::Allow);
         let all = ["list_context_folders", "list_files", "read_file", "view_media", "glob", "grep_search", "read_many_files", "recall", "update_plan", "ask_user", "step_for_you", "use_skill", "remember", "exit_plan_mode", "edit_file", "write_file", "save_image", "generate_image", "generate_video", "generate_music", "deep_research", "exec_command", "write_stdin", "list_actions", "run_action", "web_fetch", "screenshot", "mcp_list_tools", "mcp_call", "no_such_tool"];
         let advertised: Vec<String> = tools::list().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
         assert!(advertised.iter().all(|t| all.contains(&t.as_str())), "a new tool needs a row in this table");
         for t in all {
+            let safe = if t == "remember" { json!({ "scope": "project", "text": "x" }) } else { safe.clone() };
             let looks = tools::READ_ONLY.contains(&t);
             // `safe` has no path: generate_image then only makes and shows an image.
             let allowed = looks || matches!(t, "exit_plan_mode" | "remember" | "generate_image" | "generate_video" | "generate_music");
@@ -4714,6 +4429,17 @@ pub mod tests {
             } else { Policy::Ask }, "{t} in Accept edits");
             assert_eq!(policy(Auto, t, &safe), if matches!(t, "run_action" | "screenshot" | "mcp_list_tools" | "mcp_call") { Policy::Ask } else { Policy::Allow }, "{t} in Auto");
             assert_eq!(policy(FullAccess, t, &safe), Policy::Allow, "{t} in Full access");
+        }
+        // A note for every project is asked about, and no saved rule stands in for the user's answer.
+        let (own, global) = (json!({ "scope": "project", "text": "x" }), json!({ "scope": "global", "text": "x" }));
+        let rule = serde_json::from_value(json!({ "id": "r", "effect": "allow", "kind": "tool", "pattern": "remember" })).unwrap();
+        let rules = crate::permissions::Rules::of(vec![rule]);
+        for mode in modes {
+            assert_eq!(policy_with_rules(&rules, mode, "remember", &own), Policy::Allow, "{mode:?}");
+            for args in [&global, &json!({ "text": "x" })] {
+                assert_eq!(policy_with_rules(&rules, mode, "remember", args), if mode == FullAccess { Policy::Allow } else { Policy::Ask }, "{args} in {mode:?}");
+            }
+            assert_eq!(mode_note(mode, false).contains("scope global") || mode_note(mode, false).contains("global memory notes"), mode != FullAccess, "{mode:?}");
         }
         // With a path it writes a project file, so it follows write_file.
         let saved = json!({ "prompt": "a cube", "path": "assets/cube.png" });
@@ -4815,8 +4541,12 @@ pub mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_subagent_turn_belongs_to_its_parent() {
         let _runs = RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = crate::test_dir::test_dir();
+        store::load(fixture.path().join("chats.json")).unwrap();
         let worker = Worker { job: "j1".into(), handle: "agent-1".into(), parent: "c".into(), tools: Some(vec!["read_file".into()]) };
         RUN.lock().unwrap()[0] = Some(run(Permission::Ask));
         RUN.lock().unwrap()[1] = Some(Run { turn: 9, chat: "w".into(), worker: Some(worker.clone()), ..run(Permission::Ask) });
@@ -4845,6 +4575,60 @@ pub mod tests {
         assert!(stop_worker("j1") && !stop_worker("j2"));
         assert!(RUN.lock().unwrap()[1].as_ref().unwrap().stop);
         RUN.lock().unwrap()[1] = None;
+    }
+
+    #[test]
+    fn a_message_to_a_reply_that_is_stopping_says_to_send_it_again() {
+        let _runs = RUNS.blocking_lock();
+        RUN.lock().unwrap()[0] = Some(Run { stop: true, ..run(Permission::Auto) });
+        for send in [interaction::queue_message, interaction::steer_message] {
+            assert_eq!(send(7, "And then?").unwrap_err(), "This reply is stopping. Send it again in a moment.");
+        }
+        RUN.lock().unwrap()[0] = None;
+    }
+
+    /// A subagent's question shows in the parent's running reply, and alone in the parent chat when none
+    /// runs, where it can still be answered.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_subagents_question_is_shown_after_the_parents_reply_ended() {
+        let _runs = RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = crate::test_dir::test_dir();
+        store::load(fixture.path().join("chats.json")).unwrap();
+        *RUN.lock().unwrap() = [const { None }; PAGES];
+        let worker = |n: u64| Worker { job: format!("j{n}"), handle: format!("agent-{n}"), parent: "c".into(), tools: None };
+        RUN.lock().unwrap()[0] = Some(run(Permission::Ask));
+        for (slot, n) in [(1, 1), (2, 2)] {
+            RUN.lock().unwrap()[slot] = Some(Run { turn: 20 + n, chat: format!("w{n}"), worker: Some(worker(n)), ..run(Permission::Ask) });
+        }
+        let hold = |page: usize| tokio::spawn(async move {
+            authorize_in(Page::from_entry(page), &mut None, &mut None, "exec_command", &json!({ "cmd": "npm test" }), Instant::now()).await
+        });
+        let (first, second) = (hold(1), hold(2));
+        settle().await;
+        let event = |page: usize| approval_event(&*RUN.lock().unwrap(), Page::from_entry(page)).unwrap();
+        assert_eq!((&event(1)["turn"], &event(1)["ask"]["worker"], &event(1)["detached"]), (&json!(7), &json!("agent-1"), &Value::Null));
+        let shown = open_asks("c");
+        assert_eq!((shown.len(), &shown[0]["turn"], &shown[0]["detached"]), (1, &json!(7), &Value::Null), "the running reply shows one");
+        assert_eq!(running_reply(), Some(json!({ "chat": "c", "turn": 7 })));
+
+        finish_run(Page::MAIN, false).await;
+        for (page, turn) in [(1, 21), (2, 22)] {
+            let event = event(page);
+            assert_eq!((&event["chat"], &event["turn"], &event["detached"]), (&json!("c"), &json!(turn), &json!(true)));
+            assert_eq!(event["ask"]["args"]["cmd"], "npm test");
+        }
+        assert_eq!(running_reply(), None, "a subagent is no reply of the user's");
+        let open = open_asks("c");
+        assert_eq!(open.len(), 2, "each subagent has its own card");
+        assert_eq!(working_chats(), 1, "both work for one chat");
+        approve(open[0]["ask"]["id"].as_u64().unwrap(), true, None);
+        approve(open[1]["ask"]["id"].as_u64().unwrap(), false, None);
+        assert!(first.await.unwrap().is_ok() && second.await.unwrap().unwrap_err().contains("denied"));
+        assert_eq!(event(1)["ask"], Value::Null, "an answered card goes away");
+        assert!(open_asks("c").is_empty());
+        *RUN.lock().unwrap() = [const { None }; PAGES];
     }
 
     fn waiting() -> Vec<(u64, Value)> {
@@ -4993,9 +4777,9 @@ pub mod tests {
 
         // Auto allows at once and leaves nothing behind for a later Ask first.
         RUN.lock().unwrap()[0] = Some(run(Permission::Auto));
-        assert!(authorize("exec_command", &cmd("x"), Instant::now()).await.is_ok());
+        assert!(authorize("exec_command", &cmd("npm test"), Instant::now()).await.is_ok());
         chat_set_permission(7, Permission::Ask).await.unwrap();
-        let d = tokio::spawn(async move { authorize("exec_command", &cmd("x"), Instant::now()).await });
+        let d = tokio::spawn(async move { authorize("exec_command", &cmd("npm test"), Instant::now()).await });
         settle().await;
         assert_eq!(waiting().len(), 1, "Auto left no approval for Ask first to spend");
         let deletion = tokio::spawn(async move { authorize("exec_command", &cmd("del x"), Instant::now()).await });
@@ -5071,7 +4855,7 @@ pub mod tests {
         settle().await;
         assert!(waiting().is_empty());
 
-        // Entry 2 admits only the turn on page 2 (ADR 0006).
+        // Entry 2 admits only the turn on page 2.
         let on_extra = |tool: &'static str| async move { authorize_in(Page::EXTRA, &mut None, &mut None, tool, &json!({}), Instant::now()).await };
         RUN.lock().unwrap()[0] = Some(run(Permission::Auto));
         assert!(on_extra("read_file").await.unwrap_err().contains("Progravity 2"), "page 1's turn does not admit entry 2");
@@ -5181,6 +4965,9 @@ pub mod tests {
         assert!(notes.iter().enumerate().all(|(i, n)| notes.iter().skip(i + 1).all(|m| m != n)));
         assert!(mode_note(Auto, false).contains("ask_user") && mode_note(Ask, false).contains("Ask first"));
         assert_ne!(mode_note(Plan, true), mode_note(Plan, false), "a subagent in Plan reports to its parent");
+        for mode in [Plan, Ask, AcceptEdits, Auto, FullAccess] {
+            assert!(!interaction::TOOLS.iter().any(|t| mode_note(mode, true).contains(t)), "a subagent cannot ask the user: {mode:?}");
+        }
     }
 
     #[test]
@@ -5203,8 +4990,7 @@ pub mod tests {
         store::load(path.clone()).unwrap();
         let project = store::add_project(fixture.path().to_string_lossy().into());
         let chat = store::start_turn(None, &[], None, &project.id, "Continue", Default::default(), None).unwrap();
-        let good = std::fs::read(&path).unwrap();
-        std::fs::write(&path, b"{ not json").unwrap();
+        store::refuse_saves_for_test(&path, true);
         // The old atomic save rolled back, so the next turn continued from the earlier reply.
         assert!(store::update_chat_atomic(&chat, |c| { c.hollow_token = Some("lost".into()); Ok(()) }).is_err());
         assert_eq!(store::chat(&chat).unwrap().hollow_token, None);
@@ -5215,9 +5001,9 @@ pub mod tests {
         });
         let kept = store::chat(&chat).unwrap();
         assert_eq!((kept.hollow_token.as_deref(), kept.hollow_turn_index), (Some("next"), 4));
-        std::fs::write(&path, good).unwrap();
+        store::refuse_saves_for_test(&path, false);
         store::save_chats().unwrap();
-        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let saved = store::saved_for_test(&path);
         assert!(saved.to_string().contains("\"next\""), "the next save writes the kept continuation");
     }
 
@@ -5247,7 +5033,7 @@ pub mod tests {
         let project = store::add_project(main.to_string_lossy().into());
         let primary = crate::files::workspace_root(&project.id, None).unwrap();
         let command = if cfg!(windows) {
-            "Set-Content -LiteralPath bang-workspace.txt -Value main-workspace; echo main-workspace"
+            "Set-Content -LiteralPath bang-workspace.txt -Encoding ascii -Value main-workspace; echo main-workspace"
         } else { "echo main-workspace > bang-workspace.txt; echo main-workspace" };
         let first = crate::shell::run_bang(command, &primary).await.unwrap();
         assert_eq!(first.exit_code, Some(0));
@@ -5261,7 +5047,7 @@ pub mod tests {
         })).unwrap();
         let root = crate::files::workspace_root(&project.id, Some(&id)).unwrap();
         let command = if cfg!(windows) {
-            "Set-Content -LiteralPath bang-workspace.txt -Value isolated; echo 'token=example-secret'; echo ('λ' * 22000)"
+            "Set-Content -LiteralPath bang-workspace.txt -Encoding ascii -Value isolated; echo 'token=example-secret'; echo ('λ' * 22000)"
         } else { "echo isolated > bang-workspace.txt; echo 'token=example-secret'; printf '%22000s' x" };
         let second = crate::shell::run_bang(command, &root).await.unwrap();
         assert_eq!(second.exit_code, Some(0));
@@ -5310,73 +5096,40 @@ pub mod tests {
         let project = store::add_project(fixture.path().to_string_lossy().into());
         let sid = 77_001u64;
         let turn = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
-        let started = Instant::now();
-        {
-            let mut h = HOLLOW_RUNS.lock().unwrap();
-            h.insert(sid, Run {
-                harness: false,
-                snapshot: false, confirmed_media: None,
-                turn,
-                queued_id: None,
-                project_id: project.id.clone(),
-                project: PathBuf::from("."),
-                chat: "hollowchat1".into(),
-                tools: Vec::new(),
-                trace: reply_trace::Trace::default(),
-                stop: false,
-                page_failed: false, generated: vec![],
-                sent: Some(started),
-                chosen: Permission::Ask,
-                permission: Permission::Ask,
-                permission_version: 1,
-                msg: "hollowmsg1".into(),
-                blocked: false,
-                asks: Vec::new(),
-                results: Vec::new(),
-                choice: None,
-                seen: None,
-                ever_sent: true,
-                worker: None,
-                gate: None,
-                card_error: None,
-                question_keys: std::collections::HashSet::new(),
-                has_input: false,
-                steering: false,
-            });
-        }
+        let pair = [
+            store::Message { role: "user".into(), text: "Write".into(), ..Default::default() },
+            store::Message { id: "hollowmsg1".into(), role: "gemini".into(), ..Default::default() },
+        ];
+        let chat = store::start_turn(None, &[], None, &project.id, "Write", pair, None).unwrap();
+        *RUN.lock().unwrap() = [const { None }; PAGES];
+        RUN.lock().unwrap()[0] = Some(Run {
+            turn, project_id: project.id.clone(), project: PathBuf::from("."), chat: chat.clone(), msg: "hollowmsg1".into(),
+            sent: Some(Instant::now()), permission_version: 1, ..run(Permission::Ask)
+        });
+        HOLLOW_PAGE_SLOT.lock().unwrap().insert(sid, Page::MAIN);
+        let call = |tool: &'static str, args: Value| async move {
+            authorize_caller(crate::binding::Caller::Hollow(sid), &mut None, &mut None, tool, &args, Instant::now()).await
+        };
+        // A stream without a running turn is refused.
+        let unknown = authorize_caller(crate::binding::Caller::Hollow(sid + 1), &mut None, &mut None,
+            "read_file", &json!({}), Instant::now()).await;
+        assert!(unknown.unwrap_err().contains("so this call was refused"));
 
         // 1. Permission::Ask holds write_file until approve_held wakes it.
-        assert!(while_idle(|chat, _| chat == "hollowchat1", "running", || ()).is_err());
-        let waiter = tokio::spawn(async move {
-            let mut dest = None;
-            let mut reason = None;
-            authorize_caller(
-                crate::binding::Caller::Hollow(sid),
-                &mut dest,
-                &mut reason,
-                "write_file",
-                &json!({ "path": "a.txt", "content": "hi" }),
-                Instant::now(),
-            )
-            .await
-        });
-        let ask_id = loop {
-            if let Some(id) = HOLLOW_RUNS.lock().unwrap().get(&sid).and_then(|r| r.asks.first()).map(|a| a.id) {
-                break id;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
-        assert_eq!(own_ask(&HOLLOW_RUNS.lock().unwrap()[&sid]).unwrap()["suggest_rule"]["pattern"], "write_file");
+        assert!(while_idle(|id, _| id == chat, "running", || ()).is_err());
+        let waiter = tokio::spawn(call("write_file", json!({ "path": "a.txt", "content": "hi" })));
+        while waiting().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        let ask_id = waiting()[0].0;
+        assert_eq!(own_ask(RUN.lock().unwrap()[0].as_ref().unwrap()).unwrap()["suggest_rule"]["pattern"], "write_file");
         assert_eq!(approve_held(ask_id, true, None, true).unwrap().as_deref(), Some(project.id.as_str()));
         assert!(waiter.await.unwrap().is_ok());
         store::load(path).unwrap();
         let args = json!({ "path": "again.txt", "content": "hi" });
-        let admitted = tokio::time::timeout(Duration::from_secs(1),
-            authorize_hollow(sid, &mut None, &mut None, "write_file", &args, Instant::now())).await;
+        let admitted = tokio::time::timeout(Duration::from_secs(1), call("write_file", args.clone())).await;
         let admitted = admitted.unwrap().unwrap();
         {
-            let mut hollow = HOLLOW_RUNS.lock().unwrap();
-            let run = hollow.get_mut(&sid).unwrap();
+            let mut runs = RUN.lock().unwrap();
+            let run = runs[0].as_mut().unwrap();
             assert!(recheck_hook_admission(run, &admitted, "write_file", &args).is_ok());
             run.permission_version += 1;
             assert!(recheck_hook_admission(run, &admitted, "write_file", &args).is_err());
@@ -5417,56 +5170,55 @@ pub mod tests {
             Policy::RuleDenied("run_action".into()));
         chat_set_permission(turn, Permission::FullAccess).await.unwrap();
         for tool in ["write_file", "screenshot", "run_action"] {
-            let error = authorize_hollow(sid, &mut None, &mut None, tool, &args, Instant::now()).await.unwrap_err();
+            let error = call(tool, args.clone()).await.unwrap_err();
             assert!(error.contains(&format!("(deny: {tool})")));
         }
-        let error = authorize_hollow(sid, &mut None, &mut None, "mcp_call", &mcp, Instant::now()).await.unwrap_err();
+        let error = call("mcp_call", mcp.clone()).await.unwrap_err();
         assert!(error.contains("(deny: build)"));
         store::update_project_rules(&project.id, |rules| { rules.clear(); Ok(true) }).unwrap();
         chat_set_permission(turn, Permission::Ask).await.unwrap();
 
         // 2. Mid-turn chat_set_permission(AcceptEdits) settles a held write_file and admits it.
-        let waiter2 = tokio::spawn(async move {
-            let mut dest = None;
-            let mut reason = None;
-            authorize_caller(
-                crate::binding::Caller::Hollow(sid),
-                &mut dest,
-                &mut reason,
-                "write_file",
-                &json!({ "path": "b.txt", "content": "hi" }),
-                Instant::now(),
-            )
-            .await
-        });
-        while HOLLOW_RUNS.lock().unwrap().get(&sid).is_none_or(|r| r.asks.is_empty()) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let waiter2 = tokio::spawn(call("write_file", json!({ "path": "b.txt", "content": "hi" })));
+        while waiting().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
         chat_set_permission(turn, Permission::AcceptEdits).await.unwrap();
         assert!(waiter2.await.unwrap().is_ok());
 
         // 3. chat_stop(Some(turn)) settles a held exec_command with STOPPED and marks turn stopped.
-        let waiter3 = tokio::spawn(async move {
-            let mut dest = None;
-            let mut reason = None;
-            authorize_caller(
-                crate::binding::Caller::Hollow(sid),
-                &mut dest,
-                &mut reason,
-                "exec_command",
-                &json!({ "cmd": "rm -rf foo" }),
-                Instant::now(),
-            )
-            .await
-        });
-        while HOLLOW_RUNS.lock().unwrap().get(&sid).is_none_or(|r| r.asks.is_empty()) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let waiter3 = tokio::spawn(call("exec_command", json!({ "cmd": "rm -rf foo" })));
+        while waiting().is_empty() { tokio::time::sleep(Duration::from_millis(10)).await; }
         chat_stop(Some(turn));
         assert_eq!(waiter3.await.unwrap().unwrap_err(), STOPPED);
         assert!(!turn_active(turn));
 
-        HOLLOW_RUNS.lock().unwrap().remove(&sid);
+        HOLLOW_PAGE_SLOT.lock().unwrap().remove(&sid);
+        RUN.lock().unwrap()[0] = None;
+    }
+
+    /// A command can outlast its reply (the wait for calls in flight ends after 10 s): its step is
+    /// still saved in the reply it belongs to, and shows in the work fold.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_call_that_outlasts_its_reply_is_saved_by_its_destination() {
+        let _runs = RUNS.lock().await;
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = crate::test_dir::test_dir();
+        store::load(fixture.path().join("chats.json")).unwrap();
+        let project = store::add_project(fixture.path().to_string_lossy().into());
+        let pair = [
+            store::Message { role: "user".into(), text: "Build".into(), ..Default::default() },
+            store::Message { id: "late".into(), role: "gemini".into(), done: Some(1), segments: Some(json!({ "work": [], "answer": [] })), ..Default::default() },
+        ];
+        let chat = store::start_turn(None, &[], None, &project.id, "Build", pair, None).unwrap();
+        *RUN.lock().unwrap() = [const { None }; PAGES];
+        let dest = Dest { turn: 77, chat: chat.clone(), msg: "late".into(), worker: None };
+        let event = json!({ "name": "exec_command", "args": { "cmd": "npm run build" }, "ok": true, "summary": "exit 0" });
+        tool_event_caller(crate::binding::Caller::Hollow(77_100), Page::MAIN, Some(dest), event, &mut json!({}), None, 5).await;
+        let saved = store::chat(&chat).unwrap();
+        let reply = saved.messages.last().unwrap();
+        assert_eq!(reply.tools.len(), 1);
+        assert_eq!(reply.tools[0]["summary"], "exit 0");
+        assert_eq!(reply.segments.as_ref().unwrap()["work"], json!([{ "tool": 0 }]));
     }
 
 }

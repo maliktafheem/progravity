@@ -4,10 +4,17 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { RadioGroup } from '@base-ui/react/radio-group';
 import { Radio } from '@base-ui/react/radio';
 import { Switch } from '@base-ui/react/switch';
-import { openLink } from './store';
+import { keep, kept, openLink, useApp } from './store';
 import { tabKey } from './logic';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
+
+/** `useState` for text typed into a card or a page: kept under `key` when that goes from the screen, also
+ *  across a restart, until `keep(key)` drops it (sent, saved or cancelled). */
+export function useKept<T>(key: string, empty: T): [T, (next: T | ((now: T) => T)) => void] {
+  const now = useApp(s => s.kept[key]);
+  return [now ? now.value as T : empty, next => keep(key, typeof next === 'function' ? (next as (now: T) => T)(kept<T>(key) ?? empty) : next)];
+}
 
 /** Focus is nowhere useful: on the page itself, or on a control that has gone or been disabled. */
 export const focusLost = (a: Element | null) => !a || a === document.body || !a.isConnected || (a as HTMLButtonElement).disabled;
@@ -56,11 +63,6 @@ export function Mark({ size = 18, className }: { size?: number; className?: stri
 }
 
 type Variant = 'primary' | 'secondary' | 'ghost';
-const VARIANTS: Record<Variant, string> = {
-  primary: 'bg-primary text-on-primary shadow-[0_1px_2px_rgb(0_0_0/0.18)] hover:opacity-92 active:opacity-85 font-medium',
-  secondary: 'bg-surface text-text border border-line-2 shadow-[var(--card-shadow)] hover:bg-raised active:bg-select font-medium',
-  ghost: 'text-text-2 hover:bg-fill hover:text-text active:bg-raised',
-};
 
 /** A web link. It opens only in the system browser (the core accepts http and https); a middle
  *  click or Shift+click must never open it in a new window of this app's browser engine. */
@@ -74,7 +76,7 @@ export function Button({ variant = 'secondary', className, ...p }: ComponentProp
       type="button"
       data-variant={variant}
       {...p}
-      className={cx('inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-3 text-sm whitespace-nowrap transition-colors disabled:pointer-events-none disabled:opacity-50', VARIANTS[variant], className)}
+      className={cx('btn', `btn-${variant}`, className)}
     />
   );
 }
@@ -101,7 +103,7 @@ export function IconButton({ label, children, className, tipSide, ...p }: Compon
         type="button"
         aria-label={label}
         {...p}
-        className={cx('inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-40', className)}
+        className={cx('icon-btn', className)}
       >
         {children}
       </button>
@@ -148,22 +150,25 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
 }
 
 /** One part of the window that fails to draw shows a short line in its place; the rest keeps working
- *  (a render error would otherwise blank the whole window). `what` names the part: "message", "panel". */
-export class Safe extends Component<{ what: string; children: ReactNode }, { error: string | null; copied: boolean }> {
+ *  (a render error would otherwise blank the whole window). `what` names the part: "message", "panel". With
+ *  `onClose` it is a dialog: the line floats over the page, and Close shuts the dialog. */
+export class Safe extends Component<{ what: string; onClose?: () => void; children: ReactNode }, { error: string | null; copied: boolean }> {
   state = { error: null as string | null, copied: false };
   static getDerivedStateFromError(e: unknown) { return { error: e instanceof Error ? `${e.name}: ${e.message}` : String(e) }; }
   componentDidCatch(e: unknown, info: { componentStack?: string | null }) { console.error(`[Safe ${this.props.what}]`, e, info.componentStack); }
   render() {
-    const { error, copied } = this.state;
+    const { error, copied } = this.state, { onClose } = this.props;
     if (error == null) return this.props.children;
     const small = 'rounded-md px-1.5 py-0.5 font-medium text-text-2 hover:bg-fill hover:text-text';
     return (
-      <div role="alert" className="my-2 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-line bg-fill/60 px-3 py-2 text-xs text-muted">
+      <div role="alert" className={cx('flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-line px-3 py-2 text-xs text-muted',
+        onClose ? 'fixed bottom-6 left-1/2 z-50 -translate-x-1/2 bg-surface shadow-[var(--pop-shadow)]' : 'my-2 bg-fill/60')}>
         <span>Couldn't show this {this.props.what}.</span>
         <button type="button" className={small} onClick={() => this.setState({ error: null })}>Try again</button>
         <button type="button" className={small} onClick={() => void navigator.clipboard.writeText(error).then(() => this.setState({ copied: true }))}>
           {copied ? 'Copied' : 'Copy details'}
         </button>
+        {onClose && <button type="button" className={small} onClick={() => { onClose(); this.setState({ error: null }); }}>Close</button>}
       </div>
     );
   }
@@ -172,7 +177,7 @@ export class Safe extends Component<{ what: string; children: ReactNode }, { err
 const SETUP_STEPS = ['Privacy', 'Connection', 'Gemini'] as const;
 
 /** Where the first run is: the privacy notice, the stable address (or Skip), then Gemini's sign-in and
- *  setup. The workspace opens after the last (owner, 2026-12-14). */
+ *  setup. The workspace opens after the last. */
 export function SetupSteps({ at }: { at: 0 | 1 | 2 }) {
   return (
     <ol aria-label="First-time setup" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">

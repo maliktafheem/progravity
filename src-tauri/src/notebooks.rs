@@ -1,9 +1,9 @@
-//! Gemini notebooks (owner, 2026-12-19: "Build it, with a switch", on by default). Each project
+//! Gemini notebooks (a switch in Settings, on by default). Each project
 //! gets one notebook per Google account, "Progravity: <project>", and chats without a project share
 //! "Progravity: Chats", so Gemini's own history stays tidy. A chat's conversation moves in when its
 //! turn ends (`MUAZcd`, one per request); chats from before move together on the first sync.
 //!
-//! Gemini follows Progravity's deletions (owner, 2026-12-20): a chat deleted here has its Gemini
+//! Gemini follows Progravity's deletions: a chat deleted here has its Gemini
 //! conversations deleted, and a removed project its notebooks. Each account does its part when it
 //! is the active one, switch or not.
 //!
@@ -21,7 +21,6 @@ use tauri::AppHandle;
 
 pub const PREFIX: &str = "Progravity: ";
 const FILE: &str = "notebooks.json";
-const LIMIT: u64 = 1 << 20;
 /// An account whose notebooks could not be read or made is left alone this long.
 const BACKOFF: Duration = Duration::from_secs(30 * 60);
 /// Between two requests, so a first sync of many chats stays gentle with Google.
@@ -164,7 +163,7 @@ fn path() -> Result<PathBuf, String> {
 
 fn load(path: &Path) -> Result<Saved, String> {
     let _file = FILE_LOCK.lock().unwrap();
-    Ok(store::load_json(path, LIMIT)?.unwrap_or_default())
+    Ok(store::load_critical(path, |_| true)?.unwrap_or_default())
 }
 
 /// Change the saved file and return what it now holds.
@@ -174,10 +173,9 @@ fn update(path: &Path, change: impl FnOnce(&mut Saved)) -> Result<Saved, String>
 }
 
 fn update_locked(path: &Path, change: impl FnOnce(&mut Saved)) -> Result<Saved, String> {
-    let mut saved: Saved = store::load_json(path, LIMIT)?.unwrap_or_default();
+    let mut saved: Saved = store::load_critical(path, |_| true)?.unwrap_or_default();
     change(&mut saved);
-    let bytes = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
-    store::save_json::<Saved>(path, &bytes, LIMIT)?;
+    store::save_critical(path, &saved, |_| true)?;
     Ok(saved)
 }
 
@@ -355,10 +353,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_damaged_file_goes_back_to_its_last_good_copy_and_never_stops_a_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let gone = |url: &str| update(&path, |s| { s.gone.entry("a".into()).or_default().insert(url.into()); });
+        gone("/app/1").unwrap();
+        gone("/app/2").unwrap();
+        std::fs::write(&path, "{damaged").unwrap();
+        let saved = gone("/app/3").unwrap();
+        assert_eq!(saved.gone["a"].iter().collect::<Vec<_>>(), ["/app/1", "/app/3"]);
+        assert!(store::notices_for_test().iter().any(|n| n.contains("your Gemini notebooks")));
+        // With no good copy either, the message says which file it is.
+        for name in [FILE, "notebooks.json.last-good"] { std::fs::write(dir.path().join(name), "{damaged").unwrap(); }
+        assert!(gone("/app/4").err().unwrap().starts_with("notebooks.json is corrupt."));
+    }
+
+    #[test]
     fn a_notebook_is_named_after_its_project_and_twins_say_their_folder() {
         let p = |id: &str, name: &str, path: &str| store::Project { id: id.into(), name: name.into(), path: path.into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false };
-        let (a, b, c) = (p("a", "app", r"C:\work\app"), p("b", "App", r"D:\home\App"), p("c", "site\u{7}", r"C:\site"));
+            context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false };
+        let (a, b, c) = if cfg!(windows) { (r"C:\work\app", r"D:\home\App", r"C:\site") } else { ("/work/app", "/mnt/home/App", "/site") };
+        let (a, b, c) = (p("a", "app", a), p("b", "App", b), p("c", "site\u{7}", c));
         let all = [a.clone(), b.clone(), c.clone()];
         assert_eq!(name(&a, &all), "Progravity: app (work)");
         assert_eq!(name(&b, &all), "Progravity: App (home)");

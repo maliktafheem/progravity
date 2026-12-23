@@ -4,7 +4,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { Dialog } from '@base-ui/react/dialog';
 import { AlertTriangle, GitBranch, GitMerge, Layers, Trash2, X } from 'lucide-react';
 import { closeWorktreeDialog, createWorktreeChat, handoffWorktree, removeWorktree, useApp } from './store';
-import { plainPath } from './logic';
+import { findChat, plainPath } from './logic';
 import { Button, cx, IconButton, Tip } from './ui';
 
 export function WorktreeDialog() {
@@ -25,7 +25,7 @@ export function WorktreeDialog() {
 
   const project = target?.mode === 'create' ? projects.find(p => p.id === target.project) : null;
   const chat = target?.mode === 'handoff'
-    ? (chats.find(c => c.id === target.chat) ?? archived?.find(c => c.id === target.chat) ?? null)
+    ? findChat({ chats, archived }, target.chat) ?? null
     : null;
   const wt = chat?.worktree ?? null;
 

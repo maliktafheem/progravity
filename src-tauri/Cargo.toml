@@ -1,7 +1,7 @@
 [package]
 name = "progravity"
 default-run = "progravity"
-version = "1.0.12"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -9,6 +9,12 @@ publish = false
 [[bin]]
 name = "progravity-cli"
 path = "src/bin/progravity-cli.rs"
+
+[features]
+default = ["harness"]
+# Harness², the team's own tool for improving Progravity (Windows only). Development builds have it;
+# releases and the build commands in the README leave it out (--no-default-features).
+harness = ["dep:flatbuffers"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -73,7 +79,7 @@ codegen-units = 16
 incremental = true
 
 [target.'cfg(windows)'.dependencies]
-flatbuffers = "=25.12.19"
+flatbuffers = { version = "=25.12.19", optional = true }
 subtle = "2.6.1"
 webview2-com = "0.39.1"
 windows = { version = "0.62.2", features = ["Data_Pdf", "Data_Xml_Dom", "Graphics_Imaging", "Storage_FileProperties", "Storage_Streams", "UI_Notifications", "Wdk_System_SystemServices", "Win32_Graphics_Dwm", "Win32_Globalization", "Win32_Graphics_Gdi", "Win32_Networking_WinHttp", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WinRT", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

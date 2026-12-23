@@ -57,7 +57,7 @@ fn same_secret(presented: &str, saved: &str) -> bool {
     std::hint::black_box(a.iter().zip(b.iter()).fold(0u8, |diff, (x, y)| diff | (x ^ y))) == 0
 }
 
-/// Custom-app entries, one per Gemini page that can run at once (ADR 0006). Each has its own
+/// Custom-app entries, one per Gemini page that can run at once. Each has its own
 /// OAuth client, tokens and relay host; a credential of one entry is refused by every other.
 pub const ENTRIES: usize = 4;
 
@@ -303,7 +303,7 @@ impl Live {
 }
 
 /// `connection.json` and its last good copy on disk: `Saved` in a DPAPI envelope for the Windows
-/// user (ADR 0015). A plaintext file from before is still read; the next save protects it.
+/// user. A plaintext file from before is still read; the next save protects it.
 struct Stored {
     saved: Saved,
     protected: bool,
@@ -885,8 +885,8 @@ const MAX_CALL_HOLD: Duration = Duration::from_secs(120);
 
 /// Debug builds with PROGRAVITY_HOLD_CALL_MS=<ms>: how long every `tools/call` waits before it
 /// counts as arrived, so the call reaches binding as a late call. This makes the attribution
-/// check "a call held across Stop" repeatable instead of needing Stop inside a 1–3 s window
-/// (docs/research/tool-call-attribution.md). Release builds never hold a call: the call site is
+/// check "a call held across Stop" repeatable instead of needing Stop inside a 1–3 s window.
+/// Release builds never hold a call: the call site is
 /// debug-only, and this returns `None` there so the release test can show it.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 fn call_hold(value: Option<&str>) -> Option<Duration> {
@@ -988,7 +988,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
         }
     }
     // Debug builds with PROGRAVITY_CALL_PROBE=1: what a tool call carries that could tie it to its page
-    // turn (docs/research/tool-call-attribution.md). Never arguments, tokens or cookies.
+    // turn. Never arguments, tokens or cookies.
     #[cfg(debug_assertions)]
     if method == "tools/call" && std::env::var("PROGRAVITY_CALL_PROBE").as_deref() == Ok("1") {
         log::add(format!("probe call{} {}", tag(i), probe_summary(&probe_headers, &req)));
@@ -1027,7 +1027,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
         }
         "tools/call" => {
             use crate::{binding::Caller, chat::InFlight, gemini::Page};
-            let args = req.pointer("/params/arguments").cloned().unwrap_or(json!({}));
+            let args = tools::arguments::tidy(tool, req.pointer("/params/arguments").cloned().unwrap_or(json!({})));
             // A call belongs to the running turn whose page channel announced its entry.
             // Keep the candidate turns in flight while matching the announcement.
             let (pages, hollow_streams) = crate::chat::sent_callers();
@@ -1067,8 +1067,8 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 Err(crate::chat::no_running_chat(page))
             } else if caller == Caller::Nobody {
                 Err(refusal_text(&s.lock().unwrap().saved, i, attribution.refusal))
-            } else if let Err(error) = tools::context_argument(tool, &args) {
-                Err(error)
+            } else if let Err(error) = tools::context_argument(tool, &args).and_then(|_| tools::arguments::check(tool, &args)) {
+                Err(error) // Before the user is asked to approve it.
             } else {
                 crate::chat::authorize_caller(caller, &mut dest, &mut denial_reason, tool, &args, t0).await
             };
@@ -1128,7 +1128,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
                             result = tools::call_admitted(a, tool, &args) => result,
                         }
                     }
-                    Ok(a) if tool == "exec_command" => { let turn = a.dest.turn; crate::shell::TURN.scope(turn, tools::call_admitted(a, tool, &args)).await }
+                    Ok(a) if matches!(tool, "exec_command" | "write_stdin") => { let turn = a.dest.turn; crate::shell::TURN.scope(turn, tools::call_admitted(a, tool, &args)).await }
                     Ok(a) => tools::call_admitted(a, tool, &args).await,
                     Err(e) => Err(e),
                 }, None),
@@ -1235,7 +1235,10 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 tokio::task::spawn_blocking(move || crate::tokens::tool_call(&args, &result))
                     .await.unwrap_or(crate::tokens::WINDOW)
             } else { 0 };
-            let trace_args = if tool == "remember" {
+            let trace_args = if tool == "remember" && !is_error {
+                // The step shows what was saved: the note goes into every new chat from now on.
+                json!({ "scope": args["scope"], "text": args["text"] })
+            } else if tool == "remember" {
                 json!({ "scope": args["scope"], "bytes": args["text"].as_str().map_or(0, str::len) })
             } else if is_error && args.get("context_folder").is_some() {
                 // An invalid call may have supplied a local path where an alias was expected.
@@ -1295,7 +1298,7 @@ fn refusal_text(saved: &Saved, i: usize, refusal: Option<crate::binding::Refusal
     }
 }
 
-/// Debug probe (direction (a) in docs/status.md): how old the call's access token is. Gemini
+/// Debug probe: how old the call's access token is. Gemini
 /// refreshes only when a token expires (`PROGRAVITY_DEV_TOKEN_SECS` shortens that), so this
 /// shows whether a token could be tied to the turn that was running when it was issued.
 #[cfg(debug_assertions)]
@@ -1312,7 +1315,7 @@ pub(crate) fn tool_result(result: &Value, is_error: bool) -> Value {
 }
 
 /// The text Gemini reads for a tool result (it never sees `structuredContent`: the 2026-12-05
-/// probe in docs/research/system-prompt-channels.md). Multi-line file text and command output go
+/// probe with synthetic results). Multi-line file text and command output go
 /// raw after the other fields, as Gemini CLI shows files, instead of JSON-escaped: about 8 % fewer
 /// tokens on this repository's files (measured 2026-12-12), and edit_file needs the exact text.
 /// Carriage returns are dropped (edit_file matches CRLF files with LF text).

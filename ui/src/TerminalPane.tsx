@@ -1,11 +1,11 @@
 // Integrated ConPTY project terminal pane (Tier 1 #4), toggled with Ctrl+`.
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { AtSign, GitBranch, Maximize2, Minimize2, RotateCw, SquareTerminal, Trash2, X } from 'lucide-react';
-import { commandRunning, encodeTerminalKey, mentionOutput, parseTerminalOutput, type TermTone } from './terminal';
+import { commandRunning, encodeTerminalKey, mentionOutput, terminalReader, type TermSpan, type TermTone } from './terminal';
 import { toComposer } from './Input';
-import { PLAIN } from './logic';
-import { clearTerminal, closeTerminal, openTerminal, resizeTerminal, terminalBusy, toggleTerminal, useApp, writeTerminal } from './store';
+import { findChat, PLAIN } from './logic';
+import { clearTerminal, closeTerminal, openTerminal, resizeTerminal, showNotice, terminalBusy, toggleTerminal, useApp, writeTerminal } from './store';
 import { Button, cx, IconButton } from './ui';
 
 const TONE_CLASS: Record<TermTone, string> = {
@@ -18,9 +18,37 @@ const TONE_CLASS: Record<TermTone, string> = {
   text: 'text-text',
 };
 
+/** `value`, at most once per frame: output can come faster than it can be drawn. Another `of` shows at once. */
+function usePerFrame(value: string, of: unknown): string {
+  const [shown, setShown] = useState({ value, of });
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => setShown({ value, of }));
+    return () => cancelAnimationFrame(frame);
+  }, [value, of]);
+  return shown.of === of ? shown.value : value;
+}
+
+const Line = memo(({ row }: { row: TermSpan[] }) => (
+  <span className="block min-h-[19px]">
+    {row.length === 0 ? ' ' : row.map((sp, j) => (
+      <span
+        key={j}
+        className={cx(
+          sp.tone && TONE_CLASS[sp.tone],
+          sp.bold && 'font-semibold',
+          sp.dim && 'opacity-65',
+          sp.underline && 'underline',
+        )}
+      >
+        {sp.text}
+      </span>
+    ))}
+  </span>
+));
+
 export function TerminalPane() {
   const { open, project, projectName, worktreeChat, worktreeBranch, session, noFolder } = useApp(useShallow(s => {
-    const c = s.chat ? (s.chats.find(x => x.id === s.chat) ?? s.archived?.find(x => x.id === s.chat)) : undefined;
+    const c = findChat(s, s.chat);
     const wt = c && c.project === s.project ? c.worktree : undefined;
     return {
       open: s.terminalOpen,
@@ -79,8 +107,13 @@ export function TerminalPane() {
     return () => { ro.disconnect(); if (timer) clearTimeout(timer); };
   }, [open, project, workspaceMatched, session?.id, session?.running, tall]);
 
-  const lines = useMemo(() => parseTerminalOutput(workspaceMatched ? (session?.buffer ?? '') : '', lastSize.current.rows), [workspaceMatched, session?.buffer]);
-  const mention = useMemo(() => (workspaceMatched ? mentionOutput(session?.buffer ?? '') : null), [workspaceMatched, session?.buffer]);
+  const [read] = useState(terminalReader);
+  const output = usePerFrame(workspaceMatched ? session.buffer : '', workspaceMatched && session.id);
+  const lines = useMemo(() => read(output, lastSize.current.rows), [read, output]);
+  const mention = () => {
+    const text = mentionOutput(session?.buffer ?? '');
+    if (text) toComposer(text); else showNotice('The terminal has no output to mention yet.');
+  };
 
   useEffect(() => {
     const el = viewRef.current;
@@ -159,7 +192,7 @@ export function TerminalPane() {
         ) : (
         <span className="ml-auto flex items-center gap-0.5">
           {workspaceMatched && (
-            <IconButton label="Mention output in your next message" className="size-6" disabled={!mention} onClick={() => mention && toComposer(mention)}>
+            <IconButton label="Mention output in your next message" className="size-6" onClick={mention}>
               <AtSign size={12} aria-hidden="true" />
             </IconButton>
           )}
@@ -208,23 +241,7 @@ export function TerminalPane() {
           <p className="text-muted">Starting terminal...</p>
         ) : (
           <pre className="m-0 whitespace-pre-wrap break-words font-mono">
-            {lines.map((row, idx) => (
-              <span key={idx} className="block min-h-[19px]">
-                {row.length === 0 ? ' ' : row.map((sp, j) => (
-                  <span
-                    key={j}
-                    className={cx(
-                      sp.tone && TONE_CLASS[sp.tone],
-                      sp.bold && 'font-semibold',
-                      sp.dim && 'opacity-65',
-                      sp.underline && 'underline',
-                    )}
-                  >
-                    {sp.text}
-                  </span>
-                ))}
-              </span>
-            ))}
+            {lines.map((row, i) => <Line key={i} row={row} />)}
           </pre>
         )}
         {workspaceMatched && !session.running && (

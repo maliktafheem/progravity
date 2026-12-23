@@ -5,6 +5,7 @@
 //! only — never raw HTML. Only `http://` and `https://` links are permitted in `href`.
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 /// A citation mark in the text handed to [`markdown_to_blocks_with_images`]: the source numbers
 /// between two private-use characters, so it can never collide with what Gemini wrote. The parser
@@ -148,8 +149,8 @@ pub fn markdown_to_blocks(md: &str) -> Value {
 }
 
 /// Gemini's suggested next question, written as `<FollowUp label="..." query="..."/>` on a line of
-/// its own. Gemini's page shows it as a button; here it showed as raw text (live 2026-12-14), and the
-/// owner wants no follow-up suggestions, so the line is dropped.
+/// its own. Gemini's page shows it as a button; here it showed as raw text (live 2026-12-14), and
+/// Progravity offers no follow-up suggestions, so the line is dropped.
 fn is_follow_up(trimmed: &str) -> bool {
     trimmed.starts_with("<FollowUp") && trimmed.ends_with("/>")
 }
@@ -203,7 +204,7 @@ pub fn markdown_to_blocks_with_images(md: &str, images: &[String]) -> Value {
     let clean = strip_citation_markers(md);
     let (text, slots) = set_aside(&clean);
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
-    let mut b = Builder { images, placed: vec![false; images.len()], slots, ..Builder::default() };
+    let mut b = Builder { images, placed: vec![false; images.len()], slots, tags: tag_names(&text), ..Builder::default() };
     // Leave room for the chat, trace and MathML under serde_json's 128-level read limit.
     for (n, event) in Parser::new_ext(&text, options).enumerate() {
         if b.frames.len() > 24 || n >= 100_000 {
@@ -285,6 +286,10 @@ struct Builder<'a> {
     frames: Vec<Frame>,
     run: Option<(Run, Vec<Value>)>,
     code: Option<(String, String)>,
+    /// The HTML block being read, whole, since one tag can span lines.
+    html: String,
+    /// The tags this reply opens (`div`) and closes (`/div`): see [`Builder::markup`].
+    tags: HashSet<String>,
     strong: usize,
     emphasis: usize,
     strike: usize,
@@ -312,7 +317,7 @@ impl Builder<'_> {
             Event::HardBreak => self.span(json!({ "s": "\n", "br": true })),
             Event::Html(t) => {
                 if !matches!(self.run, Some((Run::Html, _))) { self.close_item_text(); self.run = Some((Run::Html, Vec::new())); }
-                self.text(&strip_tags(&t));
+                self.html.push_str(&t);
             }
             Event::InlineHtml(t) => self.inline_html(&t),
             Event::Rule => { self.close_item_text(); self.block(json!({ "t": "hr" })) }
@@ -354,11 +359,17 @@ impl Builder<'_> {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph => self.close_run(),
-            TagEnd::Heading(_) => self.close_run(),
-            TagEnd::HtmlBlock => self.close_run(),
+            TagEnd::Paragraph => self.close_text(),
+            TagEnd::Heading(_) => self.close_text(),
+            TagEnd::HtmlBlock => {
+                let html = std::mem::take(&mut self.html);
+                let text = self.html_text(&html);
+                self.text(&text);
+                self.close_text();
+            }
             TagEnd::TableCell => {
-                let spans = self.run.take().map(|(_, s)| tidy(s)).unwrap_or_default();
+                self.end_formatting();
+                let spans = self.run.take().map(|(_, s)| linked(tidy(s))).unwrap_or_default();
                 if let Some(Frame::Table { row, .. }) = self.frames.last_mut() {
                     row.0.push(json!(plain(&spans)));
                     row.1.push(Value::Array(spans));
@@ -452,17 +463,16 @@ impl Builder<'_> {
     }
 
     fn styled(&mut self, t: &str) {
-        let mut span = json!({ "s": t });
-        if let Some(Some(href)) = self.links.last() { span["href"] = json!(href); }
-        self.span(span);
+        self.span(json!({ "s": t }));
     }
 
-    /// One inline span with the open formatting; plain text joins the span before it when both
+    /// One inline span with the open formatting and link; plain text joins the span before it when both
     /// carry the same formatting, so "a", "&", "b" from the parser read as one "a&b".
     fn span(&mut self, mut span: Value) {
         if self.strong > 0 { span["b"] = json!(true); }
         if self.emphasis > 0 { span["i"] = json!(true); }
         if self.strike > 0 { span["del"] = json!(true); }
+        if let Some(Some(href)) = self.links.last().filter(|_| span["br"].is_null() && span["cite"].is_null()) { span["href"] = json!(href); }
         if self.run.is_none() {
             self.run = Some((if matches!(self.frames.last(), Some(Frame::Item { .. })) { Run::Item } else { Run::Paragraph }, Vec::new()));
         }
@@ -508,24 +518,72 @@ impl Builder<'_> {
     }
 
     /// `<br>` is a line break (Gemini writes it in table cells); `<b>`, `<i>`, `<s>` and their
-    /// longer names format as Markdown would; any other tag is dropped and its text kept.
-    fn inline_html(&mut self, tag: &str) {
-        let t = tag.trim_start_matches('<').trim_end_matches('>').trim_end_matches('/').trim().to_ascii_lowercase();
-        let (close, name) = match t.strip_prefix('/') { Some(n) => (true, n.trim()), None => (false, t.split_whitespace().next().unwrap_or("")) };
-        let counter = match name {
+    /// longer names format as Markdown would; other markup is dropped and its text kept. Anything
+    /// else in angle brackets is what Gemini wrote: `Vec<String>`, `<your-key>`, `<edits>`.
+    fn inline_html(&mut self, html: &str) {
+        if html.starts_with("<!--") { return; }
+        let Some(tag) = Tagged::read(html).filter(|t| self.markup(t)) else { return self.text(html) };
+        let counter = match tag.name.to_ascii_lowercase().as_str() {
             "br" => return self.span(json!({ "s": "\n", "br": true })),
             "b" | "strong" => &mut self.strong,
             "i" | "em" => &mut self.emphasis,
             "s" | "del" | "strike" => &mut self.strike,
             _ => return,
         };
-        *counter = if close { counter.saturating_sub(1) } else { *counter + 1 };
+        *counter = if tag.close { counter.saturating_sub(1) } else { *counter + 1 };
+    }
+
+    /// Whether a tag is markup and not words. It names an element replies are laid out with, in
+    /// one case (`<S>` and `<Button>` are code), and the reply holds its other half: `<table>`
+    /// alone, or `<table name>`, stands for something the reader fills in.
+    fn markup(&self, tag: &Tagged) -> bool {
+        if tag.name == "FollowUp" || (tag.name == "Image" && tag.attributes.contains("image_generation_content/")) { return true; }
+        let one_case = !tag.name.bytes().any(|b| b.is_ascii_uppercase()) || (tag.name.len() > 1 && !tag.name.bytes().any(|b| b.is_ascii_lowercase()));
+        let name = tag.name.to_ascii_lowercase();
+        let attributes = tag.attributes.trim();
+        if !one_case || !(attributes.is_empty() || attributes == "open" || attributes.contains('=')) { return false; }
+        // `details` stays open for most of a reply while it streams.
+        VOID.contains(&name.as_str()) || (LAYOUT.contains(&name.as_str())
+            && (name == "details" || self.tags.contains(&if tag.close { name } else { format!("/{name}") })))
+    }
+
+    /// The text of an HTML block: comments and markup out, everything else as written.
+    fn html_text(&self, html: &str) -> String {
+        let mut out = String::with_capacity(html.len());
+        let mut rest = html;
+        while let Some(at) = rest.find('<') {
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            if let Some(end) = rest.strip_prefix("<!--").and_then(|c| c.find("-->")) {
+                rest = &rest[4 + end + 3..];
+                continue;
+            }
+            let Some(tag) = Tagged::read(rest) else {
+                out.push('<');
+                rest = &rest[1..];
+                continue;
+            };
+            if !self.markup(&tag) { out.push_str(&rest[..tag.len]); } else if tag.name.eq_ignore_ascii_case("br") { out.push('\n'); }
+            rest = &rest[tag.len..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// A `<b>` left open ends with its block, as `**` does.
+    fn end_formatting(&mut self) {
+        (self.strong, self.emphasis, self.strike) = (0, 0, 0);
+    }
+
+    fn close_text(&mut self) {
+        self.close_run();
+        self.end_formatting();
     }
 
     /// A tight list item's own text ends where its first nested block starts.
     fn close_item_text(&mut self) {
         if matches!(self.run, Some((Run::Item, _))) {
-            self.close_run();
+            self.close_text();
         }
     }
 
@@ -541,6 +599,7 @@ impl Builder<'_> {
                 return; // a placeholder for an image that was not saved
             }
         }
+        let spans = linked(spans);
         match kind {
             Run::Heading(level) => self.block(json!({ "t": "h", "l": level, "c": spans })),
             _ => self.block(json!({ "t": "p", "c": spans })),
@@ -557,7 +616,7 @@ impl Builder<'_> {
             // XML tags carry opaque numeric IDs (e.g. 13296758612252514794), not 0-based indices.
             .or_else(|| xml.then(|| self.placed.iter().position(|&used| !used)).flatten())?;
         self.placed[slot] = true;
-        Some(json!({ "t": "img", "id": self.images[slot], "alt": alt.unwrap_or_else(|| "Generated image".into()) }))
+        Some(picture(&self.images[slot], alt.as_deref().unwrap_or("Generated image")))
     }
 
     /// A finished block goes to the innermost open container.
@@ -588,11 +647,19 @@ impl Builder<'_> {
         }
         for (idx, id) in self.images.iter().enumerate() {
             if !self.placed[idx] {
-                self.root.push(json!({ "t": "img", "id": id, "alt": "Generated image" }));
+                self.root.push(picture(id, "Generated image"));
             }
         }
         Value::Array(self.root)
     }
+}
+
+/// A saved image, or what the reader sees in the place of one that could not be saved (an empty ID).
+fn picture(id: &str, alt: &str) -> Value {
+    if id.is_empty() {
+        return json!({ "t": "p", "c": [{ "s": "An image Gemini made here could not be downloaded. It is still in this chat on Gemini's site.", "i": true }] });
+    }
+    json!({ "t": "img", "id": id, "alt": alt })
 }
 
 /// Spans without the line breaks and spaces at the edges of a paragraph (a formula block
@@ -616,18 +683,107 @@ fn plain(spans: &[Value]) -> String {
     spans.iter().filter_map(|s| s["s"].as_str()).collect()
 }
 
-fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+/// Elements with no closing tag, and those a reply is laid out with.
+const VOID: [&str; 5] = ["br", "hr", "img", "wbr", "col"];
+const LAYOUT: [&str; 53] = [
+    "p", "div", "span", "a", "b", "strong", "i", "em", "u", "ins", "s", "del", "strike", "sub", "sup", "small", "big", "mark", "kbd",
+    "code", "samp", "tt", "pre", "q", "cite", "abbr", "font", "center", "details", "summary", "blockquote", "figure", "figcaption",
+    "ul", "ol", "li", "dl", "dt", "dd", "table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6",
+];
+
+/// One tag at the start of a text, `len` bytes long.
+struct Tagged<'a> {
+    close: bool,
+    name: &'a str,
+    attributes: &'a str,
+    len: usize,
+}
+
+impl<'a> Tagged<'a> {
+    fn read(html: &'a str) -> Option<Self> {
+        let body = html.strip_prefix('<')?;
+        let (close, body) = match body.strip_prefix('/') { Some(b) => (true, b), None => (false, body) };
+        let name = tag_name(body);
+        let rest = &body[name.len()..];
+        if name.is_empty() || !rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>') { return None; }
+        let mut quote = None;
+        for (i, c) in rest.char_indices() {
+            match (quote, c) {
+                (Some(q), _) => if c == q { quote = None },
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '<') => return None,
+                (None, '>') => {
+                    return Some(Self { close, name, attributes: rest[..i].trim_end_matches('/'), len: html.len() - rest.len() + i + 1 });
+                }
+                _ => {}
+            }
         }
+        None
     }
-    out
+}
+
+/// The tag name a text starts with, or "".
+fn tag_name(s: &str) -> &str {
+    if !s.starts_with(|c: char| c.is_ascii_alphabetic()) { return ""; }
+    &s[..s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).unwrap_or(s.len())]
+}
+
+/// Every tag name a reply opens (`b`) or closes (`/b`), in lower case.
+fn tag_names(md: &str) -> HashSet<String> {
+    md.split('<').skip(1).filter_map(|t| {
+        let (slash, t) = match t.strip_prefix('/') { Some(t) => ("/", t), None => ("", t) };
+        let name = tag_name(t);
+        LAYOUT.contains(&name.to_ascii_lowercase().as_str()).then(|| format!("{slash}{}", name.to_ascii_lowercase()))
+    }).collect()
+}
+
+/// Web addresses Gemini wrote as plain text ("open http://localhost:5173") as links. Code,
+/// formulas and text already linked stay as they are.
+fn linked(spans: Vec<Value>) -> Vec<Value> {
+    spans.into_iter().flat_map(|span| {
+        let plain = span.as_object().is_some_and(|o| !["code", "cite", "br", "m", "href"].iter().any(|k| o.contains_key(*k)));
+        let text = if plain { span["s"].as_str().unwrap_or("").to_owned() } else { String::new() };
+        let part = |s: &str, href: bool| {
+            let mut v = span.clone();
+            v["s"] = json!(s);
+            if href { v["href"] = json!(s); }
+            v
+        };
+        let (mut out, mut done, mut from) = (Vec::new(), 0, 0);
+        while let Some(at) = text[from..].find("http").map(|i| i + from) {
+            // Not inside a longer word.
+            let end = at + if text[..at].ends_with(char::is_alphanumeric) { 0 } else { address(&text[at..]) };
+            if end == at { from = at + 4; continue; }
+            if at > done { out.push(part(&text[done..at], false)); }
+            out.push(part(&text[at..end], true));
+            (done, from) = (end, end);
+        }
+        if out.is_empty() { return vec![span]; }
+        if done < text.len() { out.push(part(&text[done..], false)); }
+        out
+    }).collect()
+}
+
+/// The length of the http(s) address `s` starts with, without the punctuation of the sentence
+/// around it; 0 when it is none, or still has a blank to fill in (`http://<host>`, `{id}`).
+fn address(s: &str) -> usize {
+    let Some(host) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) else { return 0 };
+    if !host.starts_with(|c: char| c.is_alphanumeric() || c == '[') || host.starts_with("googleusercontent.com/") { return 0; }
+    let stop = |c: char| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '{' | '}' | '"' | '`' | '|' | '\\' | '\u{E000}'..='\u{E003}' | '\u{3000}'..='\u{303F}' | '\u{FF00}'..='\u{FF20}');
+    let end = s.char_indices().take(4096).find(|(_, c)| stop(*c)).map_or(s.len(), |(i, _)| i);
+    if s[end..].starts_with(['<', '{']) || end > 4096 { return 0; }
+    let mut url = &s[..end];
+    let mut extra = [('(', ')'), ('[', ']')].map(|(open, close)| url.matches(close).count() as i32 - url.matches(open).count() as i32);
+    while let Some(last) = url.chars().next_back() {
+        let cut = match last {
+            ')' => { extra[0] -= 1; extra[0] >= 0 }
+            ']' => { extra[1] -= 1; extra[1] >= 0 }
+            _ => matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '_' | '~' | '(' | '[' | '\u{2019}' | '\u{201D}' | '\u{2026}'),
+        };
+        if !cut { break; }
+        url = &url[..url.len() - last.len_utf8()];
+    }
+    if url.len() > s.len() - host.len() { url.len() } else { 0 }
 }
 
 /// The `format` a reply saved with this parser carries (store.rs `Message::format`).
@@ -986,6 +1142,12 @@ $$";
                 { "t": "img", "id": "chat1/img1", "alt": "Generated image" }
             ])
         );
+        // An image that could not be saved keeps its place, and says so there.
+        let lost = markdown_to_blocks_with_images("One:\nhttp://googleusercontent.com/image_generation_content/0\n\nTwo:\nhttp://googleusercontent.com/image_generation_content/1",
+            &[String::new(), "chat1/img1".into()]);
+        assert!(lost[1]["c"][0]["s"].as_str().unwrap().contains("could not be downloaded"), "{lost}");
+        assert_eq!(lost[3], json!({ "t": "img", "id": "chat1/img1", "alt": "Generated image" }));
+
         // Out-of-range placeholder is stripped cleanly without panicking.
         let missing = markdown_to_blocks_with_images("http://googleusercontent.com/image_generation_content/5", &[]);
         assert_eq!(missing, json!([]));
@@ -1010,7 +1172,7 @@ $$";
 
     fn tex(s: &str) -> Value { super::super::math::tex(s, false).unwrap() }
 
-    /// The reply in the owner's screenshots (2026-12-20): maths in `$…$` showed as raw LaTeX in
+    /// A reply seen on 2026-12-20: maths in `$…$` showed as raw LaTeX in
     /// grey code boxes, `$4$` kept its dollar signs, and a table showed `**`, `*` and `<br>`.
     #[test]
     fn maths_and_table_cells_render_instead_of_showing_their_source() {
@@ -1100,6 +1262,118 @@ $$";
     }
 
     #[test]
+    fn words_in_angle_brackets_stay_and_formatting_ends_with_its_block() {
+        let text = |md: &str| markdown_to_blocks(md).as_array().unwrap().iter().map(|b| plain(b["c"].as_array().unwrap())).collect::<Vec<_>>().join("\n");
+        for kept in ["A Vec<String> holds it.", "Run npm run <script-name> now.", "impl Layer<S> for X", "Vec<i32> and Option<B>", "Use the <Button> component.",
+            "SELECT * FROM <table>", "cp <input file> <output>", "Wrap it in a <div>.", "open http://<host>:3000", "<your-key>", "<title> comes first", "a <b and c> d"] {
+            assert_eq!(text(kept), kept);
+        }
+        assert_eq!(markdown_to_blocks("impl Layer<S> for X\n\nNext.")[1]["c"], json!([{ "s": "Next." }]), "<S> is a type, not strikethrough");
+        let tags = markdown_to_blocks("<b>bold</b>, <i>it, <s>old\n\nplain\n\n- x <em>y\n- z</em></i></s>");
+        assert_eq!(tags[0]["c"], json!([{ "s": "bold", "b": true }, { "s": ", " }, { "s": "it, ", "i": true }, { "s": "old", "i": true, "del": true }]));
+        assert_eq!(tags[1]["c"], json!([{ "s": "plain" }]), "a tag left open ends with its block");
+        assert_eq!(tags[2]["items"][1], json!([{ "s": "z" }]));
+        assert_eq!(text("<div align=\"center\">\n1 < 2 for <T><br>next<!-- a > b -->\n<img\n src=\"x.png\">\n</div>"), "1 < 2 for <T>\nnext", "an HTML block loses only its markup");
+        assert_eq!(text("See <span style=\"color:red\">red</span> <FollowUp label=\"a\" query=\"b\"/><!-- end list -->now."), "See red now.");
+        assert_eq!(parse_inline("**a <b>b</b> c**, d"), vec![json!({ "s": "a b c", "b": true }), json!({ "s": ", d" })]);
+    }
+
+    #[test]
+    fn code_links_keep_their_address_and_bare_addresses_become_links() {
+        assert_eq!(parse_inline("[`fetch()`](https://x.test/a) and [see `y`](javascript:z) and [$x^2$](https://x.test/b)"), vec![
+            json!({ "s": "fetch()", "code": true, "href": "https://x.test/a" }), json!({ "s": " and see " }), json!({ "s": "y", "code": true }), json!({ "s": " and " }),
+            json!({ "s": "x^2", "m": tex("x^2"), "href": "https://x.test/b" }),
+        ]);
+        let links = |md: &str| parse_inline(md).iter().filter_map(|s| s["href"].as_str().map(|h| { assert_eq!(s["s"], h); h.to_owned() })).collect::<Vec<_>>();
+        assert_eq!(parse_inline("Open **http://localhost:5173**."), vec![json!({ "s": "Open " }), json!({ "s": "http://localhost:5173", "b": true, "href": "http://localhost:5173" }), json!({ "s": "." })]);
+        for (md, want) in [
+            ("(see https://x.test/a_(b), or http://[::1]:80/?q=1&r=a_b_c!)", vec!["https://x.test/a_(b)", "http://[::1]:80/?q=1&r=a_b_c"]),
+            ("https://a.test\nhttps://b.test/x.", vec!["https://a.test", "https://b.test/x"]),
+            ("打开 https://a.test/路径。然后", vec!["https://a.test/路径"]),
+            ("`http://a.test` http:// https://. xhttp://a.test http://localhost:{port} https://a.test/<id> ftp://a.test http://...", vec![]),
+        ] { assert_eq!(links(md), want, "{md}"); }
+        assert_eq!(markdown_to_blocks("| a |\n|---|\n| http://a.test |")[0]["cells"][1][0], json!([{ "s": "http://a.test", "href": "http://a.test" }]));
+        let long = format!("http://a{}", ")".repeat(200_000));
+        assert_eq!(plain(&parse_inline(&format!("{long} {}", "http://a.{".repeat(20_000)))).len(), long.len() + 1 + 200_000, "odd text stays quick and whole");
+    }
+
+    /// Made-up Markdown in every shape Gemini writes: each word outside markup is in the blocks
+    /// and in the text a subagent hands back, and each link keeps its address.
+    #[test]
+    fn no_visible_word_is_lost() {
+        struct Gen { seed: u64, words: Vec<String>, urls: Vec<String> }
+        impl Gen {
+            fn pick(&mut self, n: u64) -> u64 {
+                self.seed = self.seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (self.seed >> 33) % n
+            }
+            fn word(&mut self) -> String {
+                self.words.push(format!("w{}q", self.words.len()));
+                self.words.last().unwrap().clone()
+            }
+            fn url(&mut self) -> String {
+                self.urls.push(format!("https://x.test/u{}q", self.urls.len()));
+                self.urls.last().unwrap().clone()
+            }
+            fn inline(&mut self, depth: u8) -> String {
+                (0..1 + self.pick(5)).map(|_| {
+                    let w = self.word();
+                    match self.pick(if depth == 0 { 14 } else { 20 }) {
+                        0 => format!("`{w}`"),
+                        1 => format!("<{w}>"),
+                        2 => format!("Vec<{}>", w.to_uppercase().replace('Q', "q").replace('W', "w")),
+                        3 => format!("<{w}-name other>"),
+                        4 => format!("{w} < 3 > {}", self.word()),
+                        5 => format!("[{w}]({})", self.url()),
+                        6 => format!("[`{w}`]({})", self.url()),
+                        7 => format!("{w} {}", self.url()),
+                        8 => format!("${w}$"),
+                        9 => format!("{w}[cite: 1, 2]"),
+                        10 => format!("[{w}](javascript:x)"),
+                        11 => format!("{w}\\* &amp;"),
+                        12 | 13 => w,
+                        14 => format!("{w} **{}**", self.inline(depth - 1)),
+                        15 => format!("{w} *{}*", self.inline(depth - 1)),
+                        16 => format!("{w} ~~{}~~", self.inline(depth - 1)),
+                        17 => format!("<b>{w}</b><br>"),
+                        18 => format!("<S>{w} <i>{}", self.word()),
+                        _ => format!("<span class=\"x\">{w}</span>"),
+                    }
+                }).collect::<Vec<_>>().join(" ")
+            }
+            fn block(&mut self, depth: u8) -> String {
+                match self.pick(if depth == 0 { 7 } else { 10 }) {
+                    0 => format!("## {}", self.inline(1)),
+                    1 => format!("```rust\n{}<{}>\n```", self.word(), self.word()),
+                    2 => format!("| {} | {} |\n|---|:-:|\n| {} | {} |", self.inline(1), self.inline(0), self.inline(1), self.inline(0)),
+                    3 => format!("<{}>\n{} {}\n</x>", self.word(), self.word(), self.word()),
+                    4 => format!("<details>\n<summary>{}</summary>\n{} < <{}>\n</details>", self.word(), self.word(), self.word()),
+                    5 | 6 => format!("{}\n{}", self.inline(2), self.inline(1)),
+                    7 => self.block(depth - 1).lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n"),
+                    n => (0..1 + self.pick(3)).map(|i| {
+                        let mark = if n == 8 { "- ".to_owned() } else { format!("{}. ", i + 1) };
+                        let mut item = format!("{mark}{}", self.inline(1));
+                        if self.pick(2) == 0 { item += &self.block(depth - 1).lines().map(|l| format!("\n{}{l}", " ".repeat(mark.len()))).collect::<String>(); }
+                        item
+                    }).collect::<Vec<_>>().join("\n"),
+                }
+            }
+        }
+        for seed in 0..400 {
+            let mut g = Gen { seed, words: vec![], urls: vec![] };
+            let md = (0..1 + g.pick(6)).map(|_| g.block(2)).collect::<Vec<_>>().join("\n\n");
+            let blocks = markdown_to_blocks(&md);
+            let shown = blocks.to_string();
+            let text = crate::agents::blocks_text(&blocks);
+            for w in &g.words {
+                assert!(shown.contains(w.as_str()), "seed {seed}: {w} is not shown\n{md}\n{shown}");
+                assert!(text.contains(w.as_str()), "seed {seed}: {w} is not in the text\n{md}\n{text}");
+            }
+            for u in &g.urls { assert!(shown.contains(&format!("\"href\":\"{u}\"")), "seed {seed}: {u} is no link\n{md}\n{shown}"); }
+        }
+    }
+
+    #[test]
     fn unreadable_maths_and_code_fences_stay_as_written() {
         assert_eq!(parse_inline(r"bad $\notacommand x$ here")[1], json!({ "s": r"\notacommand x", "code": true }));
         let fence = markdown_to_blocks("```powershell\n$a = 1; $b = 2\n```");
@@ -1110,7 +1384,7 @@ $$";
         assert_eq!(follow[0]["s"], "<FollowUp label=\"x\" query=\"y\"/>\nhttp://googleusercontent.com/image_generation_content/0", "placeholders inside code are code");
     }
 
-    /// The reply in the owner's screenshots was saved by the old parser; it opens as the new one
+    /// That reply was saved by the old parser; it opens as the new one
     /// shows it.
     #[test]
     fn an_old_reply_opens_with_its_maths_and_table_formatted() {

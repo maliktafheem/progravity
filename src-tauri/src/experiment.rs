@@ -40,9 +40,6 @@ pub async fn act(app: &AppHandle, action: &str, body: &Value) -> Result<Value, S
             let res = crate::gemini::hollow::run_turn(app, req, bind_page).await?;
             serde_json::to_value(res).map_err(|e| e.to_string())
         }
-        "hollow_chat_turn" => {
-            crate::chat::run_hollow_chat_turn(app, body).await
-        }
         "hollow_batchexecute" => {
             let rpc_id = body["rpcId"].as_str().ok_or("missing rpcId")?;
             let payload = body.get("payload").cloned().unwrap_or_else(|| json!([]));

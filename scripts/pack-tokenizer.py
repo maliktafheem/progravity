@@ -1,5 +1,5 @@
 # Packs Gemma 4's tokenizer into src-tauri/assets/gemma4.tok, the compact file the app counts tokens
-# with (src-tauri/src/tokens.rs; why: docs/research/token-counting.md). Run once per tokenizer update:
+# with (src-tauri/src/tokens.rs says why). Run once per tokenizer update:
 #   python scripts/pack-tokenizer.py <tokenizer.json>
 # Source: https://huggingface.co/google/gemma-4-E4B-it/resolve/main/tokenizer.json (Apache 2.0).
 #

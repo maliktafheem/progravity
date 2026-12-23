@@ -6,7 +6,13 @@ fn main() {
         "cargo:rustc-env=PROGRAVITY_BUILD_PROFILE={}",
         std::env::var("PROFILE").expect("Cargo profile")
     );
-    if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+    // `cfg(harness)`: this build has Harness², which needs Windows and its Cargo feature.
+    println!("cargo:rustc-check-cfg=cfg(harness)");
+    let windows = std::env::var_os("CARGO_CFG_WINDOWS").is_some();
+    if windows && std::env::var_os("CARGO_FEATURE_HARNESS").is_some() {
+        println!("cargo:rustc-cfg=harness");
+    }
+    if windows {
         verify_windows_cloudflared();
     }
     tauri_build::build()

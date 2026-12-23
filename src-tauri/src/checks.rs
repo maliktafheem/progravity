@@ -749,6 +749,25 @@ mod tests {
             .await;
     }
 
+    #[test]
+    fn a_project_removal_that_is_not_saved_keeps_its_check_results() {
+        let _store = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::test_dir::test_dir();
+        store::load(dir.path().join("chats.json")).unwrap();
+        let project = store::add_project(dir.path().display().to_string()).id;
+        TEST_DIR.sync_scope(dir.path().to_owned(), || {
+            let results = path(&project).unwrap();
+            fs::create_dir_all(results.parent().unwrap()).unwrap();
+            fs::write(&results, "[]").unwrap();
+            store::refuse_saves_for_test(&dir.path().join("chats.json"), true);
+            assert!(store::remove_project(&project, || {}).is_err());
+            assert!(store::project(&project).is_some() && results.is_file());
+            store::refuse_saves_for_test(&dir.path().join("chats.json"), false);
+            store::remove_project(&project, || {}).unwrap();
+            assert!(store::project(&project).is_none() && !results.exists());
+        });
+    }
+
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // Current-thread test runtime serializes global TEST_STORE across test threads.
     async fn worktree_checks_refresh_using_their_action_inputs_and_keep_main_history() {

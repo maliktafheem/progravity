@@ -379,6 +379,8 @@ async fn request(
         Request::List | Request::Refresh => client.list(root, server, deadline).await?,
         Request::Call { tool, arguments } => {
             let mut result = client.rpc("tools/call", json!({ "name": tool, "arguments": arguments }), deadline).await?;
+            // The protocol has an object here, and the app adds its own notes to it.
+            if !result.is_object() { return Err("The MCP server sent an invalid result.".into()); }
             sanitize(&mut result, &redactor(root, server));
             if result.to_string().len() > FRAME { return Err("The filtered MCP result exceeds 128 KiB.".into()); }
             result
@@ -537,7 +539,7 @@ mod tests {
         fs::write(&global, br#"{"mcpServers":{"Build":{"command":"node","args":["global.js"]}}}"#).unwrap();
         fs::write(&local, br#"{"mcpServers":{"build":{"command":"node","args":["local.js"],"env":{"KEY":"owner-secret"}}}}"#).unwrap();
         let mut saved = store::Project { id: "p".into(), name: "p".into(), path: String::new(),
-            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false };
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false };
         let config = |saved: &store::Project| agent_files::project_config(saved, fixture.path(), "mcp.json");
         let review = |found: &Discovery| serde_json::to_value(&found.project_trust).unwrap();
 
@@ -564,6 +566,22 @@ mod tests {
         assert_eq!(unsafe_project.servers["build"].1, "global");
         assert_eq!(unsafe_project.errors.len(), 1);
         assert!(!unsafe_project.errors[0].contains("owner-secret"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_result_that_is_no_object_is_refused() {
+        let fixture = crate::test_dir::test_dir();
+        let root = fixture.path().canonicalize().unwrap();
+        for (n, result) in [r#""ok""#, "[]", "7", "true", "null", r#"{"content":[]}"#].into_iter().enumerate() {
+            let script = format!(r#"read -r line; echo '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-06-18","capabilities":{{}}}}}}'
+                read -r line; read -r line; echo '{{"jsonrpc":"2.0","id":2,"result":{result}}}'"#); // It ends then, so that no reader waits for it.
+            let server = Server { command: "/bin/sh".into(), args: vec!["-c".into(), script], env: BTreeMap::new(), enabled: true };
+            let answer = request(&root, &format!("plain-{n}"), &server, Request::Call { tool: "echo", arguments: &json!({}) },
+                Instant::now() + Duration::from_secs(10)).await;
+            if result.starts_with('{') { assert_eq!(answer.unwrap()["content"], json!([])); }
+            else { assert_eq!(answer.unwrap_err(), "The MCP server sent an invalid result.", "{result}"); }
+        }
     }
 
     #[cfg(windows)]

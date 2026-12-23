@@ -1,17 +1,22 @@
 // Progravity relay: a stable public address for the app's own MCP and sign-in server,
 // on the user's Cloudflare account. The app keeps one WebSocket to the Relay object; each public
 // request goes to the app over it, and the app's answer comes back. The app uploads this file
-// (src-tauri/src/relay.rs); design: docs/research/stable-address.md.
+// (src-tauri/src/relay.rs).
 import { DurableObject } from 'cloudflare:workers';
 
 const paths = new Set(['/connect', '/mcp', '/token', '/authorize', '/.well-known/oauth-protected-resource',
   '/.well-known/oauth-protected-resource/mcp', '/.well-known/oauth-authorization-server', '/.well-known/openid-configuration']);
 const maxBody = 2 << 20; // matches axum's request body limit
+const maxForm = 16 * 1024; // anything but a call with an accepted credential
 const maxTarget = 8 * 1024;
-// Uploads and calls waiting for the app have their own 8 slots, so slow or stalled uploads from
-// anyone on the internet free their slot in 15 s and never hold a slot an app call needs.
+// Calls with a credential the app accepted have slots of their own: 8 bodies being read and 8 calls
+// waiting for the app. Everyone else on the internet shares 4 and 4, at most 2 bodies per address,
+// so they can never hold a slot a Gemini turn needs. The app serves both together (relay.rs SLOTS).
 const slots = 8;
+const strangerSlots = 4;
+const strangerReads = 2;
 const uploadDeadline = 15000; // matches the app's BODY_TIMEOUT
+const formDeadline = 5000;
 const TOO_SLOW = Symbol('too slow');
 // Failed sign-ins per client address (CF-Connecting-IP): more than `failLimit` in a minute gets 429
 // until the minute ends. Kept in this Durable Object's memory: every request reaches the one
@@ -25,7 +30,11 @@ const failWindow = 60000;
 const maxClients = 4096;
 // Credentials the app accepted recently (SHA-256 of the Authorization header, never the value):
 // a request carrying one is never limited, so a Gemini turn from a busy address keeps working.
+// Any other credential is first sent to the app without its body: the app checks the credential
+// before the body, so a stranger's body never leaves Cloudflare. The newest few are kept with the
+// app's connection, where they outlast this object going to sleep between calls.
 const maxAccepted = 64;
+const keptAccepted = 8;
 
 export default {
   fetch(req, env) {
@@ -73,8 +82,10 @@ async function readBody(reader, limit) {
 export class Relay extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.waiting = new Map(); // request id -> { conn, done, uploading }
+    this.waiting = new Map(); // request id -> { conn, done, known, address, uploading }
+    this.asking = new Map(); // hash of a credential the app is being asked about -> its answer
     this.uploadDeadline = uploadDeadline;
+    this.formDeadline = formDeadline;
     this.failures = new Map(); // client address -> { start, count }, oldest first
     this.accepted = new Set(); // hashes of accepted Authorization headers, oldest first
     this.now = () => Date.now();
@@ -105,59 +116,98 @@ export class Relay extends DurableObject {
       });
     }
     // Only the MCP handler validates the forwarded bearer credential.
-    const credential = url.pathname === '/mcp' && req.method === 'POST' && authorization
-      ? await digest(authorization) : null;
-    if (!(credential && this.accepted.has(credential))) {
+    const mcp = url.pathname === '/mcp' && req.method === 'POST';
+    const credential = mcp && authorization ? await digest(authorization) : null;
+    const ws = this.ctx.getWebSockets().find(w => w.readyState === WebSocket.OPEN);
+    if (!this.accepted.size) for (const hash of ws?.deserializeAttachment()?.accepted ?? []) this.accepted.add(hash);
+    let known = !!credential && this.accepted.has(credential);
+    if (!known) {
       const limited = this.limited(address);
       if (limited) return limited;
     }
-    const ws = this.ctx.getWebSockets().find(w => w.readyState === WebSocket.OPEN);
     if (!ws) return new Response('Progravity is not running.', { status: 503 });
-    if (this.count(true) >= slots) return new Response('Relay busy.', { status: 503 });
-    const limit = url.pathname === '/token' ? 16 * 1024 : maxBody;
-    if (Number(req.headers.get('content-length')) > limit) return new Response(null, { status: 413 });
-    const id = crypto.randomUUID();
-    const conn = ws.deserializeAttachment().conn;
     const reader = req.body?.getReader();
+    const call = { ws, address, method: req.method, path: target, headers: forwarded(req.headers) };
+    const refused = m => {
+      if (credential && this.accepted.delete(credential)) this.keepAccepted(ws);
+      return this.failed(address, this.response(m));
+    };
+    try {
+      // The app's own answer to a call without a credential.
+      if (mcp && !authorization) return refused({ status: 401, headers: [['www-authenticate',
+        `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource/mcp"`]] });
+      if (credential && !known) {
+        // Calls that arrive together ask once.
+        let asked = this.asking.get(credential);
+        if (!asked) {
+          asked = this.ask({ ...call, known: false }).finally(() => this.asking.delete(credential));
+          this.asking.set(credential, asked);
+        }
+        const m = await asked;
+        if (failedAuth(url.pathname, m.status)) return refused(m);
+        // An accepted credential gets past the check and fails on the empty body.
+        if (m.status !== 200 && m.status !== 400) return this.response(m);
+        this.accept(credential, ws);
+        known = true;
+      }
+      const limit = known ? maxBody : maxForm;
+      if (Number(req.headers.get('content-length')) > limit) return new Response(null, { status: 413 });
+      const m = await this.ask({ ...call, known, reader, limit });
+      if (failedAuth(url.pathname, m.status)) return refused(m);
+      if (credential && m.status < 400) this.accept(credential, ws);
+      // A stranger's body that never ends counts like a wrong credential.
+      return m.status === 408 && !known ? this.failed(address, this.response(m)) : this.response(m);
+    } finally {
+      // Only the request's own handler can cancel its stream.
+      try { reader?.cancel()?.catch(() => {}); } catch {}
+    }
+  }
+
+  // Send one request to the app, with the body `reader` gives (none: an empty one), and give its
+  // answer: { status, headers, body }.
+  async ask({ ws, known, address, method, path, headers, reader, limit }) {
+    const calls = known ? slots : strangerSlots;
+    const busy = { status: 503, body: 'Relay busy.' };
+    if (this.count(w => w.known === known && w.uploading === !!reader) >= calls) return busy;
+    if (reader && !known && this.count(w => !w.known && w.uploading && w.address === address) >= strangerReads) return busy;
+    const id = crypto.randomUUID();
+    const { conn } = ws.deserializeAttachment();
     let done;
     const answer = new Promise(resolve => { done = resolve; });
-    this.waiting.set(id, { conn, done, uploading: true });
+    this.waiting.set(id, { conn, done, known, address, uploading: !!reader });
     const timer = setTimeout(() => {
       this.finish(id, { status: 504, body: 'The app did not answer in time.' });
     }, 120000);
     let stall;
-    const deadline = new Promise(resolve => { stall = setTimeout(() => resolve(TOO_SLOW), this.uploadDeadline); });
     try {
-      // A deadline, a timeout or a disconnect must end even a stalled upload.
-      const body = await Promise.race([readBody(reader, limit), answer, deadline]);
-      clearTimeout(stall);
-      if (!this.waiting.has(id)) return this.response(await answer);
-      if (body === TOO_SLOW) return new Response(null, { status: 408 });
-      if (body === null) return new Response(null, { status: 413 });
-      if (this.count(false) >= slots) return new Response('Relay busy.', { status: 503 });
-      this.waiting.get(id).uploading = false;
+      let body = '';
+      if (reader) {
+        // A deadline, a timeout or a disconnect must end even a stalled upload.
+        const deadline = new Promise(resolve => {
+          stall = setTimeout(() => resolve(TOO_SLOW), known ? this.uploadDeadline : this.formDeadline);
+        });
+        body = await Promise.race([readBody(reader, limit), answer, deadline]);
+        clearTimeout(stall);
+        if (!this.waiting.has(id)) return await answer;
+        if (body === TOO_SLOW) return { status: 408 };
+        if (body === null) return { status: 413 };
+        if (this.count(w => w.known === known && !w.uploading) >= calls) return busy;
+        this.waiting.get(id).uploading = false;
+      }
       // Never replay a write, command or token exchange.
       try {
         if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ id, method: req.method, path: target, headers: forwarded(req.headers), body }));
-          const res = this.response(await answer);
-          if (failedAuth(url.pathname, res.status)) {
-            if (credential) this.accepted.delete(credential);
-            return this.failed(address, res);
-          }
-          if (credential && res.status < 400) this.accept(credential);
-          return res;
+          ws.send(JSON.stringify({ id, method, path, headers, body }));
+          return await answer;
         }
       } catch {}
-      return new Response('The app disconnected.', { status: 502 });
+      return { status: 502, body: 'The app disconnected.' };
     } catch {
-      return new Response(null, { status: 400 });
+      return { status: 400 };
     } finally {
       clearTimeout(timer);
       clearTimeout(stall);
       this.waiting.delete(id);
-      // Only the request's own handler can cancel its stream.
-      try { reader?.cancel()?.catch(() => {}); } catch {}
     }
   }
 
@@ -190,15 +240,21 @@ export class Relay extends DurableObject {
     return res;
   }
 
-  accept(credential) {
+  accept(credential, ws) {
+    const newest = [...this.accepted].at(-1) === credential;
     this.accepted.delete(credential);
     this.accepted.add(credential);
     if (this.accepted.size > maxAccepted) this.accepted.delete(this.accepted.values().next().value);
+    if (!newest) this.keepAccepted(ws);
   }
 
-  count(uploading) {
+  keepAccepted(ws) {
+    try { ws.serializeAttachment({ ...ws.deserializeAttachment(), accepted: [...this.accepted].slice(-keptAccepted) }); } catch {}
+  }
+
+  count(matches) {
     let n = 0;
-    for (const w of this.waiting.values()) if (w.uploading === uploading) n++;
+    for (const w of this.waiting.values()) if (matches(w)) n++;
     return n;
   }
 

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 // The composer's model button and the notice above it, in the mock (found in the live checks 2026-12-15).
+import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
 import { renderApp, settle } from './testing/dom';
 
@@ -24,5 +25,20 @@ describe('composer', () => {
     r.store.showNotice('Could not save.');
     await settle(50);
     expect(document.querySelector('.pointer-events-auto[role="alert"]')?.textContent ?? '').toContain('Could not save.');
+  });
+  it('takes no click on Stop in the moment Send turned into it', async () => {
+    const r = await renderApp('?s=chat'); unmount = r.unmount;
+    await settle(300);
+    let stops = 0;
+    r.core('chat_stop', () => { stops += 1; return null; });
+    // A reply starts by itself (a background result, a queued message) just as the user clicks Send.
+    await act(async () => { r.store.useApp.setState({ draft: 'And the docs', running: r.store.useApp.getState().chat, turn: 77 }); });
+    const stop = () => act(async () => { document.querySelector<HTMLButtonElement>('button[aria-label="Stop"][type="submit"]')!.click(); });
+    await stop();
+    expect(stops).toBe(0);
+    expect(r.store.useApp.getState().draft).toBe('And the docs');
+    await settle(450);
+    await stop();
+    expect(stops).toBe(1);
   });
 });

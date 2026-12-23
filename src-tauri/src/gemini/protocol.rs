@@ -1,9 +1,8 @@
 //! Rust-side `processSession` WebChannel reply-frame parser and debug-capture secret redactor.
 //!
-//! Security invariant (AGENTS.md §1): Google cookies, WIZ tokens, `SAPISIDHASH` headers,
+//! Security invariant: Google cookies, WIZ tokens, `SAPISIDHASH` headers,
 //! and WebChannel session IDs (`gsessionid`, `SID`) never leave the hollow WebView2 page
 //! (`src-tauri/src/hollow.js`). This module handles only non-secret reply frames and redaction.
-//! See `docs/decisions/0023-hollow-origin-process-session.md`.
 use crate::binding::channel::{is_hex_id, Record as BindingRecord};
 use serde::Serialize;
 use serde_json::Value;
@@ -134,7 +133,7 @@ impl TurnFrame {
     }
 }
 
-// Measured live 2026-12-12 (docs/research/tool-call-attribution.md): each call gets one status 1
+// Measured live 2026-12-12: each call gets one status 1
 // frame before it is sent and one status 4 frame after its result came back; three parallel
 // calls gave 1, 1, 1, then 4, 4, 4. Only status 1 announces a call.
 impl ToolAnnouncement {
@@ -166,6 +165,9 @@ pub const CHANGED_SHAPE_REASON: &str =
 
 /// The reason a turn gets when the reply stream stopped partway through a frame (task 30).
 pub const CUT_FRAME_REASON: &str = "Gemini's reply stopped partway through, before the reply was complete.";
+
+/// The reason a turn gets when its reply ended without Gemini's mark that it is complete.
+pub const ENDED_EARLY_REASON: &str = "Gemini's reply ended before it was complete.";
 
 /// Incremental streaming parser for Google WebChannel `<len>\n<json>` reply frames.
 ///
@@ -345,40 +347,27 @@ fn extract_consent_card(cand: &[Value]) -> Option<ConsentCard> {
     None
 }
 
-/// Parse the `otAQ7b` `batchexecute` response into structured model + thinking-level options.
-pub fn parse_ot_aq7b_models(raw_body: &str) -> Vec<ModelOption> {
-    let mut inner_json = None;
-    for line in raw_body.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let Some(rows) = val.as_array() else {
-            continue;
-        };
-        for row in rows {
-            let Some(a) = row.as_array() else {
-                continue;
-            };
-            if a.first().and_then(Value::as_str) == Some("wrb.fr")
-                && a.get(1).and_then(Value::as_str) == Some("otAQ7b")
-            {
-                if let Some(s) = a.get(2).and_then(Value::as_str) {
-                    inner_json = serde_json::from_str::<Value>(s).ok();
-                    break;
-                }
+/// The parsed payload of `rpc`'s row in a `batchexecute` response, or a short code for the log:
+/// Google can answer HTTP 200 with an error row (`[13]`) or without the row.
+fn rpc_payload(raw_body: &str, rpc: &str) -> Result<Vec<Value>, String> {
+    let mut why = "no_row".to_string();
+    for line in raw_body.lines().map(str::trim).filter(|l| l.starts_with('[')) {
+        let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(line) else { continue };
+        for row in rows.iter().filter(|r| r[0] == "wrb.fr" && r[1] == rpc) {
+            match row[2].as_str().map(serde_json::from_str::<Value>) {
+                Some(Ok(Value::Array(payload))) => return Ok(payload),
+                Some(_) => why = "bad_payload".into(),
+                None => why = row[5][0].as_i64().map_or("empty_row".into(), |code| format!("error_{code}")),
             }
         }
-        if inner_json.is_some() {
-            break;
-        }
     }
-    let Some(root) = inner_json.and_then(|v| v.as_array().cloned()) else {
-        return Vec::new();
-    };
+    Err(why)
+}
+
+/// Parse the `otAQ7b` `batchexecute` response into structured model + thinking-level options. A
+/// response with no model in it is an error (a short code), never an empty list.
+pub fn parse_ot_aq7b_models(raw_body: &str) -> Result<Vec<ModelOption>, String> {
+    let root = rpc_payload(raw_body, "otAQ7b")?;
 
     // Map mode id -> thinking levels from the policy table (e.g. ["neon_pro_policy", [...]]).
     let mut levels_by_mode: std::collections::HashMap<u32, Vec<ThinkingLevel>> =
@@ -483,80 +472,49 @@ pub fn parse_ot_aq7b_models(raw_body: &str) -> Vec<ModelOption> {
             });
         }
     }
-    out
+    if out.is_empty() { return Err("no_models".into()); }
+    Ok(out)
 }
 
-/// Parse connected custom MCP apps (`custom_mcp__<id>`) from `batchexecute?rpcids=cYRIkd`.
-pub fn parse_cyrikd_connectors(raw_body: &str) -> Vec<ConnectedApp> {
-    let mut inner_json = None;
-    for line in raw_body.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('[') {
-            continue;
-        }
-        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
+/// Parse connected custom MCP apps (`custom_mcp__<id>`) from `batchexecute?rpcids=cYRIkd`. A
+/// response without the list of apps is an error (a short code), never an empty list.
+pub fn parse_cyrikd_connectors(raw_body: &str) -> Result<Vec<ConnectedApp>, String> {
+    let root = rpc_payload(raw_body, "cYRIkd")?;
+    let connected = root.first().and_then(Value::as_array).ok_or("no_list")?;
+    let mut out = Vec::new();
+    for app in connected {
+        let Some(arr) = app.as_array() else {
             continue;
         };
-        for item in items {
-            let Some(arr) = item.as_array() else {
-                continue;
-            };
-            if arr.first().and_then(Value::as_str) == Some("wrb.fr")
-                && arr.get(1).and_then(Value::as_str) == Some("cYRIkd")
-            {
-                if let Some(s) = arr.get(2).and_then(Value::as_str) {
-                    inner_json = Some(s.to_string());
-                    break;
-                }
-            }
+        let Some(id_pair) = arr.first().and_then(Value::as_array) else {
+            continue;
+        };
+        let Some(cid) = id_pair.first().and_then(Value::as_str) else {
+            continue;
+        };
+        if !cid.starts_with(CONNECTOR_PREFIX) {
+            continue;
         }
-        if inner_json.is_some() {
-            break;
-        }
-    }
-    let Some(inner_str) = inner_json else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(root)) = serde_json::from_str::<Value>(&inner_str) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Some(connected) = root.first().and_then(Value::as_array) {
-        for app in connected {
-            let Some(arr) = app.as_array() else {
-                continue;
-            };
-            let Some(id_pair) = arr.first().and_then(Value::as_array) else {
-                continue;
-            };
-            let Some(cid) = id_pair.first().and_then(Value::as_str) else {
-                continue;
-            };
-            if !cid.starts_with(CONNECTOR_PREFIX) {
-                continue;
-            }
-            let title = id_pair
-                .get(1)
-                .and_then(Value::as_str)
-                .or_else(|| arr.get(1).and_then(Value::as_str))
-                .unwrap_or("")
-                .to_string();
-            if !title.is_empty() {
-                out.push(ConnectedApp {
-                    connector_id: cid.to_string(),
-                    title,
-                });
-            }
+        let title = id_pair
+            .get(1)
+            .and_then(Value::as_str)
+            .or_else(|| arr.get(1).and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        if !title.is_empty() {
+            out.push(ConnectedApp {
+                connector_id: cid.to_string(),
+                title,
+            });
         }
     }
-    out
+    Ok(out)
 }
 
 /// The menu order: strongest first, from Gemini's own list. `otAQ7b` lists the router first and
 /// then its models from lightest to strongest (Auto, 4 Hydrogen, Neon, Carbon in the 2026-12
 /// capture), so the menu is that list reversed: Carbon, Neon, Hydrogen, Auto. No model name is
-/// known to the app, so a renamed, added or removed model takes its place by itself (owner,
-/// 2026-12-06 for the order, 2026-12-19: "no hardcoded things").
+/// known to the app, so a renamed, added or removed model takes its place by itself.
 pub fn sort_models(options: &[ModelOption]) -> Vec<ModelOption> {
     options.iter().rev().cloned().collect()
 }
@@ -620,16 +578,16 @@ pub fn resolve_model_choice(
             let found = sorted
                 .iter()
                 .find(|m| m.name.eq_ignore_ascii_case(wanted))
-                .ok_or_else(|| format!("Unknown model '{wanted}'."))?;
+                .ok_or_else(|| format!("Gemini no longer lists the model '{wanted}'. Pick another model, then send again."))?;
             if !found.available {
-                return Err(format!("Model '{}' is not available on this account.", found.name));
+                return Err(format!("The model '{}' is not available on this account. Pick another model, then send again.", found.name));
             }
             found
         }
         None => sorted
             .iter()
             .find(|m| m.available)
-            .ok_or_else(|| "No available Gemini models found.".to_string())?,
+            .ok_or_else(|| "Gemini lists no model this account can use now. Try again later.".to_string())?,
     };
     let think = match level_label.map(str::trim).filter(|s| !s.is_empty()) {
         Some(wanted) => model
@@ -637,7 +595,7 @@ pub fn resolve_model_choice(
             .iter()
             .find(|l| l.label.eq_ignore_ascii_case(wanted))
             .map(|l| l.id)
-            .ok_or_else(|| format!("Unknown thinking level '{wanted}' for model '{}'.", model.name))?,
+            .ok_or_else(|| format!("Gemini no longer offers the thinking level '{wanted}' for {}. Pick another level, then send again.", model.name))?,
         None => model.thinking_levels.first().map(|l| l.id).unwrap_or(0),
     };
     Ok((model.hex_id.clone(), model.mode, think))
@@ -646,14 +604,16 @@ pub fn resolve_model_choice(
 /// The quickest model and level for a look (vision.rs): the lightest available model in Gemini's
 /// own list that has thinking levels (4 Hydrogen in the 2026-12 capture), at its first level (Low).
 /// The router (Auto) offers no levels, so it is never the one. Chosen by place, not name, so a
-/// renamed model still works; fixed, because a look must finish in the 55 s a tool call gets
-/// (owner, 2026-12-14).
+/// renamed model still works; fixed, because a look must finish in the 55 s a tool call gets.
 pub fn look_model_choice(options: &[ModelOption]) -> Result<(String, u32, u32), String> {
     let model = options.iter()
         .find(|m| m.available && !m.thinking_levels.is_empty())
         .ok_or("No Gemini model is available for looks.")?;
     Ok((model.hex_id.clone(), model.mode, model.thinking_levels[0].id))
 }
+
+/// A usage limit Gemini reported only as a code.
+const LIMIT_REACHED: &str = "nothing is left on your plan for now. Try again after the reset shown in Settings, Usage.";
 
 /// Detect a Gemini usage-limit signal from a WebChannel status error or reply text.
 /// Returns a concise human-readable reason (e.g. `"Limit resets ..."` or `"Gemini usage limit reached."`).
@@ -666,16 +626,18 @@ pub fn detect_usage_limit(status_error: Option<&str>, text: &str) -> Option<Stri
             || lower.contains("rate limit")
             || lower.contains("quota")
         {
-            return Some(err.to_string());
+            // Gemini's own sentence if it sent one, never a bare code (`8: RESOURCE_EXHAUSTED`).
+            let said = err.split_once(": ").map_or(err, |(_, said)| said);
+            return Some(if said.contains(' ') { said } else { LIMIT_REACHED }.to_string());
         }
     }
     // Only treat reply text as a Gemini usage limit when the entire reply is Gemini's short
     // boilerplate limit message (never a normal answer that discusses API rate limits).
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 320 || trimmed.contains("```") {
+    if trimmed.is_empty() || trimmed.chars().count() > 320 || trimmed.contains("```") {
         return None;
     }
-    let lower = trimmed.to_lowercase();
+    let lower = trimmed.to_lowercase().replace('\u{2019}', "'");
     if lower.starts_with("you've reached your usage limit")
         || lower.starts_with("you have reached your usage limit")
         || lower.starts_with("you've reached the usage limit")
@@ -1162,7 +1124,7 @@ fn parse_status_error(status: &Value) -> WebChannelEvent {
         return WebChannelEvent::StatusError { code, message };
     }
     // An unknown shape carries no frame text: the error is logged and saved with the reply, and
-    // raw frames never are (AGENTS.md token confinement; security review 2026-12-13).
+    // raw frames never are (tokens stay in the page; security review 2026-12-13).
     WebChannelEvent::StatusError {
         code: 2,
         message: "unrecognised processSession status".into(),
@@ -1263,8 +1225,7 @@ fn web_page(url: Option<&Value>, title: Option<&Value>, site: Option<&Value>, qu
     })
 }
 
-/// What an answer from Gemini's own Google Search carries (live 2026-12-20,
-/// docs/research/web-fetch.md › Gemini's own search):
+/// What an answer from Gemini's own Google Search carries (live 2026-12-20):
 /// - `candidate[2][1]`: the claims, each `[[text, _, _, spans], [1], pages, "spp_…"]`, where `text`
 ///   is the claim as it stands in the answer and each page is `[url, title, favicon, quote, spans, _, site, ..]`;
 /// - `candidate[37][1]`: one entry per search ("Searched the web"), its results at `[7]` as
@@ -1600,7 +1561,7 @@ mod tests {
 
     #[test]
     fn parses_generated_image_url_from_live_image_reply_frame() {
-        // Structure verified against docs/research/agent2-step2-2026-12-06/image-reply.frames.txt:
+        // Structure verified against a captured image reply (2026-12-06):
         // detail[4][0][12][7][0][i][0][3][3] holds the https://lh3.googleusercontent.com/gg-dl/... URL.
 
         let mut wire = String::new();
@@ -1660,7 +1621,7 @@ mod tests {
             ]]
         ]).to_string();
         let raw = format!(")]}}'\n\n100\n{}\n", serde_json::json!([["wrb.fr", "otAQ7b", inner, null, null, null, "generic"]]));
-        let models = parse_ot_aq7b_models(&raw);
+        let models = parse_ot_aq7b_models(&raw).unwrap();
         assert_eq!(models.len(), 4);
         assert_eq!(models[0].hex_id, "8c46e95b1a07cecc");
         assert_eq!(models[0].name, "Auto");
@@ -1676,7 +1637,7 @@ mod tests {
         assert_eq!(models[2].thinking_levels.len(), 3);
         assert_eq!(models[3].hex_id, "95a4c0abcba24364");
         assert_eq!(models[3].name, "4 Carbon");
-        // The real list makes the owner's order (Carbon, Neon, Hydrogen, Auto) with no name known,
+        // The real list makes the menu's order (Carbon, Neon, Hydrogen, Auto) with no name known,
         // and looks take Hydrogen: Auto has no thinking levels.
         let menu = models_menu(&models, None);
         let labels: Vec<&str> = menu["modes"].as_array().unwrap().iter().map(|m| m["label"].as_str().unwrap()).collect();
@@ -1853,7 +1814,7 @@ mod tests {
         .to_string();
         let outer = serde_json::json!([["wrb.fr", "cYRIkd", inner, null, null, null, "generic"]]).to_string();
         let body = format!(")]}}'\n\n{}\n{outer}\n", outer.len());
-        let apps = parse_cyrikd_connectors(&body);
+        let apps = parse_cyrikd_connectors(&body).unwrap();
         assert_eq!(
             apps,
             vec![
@@ -1867,6 +1828,37 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_usage_limit_is_seen_with_either_apostrophe_and_only_as_the_whole_reply() {
+        for text in ["You've reached your usage limit. Limit resets at 5 PM.", "You\u{2019}ve reached your usage limit. Limit resets at 5 PM.", "You\u{2019}ve reached the usage limit"] {
+            assert_eq!(detect_usage_limit(None, text).as_deref(), Some(text));
+        }
+        assert_eq!(detect_usage_limit(None, "A client that says you\u{2019}ve reached your usage limit should wait."), None);
+        assert_eq!(detect_usage_limit(Some("8: RESOURCE_EXHAUSTED"), "").as_deref(), Some(LIMIT_REACHED));
+        assert_eq!(detect_usage_limit(Some("8: Limit resets at 5 PM"), "").as_deref(), Some("Limit resets at 5 PM"));
+        assert_eq!(detect_usage_limit(Some("13: INTERNAL"), ""), None);
+    }
+
+    #[test]
+    fn an_unreadable_list_is_an_error_and_never_an_empty_list() {
+        for (row, code) in [
+            (serde_json::json!(["wrb.fr", "RPC", null, null, null, [13, null, []], "generic"]), "error_13"),
+            (serde_json::json!(["wrb.fr", "RPC", null, null, null, null, "generic"]), "empty_row"),
+            (serde_json::json!(["wrb.fr", "RPC", "not JSON"]), "bad_payload"),
+            (serde_json::json!(["wrb.fr", "other", "[]"]), "no_row"),
+        ] {
+            let body = |rpc: &str| format!(")]}}'\n\n9\n{}\n", serde_json::json!([row]).to_string().replace("RPC", rpc));
+            assert_eq!(parse_ot_aq7b_models(&body("otAQ7b")).unwrap_err(), code);
+            assert_eq!(parse_cyrikd_connectors(&body("cYRIkd")).unwrap_err(), code);
+        }
+        assert_eq!(parse_ot_aq7b_models("<html>").unwrap_err(), "no_row");
+        // The row is there, but not in a shape that holds a list.
+        assert_eq!(parse_ot_aq7b_models(r#"[["wrb.fr","otAQ7b","[1,null]"]]"#).unwrap_err(), "no_models");
+        assert_eq!(parse_cyrikd_connectors(r#"[["wrb.fr","cYRIkd","[null,[]]"]]"#).unwrap_err(), "no_list");
+        // A list without a custom app was read.
+        assert_eq!(parse_cyrikd_connectors(r#"[["wrb.fr","cYRIkd","[[[[\"notebooklm_mcp\"],\"Gemini Notebook\",\"\"]],[]]"]]"#).unwrap(), []);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // Renders the whole app in jsdom with the design mock (mock.ts), for keyboard, focus and screen-reader
 // tests. jsdom draws nothing, so layout (reflow at 400 % zoom, focus that a box hides) is not tested
-// here: docs/accessibility-checklist.md lists what is checked by hand on Windows.
+// here but checked by hand on Windows.
 import { act } from 'react';
 import { vi } from 'vitest';
 
@@ -21,17 +21,26 @@ function install() {
   g.Highlight ??= class { priority = 0; constructor(..._r: unknown[]) {} };
   g.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
   Element.prototype.scrollIntoView ??= function () {};
+  Range.prototype.getBoundingClientRect ??= () => new DOMRect();
 }
 
-/** Renders the app for a mock scene (`?s=chat`, `?s=ask`, …; see mock.ts) and waits for its timers. */
+/** Renders the app for a mock scene (`?s=chat`, `?s=ask`, …; see mock.ts) and waits for its timers.
+ *  `core(cmd, answer)` replaces the mock core's answer to one command; `emit` sends an event as the core would. */
 export async function renderApp(search: string, opts: { width?: number } = {}) {
   width = opts.width ?? 1280;
   install();
   document.body.innerHTML = '';
   history.replaceState(null, '', `/${search}`);
   vi.resetModules();
-  const { connect } = await import('../tauri');
-  await connect();
+  const tauri = await import('../tauri');
+  await tauri.connect();
+  // A test's own answers (or refusals, by throwing) in place of the mock's.
+  const answers = new Map<string, (args: never) => unknown>();
+  const { invoke } = tauri.bridge;
+  tauri.bridge.invoke = (async (cmd: never, args: never) => { const own = answers.get(cmd); return own ? own(args) : invoke(cmd, args); }) as typeof invoke;
+  const heard = new Map<string, ((p: never) => void)[]>();
+  const { listen } = tauri.bridge;
+  tauri.bridge.listen = ((event: string, handle: (p: never) => void) => { heard.set(event, [...(heard.get(event) ?? []), handle]); return listen(event as never, handle); }) as typeof listen;
   const { createRoot } = await import('react-dom/client');
   const { App } = await import('../App');
   const store = await import('../store');
@@ -41,7 +50,15 @@ export async function renderApp(search: string, opts: { width?: number } = {}) {
   const root = createRoot(host);
   await act(async () => { root.render(<App />); void store.start(); });
   await settle(1000);
-  return { store, unmount: () => act(() => root.unmount()) };
+  return { store, core: (cmd: string, answer: (args: never) => unknown) => { answers.set(cmd, answer); },
+    emit: (event: string, payload: unknown) => act(async () => { heard.get(event)?.forEach(h => h(payload as never)); }),
+    unmount: () => act(() => root.unmount()) };
+}
+
+/** Typed text and choices are kept in local storage, some of it a moment later: none may reach the next test. */
+export function forget() {
+  window.dispatchEvent(new Event('beforeunload'));
+  localStorage.clear();
 }
 
 /** Lets the mock's timers (scenes start 300 to 900 ms in) and React's updates run. */
@@ -57,6 +74,15 @@ export async function press(key: string, init: KeyboardEventInit = {}, target: E
 export async function click(el: Element | null) {
   if (!el) throw new Error('nothing to click');
   await act(async () => { (el as HTMLElement).click(); });
+}
+
+/** Types into a field: `text` replaces what it holds, as a paste over a selection would. */
+export async function type(el: HTMLInputElement | HTMLTextAreaElement, text: string) {
+  await act(async () => {
+    // Past React's own value tracking, so it sees a change.
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')!.set!.call(el, text);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
 }
 
 /** The button whose visible text or accessible name is `name`. */

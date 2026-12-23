@@ -1,7 +1,7 @@
 // node scripts/scrub-frames.mjs <in> <out>
-// Cleans Gemini processSession frames before they are shared (e.g. with agent2): removes the account's
+// Cleans Gemini processSession frames before they are shared: removes the account's
 // approximate location block, then scans for leaks and prints counts only (never the matches).
-// Input: raw downlink text, or a hollow_chat_turn/hollow_turn result JSON (capturedHops[].rawFrames).
+// Input: raw downlink text, or a hollow_turn result JSON (capturedHops[].rawFrames).
 // <out> is written only when the scan is clean (capture-guard.mjs).
 import fs from 'node:fs';
 import { scrubFrames, writeChecked } from './capture-guard.mjs';

@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
 import { AlertTriangle, Check, FileCode2, GitFork, History, RotateCcw, Trash2, X } from 'lucide-react';
 import { bridge, type RewindMode, type RewindPreview, type RewindResult } from './tauri';
+import { findChat, tabKey } from './logic';
 import { closeRewindDialog, runRewind, useApp } from './store';
 import { Button, cx, IconButton, Segmented } from './ui';
 
@@ -12,16 +13,19 @@ const REWIND_ROW: Record<string, string> = {
   error: 'failed', removed: 'deleted, copy kept 30 days',
 };
 
+/** With its day: a chat's turns can be weeks apart. */
+const when = (ms: number) => new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+
 const MODES: { value: RewindMode; label: string; hint: string }[] = [
   { value: 'both', label: 'Code & chat', hint: 'Roll back file checkpoints and rewind the conversation to this point.' },
   { value: 'code_only', label: 'Code only', hint: 'Roll back file checkpoints without changing conversation history.' },
   { value: 'conversation_only', label: 'Chat only', hint: 'Rewind conversation history without touching files on disk.' },
-  { value: 'fork', label: 'Fork from here', hint: 'Create a new chat from this point without changing this chat or files.' },
+  { value: 'fork', label: 'New chat from here', hint: 'Continue from this point in a new chat, without changing this chat or files.' },
 ];
 
 export function RewindDialog() {
   const chatId = useApp(s => s.rewindDialog);
-  const chatTitle = useApp(s => (chatId ? s.chats.find(c => c.id === chatId)?.title : undefined));
+  const chatTitle = useApp(s => findChat(s, chatId)?.title);
   const [preview, setPreview] = useState<RewindPreview | null>(null);
   const [previewFor, setPreviewFor] = useState<string | null>(null);
   const [selectedReply, setSelectedReply] = useState<string | null>(null);
@@ -84,6 +88,18 @@ export function RewindDialog() {
     return Array.from(set).sort();
   }, [turns, selectedIdx, inclusive]);
 
+  // The chosen turn is in view, also the one chosen when the list opens (the last), and has the focus
+  // once the list is there.
+  const chosen = () => listRef.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]');
+  useEffect(() => {
+    chosen()?.scrollIntoView({ block: 'nearest' });
+    if (document.activeElement === listRef.current) chosen()?.focus({ preventScroll: true });
+  }, [selectedReply, ready]);
+  const choose = (i: number) => {
+    setSelectedReply(turns[i].reply_id); setResult(null); setError('');
+    listRef.current?.querySelectorAll<HTMLElement>('[role="radio"]')[i]?.focus({ preventScroll: true });
+  };
+
   const hasConflicts = !!result && !result.ok && result.files.some(f => f.status === 'conflict');
   const runningBlocked = !!preview?.running && mode !== 'fork';
 
@@ -123,92 +139,96 @@ export function RewindDialog() {
             <Dialog.Close render={<IconButton label="Close (Esc)" />}><X size={15} aria-hidden="true" /></Dialog.Close>
           </div>
 
-          <div ref={listRef} tabIndex={-1} className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto overscroll-contain p-4 outline-none">
-            {loading && <p className="text-sm text-muted">Loading turn timeline…</p>}
-            {!loading && ready && turns.length === 0 && (
+          {/* Only the turns scroll: what the rewind does, and to which files, stays in view under them. */}
+          <div ref={listRef} tabIndex={-1} onFocus={e => { if (e.target === e.currentTarget) chosen()?.focus({ preventScroll: true }); }} className="min-h-24 flex-1 overflow-y-auto overscroll-contain p-4 outline-none">
+            {loading && <p className="text-sm text-muted">Reading the turns…</p>}
+            {ready && turns.length === 0 && (
               <p className="text-sm text-muted">This chat has no completed turns to rewind yet.</p>
             )}
-
-            {!loading && ready && turns.length > 0 && (
-              <>
-                {preview.running && (
-                  <p className="rounded-lg border border-auto/35 bg-auto/10 px-3 py-2 text-xs text-auto">
-                    Gemini is running in this chat. Only Fork from here is available until the turn stops.
-                  </p>
-                )}
-
-                <div className="flex flex-col gap-1.5" role="radiogroup" aria-label="Choose a turn">
-                  {turns.map(t => {
-                    const active = t.reply_id === selectedReply;
-                    return (
-                      <button
-                        key={t.reply_id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        onClick={() => { setSelectedReply(t.reply_id); setResult(null); setError(''); }}
-                        className={cx(
-                          'flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors',
-                          active ? 'border-accent bg-select' : 'border-line bg-surface hover:bg-raised',
-                        )}
-                      >
-                        <span className="mt-0.5 shrink-0 font-mono text-xs text-muted tabular-nums">#{t.index + 1}</span>
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm text-text">{t.user_preview || '(empty prompt)'}</p>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted">
-                            {t.time != null && <span>{new Date(t.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>}
-                            {t.has_checkpoint && (
-                              <span className="inline-flex items-center gap-1 text-text-2">
-                                <FileCode2 size={11} aria-hidden="true" />
-                                {t.checkpoint_files.length} {t.checkpoint_files.length === 1 ? 'file' : 'files'} edited
-                              </span>
-                            )}
-                          </div>
+            {ready && turns.length > 0 && (
+              <div className="flex flex-col gap-1.5" role="radiogroup" aria-label="Choose a turn"
+                onKeyDown={e => {
+                  const to = tabKey(e.key === 'ArrowDown' ? 'ArrowRight' : e.key === 'ArrowUp' ? 'ArrowLeft' : e.key, selectedIdx, turns.length);
+                  if (to != null) { e.preventDefault(); choose(to); }
+                }}>
+                {turns.map((t, i) => {
+                  const active = t.reply_id === selectedReply;
+                  return (
+                    <button
+                      key={t.reply_id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      tabIndex={active ? 0 : -1}
+                      onClick={() => choose(i)}
+                      className={cx(
+                        'flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors',
+                        active ? 'border-accent bg-select' : 'border-line bg-surface hover:bg-raised',
+                      )}
+                    >
+                      <span className="mt-0.5 shrink-0 font-mono text-xs text-muted tabular-nums">#{t.index + 1}</span>
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm text-text">{t.user_preview || '(empty prompt)'}</p>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted">
+                          {t.time != null && <span className="tabular-nums">{when(t.time)}</span>}
+                          {t.has_checkpoint && (
+                            <span className="inline-flex items-center gap-1 text-text-2">
+                              <FileCode2 size={11} aria-hidden="true" />
+                              {t.checkpoint_files.length} {t.checkpoint_files.length === 1 ? 'file' : 'files'} edited
+                            </span>
+                          )}
                         </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                  <Segmented<'before' | 'after'>
-                    label="Rewind boundary"
-                    value={inclusive ? 'after' : 'before'}
-                    onChange={v => { setInclusive(v === 'after'); setResult(null); }}
-                    items={[
-                      { value: 'before', label: 'Before this turn' },
-                      { value: 'after', label: 'After this turn' },
-                    ]}
-                  />
-                  <Segmented<RewindMode>
-                    label="Rewind mode"
-                    value={mode}
-                    onChange={v => { setMode(v); setResult(null); }}
-                    items={MODES.map(m => ({ value: m.value, label: m.label }))}
-                  />
-                </div>
-
-                <p className="text-xs text-muted">
-                  {MODES.find(m => m.value === mode)?.hint}
-                </p>
-
-                {(mode === 'both' || mode === 'code_only') && (
-                  <div className="rounded-lg border border-line bg-fill px-3 py-2">
-                    <p className="text-xs font-medium text-text-2">
-                      {affectedFiles.length
-                        ? `Files rolled back (${affectedFiles.length}):`
-                        : 'No file checkpoints in this range.'}
-                    </p>
-                    {affectedFiles.length > 0 && (
-                      <ul className="mt-1 max-h-28 overflow-y-auto font-mono text-xs text-muted">
-                        {affectedFiles.map(f => <li key={f} className="truncate">{f}</li>)}
-                      </ul>
-                    )}
-                  </div>
-                )}
-              </>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             )}
           </div>
+
+          {ready && turns.length > 0 && (
+            <div data-rewind-options className="flex max-h-[36vh] shrink-0 flex-col gap-2.5 overflow-y-auto border-t border-line px-4 py-3">
+              {preview.running && (
+                <p className="rounded-lg border border-auto/35 bg-auto/10 px-3 py-2 text-xs text-auto">
+                  Gemini is working in this chat. Only a new chat from here is possible until the reply ends.
+                </p>
+              )}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Segmented<'before' | 'after'>
+                  label="Rewind boundary"
+                  value={inclusive ? 'after' : 'before'}
+                  onChange={v => { setInclusive(v === 'after'); setResult(null); }}
+                  items={[
+                    { value: 'before', label: 'Before this turn' },
+                    { value: 'after', label: 'After this turn' },
+                  ]}
+                />
+                <Segmented<RewindMode>
+                  label="Rewind mode"
+                  value={mode}
+                  onChange={v => { setMode(v); setResult(null); }}
+                  items={MODES.map(m => ({ value: m.value, label: m.label }))}
+                />
+              </div>
+              <p className="text-xs text-muted">
+                {MODES.find(m => m.value === mode)?.hint}
+              </p>
+              {(mode === 'both' || mode === 'code_only') && (
+                <div className="rounded-lg border border-line bg-fill px-3 py-2">
+                  <p className="text-xs font-medium text-text-2">
+                    {affectedFiles.length
+                      ? `Files rolled back (${affectedFiles.length}):`
+                      : 'No file checkpoints in this range.'}
+                  </p>
+                  {affectedFiles.length > 0 && (
+                    <ul className="mt-1 max-h-20 overflow-y-auto font-mono text-xs text-muted">
+                      {affectedFiles.map(f => <li key={f} className="truncate">{f}</li>)}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {(error || (result && !result.ok)) && (
             <div role="status" className="flex max-h-48 shrink-0 flex-col gap-2 overflow-y-auto border-t border-line px-4 py-3">
               {result && !result.ok && (
@@ -253,7 +273,7 @@ export function RewindDialog() {
               onClick={() => void apply(false)}
             >
               {mode === 'fork' ? <GitFork size={13} /> : <RotateCcw size={13} />}
-              {busy ? 'Working…' : mode === 'fork' ? 'Fork from here' : 'Rewind'}
+              {busy ? 'Working…' : mode === 'fork' ? 'New chat from here' : 'Rewind'}
             </Button>
           </div>
         </Dialog.Popup>

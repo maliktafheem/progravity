@@ -60,8 +60,7 @@ fn next_calendar(
         })
 }
 
-/// What a schedule starts: a turn in its chat, or a Harness² run on its task (owner design, 2026-12-10:
-/// "a run can be started from Schedules, for example overnight").
+/// What a schedule starts: a turn in its chat, or a Harness² run on its task, for example overnight.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleKind {
@@ -121,6 +120,19 @@ pub struct Schedule {
 impl Schedule {
     /// Its runs still waiting in a chat's queue.
     fn waiting(&self) -> Vec<(String, String)> { self.history.iter().filter_map(ScheduleRun::waiting).collect() }
+
+    fn push_run(&mut self, run: ScheduleRun) -> Result<(), String> {
+        self.last_run_at = Some(run.at);
+        if let Some(chat) = &run.chat { self.last_chat = Some(chat.clone()); }
+        self.last_status = Some(run.status.clone());
+        self.history.push(run);
+        if self.history.len() > MAX_RUN_HISTORY {
+            let expired = self.history.iter().position(|run| !matches!(run.status.as_str(), "queued" | "running"))
+                .ok_or("The schedule has too many unfinished runs.")?;
+            self.history.remove(expired);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Deserialize)]
@@ -140,6 +152,16 @@ struct State {
     path: PathBuf,
     rows: Vec<Schedule>,
     enabled: usize,
+    /// Interval schedules that came due while the app was closed. Each still has its one late run to go.
+    late: Vec<String>,
+}
+
+impl State {
+    /// What to start now. A late run waits until Gemini is ready, since the app has only just started.
+    fn due(&self, now: u64, ready: bool) -> Vec<String> {
+        self.rows.iter().filter(|s| s.enabled && s.next_run_at.is_some_and(|at| at <= now) && (ready || !self.late.contains(&s.id)))
+            .map(|s| s.id.clone()).collect()
+    }
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -150,13 +172,39 @@ fn valid_rows(rows: &[Schedule]) -> bool {
     rows.len() <= MAX_SCHEDULES && rows.iter().all(|row| row.cadence.valid() && row.history.len() <= MAX_RUN_HISTORY)
 }
 
-fn advance_missed(rows: &mut [Schedule], now: u64) -> Result<bool, String> {
-    let mut changed = false;
+/// At load: move every schedule that came due while the app was closed to its next time, and record the
+/// run it missed, once however many times passed. An interval stays due and is returned: someone who
+/// closes the app each day would otherwise never see "every 24 hours" run.
+fn advance_missed(rows: &mut [Schedule], now: u64) -> Result<(bool, Vec<String>), String> {
+    let (mut changed, mut late) = (false, vec![]);
     for schedule in rows.iter_mut().filter(|schedule| schedule.enabled && schedule.next_run_at.is_none_or(|at| at <= now)) {
-        schedule.next_run_at = Some(schedule.cadence.next(now)?);
+        if schedule.next_run_at.is_some() && matches!(schedule.cadence, ScheduleCadence::Interval { .. }) {
+            late.push(schedule.id.clone());
+            continue;
+        }
+        let missed = schedule.next_run_at.replace(schedule.cadence.next(now)?);
+        if let Some(at) = missed {
+            schedule.push_run(ScheduleRun { at, chat: None, queued: None, harness_run: None, status: "skipped".into(),
+                error: Some("Progravity was closed at this time.".into()) })?;
+        }
         changed = true;
     }
-    Ok(changed)
+    Ok((changed, late))
+}
+
+/// The next run of a schedule whose saved one lies beyond any it can have: it was saved while the
+/// computer's clock was wrongly ahead, and the schedule would wait for that date.
+fn beyond_next(schedule: &Schedule, now: u64) -> Option<u64> {
+    let next = schedule.cadence.next(now).ok()?;
+    (schedule.enabled && schedule.next_run_at.is_some_and(|at| at > next.saturating_add(MINUTE))).then_some(next)
+}
+
+fn correct_beyond(rows: &mut [Schedule], now: u64) -> bool {
+    let mut changed = false;
+    for schedule in rows {
+        if let Some(next) = beyond_next(schedule, now) { schedule.next_run_at = Some(next); changed = true; }
+    }
+    changed
 }
 
 pub(crate) fn load(path: PathBuf) -> Result<(), String> {
@@ -183,11 +231,13 @@ pub(crate) fn load(path: PathBuf) -> Result<(), String> {
             interrupted = true;
         }
     }
-    if advance_missed(&mut rows, store::now())? || rows.len() != count || interrupted {
+    let now = store::now();
+    let (advanced, late) = advance_missed(&mut rows, now)?;
+    if advanced | correct_beyond(&mut rows, now) || rows.len() != count || interrupted {
         store::save_critical(&path, &rows, |rows| valid_rows(rows))?;
     }
     let enabled = rows.iter().filter(|schedule| schedule.enabled).count();
-    *STATE.lock().unwrap() = Some(State { path, rows, enabled });
+    *STATE.lock().unwrap() = Some(State { path, rows, enabled, late });
     Ok(())
 }
 
@@ -231,7 +281,7 @@ pub(crate) fn check_dispatch(id: &str, chat: &str, queued: &str, permission: Per
 
 fn validate_input(input: &ScheduleInput) -> Result<(), String> {
     validate_permission(input.permission)?;
-    if input.kind == ScheduleKind::Harness { crate::api::developer_only()?; }
+    if input.kind == ScheduleKind::Harness { crate::api::harness_only()?; }
     if store::project(&input.project).is_none() { return Err("Choose an existing project.".into()); }
     let name = input.name.trim();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
@@ -260,16 +310,8 @@ pub(crate) fn remove_project(project: &str) -> Result<(), String> {
 fn record(id: &str, next: u64, run: ScheduleRun) -> Result<Schedule, String> {
     update(|rows| {
         let schedule = row(rows, id)?;
-        schedule.last_run_at = Some(run.at);
         schedule.next_run_at = Some(next);
-        if let Some(chat) = &run.chat { schedule.last_chat = Some(chat.clone()); }
-        schedule.last_status = Some(run.status.clone());
-        schedule.history.push(run);
-        if schedule.history.len() > MAX_RUN_HISTORY {
-            let expired = schedule.history.iter().position(|run| !matches!(run.status.as_str(), "queued" | "running"))
-                .ok_or("The schedule has too many unfinished runs.")?;
-            schedule.history.remove(expired);
-        }
+        schedule.push_run(run)?;
         Ok(schedule.clone())
     })
 }
@@ -280,9 +322,15 @@ fn run(app: &AppHandle, id: &str, automatic: bool) -> Result<Schedule, String> {
     validate_permission(schedule.permission)?;
     let now = store::now();
     if !schedule.enabled { return Err("That schedule is paused.".into()); }
+    // Whatever comes of this run, it is the one: the next counts from now.
+    let late = STATE.lock().unwrap().as_mut().is_some_and(|state| {
+        let before = state.late.len();
+        state.late.retain(|late| late != id);
+        state.late.len() < before
+    });
     if automatic && schedule.next_run_at.is_none_or(|at| at > now) { return Ok(schedule); }
     let next = schedule.cadence.next(now)?;
-    if automatic && schedule.next_run_at.is_some_and(|due| missed_slot(due, now)) {
+    if automatic && !late && schedule.next_run_at.is_some_and(|due| missed_slot(due, now)) {
         let saved = record(id, next, ScheduleRun { at: now, chat: None, queued: None, harness_run: None, status: "skipped".into(),
             error: Some("The scheduled time passed while the app was unavailable.".into()) })?;
         changed(app);
@@ -323,16 +371,16 @@ fn run(app: &AppHandle, id: &str, automatic: bool) -> Result<Schedule, String> {
 }
 
 /// Starts the schedule's harness run and returns its id. Runs on a blocking thread, so it waits here.
-#[cfg(windows)]
+#[cfg(harness)]
 fn start_harness(app: &AppHandle, schedule: &Schedule) -> Result<String, String> {
     let run = tauri::async_runtime::block_on(crate::harness::start(app, schedule.project.clone(), None,
         Some(schedule.prompt.clone())))?;
     Ok(run.id().to_owned())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(harness))]
 fn start_harness(_: &AppHandle, _: &Schedule) -> Result<String, String> {
-    Err("Harness runs need Windows.".into())
+    Err("This app has no Harness² runs.".into())
 }
 
 pub(crate) fn init(app: &AppHandle) {
@@ -343,16 +391,21 @@ pub(crate) fn init(app: &AppHandle) {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            let due: Vec<_> = {
+            let ready = crate::startup::ready(&app);
+            let (due, beyond) = {
                 let state = STATE.lock().unwrap();
                 let Some(state) = state.as_ref().filter(|state| state.enabled != 0) else { continue };
                 let now = store::now();
-                state.rows.iter().filter(|s| s.enabled && s.next_run_at.is_some_and(|at| at <= now))
-                    .map(|s| s.id.clone()).collect()
+                (state.due(now, ready), state.rows.iter().any(|s| beyond_next(s, now).is_some()))
             };
-            if due.is_empty() { continue; }
+            if due.is_empty() && !beyond { continue; }
             let app = app.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || {
+                // The clock was set back while the app ran, often a moment after the computer started.
+                if beyond {
+                    let _operation = MUTATIONS.lock().unwrap();
+                    if update(|rows| Ok(correct_beyond(rows, store::now()))).is_ok() { changed(&app); }
+                }
                 for id in due {
                     if run(&app, &id, true).is_err() {
                         crate::log::add("schedules: a due run could not be recorded".into());
@@ -394,6 +447,32 @@ pub fn schedules_list(webview: Webview, project: Option<String>) -> Result<Vec<S
     let guard = STATE.lock().unwrap();
     let state = guard.as_ref().ok_or("Schedules have not loaded.")?;
     Ok(state.rows.iter().filter(|s| project.as_ref().is_none_or(|project| *project == s.project)).cloned().collect())
+}
+
+/// A schedule in an export (portable.rs): what it does, not what it did.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Portable { project: String, name: String, prompt: String, permission: Permission, cadence: ScheduleCadence }
+
+pub(crate) fn portable() -> Vec<Portable> {
+    STATE.lock().unwrap().as_ref().into_iter().flat_map(|state| &state.rows).filter(|s| s.kind == ScheduleKind::Turn).map(|s| Portable {
+        project: s.project.clone(), name: s.name.clone(), prompt: s.prompt.clone(), permission: s.permission, cadence: s.cadence }).collect()
+}
+
+/// Add the schedules of an export, all of them paused. `project` says where one of its projects went.
+/// Returns how many came in: not those that are here already, and none that cannot be made here.
+pub(crate) fn import<'a>(rows: Vec<serde_json::Value>, project: impl Fn(&str) -> Option<&'a str>) -> Result<usize, String> {
+    let mut added = 0;
+    for row in rows {
+        let Ok(row) = serde_json::from_value::<Portable>(row) else { continue };
+        let Some(project) = project(&row.project) else { continue };
+        let input = ScheduleInput { id: None, project: project.into(), name: row.name, prompt: row.prompt, kind: ScheduleKind::Turn,
+            permission: row.permission, cadence: row.cadence, enabled: false };
+        let known = STATE.lock().unwrap().as_ref().ok_or("Schedules have not loaded.")?.rows.iter()
+            .any(|s| s.project == input.project && s.name == input.name && s.prompt == input.prompt);
+        if !known && upsert(input).is_ok() { added += 1; }
+    }
+    if added > 0 { if let Some(app) = chat::app() { changed(&app); } }
+    Ok(added)
 }
 
 /// Save a new or edited schedule, with the runs it still has waiting that the edit makes unsendable:
@@ -507,6 +586,7 @@ pub async fn schedule_run_now(app: AppHandle, webview: Webview, id: String) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     #[test]
     fn run_history_matches_the_scheduled_queue_item() {
@@ -557,6 +637,46 @@ mod tests {
         assert!(daily.next(store::now()).unwrap() > store::now());
         assert!(!missed_slot(at, at + MINUTE - 1));
         assert!(missed_slot(at, at + MINUTE));
+    }
+
+    fn saved(cadence: Value, next: Option<u64>) -> Schedule {
+        serde_json::from_value(json!({ "id": "s", "project": "p", "name": "n", "prompt": "Run tests", "permission": "plan",
+            "cadence": cadence, "enabled": true, "next_run_at": next })).unwrap()
+    }
+
+    #[test]
+    fn a_run_missed_while_the_app_was_closed_is_in_the_history_once() {
+        let now = store::now();
+        let daily = json!({ "type": "daily", "hour": 9, "minute": 0 });
+        let week_ago = now - 7 * DAY;
+        let mut rows = vec![saved(daily.clone(), Some(week_ago)), saved(daily.clone(), None), saved(daily.clone(), Some(now + MINUTE / 2))];
+        assert_eq!(advance_missed(&mut rows, now).unwrap(), (true, vec![]));
+        let next = rows[0].cadence.next(now).unwrap();
+        assert_eq!((rows[0].next_run_at, rows[0].last_run_at, rows[0].last_status.as_deref()), (Some(next), Some(week_ago), Some("skipped")));
+        assert_eq!(rows[0].history.len(), 1, "seven missed days are one entry");
+        assert_eq!(rows[0].history[0].error.as_deref(), Some("Progravity was closed at this time."));
+        assert!(rows[1].history.is_empty() && rows[1].next_run_at == Some(next), "a new schedule missed nothing");
+        assert!(rows[2].history.is_empty() && rows[2].next_run_at == Some(now + MINUTE / 2));
+        // The list stays bounded for a schedule that is missed every day.
+        for _ in 0..30 { rows[0].next_run_at = Some(week_ago); advance_missed(&mut rows, now).unwrap(); }
+        assert!(valid_rows(&rows) && rows[0].history.len() == MAX_RUN_HISTORY);
+    }
+
+    #[test]
+    fn a_next_run_saved_with_the_clock_wrongly_ahead_is_corrected() {
+        let now = store::now();
+        let hourly = json!({ "type": "interval", "minutes": 60 });
+        let daily = json!({ "type": "daily", "hour": 9, "minute": 0 });
+        let years = now + 3 * 365 * DAY;
+        let due = saved(daily.clone(), None).cadence.next(now).unwrap();
+        let mut rows = vec![saved(hourly.clone(), Some(years)), saved(daily.clone(), Some(years)),
+            saved(hourly.clone(), Some(now + 60 * MINUTE)), saved(daily, Some(due)), saved(hourly.clone(), Some(now + 60 * MINUTE + 5_000)), saved(hourly, Some(years))];
+        rows[5].enabled = false;
+        assert!(correct_beyond(&mut rows, now));
+        assert_eq!(rows.iter().map(|r| r.next_run_at.unwrap()).collect::<Vec<_>>(),
+            [now + 60 * MINUTE, due, now + 60 * MINUTE, due, now + 60 * MINUTE + 5_000, years], "a few seconds of clock correction change nothing");
+        assert!(rows.iter().all(|r| r.history.is_empty()));
+        assert!(!correct_beyond(&mut rows, now));
     }
 
     #[test]
@@ -673,6 +793,52 @@ mod tests {
         *STATE.lock().unwrap() = None;
     }
 
+    /// "Every 24 hours" for someone who opens the app at 9:05 each day: the run that came due while the
+    /// app was closed goes once, when Gemini is ready, and the next one counts from then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[allow(clippy::await_holding_lock)] // TEST_STORE is held across the test, as in the scenarios.
+    async fn an_interval_that_came_due_while_the_app_was_closed_runs_once() {
+        let _scenario = crate::gemini::sim::SCENARIO.lock().await;
+        let _runs = crate::chat::tests::RUNS.lock().await;
+        let _test = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let app = crate::gemini::sim::app();
+        let data = crate::test_dir::test_dir();
+        store::load(data.path().join("chats.json")).unwrap();
+        let project = store::add_project(data.path().display().to_string());
+        let path = data.path().join("schedules.json");
+        load(path.clone()).unwrap();
+        crate::connect::status(&app, "connected");
+        let _sim = crate::gemini::sim::Sim::install(vec![]);
+        chat::models_get(app.clone()).await.unwrap();
+        let add = |name: &str, cadence| upsert(ScheduleInput { id: None, project: project.id.clone(), name: name.into(),
+            prompt: "Review changes".into(), kind: ScheduleKind::Turn, permission: Permission::Plan, cadence, enabled: true }).unwrap().0.id;
+        let interval = add("Every day", ScheduleCadence::Interval { minutes: 24 * 60 });
+        let daily = add("At nine", ScheduleCadence::Daily { hour: 9, minute: 0 });
+        let days_ago = store::now() - 3 * DAY;
+        update(|rows| { rows.iter_mut().for_each(|s| s.next_run_at = Some(days_ago)); Ok(()) }).unwrap();
+
+        load(path.clone()).unwrap();
+        let due = |ready| STATE.lock().unwrap().as_ref().unwrap().due(store::now(), ready);
+        assert!(due(false).is_empty(), "not before Gemini is ready");
+        assert_eq!(due(true), std::slice::from_ref(&interval));
+        assert_eq!(get(&daily).unwrap().last_status.as_deref(), Some("skipped"), "a time of day is not made up later");
+        load(path).unwrap();
+        assert_eq!(due(true), std::slice::from_ref(&interval), "closed again before it was ready: still due");
+
+        let saved = run(&app, &interval, true).unwrap();
+        assert_eq!((saved.last_status.as_deref(), saved.history.len()), (Some("queued"), 1), "three missed days are one run");
+        assert!(saved.next_run_at.unwrap() > store::now() + DAY - MINUTE);
+        assert!(due(true).is_empty());
+        assert_eq!(run(&app, &interval, true).unwrap().history.len(), 1);
+        // Late again while the app is open, it is skipped as before.
+        update(|rows| { row(rows, &interval)?.next_run_at = Some(days_ago); Ok(()) }).unwrap();
+        assert_eq!(due(false), std::slice::from_ref(&interval));
+        assert_eq!(run(&app, &interval, true).unwrap().last_status.as_deref(), Some("skipped"));
+        for (chat, queued) in get(&interval).unwrap().waiting() { chat::interaction::remove_queued(&chat, &queued).unwrap(); }
+        crate::connect::status(&app, "");
+        *STATE.lock().unwrap() = None;
+    }
+
     /// The race the edit above cannot catch: the schedule is paused after its run reached the head
     /// of the queue but before the run was withdrawn. The refusal withdraws that run and leaves the
     /// queue running, instead of failing it and pausing every chat's queue.
@@ -705,10 +871,10 @@ mod tests {
         *STATE.lock().unwrap() = None;
     }
 
-    /// roadmap.md › C: "Race a scheduled start with removal and verify both operations settle."
+    /// A scheduled start races the removal of its project, and both operations settle.
     /// The scheduled start holds the schedule lock while it waits for harness control, and the
     /// removal holds harness control until the project is gone, then needs the schedule lock.
-    #[cfg(windows)]
+    #[cfg(harness)]
     #[test]
     fn a_scheduled_harness_start_racing_project_removal_settles_both() {
         use std::{sync::mpsc, time::{Duration, Instant}};
@@ -740,7 +906,7 @@ mod tests {
         // The removal holds harness control first; the scheduled start waits for it.
         let gone = project("gone");
         let schedule = due(&gone);
-        let (guard, results) = tauri::async_runtime::block_on(crate::harness::reserve_project_removal(&gone.id)).unwrap();
+        let (guard, results, _) = tauri::async_runtime::block_on(crate::harness::reserve_project_removal(&gone.id, true)).unwrap();
         let (started_tx, started) = mpsc::channel();
         let (app2, id) = (app.clone(), schedule.clone());
         std::thread::spawn(move || started_tx.send(run(&app2, &id, true)).unwrap());
@@ -771,7 +937,7 @@ mod tests {
         let schedule = due(&kept);
         let started = run(&app, &schedule, true).unwrap();
         assert_eq!(started.last_status.as_deref(), Some("started"));
-        let refused = tauri::async_runtime::block_on(crate::harness::reserve_project_removal(&kept.id)).err().unwrap();
+        let refused = tauri::async_runtime::block_on(crate::harness::reserve_project_removal(&kept.id, true)).err().unwrap();
         assert!(refused.contains("Finish the harness run"), "{refused}");
         assert_eq!(crate::harness::run_count(&kept.id), 1);
         assert!(store::project(&kept.id).is_some() && get(&schedule).is_ok());

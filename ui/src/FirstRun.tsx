@@ -1,6 +1,6 @@
 // First run, step 2: the stable address on the user's own Cloudflare account, or Skip for the quick
 // tunnel. Before Gemini's sign-in, so Gemini's custom app is linked once, at the address it keeps
-// (owner, 2026-12-14). Nothing reaches Gemini or a tunnel until this choice is made (api.rs).
+// from then on. Nothing reaches Gemini or a tunnel until this choice is made (api.rs).
 import { useShallow } from 'zustand/react/shallow';
 import { useState } from 'react';
 import { Check, Minus } from 'lucide-react';

@@ -1,4 +1,4 @@
-// The window's own chrome (owner, 2026-12-04: "no vanilla windows"): the title bar with our caption
+// The window's own chrome, so it matches the rest of the app: the title bar with our caption
 // buttons, and our right-click menu in place of WebView2's. The core keeps Windows' Snap Layouts
 // flyout with a native overlay over our maximize button (chrome.rs) and hands us WebView2's menu
 // items (the `context-menu` event), so Cut, Paste and spelling suggestions run natively.
@@ -84,7 +84,7 @@ export function TitleBar({ children }: { children?: ReactNode }) {
         if (e.detail === 2) bridge.win.toggleMaximize(); else bridge.win.startDragging();
       }}>
       {/* Below 560 px (400 % zoom) the name gives way, so the bar still fits in 320 px. */}
-      <div className={cx('flex shrink-0 items-center gap-2.5 pl-[18px] max-[559px]:pl-3', sidebar ? 'w-[264px] pr-2 max-[719px]:w-[184px] max-[559px]:w-auto' : 'pr-1')}>
+      <div className={cx('flex shrink-0 items-center gap-2.5 pl-[18px] max-[559px]:pl-3', sidebar ? 'w-[var(--sidebar-now,264px)] pr-2 max-[719px]:w-[184px] max-[559px]:w-auto' : 'pr-1')}>
         <Mark size={16} />
         <span className="font-display text-[13px] font-semibold tracking-tight max-[559px]:sr-only">Progravity</span>
         {toggles && (

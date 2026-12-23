@@ -54,6 +54,7 @@ describe('waiting', () => {
     expect(waitingChats(chats, 'b', { ask: null, offer: null })).toEqual(['a']);
     expect(waitingChats(chats, 'b', { ask: { id: 1 } })).toEqual(['a', 'b']);
     expect(waitingChats(chats, 'a', { ask: { id: 1 } })).toEqual(['a']);
+    expect(waitingChats(chats, null, null, { b: [{ id: 1 }], gone: [{ id: 2 }] })).toEqual(['a', 'b']);
     expect(waitingChats(chats, 'b', { offer: { automatic: false } })).toEqual(['a', 'b']);
     expect(waitingChats(chats, 'b', { offer: { automatic: true } })).toEqual(['a']);
     expect(waitingChats(chats, 'b', { offer: { automatic: false, answered: 'stop' } })).toEqual(['a']);
@@ -92,13 +93,15 @@ describe('liveSegments', () => {
 });
 
 describe('announcement', () => {
-  const s = (o: Partial<Spoken>): Spoken => ({ chat: 'a', turn: null, running: false, asks: false, waits: false, error: null, ...o });
+  const s = (o: Partial<Spoken>): Spoken => ({ chat: 'a', turn: null, running: false, asks: 0, waits: false, error: null, ...o });
   it('speaks start, decisions and the end, never for another chat', () => {
     expect(announcement(s({}), s({ turn: 1, running: true }))).toBe('Gemini started.');
     // A new chat's first message: the chat gets its id as the turn starts.
     expect(announcement(s({ chat: null }), s({ turn: 1, running: true }))).toBe('Gemini started.');
     const on = { turn: 1, running: true };
-    expect(announcement(s(on), s({ ...on, asks: true }))).toBe('Gemini needs your approval.');
+    expect(announcement(s(on), s({ ...on, asks: 1 }))).toBe('Gemini needs your approval.');
+    expect(announcement(s({ asks: 1 }), s({ asks: 2 }))).toBe('Gemini needs your approval.');
+    expect(announcement(s({ asks: 2 }), s({ asks: 1 }))).toBeNull();
     expect(announcement(s(on), s({ turn: null }))).toBe('Gemini finished.');
     expect(announcement(s(on), s({ error: 'No network' }))).toBe('Gemini failed: No network');
     expect(announcement(s(on), s({ waits: true }))).toBe('Gemini finished. Gemini is waiting for your answer.');
@@ -112,13 +115,21 @@ describe('announcement', () => {
 describe('spokenOf', () => {
   const plan = input({ request: { id: 'q', reply: 'r', config, kind: 'plan', plan: '1. x' } });
   const said: Message[] = [{ role: 'user', text: 'Hi' }, { role: 'gemini', blocks: [] }];
-  const st = (o: Partial<Parameters<typeof spokenOf>[0]>) => spokenOf({ chat: 'a', turn: null, running: null, input: null, messages: said, live: null, ...o });
+  const st = (o: Partial<Parameters<typeof spokenOf>[0]>) => spokenOf({ chat: 'a', turn: null, running: null, input: null, messages: said, live: null, asks: {}, ...o });
   it('says nothing when an opened chat loads a waiting question, but speaks one that arrives later', () => {
     // selectChat clears the messages and the input, then reads both together.
     const opening = st({ chat: 'b', messages: [] });
     expect(announcement(st({}), opening)).toBeNull();
     expect(announcement(opening, st({ chat: 'b', input: plan }))).toBeNull();
     expect(announcement(st({ chat: 'b' }), st({ chat: 'b', input: plan }))).toBe('Gemini is waiting for your answer.');
+  });
+  it('says that the user stopped a reply, not that Gemini failed', () => {
+    const stopped: Message[] = [said[0], { role: 'gemini', blocks: [], error: 'The user stopped this reply, so this call was not run.' }];
+    expect(announcement(st({ running: 'a', turn: 1, live: {} }), st({ messages: stopped }))).toBe('You stopped this reply.');
+    const failed: Message[] = [said[0], { role: 'gemini', blocks: [], error: 'No network.' }];
+    expect(announcement(st({ running: 'a', turn: 1, live: {} }), st({ messages: failed }))).toBe('Gemini failed: No network.');
+    const unsure: Message[] = [said[0], { role: 'gemini', blocks: [], error: 'Delivery uncertain. Gemini may have received this message.' }];
+    expect(announcement(st({ running: 'a', turn: 1, live: {} }), st({ messages: unsure }))).toBe('Delivery uncertain. Gemini may have received this message.');
   });
   it('speaks the start of the first turn in a new chat once', () => {
     const fresh = st({ chat: null, messages: [] });
@@ -137,6 +148,20 @@ describe('blocksMarkdown', () => {
       { t: 'code', lang: 'ts', s: 'let a = 1;\nlet b = 2;\n' },
       { t: 'table', rows: [['k', 'v'], ['1', '2']] },
     ])).toBe('## Fix\n\nRun `npm test` **now**[docs](https://x.dev)$x^2$\n\n- a\n  1. c\n- b\n\n```ts\nlet a = 1;\nlet b = 2;\n```\n\n| k | v |\n| --- | --- |\n| 1 | 2 |');
+  });
+});
+
+describe('links in blocksMarkdown', () => {
+  const md = (c: object[]) => blocksMarkdown([{ t: 'p', c: c as never }]);
+  it('one around code or a formula is a link, over all its pieces', () => {
+    expect(md([{ s: 'See ' }, { s: 'fetch()', code: true, href: 'https://x.test/a' }, { s: ', ' },
+      { s: 'the ', href: 'https://x.test/b' }, { s: 'x^2', m: ['math', {}], href: 'https://x.test/b' }, { s: ' page', b: true, href: 'https://x.test/b' }, { s: '.' }]))
+      .toBe('See [`fetch()`](https://x.test/a), [the $x^2$ **page**](https://x.test/b).');
+  });
+  it('a bare address is written once', () => {
+    expect(md([{ s: 'Open ' }, { s: 'http://localhost:5173', href: 'http://localhost:5173' }, { s: ' or ' }, { s: 'http://a.test', b: true, href: 'http://a.test' }, { s: '.' }]))
+      .toBe('Open http://localhost:5173 or **http://a.test**.');
+    expect(md([{ s: 'a.test', href: 'http://a.test' }])).toBe('[a.test](http://a.test)');
   });
 });
 

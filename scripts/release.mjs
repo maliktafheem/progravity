@@ -3,11 +3,12 @@ import { readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkBuilt, checkSnapshotFiles, recordBuild } from './release-source.mjs';
 import { bridgeRepository, bridgeVersion, repository, writeManifest } from './release-manifest.mjs';
-import { bridgeEndpoint, bridgeReleases, checkBundle, checkManifest, checkRemote, describe, readConfig, report, runChecks, updaterChecks } from './updater-check.mjs';
+import { bridgeEndpoint, bridgeReleases, checkBundle, checkManifest, checkRemote, describe, installerName, readConfig, report, runChecks, updaterChecks } from './updater-check.mjs';
 import { checkKey, tauriSign } from './updater-key.mjs';
 
-const usage = 'Usage: node scripts/release.mjs <release-notes-file> [--publish | --dry-run] [--require-signing]';
+const usage = 'Usage: node scripts/release.mjs <release-notes-file> [--publish | --publish-built <sha256> | --dry-run] [--require-signing]';
 
 const statOrNull = path => stat(path, { bigint: true }).catch(error => {
   if (error.code === 'ENOENT') return null;
@@ -185,7 +186,7 @@ export async function dryRun(root, { notesFile, keyFile, git, env, platform, req
     }],
     ['Windows code signing', () => {
       const signing = signingFor(env, platform, requireSigning);
-      if (!signing) return 'off: users will see SmartScreen\'s warning (ADR 0020)';
+      if (!signing) return 'off: users will see SmartScreen\'s warning';
       return signing.thumbprint ? `on, certificate ${signing.thumbprint}` : 'on, with PROGRAVITY_SIGN_COMMAND';
     }],
     ...updaterChecks(config, version, notes, bundleDirectory),
@@ -194,10 +195,6 @@ export async function dryRun(root, { notesFile, keyFile, git, env, platform, req
       return `signed a throwaway file with key ${await checkKey(keyFile, config.pubkey, sign)}`;
     }],
   ]);
-}
-
-function displayGh(args) {
-  console.log('gh ' + args.map(arg => /^[\w./@=:-]+$/.test(arg) ? arg : `'${arg.replaceAll(/['‘’]/g, '$&$&')}'`).join(' '));
 }
 
 const ghEnv = () => ({ ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1' });
@@ -224,24 +221,50 @@ export function snapshotCommit(repo, main, version) {
   return main.sha;
 }
 
-function publishRelease(root, version, createRelease) {
+function publishRelease(root, git, version, createRelease) {
   const sha = snapshotCommit(ghJson(root, `repos/${repository}`), ghJson(root, `repos/${repository}/commits/main`), version);
+  checkSnapshotFiles(git, ghJson(root, `repos/${repository}/git/trees/${sha}?recursive=1`));
   execFileSync('gh', [...createRelease, '--target', sha], { cwd: root, env: ghEnv(), stdio: 'inherit' });
 }
 
 export function parseArgs([notes, ...flags]) {
+  const at = flags.indexOf('--publish-built');
+  const built = at < 0 ? null : flags.splice(at, 2)[1]?.toLowerCase();
   const known = ['--publish', '--require-signing', '--dry-run'];
   if (!notes || notes.startsWith('-') || flags.some(flag => !known.includes(flag)) || new Set(flags).size !== flags.length ||
-    (flags.includes('--publish') && flags.includes('--dry-run'))) {
+    (built !== null && !/^[0-9a-f]{64}$/.test(built)) ||
+    [built !== null, flags.includes('--publish'), flags.includes('--dry-run')].filter(Boolean).length > 1) {
     throw new Error(usage);
   }
   return {
-    notes, publish: flags.includes('--publish'), requireSigning: flags.includes('--require-signing'), dryRun: flags.includes('--dry-run'),
+    notes, built, publish: flags.includes('--publish'), requireSigning: flags.includes('--require-signing'), dryRun: flags.includes('--dry-run'),
   };
 }
 
+function buildInstaller(root, tauriDir, signing, keyFile) {
+  // Releases leave out the default features, the team's own tools: tested as developed and as shipped.
+  for (const features of [[], ['--no-default-features']]) execFileSync('cargo', ['test', ...features], { cwd: tauriDir, stdio: 'inherit' });
+  execSync('npm test', { cwd: join(root, 'ui'), stdio: 'inherit' });
+  execFileSync(process.execPath, ['--test', 'scripts/node.test.mjs', 'src-tauri/relay/worker.test.mjs'],
+    { cwd: root, stdio: 'inherit' });
+
+  const build = [join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), 'build'];
+  if (signing) build.push('--config', JSON.stringify(signing.config));
+  build.push('--', '--no-default-features');
+  execFileSync(process.execPath, build, {
+    cwd: root,
+    stdio: 'inherit',
+    env: {
+      ...process.env,
+      TAURI_SIGNING_PRIVATE_KEY: keyFile,
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: '',
+      CARGO_TARGET_DIR: join(tauriDir, 'target'),
+    },
+  });
+}
+
 async function release(args) {
-  const { notes, publish, requireSigning, dryRun: dry } = parseArgs(args);
+  const { notes, built, publish, requireSigning, dryRun: dry } = parseArgs(args);
   const root = fileURLToPath(new URL('../', import.meta.url));
   const notesFile = resolve(notes);
   const keyFile = join(homedir(), '.tauri', 'progravity-updater.key');
@@ -264,27 +287,20 @@ async function release(args) {
   console.log(`The updater key matches the app's public key ${keyId}.`);
   console.log(signing
     ? 'Windows code signing is on.'
-    : 'Windows code signing is off: users will see SmartScreen\'s warning (ADR 0020).');
+    : 'Windows code signing is off: users will see SmartScreen\'s warning.');
 
-  execFileSync('cargo', ['test'], { cwd: tauriDir, stdio: 'inherit' });
-  execSync('npm test', { cwd: join(root, 'ui'), stdio: 'inherit' });
-  execFileSync(process.execPath, ['--test', 'scripts/node.test.mjs', 'src-tauri/relay/worker.test.mjs'],
-    { cwd: root, stdio: 'inherit' });
+  if (built) {
+    await checkBuilt(git, join(root, directory), installerName(version), built);
+    console.log('This is the tested installer, built from this source.');
+  } else {
+    const commit = git('rev-parse', 'HEAD').trim();
+    buildInstaller(root, tauriDir, signing, keyFile);
+    checkClean(git);
+    if (git('rev-parse', 'HEAD').trim() !== commit) throw new Error('HEAD changed during the build. Build the release again.');
+    await recordBuild(join(root, directory), installerName(version), commit);
+  }
 
-  const build = [join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), 'build'];
-  if (signing) build.push('--config', JSON.stringify(signing.config));
-  execFileSync(process.execPath, build, {
-    cwd: root,
-    stdio: 'inherit',
-    env: {
-      ...process.env,
-      TAURI_SIGNING_PRIVATE_KEY: keyFile,
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: '',
-      CARGO_TARGET_DIR: join(tauriDir, 'target'),
-    },
-  });
-
-  const installer = `${directory}/Progravity_${version}_x64-setup.exe`;
+  const installer = `${directory}/${installerName(version)}`;
   await writeManifest(join(root, directory), version, notesFile);
   const bridge = version === bridgeVersion;
   if (bridge) await writeManifest(join(root, directory), version, notesFile, bridgeReleases, join(root, directory, 'bridge', 'latest.json'));
@@ -307,15 +323,12 @@ async function release(args) {
     '--repo', `github.com/${repository}`, '--latest', '--notes-file', notesFile];
   const createBridge = ['release', 'create', `v${version}`, installer, `${installer}.sig`, `${directory}/bridge/latest.json`,
     '--repo', `github.com/${bridgeRepository}`, '--latest', '--notes-file', notesFile];
-  console.log(`Run from the repository root, after node scripts/publish-public.mjs <checkout> --push made the "Progravity ${version}" snapshot.`);
-  console.log('Publish the installer and updater files on the snapshot commit.');
-  displayGh([...createRelease, '--target', 'main']);
-  if (bridge) {
-    console.log(`Then the bridge, so v1.0.0 (which reads ${bridgeRepository}) finds this update.`);
-    displayGh(createBridge);
+  if (!publish && !built) {
+    console.log(`Test this installer. Then node scripts/publish-public.mjs <checkout> --push makes the "Progravity ${version}" snapshot, and this publishes exactly the installer you tested:`);
+    console.log(`node scripts/release.mjs <release-notes-file> --publish-built ${local.sha256}${requireSigning ? ' --require-signing' : ''}`);
+    return;
   }
-  if (!publish) return;
-  publishRelease(root, version, createRelease);
+  publishRelease(root, git, version, createRelease);
   if (bridge) execFileSync('gh', createBridge, { cwd: root, env: ghEnv(), stdio: 'inherit' });
   const checks = [[endpoint, undefined, '--remote']];
   if (bridge) checks.push([bridgeEndpoint, bridgeReleases, '--bridge']);

@@ -1,4 +1,4 @@
-//! Subagents (ADR 0006 step 4). Gemini in a chat starts a job with `start_agent`; the job runs as
+//! Subagents. Gemini in a chat starts a job with `start_agent`; the job runs as
 //! a turn in a new chat on an extra Gemini page (its own custom-app entry), in the parent's
 //! project and mode, with the same tools; `wait_agent` reads its progress and its answer. Jobs
 //! are kept in agents.json beside the chats, so a result survives a restart. A prompt that may
@@ -40,11 +40,11 @@ const WAIT_DEFAULT_MS: u64 = 30_000;
 const WAIT_MAX_MS: u64 = 50_000;
 // Leave room for escaping the JSON tool result inside the 4 MiB relay response.
 const WAIT_RESULT_BYTES: usize = 1 << 20;
-/// After Gemini shows a model's usage limit, its jobs wait this long before the menu is checked
-/// again (checking costs no usage: nothing is sent).
-const QUOTA_PAUSE: Duration = Duration::from_secs(300);
+/// At the usage limit jobs wait for Gemini's reset with the queued messages (`interaction::holding`).
+/// When Gemini does not say when that is, a job is tried again after this long.
+const QUOTA_PAUSE: Duration = Duration::from_secs(30 * 60);
 /// Free physical memory needed to open a subagent page: a busy page measured about 400 MB commit
-/// and 550 MB after a turn (ADR 0006, status.md).
+/// and 550 MB after a turn.
 const MIN_FREE_MB: u64 = 600;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -54,6 +54,10 @@ pub enum Status { Queued, Running, Done, Failed, Cancelled, Interrupted }
 impl Status {
     fn active(self) -> bool { matches!(self, Status::Queued | Status::Running) }
 }
+
+// Words a newer version may have saved (`store::word_or`): neither done nor allowed more.
+fn saved_status<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Status, D::Error> { store::word_or(d, Status::Interrupted) }
+fn saved_permission<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Permission, D::Error> { store::word_or(d, Permission::Plan) }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Job {
@@ -70,6 +74,7 @@ pub struct Job {
     pub brief: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     definition: Option<SelectedAgent>,
+    #[serde(deserialize_with = "saved_permission")]
     pub permission: Permission,
     /// The model and thinking level asked for (the parent's unless named).
     pub mode: Option<String>,
@@ -77,6 +82,7 @@ pub struct Job {
     /// What Gemini showed on the subagent's page.
     #[serde(default)]
     pub seen: Option<(String, String)>,
+    #[serde(deserialize_with = "saved_status")]
     pub status: Status,
     /// The subagent's own chat, once it started.
     #[serde(default)]
@@ -146,8 +152,9 @@ static JOBS: Mutex<Jobs> = Mutex::new(Jobs { path: None, list: vec![], next: BTr
 static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 /// A job or a parent's run changed: waits look again.
 static CHANGED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
-/// Models at their usage limit: until when, and what Gemini said.
-static PAUSED: LazyLock<Mutex<HashMap<String, (Instant, String)>>> = LazyLock::new(Default::default);
+/// Models at their usage limit, and until when their jobs wait when the reset time is not known.
+static PAUSED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+const AT_LIMIT: &str = "Waiting for Gemini's usage limit to reset.";
 
 /// The subagent tools as offered to Gemini (MCP tool definitions).
 pub fn definitions() -> Value {
@@ -189,9 +196,9 @@ pub fn definitions() -> Value {
 /// Subagents are offered to Gemini in every build. A subagent runs beside its parent, and Gemini's
 /// tool calls carry nothing that ties a call to the chat that made it, so each call binds only to
 /// the turn that owns its entry and is refused whenever another turn could have made it
-/// (`binding.rs`, docs/research/tool-call-attribution.md). Owner, 2026-12-11: release builds get
-/// them on top of that fix, merged only after the live acceptance checks pass. To gate them
-/// again, return `false` here: tools, prompt text, the Settings control and the panel follow.
+/// (`binding.rs`). Release builds have had them since that rule passed its live acceptance checks
+/// (2026-12-11). To gate them again, return `false` here: tools, prompt text, the Settings control
+/// and the panel follow.
 pub fn enabled() -> bool {
     true
 }
@@ -199,7 +206,7 @@ pub fn enabled() -> bool {
 /// Load agents.json before the UI and tools start. Work that ran when the app closed is marked
 /// interrupted (its prompt may have reached Gemini); queued work is kept for the owner to restart.
 pub fn load(path: PathBuf) -> Result<(), String> {
-    let Saved { jobs: mut list, next } = store::load_json(&path, u64::MAX)?
+    let Saved { jobs: mut list, next } = store::load_history(&path, u64::MAX)?
         .unwrap_or_else(|| Saved { jobs: vec![], next: BTreeMap::new() });
     let interrupted = list.iter().any(|j| j.status.active());
     interrupt(&mut list);
@@ -211,17 +218,25 @@ pub fn load(path: PathBuf) -> Result<(), String> {
 
 pub fn init(app: &AppHandle) {
     if !enabled() { return; }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            dispatch(&app);
-            // A paused model, a page coming free or memory are re-checked now and then too.
-            tokio::select! {
-                _ = WAKE.notified() => {}
-                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
-            }
+    tauri::async_runtime::spawn(run(app.clone()));
+}
+
+/// Start queued jobs as pages come free.
+pub(crate) async fn run(app: AppHandle) {
+    loop {
+        dispatch(&app);
+        // A paused model, a page coming free or memory are re-checked now and then too.
+        tokio::select! {
+            _ = WAKE.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
         }
-    });
+    }
+}
+
+/// Gemini's usage limit has reset, or another account took over: waiting jobs can go.
+pub(crate) fn limit_over() {
+    PAUSED.lock().unwrap().clear();
+    wake();
 }
 
 fn interrupt(list: &mut [Job]) {
@@ -261,6 +276,13 @@ pub(crate) fn wake() {
 /// Whether a job waits for a page.
 pub fn queued() -> bool {
     JOBS.lock().unwrap().list.iter().any(|j| j.status == Status::Queued)
+}
+
+/// How many subagents of `parent` run and wait.
+pub(crate) fn working(parent: &str) -> (usize, usize) {
+    let g = JOBS.lock().unwrap();
+    let count = |status| g.list.iter().filter(|j| j.parent == parent && j.status == status).count();
+    (count(Status::Running), count(Status::Queued))
 }
 
 /// Wake every `wait_agent` to look again.
@@ -653,6 +675,47 @@ pub fn forget(pred: impl Fn(&Job) -> bool) {
     if g.list.len() != n { let _ = save(&g); }
 }
 
+/// The subagents' records of a deleted chat, for its bin file (chat/bin.rs).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Kept {
+    jobs: Vec<Job>,
+    next: Option<u32>,
+}
+
+impl Kept {
+    /// The records of chat `old` for its copy `parent` in another history (portable.rs), whose subagents'
+    /// chats are called `chats`: what they said, and nothing that could start again or allow a step.
+    pub(crate) fn portable(self, old: &str, parent: &str, chats: &HashMap<String, String>) -> Self {
+        let jobs = self.jobs.into_iter().filter(|j| j.parent == old).take(MAX_JOBS).map(|j| Job {
+            id: store::new_id(), parent: parent.into(), project: String::new(), key: None, definition: None, permission: Permission::Plan,
+            chat: j.chat.and_then(|c| chats.get(&c).cloned()), result: j.result.map(cut), sent: true, restartable: false, told: true, noted: true, ..j
+        }).collect();
+        Self { jobs, next: self.next }
+    }
+
+    pub(crate) fn len(&self) -> usize { self.jobs.len() }
+}
+
+/// The records of those of `parents` that have any.
+pub(crate) fn kept(parents: &[String]) -> Vec<(String, Kept)> {
+    let g = JOBS.lock().unwrap();
+    parents.iter().map(|p| (p.clone(), Kept { jobs: g.list.iter().filter(|j| j.parent == *p).cloned().collect(), next: g.next.get(p).copied() }))
+        .filter(|(_, kept)| !kept.jobs.is_empty() || kept.next.is_some()).collect()
+}
+
+/// The chat came back, in `project`: its subagents' records come back with it, none of them running.
+pub(crate) fn put_back(parent: &str, project: &str, kept: &Kept) {
+    let mut g = JOBS.lock().unwrap();
+    let mut jobs: Vec<Job> = kept.jobs.iter().filter(|j| j.parent == parent).cloned().map(|j| Job { project: project.into(), ..j }).collect();
+    interrupt(&mut jobs);
+    if jobs.is_empty() && kept.next.is_none() { return; }
+    g.list.retain(|j| !jobs.iter().any(|new| new.id == j.id));
+    // They are older than what runs now, so they are the first to make room again.
+    g.list.splice(0..0, jobs);
+    if let Some(next) = kept.next { g.next.entry(parent.into()).or_insert(next); }
+    if let Err(e) = save(&g) { log::add(format!("agents: a chat's subagents came back but are not saved yet ({e})")); }
+}
+
 /// A tool step of a running subagent, for its progress.
 pub fn progress(job: &str, ev: &Value) {
     let mut g = JOBS.lock().unwrap();
@@ -670,11 +733,6 @@ pub fn progress(job: &str, ev: &Value) {
     emit(j);
 }
 
-/// The quota message of Gemini's model menu (chat.js `set_mode`): the prompt was not sent.
-fn quota_refusal(e: &str) -> bool {
-    e.contains("is not available in Gemini right now")
-}
-
 /// A subagent's turn ended: save its result before anyone can read that it finished.
 pub fn finished(job: &str, o: Outcome) {
     let mut deleted_chat = None;
@@ -686,14 +744,14 @@ pub fn finished(job: &str, o: Outcome) {
         j.sent |= o.sent;
         let text = blocks_text(&o.blocks);
         match o.error {
-            // Gemini's menu showed the model at its limit before anything was sent: wait and try
-            // again then, in a fresh chat (the failed one never reached Gemini).
-            Some(e) if !j.cancel && !o.stopped && !j.sent && quota_refusal(&e) => {
+            // Gemini refused it at the usage limit before any step ran: wait for the reset and try
+            // again then, in a fresh chat (the refused one did nothing).
+            Some(e) if !j.cancel && !o.stopped && !j.sent && e.starts_with(chat::USAGE_LIMIT) => {
                 let model = j.mode.clone().unwrap_or_default();
                 log::add(format!("agents: {} waits for {model}'s usage limit", j.handle));
-                PAUSED.lock().unwrap().insert(model, (Instant::now() + QUOTA_PAUSE, e.clone()));
+                PAUSED.lock().unwrap().insert(model, Instant::now() + QUOTA_PAUSE);
                 j.status = Status::Queued;
-                j.waiting = Some(e);
+                j.waiting = Some(AT_LIMIT.into());
                 deleted_chat = j.chat.take();
             }
             error if o.stopped || j.cancel => {
@@ -735,14 +793,22 @@ fn cut(s: String) -> String {
 
 /// Gemini's reply blocks (chat.js `blocks`) as Markdown text.
 pub fn blocks_text(blocks: &Value) -> String {
-    let spans = |c: &Value| c.as_array().into_iter().flatten().map(|s| {
+    let piece = |s: &Value| {
         let t = s["s"].as_str().unwrap_or("");
         if s.get("m").is_some() { format!("${t}$") }
         else if s.get("br").is_some() { "  \n".into() }
         else if s.get("code").is_some() { format!("`{t}`") }
         else if s.get("del").is_some() { format!("~~{t}~~") }
-        else if let Some(h) = s["href"].as_str() { format!("[{t}]({h})") }
         else { t.to_string() }
+    };
+    // A link runs over every piece that has its address, code and formulas too; an address that is
+    // its own text stands alone (the UI's `inlineMarkdown` writes the same).
+    let spans = |c: &Value| c.as_array().map_or(&[][..], Vec::as_slice).chunk_by(|a, b| a["href"].is_string() && a["href"] == b["href"]).map(|link| {
+        let text = link.iter().map(piece).collect::<String>();
+        match link[0]["href"].as_str() {
+            Some(h) if link.len() > 1 || link[0]["s"].as_str() != Some(h) => format!("[{text}]({h})"),
+            _ => text,
+        }
     }).collect::<String>();
     let mut out = vec![];
     for b in blocks.as_array().into_iter().flatten() {
@@ -788,7 +854,10 @@ pub fn note_for(parent: &str, handoff: bool) -> (Option<String>, Vec<String>) {
         }
     }
     if parts.is_empty() { return (None, finished); }
-    (Some(format!("(Progravity: subagents of this chat: {}. Read their answers with wait_agent before relying on them.)", parts.join("; "))), finished)
+    // The user wrote while they work, so this reply is for the message, not for waiting on them.
+    let working = g.list.iter().any(|j| j.parent == parent && j.status.active());
+    let beside = if working { " They work on beside this reply: wait for them only if the message below needs their answers." } else { "" };
+    (Some(format!("(Progravity: subagents of this chat: {}. Read their answers with wait_agent before relying on them.{beside})", parts.join("; "))), finished)
 }
 
 pub(crate) fn recall_results(parent: &str) -> Vec<Job> {
@@ -807,7 +876,10 @@ pub fn mark_noted(ids: &[String]) {
 /// What a subagent is told along with its brief (its chat shows only the brief).
 const PREAMBLE: &str = "(Progravity: you are a subagent. Another Gemini chat gave you the task below in the user's project. \
 Work on it with the project tools attached to this message, then reply with what you found or changed; your reply goes back to that chat. \
-You cannot start subagents yourself.)";
+You cannot start subagents or reach the user yourself: ask_user, step_for_you and exit_plan_mode work only in that chat. \
+Run commands in the foreground and poll session_id with write_stdin. Leave background, watch, deep_research and media attachment to the parent. \
+Settle ordinary choices from context and return a decision that is not yours to make as an open question. \
+End with the files you changed, the checks you ran with their results, and what is unfinished.)";
 
 fn worker_instructions(definition: Option<&SelectedAgent>) -> String {
     let mut note = PREAMBLE.to_owned();
@@ -830,6 +902,9 @@ fn worker_prompt_names_only_the_configured_tools() {
     d.tools = None;
     assert!(!worker_instructions(Some(&d)).contains("only these"));
     assert_eq!(worker_instructions(None), PREAMBLE);
+    assert!(PREAMBLE.contains("poll session_id with write_stdin") && PREAMBLE.contains("Leave background, watch, deep_research"));
+    // It has no way to ask the user, so nothing it is told may send it there.
+    assert!(PREAMBLE.contains("ask_user, step_for_you and exit_plan_mode work only in that chat"));
 }
 
 /// Free physical memory in MB (None where it cannot be read).
@@ -853,11 +928,11 @@ fn dispatch(app: &AppHandle) {
         let model = job.mode.clone().unwrap_or_default();
         let paused = {
             let mut p = PAUSED.lock().unwrap();
-            p.retain(|_, (until, _)| Instant::now() < *until);
-            p.get(&model).map(|(_, why)| why.clone())
+            p.retain(|_, until| Instant::now() < *until);
+            p.contains_key(&model)
         };
-        let why = if let Some(why) = paused {
-            Some(format!("Paused: {why}"))
+        let why = if paused || chat::interaction::holding() {
+            Some(AT_LIMIT.into())
         } else if crate::connect::current() != "connected" {
             Some("Waiting for Gemini to connect.".into())
         } else {
@@ -876,6 +951,8 @@ fn dispatch(app: &AppHandle) {
             Ok(started) => {
                 let note = worker_instructions(job.definition.as_ref());
                 tauri::async_runtime::spawn(chat::drive(app.clone(), started, Some(note)));
+                // The message box shows whether a message can go out beside the subagents that work now.
+                chat::interaction::queue_changed(app);
             }
             Err(Refused::Wait(why)) => set_waiting(&job.id, why),
             Err(Refused::Fail(e)) => {
@@ -920,7 +997,8 @@ pub fn claim<T>(id: &str, create: impl FnOnce() -> Result<(String, T), String>) 
     if let Err(e) = save(&g) {
         g.list[i].status = Status::Queued;
         g.list[i].chat = None;
-        store::delete_chat(&chat).unwrap();
+        // On a full disk this fails too: the empty chat then stays, and the app goes on.
+        if let Err(left) = store::delete_chat(&chat) { log::add(format!("agents: could not delete chat ({left})")); }
         return Err(e);
     }
     emit(&g.list[i]);
@@ -951,6 +1029,16 @@ pub(crate) fn test_start(app: &AppHandle, parent: &str, project: &str, brief: &s
             finished: None, sent: false, restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None });
     }
     dispatch(app);
+    id
+}
+
+/// Tests only: queue another job beside `like`, with this handle and brief.
+#[cfg(test)]
+pub(crate) fn test_add(like: &str, handle: &str, brief: &str) -> String {
+    let mut g = JOBS.lock().unwrap();
+    let first = g.list.iter().find(|j| j.id == like).unwrap().clone();
+    let id = format!("{}/{handle}", first.parent);
+    g.list.push(Job { id: id.clone(), handle: handle.into(), brief: brief.into(), status: Status::Queued, chat: None, waiting: None, ..first });
     id
 }
 
@@ -985,7 +1073,7 @@ mod tests {
 
     #[test]
     fn subagent_tools_are_offered_in_every_build() {
-        // Release builds too, without PROGRAVITY_EXPERIMENT (owner, 2026-12-11).
+        // Release builds too, without PROGRAVITY_EXPERIMENT.
         assert!(enabled());
         let offered = crate::tools::advertised();
         let names: Vec<&str> = offered.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
@@ -1030,6 +1118,10 @@ mod tests {
         ]);
         assert_eq!(blocks_text(&b), "## Result\n\nUse `add()` from [docs](https://x.test)\n\n- a\n- b\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| 1 | 2 |\
                                      \n\n1. Area $\\pi r^2$\n   - d\n2. c\n\n$$\ne^{i\\pi}+1=0\n$$");
+        let links = json!([{ "t": "p", "c": [{ "s": "See " }, { "s": "fetch()", "code": true, "href": "https://x.test/a" }, { "s": ", " },
+            { "s": "the ", "href": "https://x.test/b" }, { "s": "x^2", "m": ["math", {}], "href": "https://x.test/b" }, { "s": " page", "href": "https://x.test/b" },
+            { "s": " and " }, { "s": "http://localhost:5173", "href": "http://localhost:5173" }, { "s": "." }] }]);
+        assert_eq!(blocks_text(&links), "See [`fetch()`](https://x.test/a), [the $x^2$ page](https://x.test/b) and http://localhost:5173.");
         let long = "x".repeat(MAX_RESULT + 5);
         assert!(cut(long).ends_with("5 more characters are in the subagent's chat.]"));
     }
@@ -1063,7 +1155,8 @@ mod tests {
         let queued = job(&parent, "agent-1", Status::Queued);
         let id = queued.id.clone();
         // The journal's parent is an ordinary file. The chat save succeeds, the running marker fails.
-        *JOBS.lock().unwrap() = Jobs { path: Some(history.join("agents.json")), list: vec![queued], next: BTreeMap::new() };
+        std::fs::write(dir.join("ordinary"), "").unwrap();
+        *JOBS.lock().unwrap() = Jobs { path: Some(dir.join("ordinary/agents.json")), list: vec![queued], next: BTreeMap::new() };
         let mut child = None;
         let dispatch = claim(&id, || {
             let chat = store::start_turn(None, &[], Some(&parent), &project.id, "child", messages(), None)?;
@@ -1072,6 +1165,14 @@ mod tests {
         });
         assert!(dispatch.is_err());
         assert!(store::chat(&child.unwrap()).is_none());
+        assert!(queued_with(&id, Permission::Ask));
+        // The disk fills up in between, so removing the chat fails as well: still an ordinary error.
+        let dispatch = claim(&id, || {
+            let chat = store::start_turn(None, &[], Some(&parent), &project.id, "child", messages(), None)?;
+            store::refuse_saves_for_test(&history, true);
+            Ok((chat, ()))
+        });
+        assert!(dispatch.unwrap_err().contains("agents.json"));
         assert!(queued_with(&id, Permission::Ask));
         *JOBS.lock().unwrap() = Jobs { path: None, list: vec![], next: BTreeMap::new() };
         std::fs::remove_dir_all(dir).unwrap();
@@ -1172,14 +1273,14 @@ mod tests {
         for i in 0..7 { progress("t1/agent-1", &json!({ "name": "read_file", "args": { "path": format!("f{i}") }, "ok": true, "summary": "3 lines" })); }
         let j = JOBS.lock().unwrap().list[0].clone();
         assert_eq!((j.steps, j.recent.len(), j.recent[4].as_str()), (7, RECENT, "read_file f6: 3 lines"));
-        // A quota refusal before sending requeues and pauses the model; anything after sending does not.
-        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some("4 Neon is not available in Gemini right now (x)".into()), stopped: false, sent: false, seen: None });
+        // A usage limit before any step requeues and pauses the model; one after a step does not.
+        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, sent: false, seen: None });
         assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Queued);
         assert!(PAUSED.lock().unwrap().contains_key(""));
         PAUSED.lock().unwrap().clear();
         JOBS.lock().unwrap().list[0].status = Status::Running;
-        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some("4 Neon is not available in Gemini right now (x)".into()), stopped: false, sent: true, seen: None });
-        assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Failed, "a prompt that may have reached Gemini is not sent again");
+        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, sent: true, seen: None });
+        assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Failed, "work that already ran is not started again");
         // Notes name a finished job once; queued ones every time.
         let (n, ids) = note_for("t1", false);
         let n = n.unwrap();

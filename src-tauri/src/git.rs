@@ -1,22 +1,29 @@
 //! Git for the activity panel in the main window.
+mod guard;
 mod worktrees;
-#[cfg(windows)]
+#[cfg(harness)]
 pub(crate) mod run_snapshot;
+mod untracked;
 pub(crate) use worktrees::managed_worktree_root;
-use crate::store::{self, ChatSummary};
+use guard::Guarded;
+use crate::{
+    shell::tree::Tree,
+    store::{self, ChatSummary},
+};
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fmt::Write as _,
+    future::Future,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Mutex,
-    task::JoinSet,
+    sync::{Mutex, Notify},
     time::timeout,
 };
 
@@ -33,15 +40,23 @@ const DIFF_ARGS: &[&str] = &[
     "--no-relative",
     "--find-renames",
 ];
+/// How long the pipes may stay open after Git itself has ended.
+const STREAM_GRACE: Duration = Duration::from_secs(2);
 const FORMAT_ERROR: &str = "Git returned unexpected output.";
 static MUTATION: Mutex<()> = Mutex::const_new(());
+/// Held while a commit runs its hooks. No other Git change starts then, but a terminal still opens:
+/// that waits for MUTATION alone, because only a change of a worktree could take its folder away.
+static COMMITTING: Mutex<()> = Mutex::const_new(());
+/// Ends the commit that is running, with its hooks.
+static STOP_COMMIT: Notify = Notify::const_new();
 #[cfg(test)]
 pub(crate) static TEST_MUTATION: Mutex<()> = Mutex::const_new(());
 
 pub(crate) fn mutation() -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
-    MUTATION
-        .try_lock()
-        .map_err(|_| "Another Git operation is in progress.".into())
+    let busy = |_| "Another Git operation is in progress.".to_string();
+    let guard = MUTATION.try_lock().map_err(busy)?;
+    drop(COMMITTING.try_lock().map_err(busy)?);
+    Ok(guard)
 }
 
 #[cfg(windows)]
@@ -55,13 +70,12 @@ struct Output {
     stderr: Vec<u8>,
 }
 
-async fn capture(mut stream: impl AsyncReadExt + Unpin, limit: usize) -> std::io::Result<Vec<u8>> {
-    let mut result = Vec::new();
+async fn capture(mut stream: impl AsyncReadExt + Unpin, limit: usize, result: &mut Vec<u8>) -> std::io::Result<()> {
     let mut buffer = vec![0; 8192];
     loop {
         let read = stream.read(&mut buffer).await?;
         if read == 0 {
-            return Ok(result);
+            return Ok(());
         }
         // Keep one extra byte to detect truncation. Drain the rest so Git can exit.
         result.extend_from_slice(&buffer[..read.min(limit + 1 - result.len())]);
@@ -154,7 +168,27 @@ async fn run(root: &Path, args: &[&str], read_only: bool, limit: usize) -> Resul
     execute(git_command(root, read_only), args, limit, None).await
 }
 
+/// How long Git may take. A commit runs the project's hooks (tests, linters, formatters) and may
+/// wait for a signing key.
+fn time_limit(operation: &str) -> Duration {
+    Duration::from_secs(match operation {
+        "commit" => 600,
+        "push" | "worktree" | "merge" | "merge-tree" | "apply" | "add" => 120,
+        _ => 10,
+    })
+}
+
 async fn execute(
+    command: Command,
+    args: &[&str],
+    limit: usize,
+    input: Option<&[u8]>,
+) -> Result<Output, String> {
+    execute_within(time_limit(args[0]), command, args, limit, input).await
+}
+
+async fn execute_within(
+    time: Duration,
     mut command: Command,
     args: &[&str],
     limit: usize,
@@ -165,32 +199,45 @@ async fn execute(
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = crate::shell::create_process(|| command.spawn())
-        .map_err(|e| format!("Could not start Git: {e}"))?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
+    // Dropped on a timeout or when nobody waits any more, the tree ends Git's hooks too.
+    let (mut child, tree) = Tree::spawn(&mut command).map_err(|e| format!("Could not start Git: {e}"))?;
+    let (out, err) = (child.stdout.take().expect("piped stdout"), child.stderr.take().expect("piped stderr"));
     let stdin = child.stdin.take();
-    let seconds = if matches!(operation, "push" | "worktree" | "merge" | "merge-tree" | "apply" | "add") { 120 } else { 10 };
-    let (status, stdout, stderr, ()) = timeout(Duration::from_secs(seconds), async {
-        tokio::try_join!(
-            child.wait(),
-            capture(stdout, limit),
-            capture(stderr, OUTPUT_LIMIT),
-            async move {
-                if let (Some(input), Some(mut stdin)) = (input, stdin) {
-                    match stdin.write_all(input).await {
-                        // Git can reject the patch before it finishes reading stdin.
-                        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
-                        result => result?,
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let done = timeout(time, async {
+        let mut streams = std::pin::pin!(async {
+            tokio::try_join!(
+                capture(out, limit, &mut stdout),
+                capture(err, OUTPUT_LIMIT, &mut stderr),
+                async move {
+                    if let (Some(input), Some(mut stdin)) = (input, stdin) {
+                        match stdin.write_all(input).await {
+                            // Git can reject the patch before it finishes reading stdin.
+                            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                            result => result?,
+                        }
                     }
-                }
-                Ok(())
-            },
-        )
+                    Ok(())
+                },
+            )
+        });
+        tokio::select! {
+            read = &mut streams => { read?; child.wait().await }
+            status = child.wait() => {
+                // What a hook leaves running may hold the pipes open. Git's own output is in them already.
+                timeout(STREAM_GRACE, streams).await.unwrap_or(Ok(((), (), ())))?;
+                status
+            }
+        }
     })
-    .await
-    .map_err(|_| format!("git {operation} timed out after {seconds} seconds."))?
-    .map_err(|e| format!("Could not read Git output: {e}"))?;
+    .await;
+    let status = done
+        .map_err(|_| match time.as_secs() {
+            seconds @ 0..=120 => format!("git {operation} timed out after {seconds} seconds."),
+            seconds => format!("git {operation} was stopped after {} minutes, with the hooks it ran.", seconds / 60),
+        })?
+        .map_err(|e| format!("Could not read Git output: {e}"))?;
+    tree.finished();
     Ok(Output {
         status,
         stdout,
@@ -238,10 +285,14 @@ pub(crate) async fn check_inputs(root: &Path) -> Result<Option<CheckInputs>, Str
     if work_tree(root).await?.is_none() {
         return Ok(None);
     }
+    let guarded = Guarded::new(root).await?;
+    if guarded.skips_submodules {
+        return Err("The submodules could not be read.".into()); // Their changes would go unseen.
+    }
     let (head, prefix, status, tagged) = tokio::try_join!(
         run(root, &["rev-parse", "--verify", "--quiet", "HEAD"], true, 128),
         read(root, &["rev-parse", "--show-prefix"]),
-        read(root, &["status", "--porcelain=v2", "--no-renames", "--untracked-files=all", "-z", "--", "."]),
+        guarded.read(&["status", "--porcelain=v2", "--no-renames", "--untracked-files=all", "-z", "--", "."]),
         read(root, &["ls-files", "-v", "-z", "--", "."]),
     )?;
     let head = head_oid(head)?;
@@ -335,21 +386,27 @@ fn object_id(text: &str) -> Result<&str, String> {
     }
 }
 
-async fn state(root: &Path) -> Result<State, String> {
-    let output = read(
-        root,
-        &[
-            "status",
-            "--porcelain=v2",
-            "--branch",
-            "--ahead-behind",
-            "--no-renames",
-            "--no-show-stash",
-            "--untracked-files=all",
-            "-z",
-        ],
-    )
-    .await?;
+async fn state(repo: &Guarded) -> Result<State, String> {
+    state_within(repo, METADATA_LIMIT).await
+}
+
+async fn state_within(repo: &Guarded, limit: usize) -> Result<State, String> {
+    let mut args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--ahead-behind",
+        "--no-renames",
+        "--no-show-stash",
+        "--untracked-files=all",
+        "-z",
+    ];
+    let mut output = repo.run(&args, limit).await?.check("status")?;
+    if output.stdout.len() > limit {
+        // Too many names to list: Git then names only the folders that are new as a whole.
+        args[6] = "--untracked-files=normal";
+        output = repo.read(&args).await?;
+    }
     parse_state(output.metadata()?)
 }
 
@@ -438,6 +495,9 @@ struct FileChange {
     added: u64,
     removed: u64,
     binary: bool,
+    /// Set for a folder of untracked files ("node_modules/") shown as one line: how many it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<u64>,
 }
 
 struct Entry<'a> {
@@ -465,6 +525,7 @@ impl Entry<'_> {
             added: self.added,
             removed: self.removed,
             binary: self.binary,
+            files: None,
         }
     }
 }
@@ -584,9 +645,9 @@ impl<'a> DiffTarget<'a> {
     }
 }
 
-async fn tracked(root: &Path, target: DiffTarget<'_>) -> Result<Output, String> {
+async fn tracked(repo: &Guarded, target: DiffTarget<'_>) -> Result<Output, String> {
     let args = target.args(&["--raw", "--numstat", "-z"]);
-    read(root, &args).await
+    repo.read(&args).await
 }
 
 fn check_path(root: &Path, path: &str) -> Result<(), String> {
@@ -610,11 +671,12 @@ fn check_path(root: &Path, path: &str) -> Result<(), String> {
 }
 
 async fn untracked_diff(
-    root: &Path,
+    repo: &Guarded,
     path: &str,
     old_blob: Option<&str>,
     stats: bool,
 ) -> Result<Output, String> {
+    let root = &repo.root;
     check_path(root, path)?;
     if !root.join(path).is_file() {
         return Err("That untracked file is no longer available.".into());
@@ -631,7 +693,7 @@ async fn untracked_diff(
         &relative,
     ]);
     let limit = if stats { METADATA_LIMIT } else { DIFF_LIMIT };
-    let mut command = git_command(root, true);
+    let mut command = repo.command();
     let output = if let Some(blob) = old_blob {
         // A staged deletion can leave a replacement on disk. Compare it to the old blob
         // through a pipe so neither the index nor the work tree needs a temporary file.
@@ -664,83 +726,31 @@ async fn untracked_diff(
     output.check("diff")
 }
 
-async fn untracked_change(
-    root: &Path,
-    path: String,
-    old_blob: Option<&str>,
-) -> Result<Option<FileChange>, String> {
-    if let Some(directory) = path.strip_suffix('/') {
-        // Porcelain lists an embedded repository as one entry, as git add does.
-        return Ok(Some(FileChange {
-            path: directory.to_owned(),
-            status: '?',
-            added: 0,
-            removed: 0,
-            binary: false,
-        }));
+/// A file that is deleted in `tree` but on disk, compared with its old blob. None when it is the same.
+async fn replaced_file(repo: &Guarded, path: &str, blob: &str) -> Result<Option<FileChange>, String> {
+    let mut change = FileChange { path: path.to_owned(), status: 'M', added: 0, removed: 0, binary: false, files: None };
+    if check_path(&repo.root, path).is_err() {
+        return Ok(Some(change)); // Visible but unread, like any blocked file.
     }
-    if crate::tools::check_rel(Path::new(&path), false).is_err() {
-        // Keep blocked untracked files visible in Git status without reading their contents
-        // so Commit confirmation accurately reflects what `git add -A` would stage.
-        return Ok(Some(FileChange {
-            path,
-            status: if old_blob.is_some() { 'M' } else { '?' },
-            added: 0,
-            removed: 0,
-            binary: false,
-        }));
-    }
-    let output = untracked_diff(root, &path, old_blob, true).await?;
+    let output = untracked_diff(repo, path, Some(blob), true).await?;
     let mut records = nul_records(output.metadata()?)?;
     let Some(record) = records.next() else {
         return Ok(None);
     };
     let entry = parse_numstat(record, &mut records)?;
-    let expected_old = if old_blob.is_some() { "-" } else { "/dev/null" };
-    if entry.old != Some(expected_old)
-        || entry.path.strip_prefix("./") != Some(&path)
-        || records.next().is_some()
-    {
+    if entry.old != Some("-") || entry.path.strip_prefix("./") != Some(path) || records.next().is_some() {
         return Err(FORMAT_ERROR.into());
     }
-    let status = if old_blob.is_some() { 'M' } else { '?' };
-    Ok(Some(FileChange {
-        path,
-        status,
-        added: entry.added,
-        removed: entry.removed,
-        binary: entry.binary,
-    }))
-}
-
-async fn untracked_files(root: &Path, paths: &[String]) -> Result<Vec<FileChange>, String> {
-    let mut changes = Vec::with_capacity(paths.len());
-    let mut pending = JoinSet::new();
-    for path in paths {
-        let (root, path) = (root.to_owned(), path.clone());
-        pending.spawn(async move { untracked_change(&root, path, None).await });
-        if pending.len() == 8 {
-            changes.extend(
-                pending
-                    .join_next()
-                    .await
-                    .expect("pending Git command")
-                    .map_err(|e| e.to_string())??,
-            );
-        }
-    }
-    while let Some(result) = pending.join_next().await {
-        changes.extend(result.map_err(|e| e.to_string())??);
-    }
-    Ok(changes)
+    (change.added, change.removed, change.binary) = (entry.added, entry.removed, entry.binary);
+    Ok(Some(change))
 }
 
 async fn changes(
-    root: &Path,
+    repo: &Guarded,
     tree: &str,
     untracked: &[FileChange],
 ) -> Result<Vec<FileChange>, String> {
-    let output = tracked(root, DiffTarget::Tree(tree)).await?;
+    let output = tracked(repo, DiffTarget::Tree(tree)).await?;
     let mut files: BTreeMap<_, _> = parse_tracked(output.metadata()?)?
         .into_iter()
         .map(|entry| (entry.path.to_owned(), entry.into_change()))
@@ -751,7 +761,7 @@ async fn changes(
             .is_some_and(|tracked| tracked.status == 'D')
         {
             let blob = format!("{tree}:{}", file.path);
-            if let Some(change) = untracked_change(root, file.path.clone(), Some(&blob)).await? {
+            if let Some(change) = replaced_file(repo, &file.path, &blob).await? {
                 files.insert(file.path.clone(), change);
             } else {
                 files.remove(&file.path);
@@ -763,14 +773,14 @@ async fn changes(
     Ok(files.into_values().collect())
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Comparison {
     files: Vec<FileChange>,
     added: u64,
     removed: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct RepoStatus {
     repo: bool,
     branch: Option<String>,
@@ -786,34 +796,78 @@ pub struct RepoStatus {
     unstaged: Vec<FileChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vs_base: Option<Comparison>,
+    /// The repository's own Git filters, which do not run here: files that use one may show as changed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    filters_off: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(untagged)]
 pub enum GitStatus {
     Outside { repo: bool },
     Inside(Box<RepoStatus>),
 }
 
+type LastStatus = Option<(u64, Result<GitStatus, String>)>;
+
+/// Status requests of one workspace: at most one runs, and one more waits for it.
+#[derive(Default)]
+struct StatusQueue {
+    asked: AtomicU64,
+    last: Mutex<LastStatus>,
+}
+
+/// The panel asks after each reply and each time the window comes back. While one status runs, every
+/// later request shares the one that starts after it, so slow ones cannot pile up.
+async fn shared_status(root: PathBuf) -> Result<GitStatus, String> {
+    static QUEUES: std::sync::Mutex<BTreeMap<PathBuf, Arc<StatusQueue>>> = std::sync::Mutex::new(BTreeMap::new());
+    let queue = QUEUES.lock().unwrap().entry(root.clone()).or_default().clone();
+    let result = queue.run(|| status(&root)).await;
+    let mut queues = QUEUES.lock().unwrap();
+    if Arc::strong_count(&queue) == 2 {
+        queues.remove(&root); // Nobody else waits, so nothing is kept.
+    }
+    result
+}
+
+impl StatusQueue {
+    async fn run<F: Future<Output = Result<GitStatus, String>>>(&self, read: impl FnOnce() -> F) -> Result<GitStatus, String> {
+        let mine = self.asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut last = self.last.lock().await;
+        if let Some((_, result)) = last.as_ref().filter(|(covers, _)| *covers >= mine) {
+            return result.clone();
+        }
+        let covers = self.asked.load(Ordering::SeqCst);
+        let result = read().await;
+        *last = Some((covers, result.clone()));
+        result
+    }
+}
+
 async fn status(project: &Path) -> Result<GitStatus, String> {
     let Some(root) = work_tree(project).await? else {
         return Ok(GitStatus::Outside { repo: false });
     };
-    let state = state(&root).await?;
+    let repo = Guarded::new(&root).await?;
+    let mut state = state(&repo).await?;
+    let paths = std::mem::take(&mut state.untracked);
     let (head_tree, (base, base_tree), untracked) = tokio::try_join!(
         head_tree(&root, &state),
         base_tree(&root, &state),
-        untracked_files(&root, &state.untracked),
+        async {
+            let root = root.clone();
+            tokio::task::spawn_blocking(move || untracked::changes(&root, paths)).await.map_err(|e| e.to_string())
+        },
     )?;
     let (uncommitted, staged, unstaged, vs_base) = tokio::try_join!(
-        changes(&root, &head_tree, &untracked),
-        tracked(&root, DiffTarget::Staged),
-        tracked(&root, DiffTarget::Unstaged),
+        changes(&repo, &head_tree, &untracked),
+        tracked(&repo, DiffTarget::Staged),
+        tracked(&repo, DiffTarget::Unstaged),
         async {
             let Some(tree) = base_tree else {
                 return Ok::<_, String>(None);
             };
-            let files = changes(&root, &tree, &untracked).await?;
+            let files = changes(&repo, &tree, &untracked).await?;
             let added = files.iter().map(|file| file.added).sum();
             let removed = files.iter().map(|file| file.removed).sum();
             Ok(Some(Comparison {
@@ -851,6 +905,7 @@ async fn status(project: &Path) -> Result<GitStatus, String> {
         staged,
         unstaged,
         vs_base,
+        filters_off: repo.off,
     })))
 }
 
@@ -858,10 +913,18 @@ async fn status(project: &Path) -> Result<GitStatus, String> {
 pub struct Diff {
     text: String,
     truncated: bool,
+    /// The file is not UTF-8, so `text` shows replacement characters and no hunk of it can be staged.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lossy: bool,
 }
 
 async fn diff(root: &Path, path: &str, scope: &str) -> Result<Diff, String> {
-    let state = state(root).await?;
+    diff_in(&Guarded::new(root).await?, path, scope).await
+}
+
+async fn diff_in(repo: &Guarded, path: &str, scope: &str) -> Result<Diff, String> {
+    let root = &repo.root;
+    let state = state(repo).await?;
     let tree = match scope {
         "uncommitted" => Some(head_tree(root, &state).await?),
         "base" => Some(
@@ -878,7 +941,7 @@ async fn diff(root: &Path, path: &str, scope: &str) -> Result<Diff, String> {
         None if scope == "staged" => DiffTarget::Staged,
         None => DiffTarget::Unstaged,
     };
-    let output = tracked(root, target).await?;
+    let output = tracked(repo, target).await?;
     let entries = parse_tracked(output.metadata()?)?;
     let entry = entries
         .iter()
@@ -898,7 +961,7 @@ async fn diff(root: &Path, path: &str, scope: &str) -> Result<Diff, String> {
         let blob = entry
             .filter(|entry| entry.status == 'D')
             .and_then(|_| tree.as_ref().map(|tree| format!("{tree}:{current_path}")));
-        untracked_diff(root, current_path, blob.as_deref(), false)
+        untracked_diff(repo, current_path, blob.as_deref(), false)
             .await?
             .stdout
     } else if let Some(entry) = entry {
@@ -923,7 +986,7 @@ async fn diff(root: &Path, path: &str, scope: &str) -> Result<Diff, String> {
                 return Err("This Git path also matches changes inside a directory.".into());
             }
         }
-        run(root, &args, true, DIFF_LIMIT)
+        repo.run(&args, DIFF_LIMIT)
             .await?
             .check("diff")?
             .stdout
@@ -931,7 +994,10 @@ async fn diff(root: &Path, path: &str, scope: &str) -> Result<Diff, String> {
         Vec::new()
     };
     let (text, truncated) = bounded_text(&bytes, DIFF_LIMIT);
-    Ok(Diff { text, truncated })
+    // A character cut by the limit is not a fault of the file.
+    let lossy = std::str::from_utf8(&bytes[..bytes.len().min(DIFF_LIMIT)])
+        .is_err_and(|error| error.error_len().is_some() || bytes.len() <= DIFF_LIMIT);
+    Ok(Diff { text, truncated, lossy })
 }
 
 fn plain_mode(mode: &str) -> bool {
@@ -1143,6 +1209,12 @@ async fn apply_hunk(root: &Path, path: &str, patch: &str, reverse: bool) -> Resu
     if !index_file(root, path).await? {
         return Err("Staging a hunk requires a regular file in the index.".into());
     }
+    // Git would store the replacement characters of a lossy diff in place of the file's own bytes.
+    if patch.contains(char::REPLACEMENT_CHARACTER)
+        && diff(root, path, if reverse { "staged" } else { "unstaged" }).await?.lossy
+    {
+        return Err("This file is not UTF-8, so its parts cannot be staged. Stage the whole file.".into());
+    }
     let patch = validated_hunk(path, patch)?;
     let mut args = vec![
         "apply",
@@ -1177,7 +1249,8 @@ async fn commit(root: &Path, message: &str, staged_only: bool) -> Result<Commit,
     if message.is_empty() {
         return Err("Enter a commit message.".into());
     }
-    let _lock = mutation()?;
+    let lock = mutation()?;
+    let _committing = COMMITTING.try_lock().map_err(|_| "Another Git operation is in progress.")?;
     if staged_only {
         let output = run(
             root,
@@ -1206,9 +1279,12 @@ async fn commit(root: &Path, message: &str, staged_only: bool) -> Result<Commit,
             .await?
             .check("add")?;
     }
-    run(root, &["commit", "--message", message], false, OUTPUT_LIMIT)
-        .await?
-        .check("commit")?;
+    drop(lock);
+    let args = ["commit", "--message", message];
+    tokio::select! {
+        output = run(root, &args, false, OUTPUT_LIMIT) => output?.check("commit")?,
+        () = STOP_COMMIT.notified() => return Err("The commit was stopped, with the hooks it ran.".into()),
+    };
     let output = read(root, &["log", "-1", "--format=%H%x00%s", "HEAD", "--"]).await?;
     let (sha, summary) = output
         .metadata()?
@@ -1222,9 +1298,10 @@ async fn commit(root: &Path, message: &str, staged_only: bool) -> Result<Commit,
 }
 
 async fn suggest_message(root: &Path) -> Result<String, String> {
-    let state = state(root).await?;
+    let repo = Guarded::new(root).await?;
+    let state = state(&repo).await?;
     let tree = head_tree(root, &state).await?;
-    let output = tracked(root, DiffTarget::Tree(&tree)).await?;
+    let output = tracked(&repo, DiffTarget::Tree(&tree)).await?;
     let mut files: BTreeMap<_, _> = parse_tracked(output.metadata()?)?
         .into_iter()
         .map(|entry| (entry.path, entry.status))
@@ -1330,7 +1407,7 @@ async fn push(root: &Path) -> Result<Push, String> {
 #[tauri::command]
 pub async fn git_status(webview: tauri::Webview, project: String, chat: Option<String>) -> Result<GitStatus, String> {
     crate::attach::main_only(&webview)?;
-    status(&owner_workspace_root(&project, chat.as_deref())?).await
+    shared_status(owner_workspace_root(&project, chat.as_deref())?).await
 }
 
 #[tauri::command]
@@ -1411,6 +1488,14 @@ pub async fn git_commit(
         staged_only.unwrap_or(false),
     )
     .await
+}
+
+/// Ends a commit whose hooks take too long. Does nothing when no commit runs.
+#[tauri::command]
+pub fn git_commit_stop(webview: tauri::Webview) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    STOP_COMMIT.notify_waiters();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1502,7 +1587,7 @@ async fn review_bundle(project_dir: &Path, scope: &str) -> Result<ReviewBundle, 
         if review_path_allowed(&f.path)
             && repo_path
                 .split(" -> ")
-                .all(|part| check_path(&root, part).is_ok())
+                .all(|part| check_path(&root, part.trim_end_matches('/')).is_ok())
         {
             allowed.push((repo_path, f));
         } else {
@@ -1514,11 +1599,16 @@ async fn review_bundle(project_dir: &Path, scope: &str) -> Result<ReviewBundle, 
     }
     let mut combined = String::new();
     let mut truncated = false;
+    let guarded = Guarded::new(&root).await?;
     for (repo_path, f) in &allowed {
         if f.binary {
             continue;
         }
-        let d = diff(&root, repo_path, scope).await?;
+        if f.files.is_some() {
+            truncated = true; // A folder line: its files are not in the diff.
+            continue;
+        }
+        let d = diff_in(&guarded, repo_path, scope).await?;
         if d.truncated {
             truncated = true;
         }
@@ -1741,6 +1831,16 @@ mod tests {
 
         fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
             fs::write(self.0.join(path), bytes).unwrap();
+        }
+
+        fn hook(&self, name: &str, script: &str) {
+            let path = format!(".git/hooks/{name}");
+            self.write(&path, format!("#!/bin/sh\n{script}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(self.0.join(path), fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
     }
 
@@ -2167,6 +2267,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_hook_gets_minutes_and_ends_with_its_commit() {
+        assert!(time_limit("commit") >= Duration::from_secs(300) && time_limit("status") <= Duration::from_secs(10));
+        let _serial = TEST_MUTATION.lock().await;
+        let repo = Scratch::new();
+        repo.init().await;
+        repo.write("work.txt", "one\n");
+        repo.hook("pre-commit", "touch started\nsleep 2\ntouch finished\n");
+        let started = || async {
+            while !repo.0.join("started").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            fs::remove_file(repo.0.join("started")).unwrap();
+        };
+        // Past its time, and stopped by the owner: the hook ends before it can go on.
+        fixture(&repo.0, &["add", "-A"]).await;
+        let late = execute_within(Duration::from_secs(1), git_command(&repo.0, false), &["commit", "-m", "x"], OUTPUT_LIMIT, None);
+        let (error, ()) = tokio::join!(late, started());
+        assert!(error.err().unwrap().contains("timed out"));
+        let (error, ()) = tokio::join!(commit(&repo.0, "x", false), async {
+            started().await;
+            assert!(mutation().is_err(), "no other Git change starts beside a commit");
+            assert!(MUTATION.try_lock().is_ok(), "a terminal can open meanwhile");
+            STOP_COMMIT.notify_waiters();
+        });
+        assert!(error.err().unwrap().contains("was stopped"));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!repo.0.join("finished").exists(), "the hook went on after its commit");
+        assert_eq!(commit(&repo.0, "Done", false).await.unwrap().summary, "Done");
+        assert!(repo.0.join("finished").exists());
+    }
+
+    #[tokio::test]
+    async fn a_helper_a_hook_leaves_running_neither_holds_the_commit_nor_ends_with_it() {
+        let _serial = TEST_MUTATION.lock().await;
+        let repo = Scratch::new();
+        repo.init().await;
+        repo.write("work.txt", "one\n");
+        repo.hook("pre-commit", "(sleep 5; touch helper-done) &\n");
+        let started = std::time::Instant::now();
+        commit(&repo.0, "Quick", false).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5) && !repo.0.join("helper-done").exists());
+        while !repo.0.join("helper-done").exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "the helper ended with the commit");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await; // Its folder is free once it has ended.
+    }
+
+    #[tokio::test]
     async fn commit_runs_hooks_and_push_uses_the_exact_upstream() {
         let _serial = TEST_MUTATION.lock().await;
         let repo = Scratch::new();
@@ -2262,6 +2409,190 @@ mod tests {
             .err()
             .unwrap()
             .contains("Switch to a branch"));
+    }
+
+    /// A folder with settings of its own must not run a program because it was opened.
+    #[tokio::test]
+    async fn looking_at_a_repository_runs_no_program_it_brings() {
+        let _serial = TEST_MUTATION.lock().await;
+        let marks = Scratch::new();
+        let evil = |name: &str| format!("touch {}/{name}; cat", marks.0.display().to_string().replace('\\', "/"));
+        let ran = || fs::read_dir(&marks.0).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        let repo = Scratch::new();
+        repo.init().await;
+        for name in ["plain", "a.b", "Odd \"name\""] {
+            repo.write(&format!("{}.txt", name.len()), "one\n");
+        }
+        repo.write(".gitattributes", "5.txt filter=plain\n3.txt filter=a.b\n");
+        fixture(&repo.0, &["add", "-A"]).await;
+        fixture(&repo.0, &["commit", "-m", "Initial"]).await;
+        let module = Scratch::new();
+        module.init().await;
+        module.write("inner.txt", "one\n");
+        module.write(".gitattributes", "* filter=inner\n");
+        fixture(&module.0, &["add", "-A"]).await;
+        fixture(&module.0, &["commit", "-m", "Initial"]).await;
+        fixture(&repo.0, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", module.0.to_str().unwrap(), "module"]).await;
+        fixture(&repo.0, &["commit", "-m", "Module"]).await;
+        fixture(&repo.0, &["config", "filter.plain.clean", &evil("clean")]).await;
+        // Also through a file that the repository's settings include.
+        repo.write(".git/more", format!("[filter \"a.b\"]\n\tprocess = {}\n\trequired\n", evil("process").replace(';', "&&")));
+        fixture(&repo.0, &["config", "include.path", "more"]).await;
+        fixture(&repo.0.join("module"), &["config", "filter.inner.clean", &evil("module")]).await;
+        // The same bytes with a new time, as in a folder that was just unpacked: Git compares contents.
+        let later = std::time::SystemTime::now() + Duration::from_secs(100);
+        for file in ["5.txt", "3.txt", "module/inner.txt"] {
+            fs::File::options().write(true).open(repo.0.join(file)).unwrap().set_modified(later).unwrap();
+        }
+        repo.write("new.txt", "new\n");
+        let seen = inspect(&repo.0).await;
+        assert_eq!(seen["filters_off"], serde_json::json!(["a.b", "inner", "plain"]));
+        assert_eq!(seen["uncommitted"].as_array().unwrap().len(), 1, "{seen}");
+        repo.write("5.txt", "two\n");
+        diff(&repo.0, "5.txt", "uncommitted").await.unwrap();
+        diff(&repo.0, "new.txt", "uncommitted").await.unwrap();
+        review_bundle(&repo.0, "uncommitted").await.unwrap();
+        suggest_message(&repo.0).await.unwrap();
+        check_inputs(&repo.0).await.unwrap().unwrap();
+        assert!(ran().is_empty(), "{:?}", ran());
+        // The settings themselves, on a call that always converts what it reads: nothing runs with them,
+        // in the submodule neither, and everything without them.
+        let repository = Guarded::new(&repo.0).await.unwrap();
+        for args in [&["add", "-A"][..], &["submodule", "--quiet", "foreach", "git add -A"]] {
+            repo.write("3.txt", "two\n");
+            fs::write(repo.0.join("module/inner.txt"), "two\n").unwrap();
+            repository.run(args, OUTPUT_LIMIT).await.unwrap().check("add").unwrap();
+        }
+        assert!(ran().is_empty(), "{:?}", ran());
+        fixture(&repo.0, &["config", "--unset", "include.path"]).await;
+        repo.write("5.txt", "three\n");
+        fs::write(repo.0.join("module/inner.txt"), "three\n").unwrap();
+        stage_file(&repo.0, "5.txt").await.unwrap();
+        fixture(&repo.0, &["submodule", "--quiet", "foreach", "git add -A"]).await;
+        assert!(ran().contains(&"clean".into()) && ran().contains(&"module".into()), "{:?}", ran());
+        fixture(&repo.0, &["config", "filter.a=b.clean", &evil("unnamed")]).await;
+        assert!(status(&repo.0).await.err().unwrap().contains("cannot turn off"));
+    }
+
+    #[tokio::test]
+    async fn git_lfs_files_look_unchanged_in_the_panel() {
+        if std::process::Command::new("git").args(["lfs", "version"]).output().is_ok_and(|output| !output.status.success()) {
+            return eprintln!("Git LFS is not installed here.");
+        }
+        let repo = Scratch::new();
+        repo.init().await;
+        fixture(&repo.0, &["lfs", "install", "--local", "--force"]).await;
+        repo.write(".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n");
+        repo.write("model.bin", vec![7; 3000]);
+        fixture(&repo.0, &["add", "-A"]).await;
+        assert!(fixture(&repo.0, &["show", ":model.bin"]).await.starts_with("version https://git-lfs"));
+        fixture(&repo.0, &["commit", "-m", "Initial"]).await;
+        let later = std::time::SystemTime::now() + Duration::from_secs(100);
+        fs::File::options().write(true).open(repo.0.join("model.bin")).unwrap().set_modified(later).unwrap();
+        let status = inspect(&repo.0).await;
+        assert_eq!(status["uncommitted"], serde_json::json!([]));
+        assert!(status.get("filters_off").is_none());
+    }
+
+    #[tokio::test]
+    async fn no_hunk_of_a_file_that_is_not_utf8_reaches_the_index() {
+        let _serial = TEST_MUTATION.lock().await;
+        let repo = Scratch::new();
+        repo.init().await;
+        repo.write("latin.txt", "one\n");
+        repo.write("text.txt", "one\n");
+        fixture(&repo.0, &["add", "-A"]).await;
+        fixture(&repo.0, &["commit", "-m", "Initial"]).await;
+        repo.write("latin.txt", b"one\ncaf\xe9\n");
+        // A real replacement character in a UTF-8 file is text like any other.
+        repo.write("text.txt", "one\n\u{fffd}\n");
+        let latin = diff(&repo.0, "latin.txt", "unstaged").await.unwrap();
+        let text = diff(&repo.0, "text.txt", "unstaged").await.unwrap();
+        assert_eq!(serde_json::to_value(&latin).unwrap()["lossy"], true);
+        assert!(serde_json::to_value(&text).unwrap().get("lossy").is_none());
+        assert!(apply_hunk(&repo.0, "latin.txt", &latin.text, false).await.unwrap_err().contains("not UTF-8"));
+        apply_hunk(&repo.0, "text.txt", &text.text, false).await.unwrap();
+        assert_eq!(fixture(&repo.0, &["show", ":text.txt"]).await, "one\n\u{fffd}");
+        fixture(&repo.0, &["add", "latin.txt"]).await;
+        let staged = diff(&repo.0, "latin.txt", "staged").await.unwrap();
+        assert!(apply_hunk(&repo.0, "latin.txt", &staged.text, true).await.unwrap_err().contains("not UTF-8"));
+        assert_eq!(run(&repo.0, &["show", ":latin.txt"], true, 100).await.unwrap().stdout, b"one\ncaf\xe9\n");
+        // The limit may cut a character in two; that is no fault of the file.
+        repo.write("text.txt", format!("one\n{}", "é".repeat(DIFF_LIMIT / 2 + 9)));
+        repo.write("more.txt", format!("a{}", "é".repeat(DIFF_LIMIT / 2 + 9)));
+        for path in ["text.txt", "more.txt"] {
+            let cut = diff(&repo.0, path, "uncommitted").await.unwrap();
+            assert!(cut.truncated && !cut.lossy, "{path}");
+        }
+    }
+
+    /// What Git itself counts, and what an untracked file must never do: hide, or stop the panel.
+    #[tokio::test]
+    async fn untracked_files_are_counted_as_git_counts_them() {
+        let repo = Scratch::new();
+        repo.init().await;
+        let files: &[(&str, &[u8])] = &[
+            ("empty.txt", b""), ("ends.txt", b"a\nb\n"), ("open.txt", b"a\nb"), ("windows.txt", b"a\r\nb\r\n"),
+            ("latin.txt", b"caf\xe9\n"), ("picture.bin", b"\x89PNG\0\n"), ("blank.txt", b"\n\n\n"),
+        ];
+        for (name, bytes) in files { repo.write(name, bytes); }
+        repo.write("large.txt", vec![b'\n'; 9 * 1024 * 1024]);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("ends.txt", repo.0.join("link.txt")).unwrap();
+        let listed = inspect(&repo.0).await["uncommitted"].as_array().unwrap().clone();
+        let entry = |name: &str| listed.iter().find(|file| file["path"] == name).unwrap_or_else(|| panic!("{name} is missing")).clone();
+        for (name, _) in files {
+            let args = ["diff", "--no-index", "--numstat", "--", "/dev/null", name];
+            let git = String::from_utf8(run(&repo.0, &args, true, METADATA_LIMIT).await.unwrap().stdout).unwrap();
+            let added = git.split('\t').next().unwrap();
+            let binary = added == "-";
+            assert_eq!(entry(name)["binary"], binary, "{name}");
+            assert_eq!(entry(name)["added"], added.parse::<u64>().unwrap_or(0), "{name}");
+        }
+        assert_eq!(entry("large.txt")["binary"], true);
+        #[cfg(unix)]
+        assert_eq!(entry("link.txt")["added"], 0);
+    }
+
+    #[tokio::test]
+    async fn thousands_of_untracked_files_take_few_lines_and_little_time() {
+        let repo = Scratch::new();
+        repo.init().await;
+        repo.write("app.js", "one\n");
+        for package in 0..60 {
+            let folder = repo.0.join(format!("node_modules/p{package}"));
+            fs::create_dir_all(&folder).unwrap();
+            for file in 0..50 { fs::write(folder.join(format!("{file}.js")), "x\n").unwrap(); }
+        }
+        let started = std::time::Instant::now();
+        let status = inspect(&repo.0).await;
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_eq!(status["uncommitted"], serde_json::json!([
+            { "path": "app.js", "status": "?", "added": 1, "removed": 0, "binary": false },
+            { "path": "node_modules/", "status": "?", "added": 0, "removed": 0, "binary": false, "files": 3000 },
+        ]));
+        // Too many names for one answer: whole new folders instead of an error.
+        let state = state_within(&Guarded::new(&repo.0).await.unwrap(), 4096).await.unwrap();
+        assert_eq!(state.untracked, ["app.js", "node_modules/"]);
+    }
+
+    #[tokio::test]
+    async fn status_requests_that_wait_share_one_read() {
+        let queue = StatusQueue::default();
+        let (reads, gate) = (AtomicU64::new(0), Notify::new());
+        let read = || async {
+            reads.fetch_add(1, Ordering::SeqCst);
+            gate.notified().await;
+            Ok(GitStatus::Outside { repo: false })
+        };
+        let asks = async { tokio::join!(queue.run(read), queue.run(read), queue.run(read), queue.run(read)) };
+        let open = async { for _ in 0..2 { tokio::time::sleep(Duration::from_millis(50)).await; gate.notify_one(); } };
+        let (results, ()) = timeout(Duration::from_secs(10), async { tokio::join!(asks, open) }).await.expect("one read each would wait for ever");
+        assert!(results.0.is_ok() && results.3.is_ok());
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "the first, and one for all that asked meanwhile");
+        gate.notify_one();
+        queue.run(read).await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 3, "a later request reads again");
     }
 
     #[tokio::test]

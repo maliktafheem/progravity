@@ -1,5 +1,5 @@
-// The app's own folder and file picker (owner, 2026-12-04: "no vanilla windows"), in place of the
-// Windows file dialog: Add project picks a folder, + in the composer picks files. The core lists
+// The app's own folder and file picker, so it looks and works like the rest, in place of the
+// Windows file dialog: Add project picks a folder, + in the composer picks files, Export and Import pick theirs. The core lists
 // names only (browse_places, browse_list); nothing is read until the choice goes to project_add or
 // attach_pick, which check it as before.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
@@ -11,7 +11,7 @@ import { age, fileSize } from './logic';
 import { prefs } from './store';
 import { Button, cx } from './ui';
 
-type Mode = 'folder' | 'context' | 'files';
+type Mode = 'folder' | 'context' | 'files' | 'moved' | 'export' | 'import';
 // closeNaming: set while the New folder field is open, so Escape closes the field, not the picker.
 const useBrowse = create<{ mode: Mode | null; done: ((paths: string[]) => void) | null; closeNaming: (() => void) | null }>(() => ({ mode: null, done: null, closeNaming: null }));
 
@@ -25,8 +25,15 @@ export const chooseFolder = async () => (await open('folder'))[0] ?? null;
 export const chooseContextFolder = async () => (await open('context'))[0] ?? null;
 /** Files the user chose (none when cancelled). */
 export const chooseFiles = () => open('files');
+/** The folder of a project out of an export, the folder for a new export, and an export to read (Portable.tsx). */
+export const chooseMoved = async () => (await open('moved'))[0] ?? null;
+export const chooseExportFolder = async () => (await open('export'))[0] ?? null;
+export const chooseExport = async () => (await open('import'))[0] ?? null;
 
 const TEXT = {
+  moved: { title: "Choose the project's folder", act: 'Use folder', last: 'progravity.browse.folder' },
+  export: { title: 'Choose a folder for the export', act: 'Export here', last: 'progravity.browse.export' },
+  import: { title: 'Choose an export', act: 'Open', last: 'progravity.browse.export' },
   folder: { title: 'Choose a project folder', act: 'Add project', last: 'progravity.browse.folder' },
   context: { title: 'Attach a read-only context folder', act: 'Attach read-only', last: 'progravity.browse.context' },
   files: { title: 'Attach files', act: 'Attach', last: 'progravity.browse.files' },
@@ -35,9 +42,12 @@ const PLACE_ICON = { home: House, desktop: Monitor, documents: FileText, downloa
 const join = (dir: string, name: string) => (dir.endsWith('\\') ? dir + name : `${dir}\\${name}`);
 const isImage = (n: string) => /\.(png|jpe?g|gif|webp|bmp|heic)$/i.test(n);
 
+const finish = (paths: string[]) => { useBrowse.getState().done?.(paths); useBrowse.setState({ mode: null, done: null }); };
+/** Closes the picker as Cancel does. */
+export const cancelBrowse = () => finish([]);
+
 export function BrowseDialog() {
-  const { mode, done } = useBrowse();
-  const finish = (paths: string[]) => { done?.(paths); useBrowse.setState({ mode: null, done: null }); };
+  const mode = useBrowse(s => s.mode);
   return (
     <Dialog.Root open={mode !== null} onOpenChange={(o, details) => {
       const closeNaming = useBrowse.getState().closeNaming;
@@ -55,7 +65,7 @@ export function BrowseDialog() {
 }
 
 function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => void }) {
-  const t = TEXT[mode];
+  const t = TEXT[mode], isFolder = mode !== 'files' && mode !== 'import', several = mode === 'files';
   const [places, setPlaces] = useState<Place[]>([]);
   const [path, setPath] = useState<string>(() => prefs.get(t.last, ''));
   const [typed, setTyped] = useState(path);
@@ -67,7 +77,7 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
   const rows = useRef<HTMLDivElement>(null);
   const pathBox = useRef<HTMLInputElement>(null);
   const nameBox = useRef<HTMLInputElement>(null);
-  // New folder (Add project only): the name being typed, or null when the field is closed.
+  // New folder (Add project and Export): the name being typed, or null when the field is closed.
   const [naming, setNaming] = useState<string | null>(null);
   const [nameError, setNameError] = useState('');
   const [making, setMaking] = useState(false);
@@ -84,7 +94,7 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
   useEffect(() => {
     if (!path) return;
     let live = true;
-    bridge.invoke('browse_list', { path, files: mode === 'files' }).then(l => {
+    bridge.invoke('browse_list', { path, files: !isFolder }).then(l => {
       if (!live) return;
       setList(l); setTyped(l.path); setError(''); setChosen(new Set()); setCursor(0);
       // A long path shows its end, the folder you are in.
@@ -126,21 +136,20 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
   const go = (p: string) => { setError(''); setPath(p); };
   const enter = (e: BrowseEntry) => { if (list) { if (e.dir) go(join(list.path, e.name)); else onDone([join(list.path, e.name)]); } };
 
-  const isFolder = mode !== 'files';
   const select = (i: number, how: { ctrl?: boolean; shift?: boolean } = {}) => {
     setCursor(i);
     const e = entries[i];
     if (!e) return;
     if (isFolder) { setChosen(new Set(e.dir ? [e.name] : [])); return; }
     if (e.dir) { setChosen(new Set()); anchor.current = i; return; }
-    if (how.shift) {
+    if (several && how.shift) {
       const [a, b] = [Math.min(anchor.current, i), Math.max(anchor.current, i)];
       setChosen(new Set(entries.slice(a, b + 1).filter(x => !x.dir).map(x => x.name)));
       return;
     }
     anchor.current = i;
     setChosen(cur => {
-      const next = new Set(how.ctrl ? cur : []);
+      const next = new Set(several && how.ctrl ? cur : []);
       if (how.ctrl && cur.has(e.name)) next.delete(e.name); else next.add(e.name);
       return next;
     });
@@ -150,13 +159,13 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
 
   const onKey = (ev: KeyboardEvent) => {
     const n = entries.length;
-    const move = (i: number) => { ev.preventDefault(); if (n) select(Math.max(0, Math.min(n - 1, i)), { shift: ev.shiftKey && mode === 'files' }); };
+    const move = (i: number) => { ev.preventDefault(); if (n) select(Math.max(0, Math.min(n - 1, i)), { shift: ev.shiftKey }); };
     if (ev.key === 'ArrowDown') move(cursor + 1);
     else if (ev.key === 'ArrowUp') move(cursor - 1);
     else if (ev.key === 'Home') move(0);
     else if (ev.key === 'End') move(n - 1);
     else if (ev.key === 'Enter' && entries[cursor]) { ev.preventDefault(); enter(entries[cursor]); }
-    else if (ev.key === ' ' && mode === 'files' && entries[cursor]) { ev.preventDefault(); select(cursor, { ctrl: true }); }
+    else if (ev.key === ' ' && !isFolder && entries[cursor]) { ev.preventDefault(); select(cursor, { ctrl: true }); }
     else if (ev.key === 'Backspace' && list?.parent) { ev.preventDefault(); go(list.parent); }
   };
 
@@ -169,6 +178,9 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
     ? (list ? `Adds “${folderLabel}” as a project` : '')
     : mode === 'context'
       ? (list ? `Attaches “${folderLabel}” as read-only reference context` : '')
+    : mode === 'moved' ? (list ? `The project works in “${folderLabel}”` : '')
+    : mode === 'export' ? (list ? `Writes the export into “${folderLabel}”` : '')
+    : mode === 'import' ? picked[0]?.name ?? 'Select a file Progravity exported'
       : picked.length ? `${picked.length} ${picked.length === 1 ? 'file' : 'files'} selected, ${fileSize(picked.reduce((s, e) => s + (e.size ?? 0), 0))}` : 'Select files; Ctrl or Shift selects several';
   const now = Date.now();
 
@@ -182,7 +194,7 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
           <input ref={pathBox} value={typed} onChange={e => setTyped(e.target.value)} aria-label="Folder path" spellCheck={false}
             className="h-8 min-w-0 flex-1 rounded-lg border border-line-2 bg-panel px-2.5 font-mono text-[12.5px] outline-none focus:border-accent" />
         </form>
-        {mode === 'folder' && (
+        {(mode === 'folder' || mode === 'export') && (
           <Button onClick={() => { setNaming(''); setNameError(''); }} disabled={!list || !!error || naming !== null} className="shrink-0 px-2.5">
             <FolderPlus size={15} />New folder
           </Button>
@@ -225,12 +237,12 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
               {nameError && <p id="browse-name-error" role="alert" className="mt-1.5 ml-7 text-xs text-bad">{nameError}</p>}
             </form>
           )}
-          <div ref={rows} role="listbox" tabIndex={0} data-browse-list aria-label={list?.path ?? 'Folder'} aria-multiselectable={mode === 'files' || undefined}
+          <div ref={rows} role="listbox" tabIndex={0} data-browse-list aria-label={list?.path ?? 'Folder'} aria-multiselectable={several || undefined}
             aria-activedescendant={entries.length ? `browse-${cursor}` : undefined} onKeyDown={onKey}
             className="group quiet-scroll min-h-0 flex-1 overflow-y-auto py-1 outline-none">
             {error ? <p className="px-4 py-6 text-sm text-bad">{error}</p>
               : !list ? <p className="px-4 py-6 text-sm text-muted">Opening</p>
-              : !entries.length ? <p className="px-4 py-6 text-sm text-muted">{mode === 'files' ? 'This folder is empty.' : 'No folders here. Add this one, or go up.'}</p>
+              : !entries.length ? <p className="px-4 py-6 text-sm text-muted">{!isFolder ? 'This folder is empty.' : mode === 'export' ? 'No folders here. Use this one, or go up.' : 'No folders here. Add this one, or go up.'}</p>
               : entries.map((e, i) => {
                 const Icon = e.dir ? Folder : isImage(e.name) ? FileImage : File;
                 const on = chosen.has(e.name);
@@ -258,7 +270,7 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
         <span className="min-w-0 flex-1 basis-40 truncate text-sm text-text-2">{what}</span>
         <Dialog.Close render={<Button />}>Cancel</Dialog.Close>
         <Button variant="primary" disabled={!result.length || !!error} onClick={() => onDone(result)}>
-          {mode === 'files' && picked.length > 1 ? `${t.act} ${picked.length} files` : t.act}
+          {several && picked.length > 1 ? `${t.act} ${picked.length} files` : t.act}
         </Button>
       </div>
     </>

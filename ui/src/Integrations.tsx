@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react';
 import { RefreshCw, Server, ShieldAlert, ShieldCheck, Webhook } from 'lucide-react';
 import type { ConfigReview, HooksConfigView, HookView, ProjectConfigName } from './tauri';
 import { loadHooksStatus, loadMcpServers, refreshMcpServer, trustProjectConfig, useApp } from './store';
+import { showUnseen } from './logic';
 import { Group } from './Settings';
 import { Button, cx } from './ui';
 
@@ -70,7 +71,7 @@ function ProjectTrust({ project, name, review }: { project: string | null; name:
           </p>
         </div>
       </div>
-      <pre className="max-h-60 overflow-auto rounded-lg border border-line bg-fill px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-text" tabIndex={0} aria-label={`Contents of .agents/${name}`}>{review.text}</pre>
+      <pre className="max-h-60 overflow-auto rounded-lg border border-line bg-fill px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-text" tabIndex={0} aria-label={`Contents of .agents/${name}`}>{showUnseen(review.text ?? '')}</pre>
       <div className="flex justify-end">
         <Button variant="primary" disabled={busy} onClick={() => void act(review.sha256!)}>
           <ShieldCheck size={13} aria-hidden="true" />

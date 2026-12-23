@@ -413,7 +413,7 @@ export function HarnessLibrarySection({ project }: { project: string | null }) {
   );
 }
 
-// Owner, 2026-12-12: 90 % of the window and 95 % of the week by default. The check runs before every
+// 90 % of the window and 95 % of the week by default. The check runs before every
 // prompt and one coding turn used a few percent on 4 Neon High, so a step that starts below 90 % ends before Gemini's own limit.
 const LIMITS = [50, 70, 80, 90, 95];
 
@@ -423,7 +423,7 @@ export function HarnessLimits() {
   if (!settings) return null;
   const model = settings.harnessModel ?? 'Helium';
   const level = settings.harnessLevel ?? 'High';
-  // Gemini's live list (owner, 2026-12-19: no names in code). A saved model Gemini no longer offers
+  // Gemini's live list, so no model name is in the code. A saved model Gemini no longer offers
   // stays shown, so the owner sees why a run waits.
   const offered = modes?.modes.filter(m => !m.limited && m.levels.length) ?? [];
   // The core matches names ignoring case, so the rows show Gemini's own spelling of the match.
@@ -435,7 +435,7 @@ export function HarnessLimits() {
   const levels = [...(chosen?.levels.map(l => l.label) ?? []), ...(chosenLevel ? [] : [level])];
   const win = settings.harnessWindow ?? 90;
   const weekly = settings.harnessWeekly ?? 95;
-  // The app's own choice row, never a native select element (design.md, Rules); a value set outside the list stays shown.
+  // The app's own choice row, never a native select element; a value set outside the list stays shown.
   const choice = (label: string, value: number, change: (n: number) => void) => (
     <Segmented<string> label={label} value={String(value)} onChange={v => change(Number(v))}
       items={[...new Set([...LIMITS, value])].sort((a, b) => a - b).map(n => ({ value: String(n), label: `${n}%` }))} />

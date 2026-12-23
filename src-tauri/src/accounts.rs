@@ -176,8 +176,8 @@ pub async fn apply(app: &AppHandle, conn: &server::Shared, request: Request) {
 async fn apply_change(app: &AppHandle, conn: &server::Shared, change: Change) -> Result<(), String> {
     if relay::setup_running() { return Err("Wait for the stable address setup to finish.".into()); }
     if let Change::Remove(id) = change {
-        #[cfg(windows)]
-        let _harness = crate::harness::reserve_account_removal(&id).await?;
+        #[cfg(harness)]
+        let _harness = crate::harness::reserve_account_removal(app, &id, crate::api::developer()).await?;
         let (profile, is_active) = {
             let g = conn.lock().unwrap();
             let found = g.saved.accounts().find(|a| a.id == id).and_then(|a| a.profile);
@@ -451,4 +451,61 @@ fn account_selection_skips_unlinked_and_observed_limits() {
     assert!(usage_current(&third, "weekly", now));
     assert_eq!(next(&second, &third, Some("Neon")), None);
     assert_eq!(select([&first, &second, &third].into_iter(), &first.id, Some("Neon"), now + 2).unwrap().id, second.id);
+}
+
+/// Tests only (chat/scenarios.rs): a second linked account beside the default one, the connection
+/// task's part of a switch, and a user who accepts every offer. Dropping it goes back to one account.
+#[cfg(test)]
+pub(crate) struct TestAccounts { app: AppHandle, second: String, task: tokio::task::JoinHandle<()> }
+
+#[cfg(test)]
+pub(crate) fn test_second_account(app: &AppHandle) -> TestAccounts {
+    static REQUESTS: std::sync::OnceLock<tokio::sync::Mutex<mpsc::Receiver<Request>>> = std::sync::OnceLock::new();
+    let requests = REQUESTS.get_or_init(|| {
+        let (send, receive) = mpsc::channel(1);
+        app.manage(Requests(send));
+        tokio::sync::Mutex::new(receive)
+    });
+    let conn = app.state::<server::Shared>().inner().clone();
+    let second = Account { linked: true, ..Account::new(2) };
+    let id = second.id.clone();
+    {
+        let mut g = conn.lock().unwrap();
+        // Another scenario can have saved a made-up account id, which this file's own check refuses.
+        let _ = std::fs::remove_file(std::path::PathBuf::from(crate::test_dir::home()).join("sim-app/connection.json"));
+        g.activate(None, Some(second)).unwrap();
+        g.activate(Some(DEFAULT), None).unwrap();
+    }
+    let handle = app.clone();
+    let task = tokio::spawn(async move {
+        let mut requests = requests.lock().await;
+        loop {
+            tokio::select! {
+                Some(request) = requests.recv() => {
+                    apply(&handle, &conn, request).await;
+                    use startup::{Progress, Step};
+                    for step in [Step::Connection, Step::Engine, Step::Signin, Step::Tools, Step::Models] {
+                        startup::set(&handle, step, Progress::Done);
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                    if let Some(offer) = DECISION.lock().unwrap().take() { let _ = offer.choice.send(true); }
+                }
+            }
+        }
+    });
+    TestAccounts { app: app.clone(), second: id, task }
+}
+
+#[cfg(test)]
+impl Drop for TestAccounts {
+    fn drop(&mut self) {
+        self.task.abort();
+        let state = self.app.state::<server::Shared>();
+        let mut g = state.lock().unwrap();
+        if g.saved.account.id != DEFAULT { g.activate(Some(DEFAULT), None).unwrap(); }
+        g.update_saved(|saved| { saved.remove_account(&self.second); saved.account.limit = None; }).unwrap();
+        drop(g);
+        startup::reset(&self.app);
+    }
 }

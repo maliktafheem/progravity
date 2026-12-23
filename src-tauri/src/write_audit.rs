@@ -1,11 +1,11 @@
-//! Where the app writes (handoff task 13, docs/data-folder.md). Owner rule: all app data lives
+//! Where the app writes and the one rule for it: all app data lives
 //! in `%USERPROFILE%\.progravity`, so uninstalling leaves nothing behind.
 //!
 //! This test reads the Rust sources and counts, per file, the calls that create or change
 //! files, folders, registry keys or WebView2 profiles. Test code is left out. Each count is
-//! listed in `SITES` with where those writes go, as reviewed for task 13. A new write call, or
+//! listed in `SITES` with where those writes go, as reviewed. A new write call, or
 //! one that moved, fails the test until someone checks where it writes and updates `SITES`
-//! and docs/data-folder.md. The installer hooks are checked too: they only remove things.
+//! and the notes on the data folder. The installer hooks are checked too: they only remove things.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -49,8 +49,10 @@ const SITES: &[(&str, usize, &str)] = &[
     ("attach.rs", 8, "data: attachments/ (root set from data_dir in main.rs)"),
     ("browse.rs", 1, "user-chosen: the folder picker's New folder, a name the user typed in a folder the user picked"),
     ("bridge_windows.rs", 3, "data: bridge.token for progravity-cli (written by the app, read by the CLI)"),
-    ("chat/recall.rs", 2, "data: recall/"),
+    ("chat/bin.rs", 3, "data: bin/, the chats deleted in the last 30 days"),
+    ("chat/recall.rs", 3, "data: history/recall/ (recall/ while the chats are in chats.json)"),
     ("gemini.rs", 1, "data: the Gemini page's WebView2 profile"),
+    ("portable.rs", 1, "user-chosen: the export, in the folder the user picked"),
     ("gemini/hollow.rs", 3, "data: hollow.log and the hollow host's WebView2 profile"),
     ("git/run_snapshot.rs", 1, "data: harness run checkout"),
     ("git/worktrees.rs", 1, "data: worktrees/"),
@@ -59,13 +61,15 @@ const SITES: &[(&str, usize, &str)] = &[
     ("harness/owner.rs", 2, "project: an adopted Harness² edit; data: harness/_progravity/proposals/ for an adopted edit of Progravity's own prompt"),
     ("main.rs", 7, "data: the data folder, its marker, the legacy-folder move into it, the main and startup WebView2 profiles"),
     ("notifications.rs", 3, "data: notification-icon.png; HKCU: Software\\Classes\\progravity-chat and AppUserModelId"),
-    ("store.rs", 17, "data: chats.json, settings and the other store files (write_atomic is the shared helper); chats/<id>, the folder of a chat without a project and its fork"),
+    ("store.rs", 21, "data: chats.json (when the chats have no files of their own), settings and the other store files (write_atomic is the shared helper); chats/<id>, the folder of a chat without a project, its fork and one that comes back"),
+    ("store/files.rs", 7, "data: history/, a file per chat with its last good copy, the projects and the index; damaged ones set aside there"),
+    ("store/moving.rs", 7, "data: history.moving/, which becomes history/; history/moved.json; history/recall/ and history/looks/ of the chats that came from chats.json; chats/<id> of a chat that is here twice after an older version"),
     ("tools.rs", 10, "project: write_file, edit_file and their staging folder beside the file; copy_new_into, a moved chat's files (never a replacement)"),
     ("tools/checkpoints.rs", 2, "data: checkpoints/; project: Undo restores a file"),
     ("tools/checkpoints/removed.rs", 6, "data: checkpoints/removed/; project: Put back"),
     ("tray.rs", 1, "data: the tray window's WebView2 profile"),
     ("update.rs", 2, "data: update-cache/ (the installer download, and the temp folder pointed there)"),
-    ("vision/preview.rs", 4, "data: looks/"),
+    ("vision/preview.rs", 4, "data: history/looks/ (looks/ while the chats are in chats.json)"),
 ];
 
 fn source_root() -> PathBuf {
@@ -147,7 +151,8 @@ fn found() -> BTreeMap<String, usize> {
     for (file, text) in &texts { test_only_files(&root, file, text, &mut test_only); }
     texts.iter()
         .map(|(file, text)| (file.strip_prefix(&root).unwrap().to_path_buf(), text))
-        .filter(|(rel, _)| !test_only.contains(rel))
+        // With the modules inside them.
+        .filter(|(rel, _)| !test_only.iter().any(|test| rel == test || rel.starts_with(test.with_extension(""))))
         .map(|(rel, text)| (rel.to_string_lossy().replace('\\', "/"), count_writes(text)))
         .filter(|(_, n)| *n > 0)
         .collect()
@@ -175,7 +180,7 @@ fn every_write_site_is_reviewed() {
     let problems = problems(&found(), &listed);
     assert!(problems.is_empty(), "Check where these writes go (they must stay under the data folder, \
         a project the user chose, or a key the uninstaller removes), then update SITES in \
-        write_audit.rs and docs/data-folder.md:\n{}", problems.join("\n"));
+        write_audit.rs and the notes on the data folder:\n{}", problems.join("\n"));
 }
 
 #[test]
@@ -223,7 +228,7 @@ fn the_uninstaller_hooks_only_remove() {
         assert!(hooks.contains(removed), "the uninstaller no longer removes {removed}");
     }
     // The notification identity also goes with the data when its icon is in the data folder, even
-    // if another copy owns the chat link (data-folder.md finding 2).
+    // if another copy owns the chat link.
     let data = hooks.split("${If} $DeleteProgravityData = 1").nth(1).expect("the data branch");
     assert!(data.contains("\"IconUri\"") && data.contains("$PROFILE\\.progravity\\notification-icon.png"),
         "the data branch checks the identity's icon");

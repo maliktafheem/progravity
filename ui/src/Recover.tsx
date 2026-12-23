@@ -1,5 +1,5 @@
 // Putting a turn right afterwards: undo the file edits of a reply, and settle a message whose
-// delivery is uncertain (Gemini may or may not have received it). See ADR 0010.
+// delivery is uncertain (Gemini may or may not have received it).
 import { useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { Check, CircleHelp, Copy, Minus, RotateCcw, Send, Trash2, TriangleAlert, X } from 'lucide-react';
 import type { Message, UndoFile } from './tauri';
@@ -42,7 +42,7 @@ export function undoSummary(files: Row[]): string {
   return parts.length ? `Undo: ${parts.join(', ')}.` : 'Every file was already as it was before this reply.';
 }
 
-/** Focus goes back to the control that opened an inline confirmation once it closes (design.md). */
+/** Focus goes back to the control that opened an inline confirmation once it closes. */
 const refocus = (el: RefObject<HTMLElement | null>) => requestAnimationFrame(() => el.current?.focus());
 const escape = (cancel: () => void) => (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); } };
 
@@ -179,7 +179,7 @@ export function DeliveryCard({ m, prompt, files }: { m: Message; prompt: string;
       ) : (
         <div className="flex flex-wrap items-center gap-2">
           <Button disabled={busy || blocked} onClick={() => void check()}>Check conversation</Button>
-          <Button variant="ghost" onClick={() => void copy()}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? 'Copied' : 'Copy prompt'}</Button>
+          <Button variant="ghost" onClick={() => void copy()}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? 'Copied' : 'Copy message'}</Button>
           <Button variant="ghost" disabled={busy || blocked} onClick={() => void act(() => markDelivered(reply))}>Mark as delivered</Button>
           <Button ref={again} variant="ghost" disabled={busy || blocked} className="ml-auto" onClick={open}>Send again…</Button>
         </div>

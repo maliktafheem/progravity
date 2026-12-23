@@ -60,7 +60,7 @@ pub fn open_chat(app: &AppHandle, chat: String) {
     crate::show_main(app);
     let mut open = OPEN_CHAT.lock().unwrap();
     if open.0 {
-        if crate::store::owner_chat(&chat).is_some() {
+        if crate::store::is_owners(&chat) {
             let _ = app.emit_to("main", "open-chat", serde_json::json!({ "chat": chat }));
         }
     } else {
@@ -80,7 +80,7 @@ pub fn take_open_chat() -> Option<String> {
     open.0 = true;
     open.1
         .take()
-        .filter(|id| crate::store::owner_chat(id).is_some())
+        .filter(|id| crate::store::is_owners(id))
 }
 
 pub fn set_viewed_chat(chat: Option<String>) {
@@ -145,6 +145,8 @@ pub enum Event<'a> {
     Research(bool),
     /// A deep research plan waits for the user to start or change it.
     ResearchPlan,
+    /// Background work has news, and Gemini goes on only when the user says so (chat/wake.rs).
+    Waits,
 }
 
 fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, viewed: bool) -> bool {
@@ -155,7 +157,7 @@ fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, view
             ReplyNotifications::Always => !foreground || !viewed,
         },
         Event::Approval(_) => settings.approvals && !foreground,
-        Event::Question | Event::Plan | Event::Step | Event::ResearchPlan => settings.questions && !foreground,
+        Event::Question | Event::Plan | Event::Step | Event::ResearchPlan | Event::Waits => settings.questions && !foreground,
         Event::AccountLimit => false,
     }
 }
@@ -198,6 +200,7 @@ fn body(event: Event<'_>) -> Option<&'static str> {
         Event::Research(true) => "Deep research finished. The report is in the project.",
         Event::Research(false) => "Deep research ended without a report.",
         Event::ResearchPlan => "Your research plan is ready. Start it or change it.",
+        Event::Waits => "Background work ended. Its result waits for you.",
         Event::AccountLimit => return None,
     })
 }
@@ -220,6 +223,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
             Event::AccountLimit => Event::AccountLimit,
             Event::Research(done) => Event::Research(done),
             Event::ResearchPlan => Event::ResearchPlan,
+            Event::Waits => Event::Waits,
         };
         let handle = app.clone();
         let chat = chat.to_owned();

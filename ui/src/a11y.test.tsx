@@ -1,18 +1,19 @@
 // @vitest-environment jsdom
 // Keyboard, focus and screen-reader checks over the whole app, drawn from the design mock. jsdom does
-// no layout, so reflow at 400 % zoom and colour contrast are checked by hand (docs/accessibility-checklist.md).
+// no layout, so reflow at 400 % zoom and colour contrast are checked by hand.
 import { afterEach, describe, expect, it } from 'vitest';
 import axe from 'axe-core';
-import { button, click, press, renderApp, settle } from './testing/dom';
+import { button, click, forget, press, renderApp, settle, type } from './testing/dom';
 import { keepFocus } from './ui';
 
 let unmount: (() => void) | null = null;
-afterEach(() => { unmount?.(); unmount = null; });
-const open = async (search: string, width?: number) => {
+afterEach(() => { unmount?.(); unmount = null; forget(); });
+const openApp = async (search: string, width?: number) => {
   const r = await renderApp(search, { width });
   unmount = r.unmount;
-  return r.store;
+  return r;
 };
+const open = async (search: string, width?: number) => (await openApp(search, width)).store;
 const active = () => document.activeElement as HTMLElement | null;
 const region = () => active()?.closest('[data-region]')?.getAttribute('data-region') ?? null;
 
@@ -21,19 +22,29 @@ describe('names, roles and states (axe)', () => {
   // desktop window's title bar and floating cards are not.
   const rules = { 'color-contrast': { enabled: false }, region: { enabled: false } };
   const scenes: [string, number?][] = [
-    ['?s=chat'], ['?s=chat&fold'], ['?s=ask'], ['?s=question'], ['?s=plan'], ['?s=step'], ['?s=queue'], ['?s=chat&git'],
+    ['?s=chat'], ['?s=chat&fold'], ['?s=ask'], ['?s=chat&asks'], ['?s=question'], ['?s=plan'], ['?s=step'], ['?s=queue'], ['?s=chat&git'],
     ['?s=new'], ['?s=welcome'], ['?s=limit'], ['?s=settings'], ['?s=settings&section=about'], ['?s=settings&section=permissions'],
+    ['?s=ask&new'], ['?s=settings&section=permissions&rules'],
     ['?s=chat&nav', 600], ['?s=settings', 400],
     // Harness² (start dialog, the run in each stage the mock offers, the result, library and limits) and
     // the Phase 3 flow features (UI review 2026-12-12).
     ['?s=chat&harness=running'], ['?s=chat&harness=paused'], ['?s=chat&harness=failed'], ['?s=chat&harness=done'],
     ['?s=chat&harness=result'], ['?s=chat&harness=result', 540], ['?s=chat&harness=start'],
     ['?s=settings&section=instructions&harness=done'], ['?s=settings&section=usage'], ['?s=settings&section=storage'],
-    ['?s=chat&privacy&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps', 400],
-    ['?s=live&quiet'], ['?s=live&steer'], ['?s=live', 900], ['?interrupted'], ['?upnext=held'], ['?s=chat&organize&picked'],
+    ['?s=chat&privacy&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps', 400], ['?s=chat&launch=damaged', 400], ['?s=chat&earlier'],
+    ['?s=live&quiet'], ['?s=live&steer'], ['?s=live', 900], ['?interrupted'], ['?upnext=held'], ['?s=chat&organize&picked'], ['?s=chat&background'], ['?s=chat&background=row', 540], ['?s=chat&background=queued'], ['?s=chat&watch'],
   ];
   it.each(scenes)('%s has no violations', async (scene, width) => {
     await open(scene, width);
+    const r = await axe.run(document.body, { resultTypes: ['violations'], rules });
+    expect(r.violations.map(v => `${v.id}: ${v.nodes.map(n => n.html.slice(0, 120)).join(' | ')}`)).toEqual([]);
+  }, 20_000);
+
+  // States that only show after a moment, or that say what happened to a reply.
+  it.each(['?s=chat&quit', '?s=chat&agents&stopped', '?chat=c2&partial', '?chat=c2&archived', '?s=chat&failed', '?s=uncertain', '?s=chat&git&big',
+    '?s=chat&git&slowcommit', '?s=chat&deleted', '?s=chat&nomodels&modelmenu', '?s=chat&commands', '?s=chat&term'])('%s has no violations', async scene => {
+    await open(scene);
+    await settle(1300);
     const r = await axe.run(document.body, { resultTypes: ['violations'], rules });
     expect(r.violations.map(v => `${v.id}: ${v.nodes.map(n => n.html.slice(0, 120)).join(' | ')}`)).toEqual([]);
   }, 20_000);
@@ -137,14 +148,17 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     expect(items.filter(b => b.tabIndex === 0)).toEqual([items[2]]);
   });
 
-  it('the title bar\'s "Waiting for you" gives way to its hand below 560 px, and is still heard', async () => {
-    // At 400 % zoom (320 px) the words pushed the window buttons off screen (accessibility checklist, §3).
+  it('the title bar\'s "Waiting for you" gives way to its hand below 800 px, and is still heard', async () => {
+    // At 720 px the words left no room for the chat's title, at 560 px the panel button lay over Minimize.
     await open('?s=ask');
     await settle(400);
     const words = [...document.querySelectorAll('span')].find(s => s.textContent === 'Waiting for you' && s.previousElementSibling?.tagName === 'svg');
     expect(words).toBeDefined();
-    expect(words!.className.split(' ')).toContain('max-[559px]:sr-only');
+    expect(words!.className.split(' ')).toContain('max-[799px]:sr-only');
     expect(words!.previousElementSibling!.getAttribute('aria-hidden')).toBe('true');
+    // At 360 px the project's name goes as well.
+    const project = [...document.querySelectorAll('span')].find(s => s.textContent === 'invoice-cli' && s.nextElementSibling?.textContent === '/');
+    expect(project!.className.split(' ')).toContain('max-[439px]:sr-only');
   });
 
   it('marks that contrast themes would drop carry the attributes their forced-colours rules use', async () => {
@@ -379,7 +393,7 @@ describe('text size', () => {
   });
 });
 
-describe('chats without a project (owner, 2026-12-19)', () => {
+describe('chats without a project', () => {
   it('sit in their own Chats section with its own new chat, never among the projects or as a move target', async () => {
     const store = await open('?s=chat');
     const nav = document.querySelector('nav[aria-label="Projects"]')!;
@@ -413,22 +427,83 @@ describe('startup screens', () => {
   });
 });
 
-describe('first run (owner, 2026-12-14)', () => {
+describe('first run', () => {
+  it('opens the privacy notice at its first line, though Continue has the focus', async () => {
+    // With large text the notice is taller than the window, and focus scrolls to what it lands on.
+    const real = HTMLElement.prototype.focus;
+    HTMLElement.prototype.focus = function (this: HTMLElement, ...a) { real.apply(this, a); const page = this.closest('main'); if (page) page.scrollTop = 400; };
+    try {
+      await open('?s=chat&privacy');
+      expect(active()?.textContent).toContain('Continue');
+      expect(document.querySelector('main')!.scrollTop).toBe(0);
+    } finally { HTMLElement.prototype.focus = real; }
+  });
+
   it('goes privacy, stable address or Skip, then Gemini, and never opens the workspace early', async () => {
     await open('?s=chat&privacy&cloudflare&launch=steps');
     await settle(200);
     const current = () => document.querySelector('[aria-current="step"] span:not([aria-hidden])')?.textContent;
     expect(current()).toBe('Privacy');
     expect(document.querySelector('textarea')).toBeNull();
-    click(button('Continue'));
+    await click(button('Continue'));
     await settle(200);
     expect(current()).toBe('Connection');
     expect(document.querySelector('#relay-token')).not.toBeNull();
-    click(button('Skip for now'));
+    await click(button('Skip for now'));
     await settle(3000);
     // The mock's start never becomes ready, and a first run ignores the 2.5 s timer.
     expect(current()).toBe('Gemini');
     expect(document.querySelector('h1')?.textContent).toBe('Getting Gemini ready');
     expect(document.querySelector('textarea')).toBeNull();
   }, 20_000);
+});
+
+describe('the @ and / list', () => {
+  const box = () => document.getElementById('prompt') as HTMLTextAreaElement;
+  const write = async (text: string) => { box().focus(); await type(box(), text); await settle(200); };
+  const marked = () => document.getElementById(box().getAttribute('aria-activedescendant') ?? '');
+
+  it('tells of itself and its marked row, and scrolls to it', async () => {
+    const { core } = await openApp('?s=chat');
+    core('files_find', () => ({ truncated: false, paths: Array.from({ length: 12 }, (_, i) => `src/part-${i}.ts`) }));
+    const seen: string[] = [];
+    const into = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) { seen.push(this.id); };
+    try {
+      expect(box().hasAttribute('aria-controls')).toBe(false);
+      await write('look at @part');
+      expect(document.getElementById(box().getAttribute('aria-controls')!)?.getAttribute('role')).toBe('listbox');
+      expect(document.querySelector('[data-region="composer"]')!.textContent).toContain('12 files. Up and Down choose, Enter picks.');
+      expect(marked()?.textContent).toBe('src/part-0.ts');
+      for (let i = 0; i < 10; i++) await press('ArrowDown');
+      expect(marked()?.textContent).toBe('src/part-10.ts');
+      expect(marked()?.getAttribute('aria-selected')).toBe('true');
+      expect(seen.at(-1)).toBe(marked()!.id);
+      expect(active()).toBe(box());
+      const r = await axe.run(document.querySelector('[data-region="composer"]')!, { resultTypes: ['violations'], rules: { 'color-contrast': { enabled: false } } });
+      expect(r.violations.map(v => v.id)).toEqual([]);
+      await press('Enter');
+      expect(box().value).toBe('look at @src/part-10.ts ');
+      expect(box().hasAttribute('aria-controls')).toBe(false);
+    } finally { Element.prototype.scrollIntoView = into; }
+  });
+
+  it('a command typed in full runs at the first Enter; one that needs text waits for it', async () => {
+    const { store } = await openApp('?s=chat');
+    await write('/compact');
+    await press('Enter');
+    await settle();
+    expect(box().value).toBe('');
+    expect(store.useApp.getState().compactNotes).not.toBeNull();
+    // Half a name, and Tab, only pick.
+    await write('/goa');
+    await press('Enter');
+    expect(box().value).toBe('/goal ');
+    await write('/goal');
+    await press('Tab');
+    expect(box().value).toBe('/goal ');
+    await write('/imagine');
+    await press('Enter');
+    expect(box().value).toBe('/imagine ');
+  });
 });

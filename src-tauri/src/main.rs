@@ -28,26 +28,28 @@ mod files;
 mod gemini;
 mod git;
 mod hooks;
-#[cfg(windows)]
+#[cfg(harness)]
 mod harness;
-/// Harness² runs need Windows (PSEC containers), so off Windows no run chat can exist; one that
-/// asked for a tool would be refused, as a run chat with no readable role is on Windows.
-#[cfg(not(windows))]
+/// Harness² runs need Windows (PSEC containers) and a build that has them (build.rs), so elsewhere
+/// no run chat can work; one that asked for a tool would be refused, as a run chat with no readable
+/// role is where they exist.
+#[cfg(not(harness))]
 mod harness {
     pub(crate) fn role_refusal(_chat: &str, _tool: &str) -> Option<&'static str> {
-        Some("Harness² runs need Windows.")
+        Some("This app has no Harness² runs.")
     }
     pub(crate) const PROMPT_BESIDE_CHECKOUT: &str = "system-prompt.md";
 }
-mod lean_context;
 mod log;
 #[cfg(windows)]
 mod local_bridge;
 mod mcp_client;
 mod notifications;
 mod permissions;
+mod portable;
 mod prompt;
 mod prompts;
+mod quit;
 mod relay;
 mod server;
 mod schedules;
@@ -78,7 +80,7 @@ use tauri::{AppHandle, Manager, WindowEvent};
 // Tauri checks the invoke origin before dispatch. This gate covers every registered app command.
 fn allows_app_command(label: &str, command: &str, initialized: bool) -> bool {
     match label {
-        "main" if matches!(command, "startup_get" | "startup_quit" | "startup_restart" | "diagnostic_report") => true,
+        "main" if matches!(command, "startup_get" | "startup_quit" | "startup_restart" | "startup_without_file" | "data_folder_open" | "diagnostic_report") => true,
         "main" => initialized && !tray::allows(command),
         "tray" => initialized && tray::allows(command),
         _ => false,
@@ -96,7 +98,10 @@ fn app_commands_are_scoped_to_the_local_ui_surface() {
     }
     assert!(allows_app_command("main", "startup_get", false));
     assert!(allows_app_command("main", "startup_quit", false));
-    assert!(allows_app_command("main", "startup_restart", false));
+    for command in ["startup_restart", "startup_without_file", "data_folder_open"] {
+        assert!(allows_app_command("main", command, false));
+        for label in ["tray", "gemini", "gemini-2", ""] { assert!(!allows_app_command(label, command, false)); }
+    }
     assert!(allows_app_command("main", "diagnostic_report", false));
     assert!(allows_app_command("main", "diagnostic_report", true));
     for label in ["tray", "gemini", "gemini-2", ""] {
@@ -112,16 +117,16 @@ fn main() {
     #[cfg(windows)]
     let restart_browser = gemini::restart_marker();
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
-        api::state_get,
+        api::state_get, store::store_notices,
         startup::startup_get,
         startup::startup_quit,
         diagnostics::diagnostic_report,
-        startup::startup_restart,
+        startup::startup_restart, startup::startup_without_file,
         startup::startup_retry,
         accounts::accounts_get, accounts::account_add, accounts::account_switch, accounts::account_remove, accounts::account_limit_reply,
         agents::agents_list,
         agents::agents_cancel,
-        api::chat_get, api::chat_seen,
+        api::chat_get, api::chat_seen, chat::recall::chat_earlier, chat::search::chat_find,
         api::chat_context,
         tools::checkpoints::chat_checkpoints, tools::checkpoints::chat_undo_edits, tools::checkpoints::checkpoints_clear,
         tools::checkpoints::chat_rewind_preview, tools::checkpoints::chat_rewind,
@@ -131,8 +136,8 @@ fn main() {
         research::research_start,
         research::research_change,
         research::research_cancel,
-        api::chat_search, api::chat_rename, api::chat_pin, api::chat_keep_paused, api::chat_archive, api::chat_move,
-        shell::command_list, shell::command_output, shell::command_stop,
+        api::chat_search, api::chat_rename, api::chat_pin, api::chat_choose_permission, api::chat_keep_paused, api::chat_archive, api::chat_move,
+        shell::command_list, shell::command_output, shell::command_stop, shell::command_watch_end,
         terminal::terminal_open, terminal::terminal_write, terminal::terminal_resize, terminal::terminal_clear, terminal::terminal_busy, terminal::terminal_close,
         actions::actions_list, actions::action_add, actions::action_edit,
         actions::action_delete, actions::action_revoke, actions::actions_suggest,
@@ -147,8 +152,10 @@ fn main() {
         api::open_link,
         api::project_open,
         api::data_folder_open, storage::storage_report, storage::storage_clean,
+        chat::bin::bin_list, chat::bin::bin_restore, chat::bin::bin_delete,
+        portable::export_save, portable::import_check, portable::import_run,
         files::files_list, files::files_read, files::files_find,
-        git::git_status, git::git_diff, git::git_review_bundle, git::git_commit, git::git_suggest_message, git::git_push,
+        git::git_status, git::git_diff, git::git_review_bundle, git::git_commit, git::git_commit_stop, git::git_suggest_message, git::git_push,
         git::git_stage_file, git::git_unstage_file, git::git_stage_hunk, git::git_unstage_hunk,
         git::git_worktree_create, git::git_worktree_handoff, git::git_worktree_remove,
         agent_files::instructions_get_global, agent_files::instructions_set_global,
@@ -159,7 +166,7 @@ fn main() {
         prompts::prompts_list, prompts::prompts_save, prompts::prompts_delete, prompts::prompts_expand,
         api::settings_get,
         api::settings_set,
-        permissions::permission_rules_list, permissions::permission_rule_add, permissions::permission_rule_remove,
+        permissions::permission_rules_list, permissions::permission_rule_add, permissions::permission_rule_remove, permissions::permission_program_forget,
         hooks::hooks_status,
         mcp_client::mcp_servers_list, mcp_client::mcp_server_refresh,
         #[cfg(windows)]
@@ -173,29 +180,27 @@ fn main() {
         chat::chat_bang_run, chat::chat_bang_toggle,
         schedules::schedules_list, schedules::schedule_upsert, schedules::schedule_delete,
         schedules::schedule_toggle, schedules::schedule_run_now,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::harness_run_start,
-        #[cfg(windows)]
-        harness::harness_run_get,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::harness_run_list,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::harness_run_pause,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::harness_run_resume,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::harness_run_stop,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::owner::harness_run_result,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::owner::harness_attempt_part,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::owner::harness_apply_attempt,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::owner::harness_discard_attempt,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::owner::harness_adopt_file,
-        #[cfg(windows)]
+        #[cfg(harness)]
         harness::owner::harness_library_get,
         chat::chat_resend, chat::chat_mark_delivered, chat::chat_check_delivery,
         chat::chat_compact, chat::chat_handoff_preview, chat::chat_fork,
@@ -204,11 +209,11 @@ fn main() {
         chat::interaction::chat_step_decide,
         chat::interaction::chat_request_dismiss,
         chat::interaction::chat_queue, chat::interaction::chat_steer,
-        chat::interaction::chat_queue_edit, chat::interaction::chat_queue_move, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
+        chat::interaction::chat_queue_edit, chat::wake::chat_wake_go, chat::interaction::chat_queue_move, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
         chat::models_get,
         attach::attach_pick, attach::attach_add, attach::attach_paste, attach::attach_read, attach::attach_remove,
         chrome::chrome_snap, chrome::context_menu_pick, chrome::spell_suggest, chrome::spell_add,
-        tray::tray_action, tray::tray_resize, tray::tray_waiting,
+        tray::tray_action, tray::tray_resize, tray::tray_waiting, quit::quit_answer,
         relay::relay_setup, relay::relay_forget_token,
         gemini::gemini_open,
         gemini::gemini_set_visible,
@@ -308,6 +313,7 @@ fn main() {
                 if REBUILDING_MAIN.load(std::sync::atomic::Ordering::Acquire) { api.prevent_exit(); }
             }
             if let tauri::RunEvent::Exit = event {
+                store::close();
                 terminal::close_all();
                 mcp_client::shutdown_all();
                 #[cfg(windows)]
@@ -377,6 +383,7 @@ fn check_runtime_entries(data: &std::path::Path) -> Result<(), String> {
         "settings.tmp", "connection.json", "connection.tmp", "agents.json", "agents.tmp",
         "notification-icon.png", "notification-icon.tmp"] {
         let path = data.join(name);
+        if name.ends_with(".json") { store::clear_backup_stage(&path).map_err(|e| format!("Could not use {}: {e}", path.display()))?; }
         let result = match path.symlink_metadata() {
             Ok(meta) if matches!(name, "EBWebView" | "attachments") && meta.is_dir() => {
                 tools::check_link(&path, &meta).map_err(|e| e.to_string())
@@ -464,15 +471,21 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     app.manage(accounts::Requests(requests));
     notifications::init(app, &data);
     attach::init(data.clone());
-    // Previews of looks whose chats were evicted or deleted while the app was closed.
-    std::thread::spawn(vision::preview::sweep);
-    std::thread::spawn(|| {
-        tools::checkpoints::sweep();
-        tools::checkpoints::removed::startup_sweep();
-    });
-    std::thread::spawn(chat::recall::sweep);
+    // Chats whose 30 days in the bin are over: by their own dates, so also when no other chat is left.
+    std::thread::spawn(chat::bin::sweep);
+    // What chats left that are gone from the history and the bin. With no chat at all the history may be
+    // lost, and then this is all that remains of it.
+    if store::has_chats() {
+        std::thread::spawn(store::bring_beside);
+        std::thread::spawn(vision::preview::sweep);
+        std::thread::spawn(|| {
+            tools::checkpoints::sweep();
+            tools::checkpoints::removed::startup_sweep();
+        });
+        std::thread::spawn(chat::recall::sweep);
+    }
     chat::init(app);
-    #[cfg(windows)]
+    #[cfg(harness)]
     harness::init(app);
     schedules::init(app);
     research::resume(app);
@@ -655,6 +668,10 @@ fn migration_checks_both_newer_folders_first_and_never_resurrects_a_conflict() {
     fs::remove_dir(data.join("settings.json")).unwrap();
     move_install_data(&data, [&roaming, &local], current_id).unwrap();
     assert_eq!(fs::read_to_string(data.join("chats.json")).unwrap(), "new");
+    // A save cut off halfway left chats.json with a second name.
+    fs::hard_link(data.join("chats.json"), data.join("chats.json.last-good.tmp")).unwrap();
+    move_install_data(&data, [&roaming, &local], current_id).unwrap();
+    assert!(!data.join("chats.json.last-good.tmp").exists());
     fs::remove_file(data.join("chats.json")).unwrap();
     move_install_data(&data, [&roaming, &local], current_id).unwrap();
     assert!(!data.join("chats.json").exists());
@@ -699,7 +716,7 @@ fn show_main(app: &AppHandle) {
 
 /// Local server on a random loopback port, then forever a public address in front of it and the
 /// custom-app entries in Gemini pointing at it: the stable address once it is set up (run_relay,
-/// one relay and one entry per Gemini page, ADR 0006), else a quick tunnel for entry 1 only, where
+/// one relay and one entry per Gemini page), else a quick tunnel for entry 1 only, where
 /// a new tunnel (new URL) means a new entry.
 async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: tokio::sync::mpsc::Receiver<accounts::Request>) -> Result<(), Reason> {
     connect::status(app, "starting");
@@ -719,7 +736,7 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
     let mut recovered = gemini::recovery_changes();
     let mut retry = startup::retries(app, Step::Tools);
     let mut update_attempted = false;
-    let slots: [_; server::ENTRIES] = std::array::from_fn(|_| Arc::new(tokio::sync::Semaphore::new(8)));
+    let slots: [_; server::ENTRIES] = std::array::from_fn(|_| Arc::new(tokio::sync::Semaphore::new(relay::SLOTS)));
     loop {
         recovered.borrow_and_update();
         let (relays, update_pending) = {

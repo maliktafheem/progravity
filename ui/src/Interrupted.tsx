@@ -3,9 +3,8 @@
 import { Pause, Play, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { interruptedChats, interruptedHeading } from './logic';
-import { hideInterrupted, keepPaused, openInterrupted, resumeQueue, useApp } from './store';
-import { continueReply } from './Thread';
-import { Button, IconButton } from './ui';
+import { hideInterrupted, keepPaused, openInterrupted, resumeChat, resumeQueue, useApp } from './store';
+import { Button, IconButton, keepFocus } from './ui';
 
 async function resume(id: string) {
   if (!(await openInterrupted(id))) return;
@@ -13,11 +12,11 @@ async function resume(id: string) {
   // messages, or the Continue would wait behind the pause. Other chats' messages keep waiting for the queue's own Resume.
   const q = useApp.getState().queue;
   if (q?.paused && q.items.every(i => i.chat === id)) await resumeQueue();
-  continueReply();
+  resumeChat(id);
 }
 
 export function InterruptedChats() {
-  const { chats, hidden } = useApp(useShallow(s => ({ chats: s.chats, hidden: s.interruptedHidden })));
+  const { chats, hidden, held } = useApp(useShallow(s => ({ chats: s.chats, hidden: s.interruptedHidden, held: s.held })));
   const list = interruptedChats(chats);
   if (hidden || !list.length) return null;
   return (
@@ -35,8 +34,10 @@ export function InterruptedChats() {
         {list.map(c => (
           <li key={c.id} className="flex min-w-0 items-center gap-1 rounded-lg py-0.5 pl-6">
             <span className="min-w-0 flex-1 truncate text-text-2">{c.title}</span>
-            <Button variant="ghost" className="h-7 shrink-0 px-2 text-xs" onClick={() => void keepPaused([c.id])} aria-label={`Keep paused: ${c.title}`}>Keep paused</Button>
-            <Button variant="ghost" className="h-7 shrink-0 px-2 text-xs text-text" onClick={() => void resume(c.id)} aria-label={`Resume: ${c.title}`}><Play size={12} />Resume</Button>
+            {held.some(h => h.chat === c.id) ? <span className="flex h-7 shrink-0 items-center px-2 text-xs text-muted">Resumes once Gemini is ready</span> : <>
+              <Button variant="ghost" className="h-7 shrink-0 px-2 text-xs" onClick={() => void keepPaused([c.id])} aria-label={`Keep paused: ${c.title}`}>Keep paused</Button>
+              <Button variant="ghost" className="h-7 shrink-0 px-2 text-xs text-text" onClick={() => { keepFocus(document.activeElement?.closest('li')); void resume(c.id); }} aria-label={`Resume: ${c.title}`}><Play size={12} />Resume</Button>
+            </>}
           </li>
         ))}
       </ul>

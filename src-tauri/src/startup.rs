@@ -102,7 +102,7 @@ impl Reason {
             Self::TunnelRateLimited => (Retry, "Cloudflare is limiting new quick tunnels from this network for now. Progravity tries again by itself; instant connect avoids this."),
             Self::TunnelNoNetwork => (Retry, "The quick tunnel could not reach Cloudflare. Check your internet connection; Progravity tries again by itself."),
             Self::RelayUnavailable => (Retry, "The stable address is unreachable, so check your internet connection and retry."),
-            Self::RelayRefused => (Setup, "The stable address refused this installation, so open Connection settings and set it up again."),
+            Self::RelayRefused => (Setup, "The stable address refused this installation. Another computer may have set it up for itself; setting it up again here, in Connection settings, disconnects that one."),
             Self::RelayOutdated => (Setup, "The stable address needs an update, so open Connection settings to update it."),
             Self::RelayTokenRefused => (Setup, "Cloudflare no longer accepts the saved token, so add a new one in Connection settings."),
             Self::RelayUpdateFailed => (Retry, "Progravity could not update the stable address. Check your internet connection and retry."),
@@ -216,6 +216,16 @@ struct Fatal {
     title: &'static str,
     #[serde(flatten)]
     issue: Issue,
+    /// The damaged file the user may start without. Never the chats: they are what the app is for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<&'static str>,
+}
+
+/// The files with a part of the setup that can be made again, as the failure titles in main.rs name them.
+const REPLACEABLE: [&str; 3] = ["settings.json", "connection.json", "schedules.json"];
+
+fn replaceable(title: &'static str, reason: Reason) -> Option<&'static str> {
+    title.strip_prefix("Could not load ").filter(|file| reason == Reason::SavedStateCorrupt && REPLACEABLE.contains(file))
 }
 
 #[derive(Clone, Serialize)]
@@ -294,7 +304,7 @@ impl Snapshot {
 
     fn fail(&mut self, title: &'static str, reason: Reason) {
         self.ready = false;
-        self.fatal = Some(Fatal { title, issue: reason.issue() });
+        self.fatal = Some(Fatal { title, issue: reason.issue(), file: replaceable(title, reason) });
     }
 }
 
@@ -356,6 +366,17 @@ pub async fn startup_restart(app: AppHandle, startup: tauri::State<'_, Startup>)
     crate::api::app_restart(app).await
 }
 
+/// The user's own choice on the failure screen: start with defaults in place of the damaged file the
+/// screen names. The file stays in the data folder under another name, so nothing is discarded.
+#[tauri::command]
+pub async fn startup_without_file(app: AppHandle, startup: tauri::State<'_, Startup>) -> Result<(), String> {
+    let file = startup.snapshot.lock().unwrap().fatal.as_ref().and_then(|f| f.file)
+        .ok_or("There is no damaged file to start without.")?;
+    crate::store::set_aside(&crate::store::data_dir()?.join(file))?;
+    log::add(format!("startup: the user set {file} aside"));
+    crate::api::app_restart(app).await
+}
+
 #[tauri::command]
 pub fn startup_retry(app: AppHandle, startup: tauri::State<'_, Startup>, step: Step) -> Result<(), String> {
     let mut snapshot = startup.snapshot.lock().unwrap();
@@ -400,6 +421,11 @@ pub fn set(app: &AppHandle, step: Step, progress: Progress) {
 
 pub fn fail(app: &AppHandle, step: Step, reason: Reason) {
     set(app, step, reason.progress());
+}
+
+/// [`fail`] with a sentence that says more than the reason's own.
+pub fn fail_as(app: &AppHandle, step: Step, reason: Reason, detail: &'static str) {
+    set(app, step, Progress::Failed { issue: Issue { detail, ..reason.issue() } });
 }
 
 pub fn reset(app: &AppHandle) {
@@ -500,6 +526,25 @@ mod tests {
         snapshot.fail("Could not start", Reason::SavedStateLocked);
         assert!(!snapshot.update(Step::Tools, Progress::Done));
         assert_eq!(to_value(snapshot).unwrap()["fatal"]["action"], "restart");
+    }
+
+    #[test]
+    fn only_a_damaged_file_that_can_be_made_again_may_be_started_without() {
+        let file = |title, reason| {
+            let mut snapshot = Snapshot::new(1);
+            snapshot.fail(title, reason);
+            to_value(snapshot).unwrap()["fatal"]["file"].clone()
+        };
+        assert_eq!(file("Could not load connection.json", Reason::SavedStateCorrupt), "connection.json");
+        // The chats are never offered, and neither is a file that is only locked or cannot be restored.
+        assert_eq!(file("Could not load chats.json", Reason::SavedStateCorrupt), json!(null));
+        for reason in [Reason::SavedStateLocked, Reason::SavedStateRestoreFailed, Reason::SavedStateUnavailable, Reason::SavedStateTooLarge] {
+            assert_eq!(file("Could not load settings.json", reason), json!(null), "{reason:?}");
+        }
+        assert_eq!(file("Could not open Progravity", Reason::MainWindowFailed), json!(null));
+        // The names come from the titles start_app gives.
+        let source = include_str!("main.rs");
+        for name in REPLACEABLE { assert!(source.contains(&format!("(\"Could not load {name}\"")), "{name}"); }
     }
 
     #[test]

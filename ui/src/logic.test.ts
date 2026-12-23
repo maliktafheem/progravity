@@ -1,13 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, initialPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, modeLabel, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
+import { failureText, share, researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, withSuggestion, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, isNewChatPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
 import type { ChatSummary, Modes } from './tauri';
 
 describe('modes and approvals', () => {
-  it('migrates the old Auto switch once and keeps a saved mode', () => {
-    expect(initialPerm('plan', true)).toBe('plan');
-    expect(initialPerm(null, true)).toBe('auto');
-    expect(initialPerm('bogus', false)).toBe('ask');
-    expect(initialPerm('toString', false)).toBe('ask');
+  it('lets a new chat start by itself only in a mode that asks before commands', () => {
+    expect(['plan', 'ask', 'accept_edits', 'auto', 'full_access', 'bogus', 'toString', null].filter(isNewChatPerm)).toEqual(['plan', 'ask', 'accept_edits']);
   });
 
   it('shows every argument of a held call, so nothing that changes it is hidden', () => {
@@ -19,11 +16,40 @@ describe('modes and approvals', () => {
     expect(v.held).toBe(true);
   });
 
+  it('marks characters that cannot be seen or that turn the text round, and says so', () => {
+    const v = askView({ id: 1, kind: 'call', tool: 'exec_command', args: { cmd: 'npm test \u202E; echo\u200B\u0007 \rrm -rf .\r\necho done', workdir: 'pkg\u2066', env: { 'A\uFEFF': '\u{E0041}' } } });
+    expect(v.preview.map(l => l.text)).toEqual(['> npm test ⟨U+202E⟩; echo⟨U+200B⟩⟨U+0007⟩ ⟨U+000D⟩rm -rf .', '> echo done']);
+    expect(v.workdir).toBe('pkg⟨U+2066⟩');
+    expect(v.rest).toEqual(['env: {"A⟨U+FEFF⟩":"⟨U+E0041⟩"}']);
+    expect(v.notes[0]).toMatch(/^This holds characters that cannot be seen/);
+    // Ordinary text and emoji are left alone; the arguments themselves are never changed.
+    const plain = 'Grüße, 日本語\t👩‍💻 ❤️ 1️⃣ 👍🏽\r\nzwei';
+    const w = askView({ id: 2, kind: 'call', tool: 'write_file', args: { path: 'a.md', content: plain } });
+    expect(w.preview.map(l => l.text)).toEqual(['+Grüße, 日本語\t👩‍💻 ❤️ 1️⃣ 👍🏽', '+zwei']);
+    expect(w.notes).toEqual([]);
+    expect(w.args.content).toBe(plain);
+  });
+
+  it('counts long runs of empty lines instead of drawing them', () => {
+    const v = askView({ id: 1, kind: 'call', tool: 'exec_command', args: { cmd: `npm test${'\n'.repeat(41)}Remove-Item -Recurse -Force src` } });
+    expect(v.preview.map(l => l.text)).toEqual(['> npm test', '40 empty lines', '> Remove-Item -Recurse -Force src']);
+    const w = askView({ id: 2, kind: 'call', tool: 'edit_file', args: { path: 'a', old_string: 'a\n\n\nb', new_string: `a${'\n \t'.repeat(9)}\nb` } });
+    expect(w.preview.map(l => l.text)).toEqual(['-a', '-', '-', '-b', '+a', '9 empty lines added', '+b']);
+  });
+
   it("names the subagent whose question is shown in its parent's reply", () => {
     expect(askView({ id: 4, kind: 'call', tool: 'write_file', args: { path: 'a', content: '' }, worker: 'agent-2' }).title).toBe('Allow subagent agent-2 to write a file?');
     expect(askView({ id: 5, kind: 'card', tool: 'mystery', args: null, worker: 'agent-1', title: 'x' }).title).toBe('Allow subagent agent-1 to use a tool?');
     // Listing MCP tools may start the servers, programs on this computer: the card says so.
     expect(askView({ id: 6, kind: 'call', tool: 'mcp_list_tools', args: {} }).title).toBe('Allow Gemini to start your local MCP servers and list their tools?');
+  });
+
+  it('shows a note for every project whole, and says that every project reads it', () => {
+    const v = askView({ id: 7, kind: 'call', tool: 'remember', args: { scope: 'global', text: 'Prefer tabs.\nNever \u202Eforce-push.' }, worker: 'agent-1' });
+    expect(v.title).toBe('Allow subagent agent-1 to save a note for every project?');
+    expect(v.preview.map(l => l.text)).toEqual(['Prefer tabs.', 'Never ⟨U+202E⟩force-push.']);
+    expect(v.notes.at(-1)).toBe('Gemini will read this note in every new chat, in all your projects.');
+    expect([v.rest, v.suggestRule]).toEqual([[], null]);
   });
 
   it('previews an edit as removed and added lines and warns about replace_all', () => {
@@ -143,6 +169,10 @@ describe('steps', () => {
     expect(forYou('No visible window matches the requested title. Ask the user for its title.')).toBe('No visible window matches the requested title.');
     expect(forYou('The tool arguments differ from the confirmation card. The user decision was not used.')).toBe('The tool arguments differ from the confirmation card. Your decision was not used.');
     expect(forYou('exit 1')).toBe('exit 1');
+    // One word for one thing: the core's turn is the app's reply. Turning something on or off stays.
+    expect(forYou('The turn ended with an error.')).toBe('The reply ended with an error.');
+    expect(forYou('Gemini’s page failed. The turn was interrupted.')).toBe('Gemini’s page failed. The reply was interrupted.');
+    expect(forYou('You can turn this off in Settings.')).toBe('You can turn this off in Settings.');
     // A tool's own output is never rewritten.
     expect(stepSummary({ name: 'read_file', ok: true, summary: 'the user guide' })).toBe('the user guide');
     expect(detailLines({ name: 'exec_command', ok: false, detail: 'The user stopped this command in Progravity.' })[0].text).toBe('You stopped this command.');
@@ -152,6 +182,7 @@ describe('steps', () => {
     const p = (s: string) => ({ name: 'update_plan', ok: true, args: { plan: [{ step: s, status: 'pending' as const }] } });
     expect(workTitle([], 31_000, true)).toBe('Stopped after 31s');
     expect(workTitle([], 31_000)).toBe('Worked for 31s');
+    expect(workTitle([], undefined, false, true)).toBe('Cut off after 0 steps');
     // The plan of an earlier reply is shown as such, never as the running one's.
     const reply = (step: string) => ({ role: 'gemini' as const, tools: [p(step)] });
     expect(planState([reply('a')], [], false)).toEqual({ plan: [expect.objectContaining({ step: 'a' })], earlier: false, ended: true });
@@ -176,14 +207,14 @@ describe('model picker', () => {
   ] };
   it('uses Gemini\'s current choice until the user picks', () => {
     expect(sendChoice(modes, {})).toEqual({ mode: 'Pro', level: 'Standard' });
-    expect(modeLabel(modes, { level: 'Extended' })).toBe('Pro Extended');
+    expect(sendChoice(modes, { level: 'Extended' })).toEqual({ mode: 'Pro', level: 'Extended' });
   });
   it('ignores a level the chosen model does not have', () => {
     expect(selectedLevel(modes, { mode: 'Fast', level: 'Extended' })).toBe(null);
   });
   it('sends the saved choice as is before the list loads', () => {
     expect(sendChoice(null, { mode: 'Pro' })).toEqual({ mode: 'Pro', level: null });
-    expect(modeLabel(null, {})).toBe('Model');
+    expect(sendChoice(null, {})).toEqual({ mode: null, level: null });
   });
 });
 
@@ -354,7 +385,7 @@ describe('check results', () => {
   });
 });
 
-describe('command time limits (ADR 0021)', () => {
+describe('command time limits', () => {
   const base = { id: 1, command: 'npm test', folder: 'C:\p', started_at: 0, ended_at: null, exit_code: null, stopped: false, output_bytes: 0, expires_at: null, stop_reason: null } as const;
   it('names when a running command stops by itself, and nothing for one kept running', () => {
     expect(commandLimit({ ...base, expires_at: new Date(2026, 11, 5, 14, 32).getTime() })).toMatch(/^Stops by itself at (14|0?2).32.* if it is still running.$/);
@@ -682,6 +713,8 @@ describe('Up recalls the last message', () => {
   });
   it('never replaces a draft, and does nothing in a chat with no message yet', () => {
     expect(recallLast(msgs, 'half typed')).toBeNull();
+    // A command comes back as it was typed, not as the instruction Gemini got.
+    expect(recallLast([{ role: 'user', text: `${COMMAND_ASKS.image[1]}a red fox` }], '')).toBe('/imagine a red fox');
     expect(recallLast([], '')).toBeNull();
     expect(recallLast([{ role: 'user', files: [{ name: 'a.png', size: 1 }] }], '')).toBeNull();
   });
@@ -831,7 +864,7 @@ describe('queueMove', () => {
   });
 });
 
-describe('typedText (owner, 2026-12-20: "Show what I typed")', () => {
+describe('typedText', () => {
   it('shows the command a user typed, not the instruction Gemini got, and leaves other text alone', () => {
     for (const [command, ask] of Object.values(COMMAND_ASKS)) expect(typedText(`${ask}an orange planet`)).toBe(`/${command} an orange planet`);
     expect(typedText('Generate an image of a cat')).toBe('Generate an image of a cat');
@@ -888,5 +921,57 @@ describe('mdLink (Copy reply with its Sources)', () => {
     expect(mdLink('Rust [book] \\ guide', 'https://en.wikipedia.org/wiki/Rust_(programming language)'))
       .toBe('[Rust \\[book\\] \\\\ guide](https://en.wikipedia.org/wiki/Rust_%28programming%20language%29)');
     expect(mdLink('Plain', 'https://example.com/a?b=1')).toBe('[Plain](https://example.com/a?b=1)');
+  });
+});
+
+describe('a suggestion of a new chat', () => {
+  const all = ['/deepresearch ', '/imagine ', 'Write a small script that '];
+  it('fills an empty box, and gives way to another one while untouched', () => {
+    expect(withSuggestion('', all[2], all)).toBe('Write a small script that ');
+    expect(withSuggestion('Write a small script that', all[1], all)).toBe('/imagine ');
+  });
+  it('never replaces what the user typed', () => {
+    expect(withSuggestion('a red fox', all[1], all)).toBe('/imagine a red fox');
+    expect(withSuggestion('/imagine a red fox', all[0], all)).toBe('/deepresearch a red fox');
+    expect(withSuggestion('Half a thought\n', all[2], all)).toBe('Half a thought\n\nWrite a small script that ');
+    expect(withSuggestion('Half a thought\n\nWrite a small script that ', all[2], all)).toBe('Half a thought\n\nWrite a small script that ');
+  });
+});
+
+describe('share', () => {
+  it('keeps what did not change and takes the rest', () => {
+    const prev = { a: [{ s: 'x' }, { s: 'y' }], b: { c: null } };
+    expect(share(prev, structuredClone(prev))).toBe(prev);
+    const next = share(prev, { a: [{ s: 'x' }, { s: 'y!' }, { s: 'z' }], b: { c: null } });
+    expect(next).toEqual({ a: [{ s: 'x' }, { s: 'y!' }, { s: 'z' }], b: { c: null } });
+    expect(next.a[0]).toBe(prev.a[0]);
+    expect(next.b).toBe(prev.b);
+  });
+  it('sees a part that went, came or changed its kind', () => {
+    expect(share([1, 2], [1])).toEqual([1]);
+    expect(share({ s: 'x', b: true }, { s: 'x' })).toEqual({ s: 'x' });
+    expect(share({ s: 'x', b: undefined }, { s: 'x', i: undefined })).toEqual({ s: 'x', i: undefined });
+    expect(share([], {})).toEqual({});
+    expect(share(null, [1])).toEqual([1]);
+    expect(share([1], null)).toBeNull();
+  });
+});
+
+describe('failureText', () => {
+  it('names the button beside it, in each way a text can name one', () => {
+    for (const [said, on, older] of [
+      ['It dropped. Check your line, then press Try again.', 'It dropped. Check your line, then press Continue.', 'It dropped. Check your line.'],
+      ["Gemini's server had a problem (error 500). Press Try again in a moment.", "Gemini's server had a problem (error 500). Press Continue in a moment.", "Gemini's server had a problem (error 500)."],
+      ['Try again. If it stays, sign in there.', 'Press Continue. If it stays, sign in there.', 'If it stays, sign in there.'],
+      ['That takes about a minute. Then press Try again.', 'That takes about a minute. Then press Continue.', 'That takes about a minute.'],
+      ['The reply ended early. Press Continue.', 'The reply ended early. Press Continue.', 'The reply ended early.'],
+      ['Try again.', 'Press Continue.', 'Try again.'],
+      ['Something else broke.', 'Something else broke.', 'Something else broke.'],
+    ]) {
+      expect(failureText(said, 'Continue')).toBe(on);
+      expect(failureText(said, null)).toBe(older);
+    }
+    expect(failureText('The reply ended early. Press Continue.', 'Try again')).toBe('The reply ended early. Press Try again.');
+    expect(failureText('Try again in a moment.', 'Try again')).toBe('Try again in a moment.');
   });
 });

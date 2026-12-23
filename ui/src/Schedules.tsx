@@ -5,7 +5,7 @@ import { Menu } from '@base-ui/react/menu';
 import { ChevronDown, ChevronRight, Clock, FlaskConical, Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import type { Perm, Schedule, ScheduleCadence, ScheduleInput, ScheduleKind } from './tauri';
 import { PERM_ICON, PERM_TONE, PERMS } from './logic';
-import { closeSettings, deleteSchedule, loadSchedules, runScheduleNow, saveSchedule, selectChat, selectProject, toggleSchedule, useApp } from './store';
+import { closeSettings, deleteSchedule, keep, kept, loadSchedules, runScheduleNow, saveSchedule, selectChat, selectProject, toggleSchedule, useApp } from './store';
 import { Choice, MenuPopup } from './Composer';
 import { Group } from './Settings';
 import { Button, cx, IconButton, Segmented, Tip, Toggle } from './ui';
@@ -32,6 +32,8 @@ function formatTime(ms: number | null): string {
   if (!ms) return 'Not scheduled';
   return new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }
+
+const FORM = 'settings:schedule';
 
 interface DraftForm {
   id?: string;
@@ -91,7 +93,9 @@ export function SchedulesSettings() {
   // A schedule without a project starts its chats under Chats, each in a folder of its own.
   const projectMap = new Map(projects.map(p => [p.id, p.plain ? 'No project' : p.name]));
 
-  const [form, setForm] = useState<DraftForm | null>(null);
+  // A form being filled in stays open and filled when the page is left (`openNew` and Edit alone are not kept).
+  const [form, showForm] = useState<DraftForm | null>(() => kept<DraftForm>(FORM) ?? null);
+  const setForm = (next: DraftForm | null) => { keep(FORM, next ?? undefined); showForm(next); };
   // The core counts bytes, not characters (4,096 at most, schedules.rs). A harness task started by hand
   // may be 32 KB, but every schedule prompt, harness ones included, keeps the 4,096 limit (2026-12-13 decision).
   const promptTooLong = !!form && new TextEncoder().encode(form.prompt).length > 4096;
@@ -108,7 +112,7 @@ export function SchedulesSettings() {
     const defaultProj = activeProject ?? projects[0]?.id ?? '';
     if (!defaultProj) return;
     setError('');
-    setForm(emptyDraft(defaultProj));
+    showForm(emptyDraft(defaultProj));
   };
 
   const submit = async (e: FormEvent) => {
@@ -152,6 +156,8 @@ export function SchedulesSettings() {
     if (err) setError(err);
   };
 
+  const onToggle = async (id: string, on: boolean) => setError(await toggleSchedule(id, on) ?? '');
+
   const openRunChat = (projectId: string, chatId: string) => {
     closeSettings();
     selectProject(projectId);
@@ -162,7 +168,7 @@ export function SchedulesSettings() {
     <>
       <Group
         title="Scheduled tasks"
-        note="Schedules run only while Progravity is open. A run missed while it was closed is skipped, not made up later: the schedule moves on to its next time. Each run waits its turn in the queue like any message, in the schedule's mode and under your rules and hooks."
+        note="Schedules run only while Progravity is open. A daily or weekly run missed while it was closed is skipped, not made up later. A schedule that repeats after some time runs once when Progravity is open and ready again, however many runs it missed. Each run waits its turn in the queue like any message, in the schedule's mode and under your rules and hooks."
       >
         <div className="flex items-center justify-between gap-4 px-4 py-3">
           <div className="flex items-center gap-2.5 text-sm">
@@ -347,9 +353,9 @@ export function SchedulesSettings() {
                   </div>
                   <p className="mt-1 line-clamp-2 text-xs text-text-2">{s.prompt}</p>
                   <p className="mt-1 text-xs text-muted">
-                    {/* Facts as short sentences, never joined by middle dots (design.md, Rules). */}
+                    {/* Facts as short sentences, never joined by middle dots. */}
                     {describeCadence(s.cadence)}.
-                    {s.enabled && s.next_run_at ? ` Next run ${formatTime(s.next_run_at)}.` : ' Paused.'}
+                    {s.enabled && s.next_run_at ? s.next_run_at <= Date.now() ? ' Runs as soon as Gemini is ready.' : ` Next run ${formatTime(s.next_run_at)}.` : ' Paused.'}
                     {s.last_status ? ` Last run: ${s.last_status}.` : ''}
                   </p>
                 </div>
@@ -361,7 +367,7 @@ export function SchedulesSettings() {
                       </Button>
                     </span>
                   </Tip>
-                  <IconButton label={`Edit ${s.name}`} onClick={() => { setError(''); setForm(fromSchedule(s)); }}>
+                  <IconButton label={`Edit ${s.name}`} onClick={() => { setError(''); keep(FORM); showForm(fromSchedule(s)); }}>
                     <Pencil size={13} />
                   </IconButton>
                   {confirmDelete === s.id ? (
@@ -377,7 +383,7 @@ export function SchedulesSettings() {
                   <Toggle
                     label={`Enable ${s.name}`}
                     checked={s.enabled}
-                    onChange={v => void toggleSchedule(s.id, v)}
+                    onChange={v => void onToggle(s.id, v)}
                   />
                 </div>
               </div>

@@ -10,6 +10,7 @@ use std::{cell::RefCell, sync::OnceLock};
 /// Longer formulas stay as their LaTeX source: nobody reads a 16 KB equation, and it bounds the work.
 const MAX_TEX: usize = 16 * 1024;
 const MAX_DEPTH: usize = 40;
+const STACK: usize = 128 << 20;
 
 fn converter() -> Option<&'static LatexToMathML> {
     static CONVERTER: OnceLock<Option<LatexToMathML>> = OnceLock::new();
@@ -24,22 +25,29 @@ pub fn tex(latex: &str, block: bool) -> Option<Value> {
         return None;
     }
     // math-core descends recursively before the tokenizer sees its output. Bound both group
-    // nesting and chains of commands that take the next one as their argument (\sqrt\sqrt x);
-    // a long formula with many commands side by side (an aligned block) is fine.
-    let (mut depth, mut chain) = (0usize, 0usize);
+    // nesting ({…}, \left…\right, \begin…\end, \sqrt[…]) and chains of commands that take the next
+    // one as their argument (\sqrt\sqrt x); a long formula with many commands side by side (an
+    // aligned block) is fine.
+    let (mut depth, mut chain, mut roots) = (0usize, 0usize, 0usize);
     let mut chars = latex.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '{' => depth += 1,
             '}' => depth = depth.saturating_sub(1),
+            // Only a root's own index: an interval such as [0, 1) never closes its bracket.
+            ']' if roots > 0 => { roots -= 1; depth = depth.saturating_sub(1); }
             '\\' => {
                 // The command's name: letters, or one other character (\\, \{, \,).
-                if chars.next_if(char::is_ascii_alphabetic).is_some() {
-                    while chars.next_if(char::is_ascii_alphabetic).is_some() {}
-                } else {
-                    chars.next();
-                }
+                let mut name = String::new();
+                while let Some(c) = chars.next_if(char::is_ascii_alphabetic) { name.push(c); }
+                if name.is_empty() { chars.next(); }
                 while chars.next_if(|c| c.is_whitespace()).is_some() {}
+                match name.as_str() {
+                    "left" | "begin" => depth += 1,
+                    "right" | "end" => depth = depth.saturating_sub(1),
+                    "sqrt" if chars.next_if_eq(&'[').is_some() => { depth += 1; roots += 1; }
+                    _ => {}
+                }
                 chain = if chars.peek() == Some(&'\\') { chain + 1 } else { 0 };
             }
             _ => {}
@@ -47,8 +55,12 @@ pub fn tex(latex: &str, block: bool) -> Option<Value> {
         if depth > 24 || chain > 24 { return None; }
     }
     let display = if block { MathDisplay::Block } else { MathDisplay::Inline };
-    let out = converter()?.convert_with_local_state(latex, display).ok()?;
-    tree(&out.mathml)
+    let convert = || tree(&converter()?.convert_with_local_state(latex, display).ok()?.mathml);
+    if latex.len() < 256 { return convert(); }
+    // Other forms nest too (\frac1\frac1…, \displaystyle x \displaystyle x …), and a stack that
+    // overflows ends the app. This one holds the deepest formula MAX_TEX allows; only what a formula
+    // uses of it is ever real memory.
+    std::thread::scope(|s| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, convert).ok()?.join().ok()?)
 }
 
 /// The `<math>` element of math-core's output as nested arrays.
@@ -125,7 +137,7 @@ fn append(stack: &mut [Value], node: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, ops::Add};
 
     fn walk(node: &Value, tags: &mut BTreeSet<String>, attrs: &mut BTreeSet<String>) {
         let Some(arr) = node.as_array() else { return };
@@ -147,6 +159,17 @@ mod tests {
         assert_eq!(tex(&"x".repeat(MAX_TEX + 1), false), None);
         assert!(tex(&format!("{}x{}", "{".repeat(500), "}".repeat(500)), false).is_none());
         assert!(tex(&format!("{}x", r"\sqrt".repeat(500)), false).is_none());
+        for (open, close) in [(r"\left(", r"\right)"), (r"\begin{matrix}", r"\end{matrix}"), (r"\sqrt[", "]{x}")] {
+            let nested = |n: usize| format!("{}x{}", open.repeat(n), close.repeat(n));
+            assert!(tex(&nested(3), false).is_some(), "{open}");
+            assert!(tex(&nested(600), false).is_none(), "{open}");
+        }
+        assert!(tex(&r"[0, 1) \cup ".repeat(40).add("x"), true).is_some(), "brackets that never close nest nothing");
+        assert!(tex(&r"\left( a \right) \begin{matrix} b \end{matrix} \sqrt[3]{c} ".repeat(40), true).is_some(), "side by side is no depth");
+        // Nesting the guard does not see must not end the app either.
+        for form in [r"\frac1", r"\displaystyle x ", r"\binom1", r"\rm x", r"\rm1", r"\bf1", "x^y_"] {
+            let _ = tex(&format!("{}x", form.repeat(MAX_TEX / form.len() - 1)), false);
+        }
         // An aligned block has many commands, none of them taking the next as its argument.
         let aligned = format!(r"\begin{{aligned}} {} \end{{aligned}}", r"a_i &= \frac{\alpha}{\beta} \cdot \sqrt{\gamma} \\ ".repeat(12));
         assert!(aligned.matches('\\').count() > 90, "far more than the old limit of 48");

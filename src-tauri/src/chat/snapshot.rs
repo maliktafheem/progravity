@@ -1,7 +1,7 @@
 //! Optional background note from the old Gemini conversation, over the hollow engine.
 use super::*;
 
-// Notes took 56 s on 4 Neon High at 148K tokens (live 2026-12-14); the 12-14 s probe (ADR 0018)
+// Notes took 56 s on 4 Neon High at 148K tokens (live 2026-12-14); the 12-14 s probe
 // was a small chat. A message queued meanwhile waits for them: cutting them off spends the paid
 // prompt, saves nothing and is never tried again for that conversation (it was cut at 48 s on a
 // 298K chat, live 2026-12-14). Skip in the composer sends at once.
@@ -90,6 +90,7 @@ pub(super) fn reserve(
             .compact_at
             .is_some_and(|n| crate::tokens::conversation(c.context_share().0) >= u64::from(n));
     if c.parent.is_some()
+        || handoff::stale_continuation(&c)
         || workspace_mutating(&c.project)
         || c.account_id != account
         || !due

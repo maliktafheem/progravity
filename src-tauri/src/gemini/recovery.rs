@@ -4,7 +4,7 @@ mod win_imp {
 use super::super::{destroy_page, open_on, Page};
 use crate::{chat, connect, startup::{self, Reason, Step}};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager, WebviewWindow};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{timeout_at, Instant};
 use webview2_com::{ExecuteScriptCompletedHandler, Microsoft::Web::WebView2::Win32::*, ProcessFailedEventHandler};
@@ -266,7 +266,7 @@ async fn recover(app: AppHandle, page: Page, number: u64) {
         crate::agents::wake();
         return;
     }
-    emit(&app, page, "recovering", crate::log::Code::PageRecovering);
+    note(page, "recovering", crate::log::Code::PageRecovering);
     if page.is_main() {
         startup::work(&app, Step::Engine, "Reopening Gemini’s page", 5);
     }
@@ -280,13 +280,13 @@ async fn recover(app: AppHandle, page: Page, number: u64) {
         connect::recovered(&app, page).await
     }.await;
     if state.process.finish_recovery(result.is_ok()) {
-        emit(&app, page, "ready", crate::log::Code::PageReady);
+        note(page, "ready", crate::log::Code::PageReady);
         if page.is_main() { RECOVERED.send_modify(|revision| *revision = revision.wrapping_add(1)); }
     } else {
         if page.is_main() {
             startup::fail(&app, Step::Engine, Reason::EngineRecoveryFailed);
         }
-        emit(&app, page, "failed", crate::log::Code::PageRecoveryFailed);
+        note(page, "failed", crate::log::Code::PageRecoveryFailed);
     }
     drop(engine);
     if !page.failed() { chat::schedule_sleep_on(&app, page); }
@@ -294,9 +294,8 @@ async fn recover(app: AppHandle, page: Page, number: u64) {
     crate::agents::wake();
 }
 
-fn emit(app: &AppHandle, page: Page, status: &str, code: crate::log::Code) {
+fn note(page: Page, status: &str, code: crate::log::Code) {
     crate::log::add_event(format!("engine: page {} {status}", page.entry()), crate::log::Event::Code(code));
-    let _ = app.emit_to("main", "engine-recovery", serde_json::json!({ "page": page.entry(), "status": status }));
 }
 
 #[test]

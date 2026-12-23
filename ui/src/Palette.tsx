@@ -1,51 +1,71 @@
-// Command palette (Ctrl+K): jump to any chat (including archived) or run an app action.
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+// Command palette (Ctrl+K): jump to any chat (including archived) or to a message in one, or run an app action.
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Dialog } from '@base-ui/react/dialog';
 import {
-  Archive, BookOpen, Clock, FileSearch2, FlaskConical, Folder, FolderOpen, FolderPlus, Gauge, GitBranch, GitFork, Globe, Hand, History, Info, Keyboard, MessageSquare, Monitor, Moon,
+  Archive, BookOpen, Clock, FileSearch2, FlaskConical, Folder, FolderOpen, FolderPlus, Gauge, GitBranch, GitFork, Globe, Hand, HardDrive, History, Info, Keyboard, MessageSquare, MessageSquareText, Monitor, Moon,
   PanelLeft, Play, Search, Settings, Shield, ShieldCheck, Shrink, SlidersHorizontal, SquarePen, SquareTerminal, Sun, Target, UnfoldVertical, Users,
 } from 'lucide-react';
-import type { ChatSummary } from './tauri';
-import { age, orderedChats, PLAIN, rankPalette, waitingChats, type PaletteMatchable } from './logic';
+import type { ChatSummary, FoundMessage } from './tauri';
+import { Excerpt, useSearch } from './Found';
+import { age, dayText, fileCount, filesText, orderedChats, PLAIN, rankPalette, waitingChats, type PaletteMatchable } from './logic';
 import {
-  addContextFolder, jumpToChat, jumpToNextWaiting, MAX_CONTEXT_FOLDERS, newChat, openDataFolder, openGoalSetup, openHandoffDialog, openHarnessStart, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, reviewChanges,
+  addContextFolder, jumpToChat, jumpToNextWaiting, MAX_CONTEXT_FOLDERS, newChat, openDataFolder, openGoalSetup, openHandoffDialog, openFound, openHarnessStart, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, reviewChanges,
   setPalette, setTheme, showGemini, switchProject, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp,
 } from './store';
 import { cx } from './ui';
 
 const EMPTY_ARCHIVED: ChatSummary[] = [];
+const MESSAGES = 'In messages';
 
 interface PaletteItem extends PaletteMatchable {
   id: string;
-  group: 'Actions' | 'Chats' | 'Projects';
+  group: 'Actions' | 'Chats' | 'Projects' | typeof MESSAGES;
   icon: typeof Search;
   shortcut?: string;
   badge?: string;
   tone?: string;
+  excerpt?: FoundMessage['excerpt'];
   run: () => void;
 }
 
 export function CommandPalette() {
   const open = useApp(s => s.palette);
-  const { projects, chats, archived, chat, project, running, live, expandedWork, sidebar, git, terminalOpen, developer } = useApp(useShallow(s => ({
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <Dialog.Root open={open} onOpenChange={next => {
+      setPalette(next);
+      if (!next && useApp.getState().view === 'chat') requestAnimationFrame(() => document.getElementById('prompt')?.focus());
+    }}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
+        <Dialog.Popup initialFocus={inputRef} aria-label="Command palette"
+          className="pop fixed top-[14%] left-1/2 z-50 flex max-h-[min(520px,72vh)] w-[min(540px,calc(100vw-32px))] -translate-x-1/2 flex-col overflow-hidden">
+          <Dialog.Title className="sr-only">Command palette</Dialog.Title>
+          <Items inputRef={inputRef} />
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+/** The search and its list. Mounted only while the palette is open: shut, it reads and builds nothing. */
+function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
+  const { projects, chats, archived, chat, project, running, expandedWork, sidebar, git, terminalOpen, developer } = useApp(useShallow(s => ({
     projects: s.projects, chats: s.chats, archived: s.archived ?? EMPTY_ARCHIVED, chat: s.chat, project: s.project,
-    running: s.running, live: s.live, expandedWork: s.expandedWork, sidebar: s.sidebar, git: s.git, terminalOpen: s.terminalOpen,
+    running: s.running, expandedWork: s.expandedWork, sidebar: s.sidebar, git: s.git, terminalOpen: s.terminalOpen,
     developer: s.developer,
   })));
   const [query, setQuery] = useState('');
-  const [at, setAt] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
+  // The chosen row by its id: results that come in later do not move the choice.
+  const [picked, setPicked] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (open) { setQuery(''); setAt(0); }
-  }, [open]);
+  const waitingIds = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks)));
 
   const items = useMemo<PaletteItem[]>(() => {
     const now = Date.now();
     const projectName = new Map(projects.map(p => [p.id, p.name]));
-    const waiting = new Set(waitingChats(chats, running, live));
+    const waiting = new Set(waitingIds);
     const close = () => setPalette(false);
 
     const currentChat = chat ? (chats.find(c => c.id === chat) ?? archived.find(c => c.id === chat)) : undefined;
@@ -85,7 +105,7 @@ export function CommandPalette() {
       }] : []),
       ...(git?.repo && git.uncommitted.length > 0 ? [{
         id: 'act-review-uncommitted', group: 'Actions' as const, icon: FileSearch2, title: 'Review my changes (uncommitted)',
-        subtitle: `Read-only review of ${git.uncommitted.length} changed ${git.uncommitted.length === 1 ? 'file' : 'files'}`,
+        subtitle: `Read-only review of ${filesText(fileCount(git.uncommitted))}`,
         keywords: 'git diff code review findings check',
         run: () => { close(); void reviewChanges('uncommitted'); },
       }] : []),
@@ -97,18 +117,18 @@ export function CommandPalette() {
       }] : []),
       ...(chat ? [{
         id: 'act-rewind', group: 'Actions' as const, icon: History, title: 'Rewind chat & checkpoints (/rewind)',
-        subtitle: 'Roll back file edits and conversation history to an earlier turn, or fork from there',
+        subtitle: 'Roll back file edits and conversation history to an earlier turn, or start a new chat from there',
         shortcut: 'Esc Esc', keywords: 'undo checkpoint rollback history timeline',
         run: () => openRewindDialog(chat),
       }, {
-        id: 'act-compact', group: 'Actions' as const, icon: Shrink, title: 'Preview handoff & compact (/compact)',
-        subtitle: 'Review the handoff summary before starting a fresh Gemini conversation',
-        keywords: 'handoff summarize reset context',
+        id: 'act-compact', group: 'Actions' as const, icon: Shrink, title: 'Compact this chat (/compact)',
+        subtitle: 'Your next message starts a fresh Gemini conversation with a summary of it',
+        keywords: 'handoff shorten summarize reset context',
         run: () => openHandoffDialog(chat, 'compact'),
       }, {
-        id: 'act-fork', group: 'Actions' as const, icon: GitFork, title: 'Fork into a fresh conversation',
-        subtitle: 'Create a new chat carrying an editable handoff summary of this chat',
-        keywords: 'branch split copy handoff',
+        id: 'act-fork', group: 'Actions' as const, icon: GitFork, title: 'Continue in a new chat',
+        subtitle: 'Start another chat from a summary of this one, which you can change',
+        keywords: 'fork branch split copy handoff',
         run: () => openHandoffDialog(chat, 'fork'),
       }] : []),
       ...(waiting.size > 0 ? [{
@@ -139,8 +159,8 @@ export function CommandPalette() {
       }] : []),
       ...(project ? [{
         id: 'act-goal', group: 'Actions' as const, icon: Target,
-        title: 'Start goal mode',
-        subtitle: 'Run a multi-turn objective with turn budget & verification',
+        title: 'Start a goal (/goal)',
+        subtitle: 'Gemini keeps working on it until it is done or has used its turns',
         keywords: 'goal autonomous budget multi turn verify',
         run: () => { close(); openGoalSetup(useApp.getState().draft.trim()); },
       }] : []),
@@ -199,6 +219,7 @@ export function CommandPalette() {
       { id: 'act-set-schedules', group: 'Actions', icon: Clock, title: 'Settings: Schedules', keywords: 'automations cron recurring tasks', run: () => openSettings('schedules') },
       { id: 'act-set-connection', group: 'Actions', icon: Globe, title: 'Settings: Connection & Local Bridge', keywords: 'relay cloudflare tunnel cli tui mcp acp bridge pipe', run: () => openSettings('connection') },
       { id: 'act-set-usage', group: 'Actions', icon: Gauge, title: 'Settings: Usage', keywords: 'limits quota', run: () => openSettings('usage') },
+      { id: 'act-set-storage', group: 'Actions', icon: HardDrive, title: 'Settings: Storage', keywords: 'disk space size leftovers undo clean', run: () => openSettings('storage') },
       { id: 'act-set-privacy', group: 'Actions', icon: Shield, title: 'Settings: Privacy', keywords: 'data notice google risk', run: () => openSettings('privacy') },
       { id: 'act-set-about', group: 'Actions', icon: Info, title: 'Settings: About', keywords: 'version update report problem', run: () => openSettings('about') },
     ];
@@ -231,9 +252,10 @@ export function CommandPalette() {
     }));
 
     return [...chatItems, ...actions, ...projectItems];
-  }, [projects, chats, archived, chat, project, running, live, expandedWork, sidebar, git, terminalOpen, developer]);
+  }, [projects, chats, archived, chat, project, running, waitingIds, expandedWork, sidebar, git, terminalOpen, developer]);
 
-  const filtered = useMemo(() => {
+  const search = useSearch(query);
+  const named = useMemo(() => {
     if (!query.trim()) {
       // Show up to 6 recent chats first, then actions and projects so the empty palette is scannable.
       const recentChats = items.filter(i => i.group === 'Chats').slice(0, 6);
@@ -242,104 +264,111 @@ export function CommandPalette() {
     }
     return rankPalette(items, query);
   }, [items, query]);
+  // The chats with a message that matches come under those that match by their title, or last.
+  const found = search.hits.map((h): PaletteItem => ({
+    id: `found-${h.chat.id}`, group: MESSAGES, icon: h.chat.archived ? Archive : MessageSquareText, title: h.chat.title || 'Untitled chat',
+    excerpt: h.excerpt, badge: `${h.chat.archived ? 'Archived, ' : ''}${dayText(h.time, Date.now())}`,
+    run: () => { setPalette(false); void openFound(h, search.words); },
+  }));
+  const chatsEnd = named.findLastIndex(i => i.group === 'Chats') + 1 || named.length;
+  const filtered = [...named.slice(0, chatsEnd), ...found, ...named.slice(chatsEnd)];
 
-  const clamped = filtered.length ? Math.min(at, filtered.length - 1) : -1;
+  const clamped = filtered.length ? Math.max(0, filtered.findIndex(i => i.id === picked)) : -1;
   const active = clamped >= 0 ? filtered[clamped] : null;
 
+  const activeId = active?.id;
   useEffect(() => {
-    if (!active || !listRef.current) return;
-    listRef.current.querySelector<HTMLElement>(`[data-palette-id="${CSS.escape(active.id)}"]`)?.scrollIntoView({ block: 'nearest' });
-  }, [active]);
+    if (activeId) listRef.current?.querySelector<HTMLElement>(`[data-palette-id="${CSS.escape(activeId)}"]`)?.scrollIntoView({ block: 'nearest' });
+  }, [activeId]);
 
   const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'ArrowDown') { e.preventDefault(); if (filtered.length) setAt(i => (i + 1) % filtered.length); }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); if (filtered.length) setAt(i => (i - 1 + filtered.length) % filtered.length); }
-    else if (e.key === 'Home') { e.preventDefault(); setAt(0); }
-    else if (e.key === 'End') { e.preventDefault(); if (filtered.length) setAt(filtered.length - 1); }
+    const go = (at: number) => { e.preventDefault(); setPicked(filtered.at(at)?.id ?? null); };
+    if (e.key === 'ArrowDown') go((clamped + 1) % (filtered.length || 1));
+    else if (e.key === 'ArrowUp') go(clamped - 1);
+    else if (e.key === 'Home') go(0);
+    else if (e.key === 'End') go(-1);
     else if (e.key === 'Enter' && active) { e.preventDefault(); active.run(); }
   };
 
   return (
-    <Dialog.Root open={open} onOpenChange={next => {
-      setPalette(next);
-      if (!next && useApp.getState().view === 'chat') requestAnimationFrame(() => document.getElementById('prompt')?.focus());
-    }}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
-        <Dialog.Popup initialFocus={inputRef} aria-label="Command palette"
-          className="pop fixed top-[14%] left-1/2 z-50 flex max-h-[min(520px,72vh)] w-[min(540px,calc(100vw-32px))] -translate-x-1/2 flex-col overflow-hidden">
-          <Dialog.Title className="sr-only">Command palette</Dialog.Title>
-          <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5">
-            <Search size={15} className="shrink-0 text-muted" aria-hidden="true" />
-            <input
-              ref={inputRef}
-              role="combobox"
-              aria-expanded={true}
-              aria-controls="palette-list"
-              aria-activedescendant={active ? `palette-opt-${active.id}` : undefined}
-              aria-label="Search chats and commands"
-              autoComplete="off"
-              spellCheck={false}
-              value={query}
-              onChange={e => { setQuery(e.target.value); setAt(0); }}
-              onKeyDown={onKey}
-              placeholder="Jump to a chat or run a command…"
-              className="min-w-0 flex-1 bg-transparent text-sm text-text outline-none placeholder:text-muted"
-            />
-            <kbd>Esc</kbd>
+    <>
+      <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5">
+        <Search size={15} className="shrink-0 text-muted" aria-hidden="true" />
+        <input
+          ref={inputRef}
+          role="combobox"
+          aria-expanded={true}
+          aria-controls="palette-list"
+          aria-activedescendant={active ? `palette-opt-${active.id}` : undefined}
+          aria-label="Search chats, messages and commands"
+          autoComplete="off"
+          spellCheck={false}
+          value={query}
+          onChange={e => { setQuery(e.target.value); setPicked(null); }}
+          onKeyDown={onKey}
+          placeholder="Find a chat, a message or a command…"
+          className="min-w-0 flex-1 bg-transparent text-sm text-text outline-none placeholder:text-muted"
+        />
+        <kbd>Esc</kbd>
+      </div>
+      <div ref={listRef} id="palette-list" role="listbox" aria-label="Results" className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
+        {filtered.length === 0 ? (
+          <p className="px-3 py-6 text-center text-sm text-muted">{!search.on ? 'No matching chats or commands.' : search.note === search.said ? 'No chats, messages or commands match.' : search.note}</p>
+        ) : (
+          filtered.map((item, idx) => {
+            const Icon = item.icon;
+            const selected = idx === clamped;
+            const prevGroup = idx > 0 ? filtered[idx - 1].group : null;
+            return (
+              <div key={item.id}>
+                {item.group !== prevGroup && (
+                  <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-muted">{item.group}</div>
+                )}
+                <button
+                  id={`palette-opt-${item.id}`}
+                  data-palette-id={item.id}
+                  type="button"
+                  role="option"
+                  tabIndex={-1}
+                  aria-selected={selected}
+                  data-highlighted={selected || undefined}
+                  onMouseEnter={() => setPicked(item.id)}
+                  onClick={item.run}
+                  className={cx('flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors',
+                    selected ? 'bg-raised text-text' : 'text-text-2 hover:bg-fill hover:text-text')}
+                >
+                  <Icon size={14} className={cx('shrink-0', item.tone ?? 'text-muted')} aria-hidden="true" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{item.title}</span>
+                    {item.subtitle && <span className="block truncate text-xs text-muted">{item.subtitle}</span>}
+                    {item.excerpt && <span dir="auto" className="block truncate text-xs text-muted"><Excerpt parts={item.excerpt} /></span>}
+                  </span>
+                  {item.badge && <span className={cx('shrink-0 text-xs tabular-nums', item.tone ?? 'text-muted')}>{item.badge}</span>}
+                  {item.shortcut && (
+                    <span className="flex shrink-0 gap-1">
+                      {item.shortcut.split(' ').map(k => <kbd key={k} className="rounded border border-line-2 bg-panel px-1 py-0.5 text-[11px] text-muted">{k}</kbd>)}
+                    </span>
+                  )}
+                </button>
+              </div>
+            );
+          })
+        )}
+        {filtered.length > 0 && search.note && (
+          <div className={cx('px-2.5 text-xs', search.failed ? 'text-bad' : 'text-muted')}>
+            {!search.hits.length && <div className="pt-2 pb-1 text-[11px] font-medium text-muted">{MESSAGES}</div>}
+            <div className="py-1">{search.note}</div>
           </div>
-          <div ref={listRef} id="palette-list" role="listbox" aria-label="Results" className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
-            {filtered.length === 0 ? (
-              <p className="px-3 py-6 text-center text-sm text-muted">No matching chats or commands.</p>
-            ) : (
-              filtered.map((item, idx) => {
-                const Icon = item.icon;
-                const selected = idx === clamped;
-                const prevGroup = idx > 0 ? filtered[idx - 1].group : null;
-                return (
-                  <div key={item.id}>
-                    {item.group !== prevGroup && (
-                      <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-muted">{item.group}</div>
-                    )}
-                    <button
-                      id={`palette-opt-${item.id}`}
-                      data-palette-id={item.id}
-                      type="button"
-                      role="option"
-                      tabIndex={-1}
-                      aria-selected={selected}
-                      data-highlighted={selected || undefined}
-                      onMouseEnter={() => setAt(idx)}
-                      onClick={item.run}
-                      className={cx('flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors',
-                        selected ? 'bg-raised text-text' : 'text-text-2 hover:bg-fill hover:text-text')}
-                    >
-                      <Icon size={14} className={cx('shrink-0', item.tone ?? 'text-muted')} aria-hidden="true" />
-                      <span className="min-w-0 flex-1">
-                        <span className="block truncate">{item.title}</span>
-                        {item.subtitle && <span className="block truncate text-xs text-muted">{item.subtitle}</span>}
-                      </span>
-                      {item.badge && <span className={cx('shrink-0 text-xs tabular-nums', item.tone ?? 'text-muted')}>{item.badge}</span>}
-                      {item.shortcut && (
-                        <span className="flex shrink-0 gap-1">
-                          {item.shortcut.split(' ').map(k => <kbd key={k} className="rounded border border-line-2 bg-panel px-1 py-0.5 text-[11px] text-muted">{k}</kbd>)}
-                        </span>
-                      )}
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-          <div className="flex items-center justify-between border-t border-line px-3.5 py-1.5 text-[11px] text-muted">
-            <span className="flex items-center gap-2">
-              <Settings size={12} aria-hidden="true" />
-              Arrow keys to choose, Enter to run
-            </span>
-            <span>Ctrl+Tab cycles chats</span>
-          </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+        )}
+      </div>
+      <p role="status" className="sr-only">{search.failed ? search.note : search.said}</p>
+      <div className="flex items-center justify-between border-t border-line px-3.5 py-1.5 text-[11px] text-muted">
+        <span className="flex items-center gap-2">
+          <Settings size={12} aria-hidden="true" />
+          Arrow keys to choose, Enter to run
+        </span>
+        <span className="max-[559px]:hidden">Ctrl+Tab cycles chats</span>
+      </div>
+    </>
   );
 }

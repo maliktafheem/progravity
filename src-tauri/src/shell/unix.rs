@@ -134,6 +134,7 @@ pub(super) fn spawn_program_io(
         .stdout(Stdio::from(out_write))
         .stderr(Stdio::from(out_write_err));
     if let Some(env) = env { command.env_clear().envs(env.iter().map(|(key, value)| (key, value))); }
+    else { command.envs(super::script::missing_defaults(|name| std::env::var_os(name).is_some())); }
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {

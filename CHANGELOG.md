@@ -2,6 +2,49 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.1.0
+
+### Work you can leave alone
+
+- **Background commands.** Gemini can start a long build or test, end its reply, and go on by itself when the command ends. It can also watch a log or a dev server and act when a line you or it named appears. Settings › General › Background work turns this off.
+- **Write while subagents work.** A message in a chat goes out at once beside its subagents. When it has to wait, the app says why.
+- **Interrupted replies.** Progravity retries a failed save and keeps partial text as it arrives. After Stop, Continue can start a fresh Gemini conversation with the saved steps. Quitting asks once while something runs.
+- **Silent replies.** When Gemini acknowledges a request but returns no answer, Progravity checks for a saved reply. For eligible turns it can continue once automatically. This uses another request. Stop, uncertain delivery and completed file edits prevent automatic resending.
+- **The usage limit.** You can continue on another linked account when Gemini refuses a request at the limit. Queued subagents wait for the reset. A worker that has already taken a step may still stop at the limit.
+- **Schedules catch up.** An interval that came due while the app was closed runs once at the next start.
+- **See what Gemini is thinking.** One quiet line under a running reply.
+
+### Your chats
+
+- **Search inside every chat** from the sidebar and Ctrl+K. A result opens the chat at that message.
+- **Deleted chats stay 30 days.** Undo follows each deletion, and Settings › Storage lists them with Restore. In Gemini they are deleted at once.
+- **Export chats** and import them on another computer. The file is unencrypted. It omits sign-in data and local image previews. Progravity checks that the backup fits the import limits before saving it.
+- **The 300-chat limit is gone.** Saving one chat no longer rewrites every other chat. A damaged chat file can be isolated at startup. The first launch keeps the old `chats.json` for rollback. It may contain chats you delete later. Version 1.0.12 sees only the history as it stood at migration.
+
+### Modes and approvals
+
+- **Each chat keeps its own mode.** Changing one no longer changes the others. New chats never start in Auto or Full access by themselves. A stricter mode also applies at once to subagents, waiting messages, goals and background work.
+- **Auto asks once per project before a program it does not know**, and each time before a command publishes, deploys, changes the system, overwrites or deletes files or things online, or touches keys and cloud logins.
+- **Gemini asks before saving a memory note that every project reads**, except in Full access.
+- An approval shows everything it allows, and a subagent's approval shows in its parent chat also after the reply ended.
+
+### Projects, Git and files
+
+- Commit waits up to ten minutes for its hooks and has Stop. The Git panel stays fast with thousands of new files, and says why when Git cannot be read.
+- Large files can be read, searched and edited. UTF-16 files, line endings and accents survive an edit. Gemini sees the first and last lines of long output and can read the rest.
+- Settings never saves an instruction or memory file over a change it has not seen.
+- More text files can be attached, large uploads go on after a short network loss, and new programs are found without a restart.
+
+### The window
+
+- Text you typed is kept: half-written answers, plan feedback, comments, a commit message, a new chat's next message.
+- Long replies with many steps and long chat lists draw faster, and a long answer shows from its first line.
+- Words in angle brackets no longer disappear from replies, and web addresses are links.
+- Errors are in plain words and name the button that helps.
+- Many fixes for narrow windows, large text, the keyboard and screen readers.
+
+After this update every connection to Gemini links once more, which can take a few minutes in the background.
+
 ## 1.0.12
 
 ### Parallel work and long chats

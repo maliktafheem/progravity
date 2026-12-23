@@ -6,9 +6,11 @@ import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { ArrowDown, ArrowUp, Check, Clock, ChevronDown, ChevronRight, Copy, CornerDownRight, FileText, Hand, Image as ImageIcon, ListChecks, MessageCircleQuestion, Pause, Pencil, Play, Send, Square, Telescope, X } from 'lucide-react';
 import type { InputRequest, Perm, Queued, Question, QuestionAnswer, StepRequest, ToolEvent } from './tauri';
-import { appendDraft, hasUsage, heldText, PERM_ICON, PERM_TONE, PERMS, planSteps, queueMove, researchPlan, typesText, type QueueKey, type ResearchStep } from './logic';
-import { answerQuestion, decidePlan, decideStep, dismissRequest, editQueued, moveQueued, openFile, researchCancel, researchChange, researchStart, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
-import { Button, cx, focusLost, keepFocus, onTabKeys, Tip } from './ui';
+import { appendDraft, hasUsage, heldText, PERM_ICON, PERM_TONE, PERMS, planSteps, queueMove, researchPlan, showUnseen, typesText, type QueueKey, type ResearchStep } from './logic';
+import { answerQuestion, decidePlan, decideStep, dismissRequest, editQueued, keep, moveQueued, openFile, researchCancel, researchChange, researchStart, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
+import { waitText } from './beside';
+import { PauseAction, usePause } from './QueuePause';
+import { Button, cx, focusLost, keepFocus, onTabKeys, Tip, useKept } from './ui';
 
 /** `code` spans of a plan step, the rest as text. */
 function StepText({ text }: { text: string }) {
@@ -72,7 +74,7 @@ const WAITS = 'Gemini waits until you answer, however long';
 interface Draft { options: number[]; other: string; otherOn: boolean }
 const ready = (d: Draft) => d.options.length > 0 || (d.otherOn && !!d.other.trim());
 
-function QuestionBody({ q, d, onChange, name }: { q: Question; d: Draft; onChange: (d: Draft) => void; name: string }) {
+function QuestionBody({ q, d, onChange, name, focusOther }: { q: Question; d: Draft; onChange: (d: Draft) => void; name: string; focusOther: boolean }) {
   const multi = !!q.multiSelect;
   const toggle = (i: number) => onChange(multi
     ? { ...d, options: d.options.includes(i) ? d.options.filter(x => x !== i) : [...d.options, i].sort((a, b) => a - b) }
@@ -96,7 +98,7 @@ function QuestionBody({ q, d, onChange, name }: { q: Question; d: Draft; onChang
           onChange={() => onChange(multi ? { ...d, otherOn: !d.otherOn } : { ...d, options: [], otherOn: true })} />
         <span className="min-w-0 flex-1 text-sm">
           {d.otherOn ? (
-            <input autoFocus data-other name={`${name}-other`} value={d.other} onChange={e => onChange({ ...d, other: e.target.value })} maxLength={2000} placeholder="Type your own answer"
+            <input autoFocus={focusOther} data-other name={`${name}-other`} value={d.other} onChange={e => onChange({ ...d, other: e.target.value })} maxLength={2000} placeholder="Type your own answer"
               onFocus={caretAtEnd}
               onKeyDown={e => {
                 if (e.key !== 'Escape' || !d.other.trim()) return;
@@ -112,9 +114,20 @@ function QuestionBody({ q, d, onChange, name }: { q: Question; d: Draft; onChang
   );
 }
 
+/** The answer being written to the open chat's request: kept until the core says the request is gone. */
+function useAnswer<T extends object>(id: string, empty: T): [T, (change: (now: T) => Partial<T>) => void] {
+  const chat = useApp(s => s.chat);
+  const [mine, setMine] = useKept<T & { id: string }>(`ask:${chat}`, { ...empty, id });
+  const own = (now: T & { id: string }) => (now.id === id ? now : { ...empty, id });
+  return [own(mine), change => setMine(now => ({ ...own(now), ...change(own(now)) }))];
+}
+
 function QuestionCard({ req }: { req: Extract<InputRequest, { kind: 'question' }> }) {
-  const [drafts, setDrafts] = useState<Draft[]>(() => req.questions.map(() => ({ options: [], other: '', otherOn: false })));
-  const [at, setAt] = useState(0);
+  const [{ drafts, at }, change] = useAnswer(req.id, { drafts: req.questions.map((): Draft => ({ options: [], other: '', otherOn: false })), at: 0 });
+  // The answer field takes focus once the user works in this card, not when the card comes back with it open.
+  const touched = useRef(false);
+  const setDrafts = (next: (ds: Draft[]) => Draft[]) => { touched.current = true; change(now => ({ drafts: next(now.drafts) })); };
+  const setAt = (i: number) => { touched.current = true; change(() => ({ at: i })); };
   const [busy, setBusy] = useState(false);
   const body = useRef<HTMLDivElement>(null);
   const staged = req.staged != null;
@@ -152,7 +165,7 @@ function QuestionCard({ req }: { req: Extract<InputRequest, { kind: 'question' }
         if (d.otherOn) requestAnimationFrame(() => document.querySelector<HTMLInputElement>(`[data-ask] input[data-other][name="${req.id}-${at}-other"]`)?.focus());
       })}>
       <div ref={body}>
-        <QuestionBody key={at} q={req.questions[at]} d={drafts[at]} name={`${req.id}-${at}`}
+        <QuestionBody key={at} q={req.questions[at]} d={drafts[at]} name={`${req.id}-${at}`} focusOther={touched.current}
           onChange={d => setDrafts(ds => ds.map((x, i) => (i === at ? d : x)))} />
       </div>
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
@@ -170,11 +183,14 @@ function QuestionCard({ req }: { req: Extract<InputRequest, { kind: 'question' }
 
 function PlanCard({ req }: { req: Extract<InputRequest, { kind: 'plan' }> }) {
   const [busy, setBusy] = useState(false);
-  const [keep, setKeep] = useState(false);
+  const [{ keep, feedback }, change] = useAnswer(req.id, { keep: false, feedback: '' });
+  // As on a question: focus and the view follow what the user opens here, not a card that comes back.
+  const touched = useRef(false);
+  const setKeep = (on: boolean) => { touched.current = true; change(() => ({ keep: on })); };
+  const setFeedback = (next: (now: string) => string) => change(now => ({ feedback: next(now.feedback) }));
   // The feedback box opens under the steps: bring it and its buttons into view, as the deny reason does (live 2026-12-14).
   const keepForm = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => { if (keep) keepForm.current?.scrollIntoView({ block: 'nearest' }); }, [keep]);
-  const [feedback, setFeedback] = useState('');
+  useLayoutEffect(() => { if (keep && touched.current) keepForm.current?.scrollIntoView({ block: 'nearest' }); }, [keep]);
   const steps = planSteps(req.plan);
   // A way to approve chosen in the menu: focus goes to the message box, not back to the menu's
   // button, which is disabled until the card turns to "Decision sent".
@@ -195,13 +211,13 @@ function PlanCard({ req }: { req: Extract<InputRequest, { kind: 'plan' }> }) {
       {keep ? (
         <div ref={keepForm} className="flex flex-col gap-2">
           <label htmlFor={`fb-${req.id}`} className="text-xs text-muted">What should change? (optional)</label>
-          <textarea id={`fb-${req.id}`} autoFocus rows={2} maxLength={4000} value={feedback} onChange={e => setFeedback(e.target.value)} onFocus={caretAtEnd}
+          <textarea id={`fb-${req.id}`} autoFocus={touched.current} rows={2} maxLength={4000} value={feedback} onChange={e => { const text = e.target.value; setFeedback(() => text); }} onFocus={caretAtEnd}
             aria-description="Esc moves what you typed to the message box"
             onKeyDown={e => {
               if (e.key !== 'Escape') return;
               e.preventDefault(); e.stopPropagation();
               if (feedback.trim()) toComposer(feedback);
-              setFeedback(''); setKeep(false);
+              setFeedback(() => ''); setKeep(false);
             }}
             className="resize-y rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 text-sm outline-none focus:border-accent" />
           <div className="flex flex-wrap items-center gap-2">
@@ -263,7 +279,7 @@ export function StepCard({ req }: { req: StepRequest }) {
             {copied ? <Check size={13} /> : <Copy size={13} />}{copied ? 'Copied' : 'Copy'}
           </button>
         </div>
-        <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] whitespace-pre-wrap break-all">{command}</pre>
+        <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] whitespace-pre-wrap break-all">{showUnseen(command)}</pre>
       </div>
       {files.length > 0 && (
         <div className="text-xs text-text-2">
@@ -305,12 +321,14 @@ function PlanList({ steps, className }: { steps: ResearchStep[]; className?: str
 export function ResearchCard({ reply, ev }: { reply: string; ev: ToolEvent }) {
   const r = ev.research!;
   const usage = useApp(s => s.usage);
-  const [change, setChange] = useState('');
+  const key = `research:${r.id}`;
+  const [change, setChange] = useKept(key, '');
   const [busy, setBusy] = useState(false);
   const [stopping, setStopping] = useState(false);
   const act = async (f: () => Promise<unknown>) => { setBusy(true); try { await f(); } finally { setBusy(false); } };
   const { title, steps } = researchPlan(r.plan ?? '');
   const waits = r.state === 'plan' || r.state === 'changing';
+  useEffect(() => { if (!waits) keep(key); }, [waits, key]);
   if (waits) {
     const changing = r.state === 'changing';
     const used = hasUsage(usage) ? ` Gemini usage now ${usage.current.used}%.` : '';
@@ -411,7 +429,7 @@ function MediaRow({ q, running, paused }: { q: Queued; running: boolean; paused:
   );
 }
 
-/** Moving queued messages (ADR 0012, owner 2026-12-14): Move up and Move down on a row, and Alt+Up or
+/** Moving queued messages: Move up and Move down on a row, and Alt+Up or
  *  Alt+Down anywhere in it. `own`: past this chat's messages only, as the chat's list above the message
  *  box shows them; else in the send order across chats (Up next). Focus stays on the control that had
  *  it, in the moved row, and a screen reader hears the new place. */
@@ -467,6 +485,8 @@ export function MoveButtons({ k, mover, className, wrap }: { k: QueueKey; mover:
 function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: boolean; running: boolean; chat: string; mover: ReturnType<typeof useQueueMove> }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(q.text);
+  // The app's own message about background work: the user can move or remove it, not reword it.
+  const news = q.background?.wake?.map(n => n.text).join(' ');
   const row = useRef<HTMLLIElement>(null);
   // Saving or cancelling the edit gives focus back to the row's Edit button.
   const done = (save: boolean) => {
@@ -495,15 +515,18 @@ function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: b
   return (
     <li ref={row} data-queue-id={q.id} onKeyDown={canEdit ? mover.onKeyDown({ chat, id: q.id }) : undefined}
       className="group flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[13px] text-text-2">
-      <CornerDownRight size={13} className="shrink-0 text-muted" />
-      <span className="shrink-0 font-medium text-text">{KIND_LABEL[q.kind]}</span>
-      <Tip label={q.text}><span className="min-w-0 truncate">{q.text}</span></Tip>
+      {/* The text shares its label's line and is cut there; only its buttons may wrap, and only when 14 rem do not fit beside them. */}
+      <span className="flex min-w-0 flex-[1_1_14rem] items-center gap-2">
+        <CornerDownRight size={13} className="shrink-0 text-muted" />
+        <span className="shrink-0 font-medium text-text">{news ? 'Background work' : KIND_LABEL[q.kind]}</span>
+        <Tip label={news ?? q.text}><span data-queued-text className="min-w-0 truncate">{news ?? q.text}</span></Tip>
+      </span>
       {canEdit && (
         <span className="ml-auto flex shrink-0 gap-1.5 pl-2">
-          {q.kind === 'message' && running && <button type="button" className={act} onClick={() => away(() => steerQueued(q.id))}>Steer now</button>}
+          {q.kind === 'message' && !news && running && <button type="button" className={act} onClick={() => away(() => steerQueued(q.id))}>Steer now</button>}
           {/* The arrows show while the pointer or focus is on the row, so a waiting message stays calm to read. */}
           <MoveButtons k={{ chat, id: q.id }} mover={mover} wrap="hidden group-focus-within:contents group-hover:contents" className={cx(act, 'disabled:opacity-40 disabled:hover:text-muted')} />
-          {q.kind === 'message' && <button type="button" data-edit data-qf="edit" className={act} aria-label="Edit queued message" onClick={() => { setText(q.text); setEditing(true); }}><Pencil size={12} /></button>}
+          {q.kind === 'message' && !news && <button type="button" data-edit data-qf="edit" className={act} aria-label="Edit queued message" onClick={() => { setText(q.text); setEditing(true); }}><Pencil size={12} /></button>}
           <button type="button" data-qf="remove" className={act} aria-label="Remove from the queue" onClick={() => away(() => editQueued(q.id, null))}><X size={13} /></button>
         </span>
       )}
@@ -513,26 +536,24 @@ function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: b
 
 /** Messages waiting for Gemini, above the message box: steering first (they go in sooner), then the queue. */
 export function QueueList() {
-  const { input, running, chat, globalPause, held } = useApp(useShallow(s => ({ input: s.input, running: s.running, chat: s.chat, globalPause: s.queue?.paused ?? null, held: s.queue?.held_until ?? null })));
+  const { input, running, chat, held, waits } = useApp(useShallow(s => ({ input: s.input, running: s.running, chat: s.chat, held: s.queue?.held_until ?? null, waits: s.running ? null : waitText(s.queue, s.chat) })));
   const mover = useQueueMove(true);
+  const paused = usePause(input?.paused);
   if (!input || !chat || (!input.queue.length && !input.steering.length)) return null;
-  const paused = input.paused ?? globalPause;
   const here = running != null && running === chat;
   return (
     <div className="flex flex-col gap-1.5 px-3 pt-3">
-      {held && !paused && input.queue.length > 0 && (
+      {(held || waits) && !paused && input.queue.length > 0 && (
         <div data-held className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[13px]">
           <Clock size={13} className="shrink-0 text-auto" aria-hidden="true" />
-          <span className="min-w-0 flex-1 text-text-2">{heldText(held)}.</span>
+          <span className="min-w-0 flex-1 text-text-2">{held ? heldText(held) : waits}.</span>
         </div>
       )}
       {paused && (
         <div className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[13px]">
           <Pause size={13} className="shrink-0 text-auto" />
-          <span className="min-w-0 flex-1 text-text-2">Queue paused. {paused}</span>
-          <button type="button" onClick={() => void resumeQueue()} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 text-xs font-medium text-text hover:bg-fill">
-            <Play size={12} />Resume
-          </button>
+          <span className="min-w-0 flex-1 text-text-2">Queue paused. {paused.why}</span>
+          <PauseAction pause={paused} />
         </div>
       )}
       <ul aria-label="Waiting messages" className="flex flex-col gap-1">

@@ -389,7 +389,7 @@ fn workspace_matches(checkpoint: &Checkpoint, root: &Path, worktree: bool) -> bo
     checkpoint.workspace.as_deref().map_or(!worktree, |saved| saved == root)
 }
 
-async fn read_preview(chat: String) -> Result<RewindPreview, String> {
+pub(crate) async fn read_preview(chat: String) -> Result<RewindPreview, String> {
     let _files = FILES.lock().await;
     let running = chat::chat_has_run(&chat);
     let saved = store::owner_chat(&chat).ok_or("That chat no longer exists.")?;
@@ -402,7 +402,10 @@ async fn read_preview(chat: String) -> Result<RewindPreview, String> {
             .filter(|checkpoint| workspace_matches(checkpoint, &root, worktree.is_some()));
         let files = checkpoint.into_iter().flat_map(|checkpoint| checkpoint.files)
             .filter(|file| super::check_rel(&file.path, false).is_ok()).map(|file| file.path).collect::<Vec<_>>();
-        let preview = saved.messages[user].text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let asked = &saved.messages[user];
+        // A message the app sent for background work: what the thread shows for it.
+        let said = if asked.wake.is_empty() { asked.text.clone() } else { chat::wake::lines(&asked.wake) };
+        let preview = said.split_whitespace().collect::<Vec<_>>().join(" ");
         Ok(RewindTurn {
             index, user_preview: preview.chars().take(160).collect(),
             reply_id: reply.id.clone(), time: saved.messages[user].time.or(reply.time),
@@ -491,14 +494,15 @@ type Dropped = (Vec<crate::attach::QueuedFile>, Vec<(String, String)>);
 
 /// Rewinds the conversation; returns the queued files and messages that went with its input.
 fn rewind_conversation(chat: &str, keep: usize, root: &Path) -> Result<Dropped, String> {
-    let mut surviving = store::chat(chat).ok_or("That chat no longer exists.")?;
+    let mut surviving = store::open_chat(chat)?;
+    let since = surviving.messages[keep..].iter().filter_map(|m| m.time).min();
     surviving.messages.truncate(keep);
     surviving.compact_notes = None;
     surviving.goal = None;
     surviving.tokens_trimmed = 0;
     let reason = chat::handoff::Reason::Rewind;
     let preamble = (!surviving.messages.is_empty()).then(|| chat::handoff::at_rewind_point(&surviving, root, reason));
-    store::update_chat_atomic(chat, |chat| {
+    let dropped = store::update_chat_atomic(chat, |chat| {
         let files = chat.input.queued_files().cloned().collect();
         let queued = chat.input.queued_ids().map(|queued| (chat.id.clone(), queued.to_owned())).collect();
         chat.messages.truncate(keep);
@@ -522,8 +526,12 @@ fn rewind_conversation(chat: &str, keep: usize, root: &Path) -> Result<Dropped, 
         chat.tokens_trimmed_estimated = false;
         chat.goal = None;
         chat.updated = store::now();
+        if let Some(since) = since { chat.background.retain(|command| command.since < since); }
         Ok((files, queued))
-    })
+    })?;
+    if let Some(since) = since { crate::shell::taken_back(chat, since); }
+    chat::wake::went_back(chat);
+    Ok(dropped)
 }
 
 fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_>) -> Result<RewindResult, String> {
@@ -641,6 +649,28 @@ pub async fn chat_rewind(
         let _ = app.emit_to("main", "chat-rewound", json!({ "chat": id, "mode": mode }));
     }
     Ok(result)
+}
+
+/// Tests only: rewind the conversation and the files to before `reply`, as `chat_rewind` does.
+#[cfg(test)]
+pub(crate) fn go_back_for_test(chat: &str, reply: &str) -> Option<String> {
+    let saved = store::owner_chat(chat).unwrap();
+    let root = crate::files::workspace_root(&saved.project, Some(chat)).unwrap();
+    let done = chat::while_idle(|owner, _| owner == chat, "busy", || rewind(&Rollback { root: &root, dir: &directory().unwrap(), worktree: None },
+        &saved, RewindTarget { reply, inclusive: false, mode: RewindMode::Both, force: false })).unwrap().unwrap();
+    assert!(done.ok && done.applied, "{:?}", done.message);
+    done.message
+}
+
+/// Tests only: rewind the conversation to before `reply`, as `chat_rewind` does.
+#[cfg(test)]
+pub(crate) fn rewind_for_test(chat: &str, reply: &str) {
+    let saved = store::owner_chat(chat).unwrap();
+    let root = crate::files::workspace_root(&saved.project, Some(chat)).unwrap();
+    let dir = crate::test_dir::test_dir();
+    let done = chat::while_idle(|owner, _| owner == chat, "busy", || rewind(&Rollback { root: &root, dir: dir.path(), worktree: None },
+        &saved, RewindTarget { reply, inclusive: false, mode: RewindMode::ConversationOnly, force: false })).unwrap().unwrap();
+    assert!(done.applied);
 }
 
 #[tauri::command]
@@ -766,7 +796,7 @@ pub fn sweep() {
             continue;
         };
         if name.ends_with(".tmp")
-            || ids(name).is_some_and(|(chat, _)| store::chat_project(chat).is_none())
+            || ids(name).is_some_and(|(chat, _)| !store::leavings_kept(chat))
         {
             if let Err(error) = fs::remove_file(entry.path()) {
                 crate::log::add(format!("checkpoint: cleanup failed ({error})"));

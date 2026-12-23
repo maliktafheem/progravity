@@ -1,4 +1,4 @@
-//! Release checks from roadmap.md › C that need no Gemini or WebView2, as tests. The scheduled
+//! Release checks that need no Gemini or WebView2, as tests. The scheduled
 //! start that races project removal is in `schedules.rs`, beside the scheduler it drives.
 use super::*;
 use std::process::Command;
@@ -127,7 +127,7 @@ fn a_project_removal_stopped_by_a_dirty_worktree_leaves_the_result_reviewable() 
     let dir = run_dir(&project.id, &run.id).unwrap();
     jobs::save_output(&dir, Label::Base, &patch, "Changed a.txt.");
 
-    let (guard, results) = block_on(reserve_project_removal(&project.id)).unwrap();
+    let (guard, results, _) = block_on(reserve_project_removal(&project.id, true)).unwrap();
     let folder = dir.parent().unwrap().parent().unwrap().to_path_buf();
     assert_eq!(results, [dir.join("result"), folder.clone()]);
     assert!(!dir.join("evidence").exists(), "the run's working files go first");
@@ -141,7 +141,7 @@ fn a_project_removal_stopped_by_a_dirty_worktree_leaves_the_result_reviewable() 
     block_on(owner::discard(&app, &run.id)).unwrap();
 
     // Once the worktree is clean, the removal goes through and takes the result with it.
-    let (guard, results) = block_on(reserve_project_removal(&project.id)).unwrap();
+    let (guard, results, _) = block_on(reserve_project_removal(&project.id, true)).unwrap();
     store::remove_project(&project.id, || {
         remove_results(results);
         drop(guard);
@@ -151,6 +151,37 @@ fn a_project_removal_stopped_by_a_dirty_worktree_leaves_the_result_reviewable() 
     assert!(!folder.exists(), "the run records and library go with the project");
     let gone = view(&run.id).unwrap_err();
     assert_eq!(gone, "Unknown harness run.", "the run went with the project");
+}
+
+/// An unfinished run holds its project and account only in developer mode, where a screen can end
+/// it. Without that mode it goes with them, and its conversations are named for deletion.
+#[test]
+fn an_unfinished_run_holds_its_project_only_in_developer_mode() {
+    let _git = block_on(crate::git::TEST_MUTATION.lock());
+    let _store = store::TEST_STORE.lock().unwrap_or_else(|e| e.into_inner());
+    let _root = test_root();
+    let app = crate::gemini::sim::app();
+    let fixture = crate::test_dir::test_dir();
+    store::load(fixture.path().join("chats.json")).unwrap();
+    let (project, patch) = project(fixture.path());
+    let mut run = finished_run(&app, &project.id, "RunPaused001", &patch);
+    run.stage = Stage::Paused { reason: "Paused by the owner.".into(), resume_at: None };
+    run.resume = Some(Stage::Base);
+    run.in_flight = true;
+    save(&app, &run).unwrap();
+    let account = run.account.clone();
+
+    assert!(block_on(reserve_project_removal(&project.id, true)).err().unwrap().contains("Finish the harness run"));
+    assert!(block_on(reserve_account_removal(&app, &account, true)).err().unwrap().contains("Stop the harness run"));
+    let (guard, results, _) = block_on(reserve_project_removal(&project.id, false)).unwrap();
+    assert!(results.contains(&root().unwrap().join(&project.id)), "the run goes with the project");
+    drop(guard);
+    drop(block_on(reserve_account_removal(&app, &account, false)).unwrap());
+    let ended = get(&run.id).unwrap();
+    assert!(ended.terminal() && !unfinished(&ended), "the account's run is over");
+    // So the project is free in developer mode too.
+    drop(block_on(reserve_project_removal(&project.id, true)).unwrap());
+    store::remove_project(&project.id, || {}).unwrap();
 }
 
 /// "Verify that an unreadable saved reply shows a review error", and "loss of a saved review file

@@ -1,15 +1,18 @@
 // The store against a fake core: sends, permission changes and events stay bound to the turn
 // the core acknowledged (ported from the plain-JS UI's test).
 import { beforeAll, expect, it } from 'vitest';
+import type { Perm } from './tauri';
 
 const calls = new Map<string, number>();
 const pending: Record<string, { resolve: (v: unknown) => void; reject: (e: unknown) => void }> = {};
 const listeners = new Map<string, (e: { payload: unknown }) => void>();
 // What the fake core has saved: the chats and the messages of chat "c".
-let chats = [{ id: 'c', project: 'p', title: 't', updated: 0 }];
+let chats: { id: string; project: string; title: string; updated: number; interrupted?: boolean; permission?: Perm }[] = [{ id: 'c', project: 'p', title: 't', updated: 0 }];
 let saved: object[] = [];
 // While set, state reads wait for it (to finish a refresh late).
 let hold: Promise<void> | null = null;
+let runningNow: { chat: string; turn: number } | null = null;
+let openAsks: unknown[] = [];
 let holdChat: Promise<unknown> | null = null;
 let contextTokens = 15_000;
 // The relay notice the fake core reports (each state read keeps the value it was taken with).
@@ -35,11 +38,22 @@ function invoke(name: string): Promise<unknown> {
   calls.set(name, (calls.get(name) ?? 0) + 1);
   if (name === 'usage_get') return Promise.resolve(null);
   if (name === 'chat_search') return Promise.resolve(chats);
-  if (name === 'state_get') { const notice = relayNotice; return (hold ?? Promise.resolve()).then(() => ({ projects: [{ id: 'p', name: 'p', path: 'C:\\p' }], chats, connection: 'idle', relay: null, relayNotice: notice, tokenKept: false })); }
-  if (name === 'chat_get') return holdChat ?? Promise.resolve({ messages: saved });
+  if (name === 'state_get') { const notice = relayNotice; return (hold ?? Promise.resolve()).then(() => ({ projects: [{ id: 'p', name: 'p', path: 'C:\\p' }], chats, connection: 'idle', relay: null, relayNotice: notice, tokenKept: false, running: runningNow })); }
+  if (name === 'chat_get') return holdChat ?? Promise.resolve({ messages: saved, asks: openAsks });
   if (name === 'chat_context') return Promise.resolve({ tokens: contextTokens, window: 1_048_576, unseen: 10_000, estimated: false });
+  if (name === 'chat_choose_permission') {
+    const { chat, permission } = args.get(name) as { chat: string; permission: Perm };
+    if (choiceFails) return Promise.reject('Chats could not be saved.');
+    chats = chats.map(c => (c.id === chat ? { ...c, permission } : c));
+    return Promise.resolve(chats.find(c => c.id === chat));
+  }
   return new Promise((resolve, reject) => { pending[name] = { resolve, reject }; });
 }
+let choiceFails = false;
+/** The mode the message box shows. */
+const box = () => store.boxPerm(store.useApp.getState());
+/** The mode the core and the list on screen have for a chat. */
+const kept = (id: string) => [chats.find(c => c.id === id)?.permission, store.useApp.getState().chats.find(c => c.id === id)?.permission];
 // The arguments of each command's latest call.
 const args = new Map<string, unknown>();
 (globalThis as { window?: unknown }).window = {
@@ -59,6 +73,16 @@ beforeAll(async () => {
   await (await import('./tauri')).connect();
   store = await import('./store');
   await store.start();
+});
+
+it('shows what happened to a data file while the app was still starting', async () => {
+  // Asked once, after the subscription, so nothing falls between the two.
+  expect(calls.get('store_notices')).toBe(1);
+  expect(listeners.has('store-error')).toBe(true);
+  pending.store_notices.resolve(['Your chats were restored.', 'Your settings too.']);
+  await flush();
+  expect(store.useApp.getState().notice).toBe('Your chats were restored. Your settings too.');
+  store.showNotice('');
 });
 
 it('clears the connection wait on dispatch while retaining the worker chat', () => {
@@ -104,7 +128,8 @@ it('a state read taken before a relay-info event never brings back its older not
 });
 
 it('migrates old preferences, keeps newer values, and leaves a failed copy to retry', async () => {
-  expect(store.useApp.getState()).toMatchObject({ perm: 'auto', theme: 'light' });
+  expect(store.useApp.getState()).toMatchObject({ theme: 'light' });
+  expect(store.startPerm(store.useApp.getState())).toBe('ask'); // the old Auto switch never starts a new chat in Auto
   expect(disk.get('progravity.closedProjects')).toBe('["p"]');
   expect(disk.get('progravity.auto')).toBe('true');
   expect([...disk.keys()].filter(k => k.startsWith('gos.'))).toEqual(['gos.blocked']);
@@ -163,7 +188,7 @@ it('binds approvals, mode changes and the end of a reply to the acknowledged tur
   expect(calls.get('chat_set_permission')).toBe(1);
   pending.chat_set_permission.reject('IPC unavailable');
   await switching;
-  expect(useApp.getState().perm).toBe('ask');
+  expect(box()).toBe('ask');
   expect(useApp.getState().notice).toBe('IPC unavailable');
 
   saved = [{ role: 'user', text: 'hello' }, { role: 'gemini', blocks: [{ t: 'p', c: [{ s: 'hi' }] }] }];
@@ -200,19 +225,109 @@ it('keeps the stable-address setup in the store, never the token', async () => {
   expect(JSON.stringify(useApp.getState())).not.toContain('secret-token');
 });
 
-it('starts a new chat in the mode chosen in Settings, never while a reply runs', async () => {
+it('starts a new chat in the mode chosen in Settings, also while a reply runs in another chat', async () => {
   const { useApp } = store;
   store.setNewChatMode('plan');
   await store.selectChat(null);
-  expect(useApp.getState().perm).toBe('plan');
+  expect(box()).toBe('plan');
   await store.setPerm('ask');
-  useApp.setState({ running: 'c' }); // a reply runs elsewhere: its mode is not changed by opening a new chat
+  expect(box()).toBe('ask');
+  const switches = calls.get('chat_set_permission') ?? 0;
+  useApp.setState({ running: 'c', turn: 9, turnPerm: 'auto' });
   await store.selectChat(null);
-  expect(useApp.getState().perm).toBe('ask');
-  useApp.setState({ running: null });
+  expect(box()).toBe('plan');
+  // The reply running elsewhere keeps its own mode.
+  expect(calls.get('chat_set_permission') ?? 0).toBe(switches);
+  expect(useApp.getState().turnPerm).toBe('auto');
+  useApp.setState({ running: null, turn: null, turnPerm: null });
+  // Choosing another start mode shows at once in a new chat whose mode was not picked.
+  store.setNewChatMode('accept_edits');
+  expect(box()).toBe('accept_edits');
   store.setNewChatMode('last');
+});
+
+it('"Last used" is the last mode below Auto that was picked or sent in, never Auto or Full access', async () => {
+  const { useApp } = store;
+  const had = chats;
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0, permission: 'plan' }, { id: 'c2', project: 'p', title: 'n', updated: 1, permission: 'accept_edits' }];
+  await store.refresh();
   await store.selectChat(null);
-  expect(useApp.getState().perm).toBe('ask');
+  await store.setPerm('ask');
+  for (const loose of ['auto', 'full_access'] as const) {
+    await store.setPerm(loose);
+    expect(box()).toBe(loose); // picked for this new chat
+    await store.selectChat('c');
+    await store.selectChat(null);
+    expect(box()).toBe('ask'); // the next one starts careful again
+    expect(disk.get('progravity.perm')).toBe('"ask"');
+  }
+  // Working in a chat uses its mode, though nothing was picked there today; opening one does not.
+  await store.selectChat('c2');
+  await store.selectChat(null);
+  expect(box()).toBe('ask');
+  await store.selectChat('c2');
+  useApp.setState({ conn: 'connected', draft: 'go on' });
+  const sending = store.send();
+  await flush();
+  expect(args.get('chat_send')).toMatchObject({ chat: 'c2', permission: 'accept_edits' });
+  pending.chat_send.resolve({ chat: 'c2', queued: 'q' });
+  await sending;
+  await store.selectChat(null);
+  expect(box()).toBe('accept_edits');
+  await store.setPerm('ask');
+  useApp.setState({ conn: 'idle' });
+  chats = had;
+  await store.refresh();
+});
+
+it('keeps a mode for each chat: a pick changes the open one only and is saved with it', async () => {
+  const { useApp } = store;
+  const had = chats;
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0, permission: 'plan' }, { id: 'c2', project: 'p', title: 'n', updated: 1, permission: 'full_access' },
+    { id: 'c3', project: 'p', title: 'fresh worktree', updated: 2 }];
+  await store.refresh();
+  await store.selectChat('c2');
+  expect(box()).toBe('full_access');
+  await store.selectChat('c');
+  expect(box()).toBe('plan'); // the other chat's Full access stays there
+  await store.setPerm('auto');
+  expect(args.get('chat_choose_permission')).toEqual({ chat: 'c', permission: 'auto' });
+  expect([box(), kept('c'), kept('c2')]).toEqual(['auto', ['auto', 'auto'], ['full_access', 'full_access']]);
+  // A chat without a message or a choice yet starts like a new chat.
+  await store.selectChat('c3');
+  expect(box()).toBe(store.startPerm(useApp.getState()));
+  // A choice that cannot be saved goes back, and says so.
+  await store.selectChat('c');
+  choiceFails = true;
+  await store.setPerm('full_access');
+  choiceFails = false;
+  expect([box(), useApp.getState().notice]).toEqual(['auto', 'Chats could not be saved.']);
+  store.showNotice('');
+  chats = had;
+  await store.refresh();
+});
+
+it('a new chat keeps the mode picked for it, and nothing of it stays behind for the next', async () => {
+  const { useApp } = store;
+  const had = chats;
+  await store.selectChat(null);
+  await store.setPerm('ask');
+  await store.setPerm('auto');
+  useApp.setState({ project: 'p', conn: 'connected', draft: 'first' });
+  const sending = store.send();
+  await flush();
+  expect(args.get('chat_send')).toMatchObject({ chat: null, permission: 'auto' });
+  chats = [...chats, { id: 'fresh', project: 'p', title: 'first', updated: 5, permission: 'auto' }];
+  pending.chat_send.resolve({ chat: 'fresh', queued: 'q' });
+  await sending;
+  expect([useApp.getState().chat, box()]).toEqual(['fresh', 'auto']);
+  await flush();
+  expect(box()).toBe('auto');
+  // The chat is gone (deleted elsewhere): the new chat in its place is careful.
+  chats = had;
+  await store.refresh();
+  expect([useApp.getState().chat, box()]).toEqual([null, 'ask']);
+  useApp.setState({ conn: 'idle' });
 });
 
 it('a send that finishes late never clears the guard of a newer send', async () => {
@@ -263,6 +378,46 @@ it('keeps the saved model while Gemini shows a model at its usage limit (its nam
   await loading;
   expect(useApp.getState().choice).toEqual({ mode: '4 Neon' });
   expect(JSON.parse(disk.get('progravity.mode')!)).toEqual({ mode: '4 Neon' });
+});
+
+it('keeps the saved model and the menu when the model list cannot be read or comes back empty', async () => {
+  const { useApp } = store;
+  const chosen = { mode: '4 Neon', level: 'High' };
+  store.pick('mode', chosen.mode); store.pick('level', chosen.level);
+  const kept = () => { expect(useApp.getState().choice).toEqual(chosen); expect(JSON.parse(disk.get('progravity.mode')!)).toEqual(chosen); };
+  const answer = async (reply: (p: typeof pending[string]) => void) => { reply(pending.models_get); await flush(); };
+  useApp.setState({ modes: null, modesFailed: false, running: null, conn: 'connected' });
+  store.modelMenuOpened();
+  await answer(p => p.resolve({ modes: [] }));
+  kept();
+  expect(useApp.getState()).toMatchObject({ modes: null, modesFailed: true });
+  // Opened again: read again. A good list then stays through a failed read.
+  store.modelMenuOpened();
+  expect(useApp.getState().modesFailed).toBe(false);
+  const menu = { modes: [{ label: '4 Neon', on: true, levels: [{ label: 'High' }] }, { label: 'Fast', levels: [], limited: 'Limit resets 18:40' }] };
+  await answer(p => p.resolve(menu));
+  expect(useApp.getState()).toMatchObject({ modes: menu, modesFailed: false });
+  const reads = calls.get('models_get')!;
+  store.modelMenuOpened(); // a model was at its limit: it may have reset
+  expect(calls.get('models_get')).toBe(reads + 1);
+  await answer(p => p.reject("Gemini's model list could not be read."));
+  kept();
+  expect(useApp.getState()).toMatchObject({ modes: menu, modesFailed: true });
+  // A list with nothing to renew is not read again.
+  useApp.setState({ modes: { modes: [menu.modes[0]] }, modesFailed: false });
+  store.modelMenuOpened();
+  expect(calls.get('models_get')).toBe(reads + 1);
+});
+
+it('pauses a goal whose waiting message is removed from the queue', async () => {
+  const { useApp } = store;
+  const goal = { id: 'g', chat: 'c', project: 'p', objective: 'x', maxTurns: 5, status: 'active', turnsUsed: 1, history: [], pendingQueueId: 'q7' };
+  useApp.setState({ goals: { c: goal } as never });
+  emit('chat-withdrawn', { id: 'q6' }); // another message of the chat
+  expect(useApp.getState().goals.c.status).toBe('active');
+  emit('chat-withdrawn', { id: 'q7' });
+  expect(useApp.getState().goals.c).toMatchObject({ status: 'paused', pendingQueueId: null, pauseReason: 'Paused because its next message was removed from the queue.' });
+  store.dismissGoal('c');
 });
 
 it('attaches dropped files up to ten, sends their ids, and keeps them until a send succeeds', async () => {
@@ -408,14 +563,94 @@ it('sends zero-based answers in question order and accepts a reopened staged req
 
 it('keeps queued turn and permission events that arrive before the initial send settles', async () => {
   const { useApp } = store;
-  useApp.setState({ chat: 'c', running: null, turn: null, draft: 'first', conn: 'connected', perm: 'plan' });
+  useApp.setState({ chat: 'c', running: null, turn: null, draft: '', conn: 'connected' });
+  await store.setPerm('plan');
+  useApp.setState({ draft: 'first' });
   const send = store.send();
   emit('chat-started', { turn: 43, reply: 'reply', id: 'queued', text: 'next', permission: 'plan' });
   emit('chat-permission', { turn: 43, permission: 'ask' });
   pending.chat_send.resolve({ chat: 'c', turn: 42 });
   await send;
-  expect(useApp.getState().turn).toBe(43);
-  expect(useApp.getState().perm).toBe('ask');
+  expect(useApp.getState()).toMatchObject({ turn: 43, turnPerm: 'ask' });
+  expect(box()).toBe('ask');
+});
+
+it('a turn that starts by itself never changes or saves the mode of the message box', async () => {
+  const { useApp } = store;
+  const had = chats;
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0, permission: 'plan' }, { id: 'b', project: 'p', title: 'b', updated: 1, permission: 'plan' }];
+  useApp.setState({ chat: 'b', chats, running: null, turn: null, turnPerm: null, live: null, draft: '', notice: '' });
+  await store.setPerm('ask');
+  // A schedule in another chat starts in Auto.
+  emit('chat-started', { chat: 'c', turn: 44, reply: 'r', id: 'q', text: 'nightly', permission: 'auto' });
+  expect(useApp.getState()).toMatchObject({ running: 'c', turn: 44, turnPerm: 'auto' });
+  expect([box(), kept('b'), kept('c')]).toEqual(['ask', ['ask', 'ask'], ['plan', 'plan']]);
+  expect(disk.get('progravity.perm')).toBe('"ask"');
+
+  // A mode chosen here is this chat's: the reply in the other chat is not touched.
+  const switches = calls.get('chat_set_permission') ?? 0;
+  await store.setPerm('full_access');
+  expect(calls.get('chat_set_permission') ?? 0).toBe(switches);
+  expect(useApp.getState()).toMatchObject({ turnPerm: 'auto' });
+  expect(useApp.getState().live?.note).toBeUndefined();
+  expect(box()).toBe('full_access');
+  await store.setPerm('ask');
+  // Nor does a plan approved over there change this message box: it is that chat's.
+  emit('chat-permission', { chat: 'c', turn: 44, permission: 'accept_edits' });
+  expect(useApp.getState().turnPerm).toBe('accept_edits');
+  expect([box(), kept('c')[1]]).toEqual(['ask', 'accept_edits']);
+
+  // In the chat where it runs, the mode in force shows, and choosing one changes that reply and the chat.
+  emit('chat-started', { chat: 'c', turn: 44, reply: 'r', id: 'q', text: 'nightly', permission: 'auto' });
+  useApp.setState({ chat: 'c' });
+  await flush();
+  expect(box()).toBe('auto');
+  const lowering = store.setPerm('ask');
+  expect(args.get('chat_set_permission')).toEqual({ turn: 44, permission: 'ask' });
+  pending.chat_set_permission.resolve(undefined);
+  await lowering;
+  expect(useApp.getState().turnPerm).toBe('ask');
+  expect([box(), kept('c')[1]]).toEqual(['ask', 'ask']);
+  expect(useApp.getState().live?.note).toBe('Ask first is on for the rest of this reply.');
+
+  // A switch that lands after a new chat was opened is the first chat's, not the new one's.
+  const late = store.setPerm('auto');
+  store.setNewChatMode('plan');
+  await store.selectChat(null);
+  pending.chat_set_permission.resolve(undefined);
+  await late;
+  expect(useApp.getState()).toMatchObject({ chat: null, turnPerm: 'auto' });
+  expect([box(), kept('c')[1]]).toEqual(['plan', 'auto']);
+  store.setNewChatMode('last');
+  // A reply that ended meanwhile: the choice is the chat's all the same.
+  useApp.setState({ chat: 'c' });
+  const ended = store.setPerm('ask');
+  pending.chat_set_permission.reject('That reply has already finished.');
+  await ended;
+  expect(kept('c')).toEqual(['ask', 'ask']);
+  emit('chat', { chat: 'c', turn: 44, done: true });
+  await flush();
+  expect(useApp.getState().turnPerm).toBe(null);
+  expect(box()).toBe('ask');
+  chats = had;
+  await store.refresh();
+});
+
+it('a plan approved after its reply ended moves its chat to the approved mode', async () => {
+  const { useApp } = store;
+  useApp.setState({ chat: 'c', running: null, turn: null, turnPerm: null, live: null });
+  await store.setPerm('plan');
+  const decide = store.decidePlan('plan-1', 'auto', null);
+  pending.chat_plan_decide.resolve({ delivery: 'queued' });
+  await decide;
+  expect(box()).toBe('auto');
+  // Given to the reply that still runs, it counts once the core says so (chat-permission).
+  await store.setPerm('plan');
+  const card = store.decidePlan('plan-2', 'auto', null);
+  pending.chat_plan_decide.resolve({ delivery: 'card' });
+  await card;
+  expect(box()).toBe('plan');
+  await store.setPerm('ask');
 });
 
 it("refreshes the open chat's context when its conversation grows, and only that chat's", async () => {
@@ -432,6 +667,34 @@ it("refreshes the open chat's context when its conversation grows, and only that
   expect(useApp.getState().context?.tokens).toBe(20_000);
   await store.selectChat(null);
   expect(useApp.getState().context).toBe(null);
+});
+
+it('expands a saved command sent while Gemini works, and keeps /rewind for after the turn', async () => {
+  const { useApp } = store;
+  const before = useApp.getState();
+  useApp.setState({ chat: 'c', project: 'p', running: 'c', turn: 40, draft: '/review the parser', attachments: [], attaching: 0, comments: [], notice: '',
+    prompts: [{ name: 'review', description: 'Review', scope: 'builtin' }] });
+  const steers = calls.get('chat_steer') ?? 0;
+  const sent = store.sendWhileRunning('steer');
+  expect(args.get('prompts_expand')).toEqual({ name: 'review', args: 'the parser', project: 'p' });
+  expect(calls.get('chat_steer') ?? 0).toBe(steers);
+  pending.prompts_expand.resolve('Review this: the parser');
+  await flush();
+  expect(args.get('chat_steer')).toEqual({ turn: 40, text: 'Review this: the parser' });
+  pending.chat_steer.resolve('item');
+  await sent;
+  expect(useApp.getState().draft).toBe('');
+  useApp.setState({ draft: '/rewind' });
+  await store.sendWhileRunning('steer');
+  expect(calls.get('chat_steer')).toBe(steers + 1);
+  expect(useApp.getState().notice).toBe('Rewind this chat once Gemini has finished this reply.');
+  expect(useApp.getState().draft).toBe('/rewind');
+  useApp.setState({ draft: '!npm test' });
+  await store.sendWhileRunning('steer');
+  expect(calls.get('chat_steer')).toBe(steers + 1);
+  expect(useApp.getState().notice).toBe('Run a command with ! once Gemini has finished this reply.');
+  expect(useApp.getState().draft).toBe('!npm test');
+  useApp.setState({ ...before, draft: '', notice: '' });
 });
 
 it('keeps /compact out of a running turn and remembers a declined usage-limit offer', async () => {
@@ -486,11 +749,13 @@ it('persists privacy notice acceptance and reports save or data-folder errors', 
   useApp.setState({ core: { settings: { hardwareAcceleration: false, privacyAccepted: false }, gpuNow: false }, notice: '' });
 
   const failAccept = store.acceptPrivacy();
+  await flush();
   pending.settings_set.reject('Disk full');
   expect(await failAccept).toBe('Disk full');
   expect(useApp.getState().core?.settings.privacyAccepted).toBe(false);
 
   const okAccept = store.acceptPrivacy();
+  await flush();
   expect(args.get('settings_set')).toEqual({ settings: { hardwareAcceleration: false, privacyAccepted: true } });
   pending.settings_set.resolve(undefined);
   expect(await okAccept).toBe(null);
@@ -563,7 +828,7 @@ it('offers Undo toast for archive and queue removal, and toggles expanded work d
 it('runs Review my changes in read-only plan mode, advances baseline only on acceptance, and prepares Fix this one out of plan mode', async () => {
   const { useApp } = store;
   useApp.setState({
-    project: 'p', chat: 'c', conn: 'disconnected', perm: 'ask', running: null, turn: null, notice: '',
+    project: 'p', chat: 'c', conn: 'disconnected', running: null, turn: null, notice: '',
     checkBaselines: { p: { test: 'passed' } },
   });
 
@@ -587,7 +852,7 @@ it('runs Review my changes in read-only plan mode, advances baseline only on acc
   await failingReview;
   expect(useApp.getState().checkBaselines.p?.test).toBe('passed');
 
-  // Accepted chat_send runs in plan mode without changing saved perm and advances the baseline.
+  // Accepted chat_send runs in plan mode without leaving its chat in it, and advances the baseline.
   const reviewing = store.reviewChanges('uncommitted');
   pending.git_review_bundle.resolve({
     scope: 'uncommitted', branch: 'main', base: null,
@@ -605,13 +870,23 @@ it('runs Review my changes in read-only plan mode, advances baseline only on acc
   pending.chat_send.resolve({ chat: 'c', turn: 70 });
   await reviewing;
   expect(useApp.getState().checkBaselines.p?.test).toBe('failed');
-  expect(useApp.getState().perm).toBe('ask');
+  useApp.setState({ running: null, turn: null });
+  expect(box()).toBe('ask');
 
   // Fix this one switches out of plan mode to ask first and populates the draft.
-  useApp.setState({ running: null, turn: null, perm: 'plan', draft: '' });
+  useApp.setState({ draft: '' });
+  await store.setPerm('plan');
   await store.fixFinding({ severity: 'high', file: 'src/a.ts', line: 10, title: 'Bug', detail: 'Details.' });
-  expect(useApp.getState().perm).toBe('ask');
+  expect(box()).toBe('ask');
   expect(useApp.getState().draft).toContain('`src/a.ts:10`');
+
+  // It goes after what was already typed, once.
+  useApp.setState({ draft: 'Half a message' });
+  const finding = { severity: 'high' as const, file: 'src/a.ts', line: 10, title: 'Bug', detail: 'Details.' };
+  await store.fixFinding(finding);
+  await store.fixFinding(finding);
+  expect(useApp.getState().draft).toMatch(/^Half a message\n\n/);
+  expect(useApp.getState().draft.split('`src/a.ts:10`')).toHaveLength(2);
 });
 
 it('records coreError if settings_get fails so the privacy gate cannot be silently bypassed', async () => {
@@ -625,6 +900,34 @@ it('records coreError if settings_get fails so the privacy gate cannot be silent
   await retry;
   expect(useApp.getState().coreError).toBe('');
   expect(useApp.getState().core?.settings.privacyAccepted).toBe(true);
+});
+
+it('saves two quick settings changes one after the other, both kept, and takes back one that failed', async () => {
+  const { useApp } = store;
+  const now = () => useApp.getState().core!.settings;
+  useApp.setState({ core: { settings: { hardwareAcceleration: false, keepAwake: false, closeToTray: true }, gpuNow: false }, notice: '' });
+  void store.setKeepAwake(true);
+  void store.setCloseToTray(false);
+  // Shown at once, so a second click on a switch turns it back.
+  expect(now()).toMatchObject({ keepAwake: true, closeToTray: false });
+  await flush();
+  const first = calls.get('settings_set');
+  pending.settings_set.resolve(null);
+  await flush();
+  expect(calls.get('settings_set')).toBe(first! + 1);
+  expect(args.get('settings_set')).toMatchObject({ settings: { keepAwake: true, closeToTray: false } });
+  pending.settings_set.reject('The settings file could not be written.');
+  await flush();
+  expect(now()).toMatchObject({ keepAwake: true, closeToTray: true });
+  expect(useApp.getState().notice).toBe('The settings file could not be written.');
+  // The privacy step counts only once it is saved.
+  const accepting = store.acceptPrivacy();
+  await flush();
+  expect(now().privacyAccepted).toBeUndefined();
+  pending.settings_set.resolve(null);
+  expect(await accepting).toBeNull();
+  expect(now().privacyAccepted).toBe(true);
+  useApp.setState({ core: null, notice: '' });
 });
 
 it('tracks project terminal output, clear, exit, and error states cleanly', async () => {
@@ -651,6 +954,27 @@ it('tracks project terminal output, clear, exit, and error states cleanly', asyn
   pending.terminal_close.resolve(undefined);
   await closing;
   expect(useApp.getState().terminals.p).toBeUndefined();
+});
+
+it('keeps what the shell printed before the answer that opened it, once', async () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', terminals: {} });
+  const out = (id: number, data: string) => listeners.get('terminal-output')!({ payload: { project: 'p', id, data } });
+  const open = async (id: number, buffer: string, during: () => void) => {
+    const opening = store.openTerminal('p', 100, 24, true);
+    await flush();
+    during();
+    pending.terminal_open.resolve({ id, project: 'p', running: true, buffer, dropped_bytes: 0, exit_code: null });
+    await opening;
+    return useApp.getState().terminals.p;
+  };
+  expect((await open(11, '', () => { out(11, 'Power'); out(11, 'Shell\r\nPS> '); }))?.buffer).toBe('PowerShell\r\nPS> ');
+  // The state may hold some of it already.
+  expect((await open(12, 'PowerShell\r\n', () => { out(12, 'Shell\r\n'); out(12, 'PS> '); }))?.buffer).toBe('PowerShell\r\nPS> ');
+  // Another session's output is not this one's; an end that came early counts.
+  const ended = await open(13, 'PS> ', () => { out(12, 'old'); listeners.get('terminal-exit')!({ payload: { project: 'p', id: 13, exit_code: 1 } }); });
+  expect(ended).toMatchObject({ buffer: 'PS> ', running: false, exit_code: 1 });
+  useApp.setState({ terminals: {} });
 });
 
 it('forks a chat with a reviewed handoff summary and reports errors', async () => {
@@ -765,7 +1089,7 @@ it('opens Goal setup via /goal, starts a budgeted goal turn, and pauses if user 
   const { useApp } = store;
   useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, draft: '/goal Fix lint warnings', goals: {}, goalSetup: null });
   await store.send();
-  expect(useApp.getState().goalSetup).toEqual({ objective: 'Fix lint warnings' });
+  expect(useApp.getState().goalSetup).toEqual({ chat: 'c', project: 'p', objective: 'Fix lint warnings' });
   expect(useApp.getState().draft).toBe('');
 
   const starting = store.startGoal({ objective: 'Fix lint warnings', maxTurns: 3, requiredCheck: null });
@@ -793,10 +1117,62 @@ it('opens Goal setup via /goal, starts a budgeted goal turn, and pauses if user 
   await denied;
   expect(useApp.getState().goals.c).toBeDefined();
   const removing = store.removeProject('p');
-  pending.project_remove.resolve(null);
+  pending.project_remove.resolve([]);
   await removing;
   expect(useApp.getState().goals.c).toBeUndefined();
   expect(useApp.getState().archived).toEqual([]);
+});
+
+it('a goal\'s next step waits for the chat\'s subagents, a goal the user starts or resumes does not', async () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, sending: false, goals: {}, goalSetup: null });
+  const starting = store.startGoal({ objective: 'Fix lint warnings', maxTurns: 3, requiredCheck: null });
+  expect(args.get('chat_send')).not.toHaveProperty('afterAgents');
+  pending.chat_send.resolve({ chat: 'c', turn: 95, reply: 'g95' });
+  await starting;
+  const before = saved;
+  saved = [{ role: 'user', text: 'x' }, { role: 'gemini', id: 'g95', blocks: [{ t: 'p', c: [{ s: 'Two subagents are on it.' }] }], receipt: { mode: 'ask', input_sha256: 'a', delivery: 'delivered', attempts: [] } }] as never;
+  // The mock core answers every read with "idle".
+  const connected = useApp.subscribe(s => { if (s.conn !== 'connected') useApp.setState({ conn: 'connected' }); });
+  emit('chat', { turn: 95, done: true });
+  for (let i = 0; i < 20 && !(args.get('chat_send') as { text: string }).text.includes('turn 2 of 3'); i++) await flush();
+  connected();
+  expect(args.get('chat_send')).toMatchObject({ chat: 'c', afterAgents: true });
+  pending.chat_send.resolve({ chat: 'c', queued: 'q2' });
+  await flush();
+  saved = before;
+  store.dismissGoal('c');
+  useApp.setState({ running: null, turn: null, live: null, goals: {} });
+});
+
+it('a goal that could not start keeps its form, the message and the earlier goal', async () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, sending: false, draft: 'Fix every lint warning', goals: {}, goalSetup: null, notice: '' });
+  const first = store.startGoal({ objective: 'An earlier goal', maxTurns: 2, requiredCheck: null });
+  pending.chat_send.resolve({ chat: 'c', turn: 93, reply: 'r93' });
+  await first;
+  emit('chat', { turn: 93, done: true });
+  await flush();
+  store.pauseGoal('c');
+  useApp.setState({ conn: 'connected' }); // the refresh after a reply reads the fake core's
+  store.openGoalSetup('Fix every lint warning');
+  store.editGoalSetup({ objective: 'Fix every lint warning in src' });
+  const refused = store.startGoal({ objective: 'Fix every lint warning in src', maxTurns: 3, requiredCheck: null });
+  pending.chat_send.reject('The queue is full.');
+  await refused;
+  expect(useApp.getState().notice).toBe('The queue is full.');
+  expect(useApp.getState().goalSetup?.objective).toBe('Fix every lint warning in src');
+  expect(useApp.getState().draft).toBe('Fix every lint warning');
+  expect(useApp.getState().goals.c).toMatchObject({ objective: 'An earlier goal', status: 'paused' });
+
+  const accepted = store.startGoal({ objective: 'Fix every lint warning in src', maxTurns: 3, requiredCheck: null });
+  pending.chat_send.resolve({ chat: 'c', turn: 94, reply: 'r94' });
+  await accepted;
+  expect(useApp.getState().goalSetup).toBeNull();
+  // The message the form was opened with became the goal; anything else typed meanwhile would stay.
+  expect(useApp.getState().draft).toBe('');
+  expect(useApp.getState().goals.c).toMatchObject({ objective: 'Fix every lint warning in src', status: 'active' });
+  useApp.setState({ running: null, turn: null, live: null, goals: {} });
 });
 
 it('creates, routes workspace calls for, hands off, and removes per-chat Git worktrees', async () => {
@@ -1112,38 +1488,77 @@ it('never allocates inline empty arrays or objects inside useApp(useShallow(...)
   expect(offenders).toEqual([]);
 });
 
-it('a message held until Gemini connects goes out only while it is the same message in the same chat', async () => {
+it('a message held until Gemini connects goes to its own chat, and only as it was when it was held', async () => {
   const { useApp } = store;
+  const had = chats;
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0 }, { id: 'other', project: 'p', title: 'Other', updated: 0 }];
   const before = calls.get('chat_send') ?? 0;
   useApp.setState({ project: 'p', chat: 'c', conn: 'connecting', draft: 'first', sending: false, running: null, turn: null, switching: false, attaching: 0, notice: '' });
   await store.send();
-  expect(useApp.getState().pendingSend).toEqual({ chat: 'c', project: 'p', text: 'first', override: false });
+  expect(useApp.getState().held).toMatchObject([{ chat: 'c', project: 'p', text: 'first', draft: true }]);
   // Edited before Gemini was ready: the edited draft is not sent in its place.
   useApp.setState({ draft: 'edited' });
   listeners.get('connection')!({ payload: 'connected' });
-  expect(calls.get('chat_send') ?? 0).toBe(before);
-  expect(useApp.getState().pendingSend).toBeNull();
-  expect(useApp.getState().notice).toContain('was not sent');
-  // Another chat opened meanwhile: nothing goes out either.
-  useApp.setState({ conn: 'connecting', draft: 'first' });
-  await store.send();
-  useApp.setState({ chat: 'other' });
-  listeners.get('connection')!({ payload: 'connected' });
-  expect(calls.get('chat_send') ?? 0).toBe(before);
-  // Unchanged: it goes out once connected.
-  useApp.setState({ conn: 'connecting', chat: 'c', draft: 'first' });
-  await store.send();
-  listeners.get('connection')!({ payload: 'connected' });
-  expect(calls.get('chat_send')).toBe(before + 1);
-  expect(args.get('chat_send')).toMatchObject({ chat: 'c', text: 'first' });
-  pending.chat_send.reject('stopped for the test');
   await flush();
-  expect(useApp.getState().sending).toBe(false);
+  expect(calls.get('chat_send') ?? 0).toBe(before);
+  expect(useApp.getState().held).toEqual([]);
+  expect(useApp.getState().notice).toContain('was not sent');
+  // Unchanged: it goes out once connected, to the chat it was written in, whatever chat is open by then.
+  useApp.setState({ conn: 'connecting', draft: 'first', notice: '' });
+  await store.setPerm('auto');
+  await store.send();
+  // It goes in the mode its own chat has by then, not in the open one's.
+  await store.setPerm('plan');
+  useApp.setState({ chat: 'other', draft: 'for the other chat' });
+  await store.setPerm('auto');
+  listeners.get('connection')!({ payload: 'connected' });
+  await flush();
+  expect(calls.get('chat_send')).toBe(before + 1);
+  expect(args.get('chat_send')).toMatchObject({ chat: 'c', text: 'first', permission: 'plan' });
+  pending.chat_send.resolve({ chat: 'c', queued: 'q-held' });
+  await flush();
+  expect(useApp.getState()).toMatchObject({ sending: false, chat: 'other', draft: 'for the other chat', held: [], notice: '' });
+  useApp.setState({ chat: 'c' });
+  expect(useApp.getState().draft).toBe('');
+  await store.setPerm('ask');
+  chats = had;
+});
+
+it('Resume on two interrupted chats before Gemini is connected resumes both', async () => {
+  const { useApp } = store;
+  const had = chats;
+  chats = [{ id: 'c', project: 'p', title: 'One', updated: 2, interrupted: true }, { id: 'c2', project: 'p', title: 'Two', updated: 1, interrupted: true }];
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connecting', draft: 'half a thought', chats, sending: false, running: null, turn: null, live: null, held: [] });
+  const sends = calls.get('chat_send') ?? 0;
+  for (const id of ['c', 'c2']) { expect(await store.openInterrupted(id)).toBe(true); store.resumeChat(id); }
+  // Neither counts as resumed until its message was accepted.
+  expect(useApp.getState().chats.map(c => c.interrupted)).toEqual([true, true]);
+  expect(useApp.getState().held.map(h => h.chat)).toEqual(['c', 'c2']);
+  listeners.get('connection')!({ payload: 'connected' });
+  await flush();
+  expect(calls.get('chat_send')).toBe(sends + 1);
+  expect(args.get('chat_send')).toMatchObject({ chat: 'c', text: 'Continue where you stopped.' });
+  chats = chats.map(c => ({ ...c, interrupted: c.id !== 'c' }));
+  pending.chat_send.resolve({ chat: 'c', turn: 95, reply: 'r95' });
+  await flush();
+  // The first runs; the second goes out next and waits in the core's queue.
+  expect(calls.get('chat_send')).toBe(sends + 2);
+  expect(args.get('chat_send')).toMatchObject({ chat: 'c2', text: 'Continue where you stopped.' });
+  expect(useApp.getState().chats.map(c => !!c.interrupted)).toEqual([false, true]);
+  chats = chats.map(c => ({ ...c, interrupted: false }));
+  pending.chat_send.resolve({ chat: 'c2', queued: 'q2' });
+  await flush();
+  expect(useApp.getState().chats.some(c => c.interrupted)).toBe(false);
+  // The draft of the first chat was not touched.
+  useApp.setState({ chat: 'c' });
+  expect(useApp.getState().draft).toBe('half a thought');
+  chats = had;
+  useApp.setState({ draft: '', running: null, turn: null, live: null, sending: false });
 });
 
 it('a send that starts after the user left its chat never empties the chat they opened', async () => {
   const { useApp } = store;
-  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', draft: 'hello', sending: false, running: null, turn: null, pendingSend: null });
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', draft: 'hello', sending: false, running: null, turn: null, held: [] });
   const sending = store.send();
   await flush();
   // The user opens another chat while the send waits; its read is still on its way.
@@ -1196,4 +1611,186 @@ it('keeps send errors in their own chat and retains global warnings', async () =
   await store.selectChat('c');
   expect(useApp.getState().notice).toBe('Could not save settings.');
   store.showNotice('');
+});
+
+it('opens the chat of a notification that came before the chats were read, and says why a chat did not open', async () => {
+  const { useApp } = store;
+  const before = chats;
+  chats = [...before, { id: 'late', project: 'p', title: 'Late', updated: 1 }];
+  useApp.setState({ view: 'settings', chat: 'c', project: 'p', chats: before, archived: null, running: null, turn: null, live: null, notice: '' });
+  emit('open-chat', { chat: 'late' });
+  await flush(); await flush();
+  expect(useApp.getState().chat).toBe('late');
+  expect(useApp.getState().view).toBe('chat');
+  // One that is gone is left alone.
+  emit('open-chat', { chat: 'gone' });
+  await flush(); await flush();
+  expect(useApp.getState().chat).toBe('late');
+  holdChat = Promise.reject('That chat no longer exists.');
+  await store.selectChat('c');
+  holdChat = null;
+  expect(useApp.getState().chat).toBeNull();
+  expect(useApp.getState().notice).toBe('That chat no longer exists.');
+  chats = before;
+  await store.refresh();
+  useApp.setState({ notice: '' });
+});
+
+it('takes up a reply that already runs after the window was reloaded, but not one that ended', async () => {
+  const { useApp } = store;
+  const step = { name: 'read_file', ok: true, args: { path: 'a.ts' } };
+  const reply = { role: 'gemini', id: 'g', time: 5, tools: [step] };
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0 }];
+  saved = [{ role: 'user', text: 'Go' }, reply];
+  useApp.setState({ project: 'p', chat: 'c', chats, running: null, turn: null, live: null, sending: false, messages: [] });
+  emit('chat', { turn: 5000, done: false, blocks: [], status: 'Thinking' });
+  // What comes while the chat is read is not lost.
+  emit('chat-tool', { turn: 5000, tool: { name: 'grep_search', ok: true } });
+  await flush();
+  expect(useApp.getState()).toMatchObject({ running: 'c', turn: 5000 });
+  expect(useApp.getState().live?.tools.map(t => t.name)).toEqual(['read_file', 'grep_search']);
+  const stopped = store.send();
+  expect(args.get('chat_stop')).toEqual({ turn: 5000 });
+  await stopped;
+  saved = [{ role: 'user', text: 'Go' }, { ...reply, done: 9 }];
+  emit('chat', { turn: 5000, done: true });
+  await flush(); await flush();
+  expect(useApp.getState().running).toBeNull();
+  // A late piece of the ended turn, a subagent's own chat, and a reply that is over: none runs here.
+  emit('chat', { turn: 5000, done: false, blocks: [] });
+  emit('chat', { chat: 'worker', turn: 5001, done: false, blocks: [] });
+  emit('chat', { turn: 5002, done: false, blocks: [] });
+  await flush();
+  expect(useApp.getState().running).toBeNull();
+  saved = [];
+});
+
+it('shows the approval a running reply waits for after the window was reloaded', async () => {
+  const { useApp } = store;
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0 }];
+  saved = [{ role: 'user', text: 'Go' }, { role: 'gemini', id: 'g', time: 5, blocks: [{ t: 'p', c: [{ s: 'So far' }] }] }];
+  openAsks = [{ chat: 'c', turn: 5500, ask: { id: 3, kind: 'call', tool: 'exec_command', args: { cmd: 'npm test' }, left_ms: 60_000 } }];
+  useApp.setState({ project: 'p', chat: 'c', chats, running: null, turn: null, live: null, sending: false, messages: [], asks: {} });
+  // Nothing comes from a reply that waits: the state itself says that one runs.
+  runningNow = { chat: 'c', turn: 5500 };
+  await store.refresh(); await flush(); await flush();
+  expect(useApp.getState()).toMatchObject({ running: 'c', turn: 5500, asks: {}, live: { ask: { id: 3, tool: 'exec_command' }, blocks: [{ t: 'p' }] } });
+  // A message on its way brings its own turn.
+  runningNow = { chat: 'c', turn: 5501 };
+  useApp.setState({ running: null, turn: null, live: null, draft: 'Next', conn: 'connected' });
+  const sent = store.send();
+  await store.refresh(); await flush();
+  expect(useApp.getState().live).toBeNull();
+  runningNow = null; openAsks = [];
+  pending.chat_send.resolve({ chat: 'c', turn: 5501, reply: 'r' });
+  await sent; await flush();
+  expect(useApp.getState().turn).toBe(5501);
+  saved = [];
+  useApp.setState({ running: null, turn: null, live: null });
+});
+
+it('text typed while the first message of a new chat goes out stays in the message box', async () => {
+  const { useApp } = store;
+  for (const answer of [{ chat: 'fresh1', turn: 6001, reply: 'r' }, { chat: 'fresh2', queued: 'q' }]) {
+    useApp.setState({ project: 'p', chat: null, conn: 'connected', running: null, turn: null, live: null, sending: false, draft: 'First message', attachments: [], comments: [] });
+    const sent = store.send();
+    useApp.setState({ draft: 'And then this' });
+    chats = [{ id: answer.chat, project: 'p', title: 't', updated: 0 }];
+    pending.chat_send.resolve(answer);
+    await sent; await flush();
+    expect(useApp.getState().chat).toBe(answer.chat);
+    expect(useApp.getState().draft).toBe('And then this');
+    // The next new chat starts empty.
+    useApp.setState({ running: null, turn: null, live: null });
+    await store.selectChat(null);
+    expect(useApp.getState().draft).toBe('');
+  }
+});
+
+it('a goal being set up stays with the chat it was opened in', () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', chat: 'a', draft: '' });
+  store.openGoalSetup('Make the tests pass');
+  expect(store.goalCard(useApp.getState())?.objective).toBe('Make the tests pass');
+  useApp.setState({ chat: 'b' });
+  expect(store.goalCard(useApp.getState())).toBeNull();
+  useApp.setState({ chat: 'a' });
+  expect(store.goalCard(useApp.getState())?.objective).toBe('Make the tests pass');
+  store.cancelGoalSetup();
+});
+
+it('a goal does not go back to the looser mode after the user made the chat stricter', async () => {
+  const { useApp } = store;
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0, permission: 'full_access' }];
+  useApp.setState({ project: 'p', chat: 'c', chats, archived: [], conn: 'connected', running: null, turn: null, live: null, sending: false, switching: false, goals: {}, goalSetup: null });
+  const connected = useApp.subscribe(s => { if (s.conn !== 'connected') useApp.setState({ conn: 'connected' }); });
+  const starting = store.startGoal({ objective: 'Fix lint warnings', maxTurns: 5, requiredCheck: null });
+  expect(args.get('chat_send')).toMatchObject({ permission: 'full_access' });
+  pending.chat_send.resolve({ chat: 'c', turn: 6001, reply: 'h1' });
+  await starting;
+  // While the first reply works, the user takes Full access away.
+  const switching = store.setPerm('ask');
+  pending.chat_set_permission.resolve(null);
+  await switching;
+  chats = chats.map(c => ({ ...c, permission: 'ask' as const })); // as the core saved it
+  expect(box()).toBe('ask');
+  const before = saved;
+  saved = [{ role: 'user', text: 'x' }, { role: 'gemini', id: 'h1', blocks: [{ t: 'p', c: [{ s: 'GOAL_CONTINUE: the rest' }] }], receipt: { mode: 'ask', input_sha256: 'a', delivery: 'delivered', attempts: [] } }] as never;
+  emit('chat', { turn: 6001, done: true });
+  for (let i = 0; i < 30 && !(args.get('chat_send') as { text: string }).text.includes('turn 2 of 5'); i++) await flush();
+  const next = args.get('chat_send') as { text: string; permission: Perm };
+  pending.chat_send.resolve({ chat: 'c', turn: 6002, reply: 'h2' });
+  await flush(); await flush();
+  const shown = box();
+  connected();
+  saved = before;
+  store.dismissGoal('c');
+  useApp.setState({ running: null, turn: null, turnPerm: null, live: null, goals: {} });
+  expect(next.text).toContain('turn 2 of 5');
+  expect([next.permission, shown]).toEqual(['ask', 'ask']);
+});
+
+it('many changes to the list of chats read it again a few times, not twice for each', async () => {
+  const { useApp } = store;
+  chats = [{ id: 'c', project: 'p', title: 't', updated: 0 }];
+  useApp.setState({ project: 'p', chat: 'c', chats, archived: [] });
+  const before = [calls.get('state_get') ?? 0, calls.get('chat_search') ?? 0];
+  // Forty chats archived together: the core reports each of them.
+  for (let i = 0; i < 40; i++) emit('chat-organized', { id: `x${i}`, project: 'p' });
+  for (let i = 0; i < 10; i++) await flush();
+  const reads = [calls.get('state_get')! - before[0], calls.get('chat_search')! - before[1]];
+  expect(Math.max(...reads)).toBeLessThan(5);
+});
+
+it('Undo of a removed project still says what did not come back', async () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', chat: null, archived: [], notice: '', projects: [{ id: 'p', name: 'shop', path: 'C:\\shop', permission_rules: [{ id: 'r', effect: 'allow', kind: 'command', pattern: 'npm test' }] }] as never });
+  const removing = store.removeProject('p');
+  pending.project_remove.resolve(['a', 'b']);
+  await removing;
+  const undoing = store.runUndoToast();
+  await flush();
+  const why = '"Fix the checkout" could not be read from the bin. Its file may be damaged or in use.';
+  pending.bin_restore.resolve({ chats: [{ id: 'a', project: 'p', title: 'A', updated: 1 }], notes: [], failed: why });
+  await undoing;
+  const { notice, noticeOk } = useApp.getState();
+  useApp.setState({ notice: '' });
+  expect(notice).toContain(why);
+  expect(noticeOk).toBe(false);
+});
+
+it('Ctrl+Tab goes on past a chat that cannot be read', async () => {
+  const { useApp } = store;
+  const before = chats;
+  chats = [{ id: 'one', project: 'p', title: '1', updated: 3 }, { id: 'broken', project: 'p', title: '2', updated: 2 }, { id: 'three', project: 'p', title: '3', updated: 1 }];
+  useApp.setState({ project: 'p', chat: 'one', chats, archived: [], running: null, turn: null, live: null });
+  holdChat = Promise.reject('That chat could not be read.');
+  await store.cycleChat(1);
+  holdChat = null;
+  await store.cycleChat(1);
+  const at = useApp.getState().chat;
+  chats = before;
+  await store.refresh();
+  useApp.setState({ notice: '' });
+  expect(at).toBe('three');
 });

@@ -345,7 +345,7 @@ fn sweep(data: &Path, now: u64) -> io::Result<()> {
         if !plain_dir(&dir)? {
             continue;
         }
-        if !store::chat_exists(chat) {
+        if !store::leavings_kept(chat) {
             cleanup(
                 &dir,
                 "cleaning up a deleted chat",

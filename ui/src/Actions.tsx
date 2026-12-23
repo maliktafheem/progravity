@@ -1,4 +1,4 @@
-// Settings → Actions: the named commands Gemini may run in the open project (ADR 0013). Gemini runs
+// Settings → Actions: the named commands Gemini may run in the open project. Gemini runs
 // one by name only, exactly as defined here. "Allow and remember" on its approval grants that exact
 // action until the action, or a project file it reads, changes.
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
@@ -7,9 +7,9 @@ import { Check, Plus, TriangleAlert } from 'lucide-react';
 import type { ActionDefinition, ProjectAction } from './tauri';
 import { bridge } from './tauri';
 import { commandLine, duration } from './logic';
-import { showNotice, useApp } from './store';
+import { keep, kept, showNotice, useApp } from './store';
 import { Group } from './Settings';
-import { Button, cx } from './ui';
+import { Button, cx, useKept } from './ui';
 
 const err = (e: unknown) => String(e);
 const NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -22,14 +22,19 @@ const STATE: Record<ProjectAction['grant_state'], { text: string; tone: string }
   unavailable: { text: 'Cannot run', tone: 'text-bad' },
 };
 
+/** What was typed into an action's form (`name`), or the new action's, stays until saved or cancelled. */
+const formKey = (project: string, name = '') => `settings:action:${project}:${name}`;
+
 /** Add or edit one action. The core resolves the program and checks every field; its error shows here. */
 function ActionForm({ project, initial, remembered, onDone }: { project: string; initial?: ActionDefinition; remembered?: boolean; onDone: (saved: string | null) => void }) {
   const id = useId();
-  const [name, setName] = useState(initial?.name ?? '');
-  const [program, setProgram] = useState(initial?.program ?? '');
-  const [args, setArgs] = useState(initial?.args.join('\n') ?? '');
-  const [folder, setFolder] = useState(initial?.folder ?? '.');
-  const [limit, setLimit] = useState(initial?.timeout_ms ? String(initial.timeout_ms / 1000) : '');
+  const [typed, setTyped] = useKept(formKey(project, initial?.name), {
+    name: initial?.name ?? '', program: initial?.program ?? '', args: initial?.args.join('\n') ?? '', folder: initial?.folder ?? '.',
+    limit: initial?.timeout_ms ? String(initial.timeout_ms / 1000) : '',
+  });
+  const { name, program, args, folder, limit } = typed;
+  const put = (change: Partial<typeof typed>) => { setTyped({ ...typed, ...change }); setError(''); };
+  const done = (saved: string | null) => { keep(formKey(project, initial?.name)); onDone(saved); };
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const secs = limit.trim() ? Number(limit) : null;
@@ -47,7 +52,7 @@ function ActionForm({ project, initial, remembered, onDone }: { project: string;
     setSaving(true);
     try {
       await (initial ? bridge.invoke('action_edit', { project, name: initial.name, definition }) : bridge.invoke('action_add', { project, definition }));
-      onDone(name);
+      done(name);
     } catch (e) { setError(err(e)); setSaving(false); }
   };
   // Each field is described by its hint or its error (`<id>-hint`).
@@ -61,30 +66,30 @@ function ActionForm({ project, initial, remembered, onDone }: { project: string;
     limit: field('limit', 'Stop after (seconds)'),
   };
   return (
-    <form onSubmit={e => void save(e)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onDone(null); } }}
+    <form onSubmit={e => void save(e)} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(null); } }}
       className="flex flex-col gap-3 bg-fill/50 px-4 py-3.5" aria-label={initial ? `Edit ${initial.name}` : 'New action'}>
       <div className="grid grid-cols-2 gap-3">
         <div className="flex flex-col gap-1">{f.name.label}
-          <input id={f.name.id} autoFocus value={name} onChange={e => { setName(e.target.value.toLowerCase()); setError(''); }} maxLength={48} placeholder="test" spellCheck={false}
+          <input id={f.name.id} autoFocus value={name} onChange={e => put({ name: e.target.value.toLowerCase() })} maxLength={48} placeholder="test" spellCheck={false}
             aria-invalid={badName} aria-describedby={hint('name')} className={INPUT} />
           {badName ? <p id={hint('name')} className="text-[11px] text-bad">Use lowercase letters, digits, hyphens and underscores. Start with a letter or digit.</p> : f.name.hint}
         </div>
         <div className="flex flex-col gap-1">{f.program.label}
-          <input id={f.program.id} value={program} onChange={e => { setProgram(e.target.value); setError(''); }} placeholder="cargo" spellCheck={false} aria-describedby={hint('program')} className={INPUT} />
+          <input id={f.program.id} value={program} onChange={e => put({ program: e.target.value })} placeholder="cargo" spellCheck={false} aria-describedby={hint('program')} className={INPUT} />
           {f.program.hint}
         </div>
       </div>
       <div className="flex flex-col gap-1">{f.args.label}
-        <textarea id={f.args.id} value={args} onChange={e => { setArgs(e.target.value); setError(''); }} rows={3} spellCheck={false} placeholder={'test\n--workspace'} aria-describedby={hint('args')}
+        <textarea id={f.args.id} value={args} onChange={e => put({ args: e.target.value })} rows={3} spellCheck={false} placeholder={'test\n--workspace'} aria-describedby={hint('args')}
           className={cx(INPUT, 'h-auto resize-y py-1.5 leading-[1.55]')} />
         {f.args.hint}
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div className="flex flex-col gap-1">{f.folder.label}
-          <input id={f.folder.id} value={folder} onChange={e => { setFolder(e.target.value); setError(''); }} placeholder="." spellCheck={false} className={INPUT} />
+          <input id={f.folder.id} value={folder} onChange={e => put({ folder: e.target.value })} placeholder="." spellCheck={false} className={INPUT} />
         </div>
         <div className="flex flex-col gap-1">{f.limit.label}
-          <input id={f.limit.id} value={limit} onChange={e => { setLimit(e.target.value); setError(''); }} inputMode="numeric" placeholder="No limit"
+          <input id={f.limit.id} value={limit} onChange={e => put({ limit: e.target.value })} inputMode="numeric" placeholder="No limit"
             aria-invalid={badLimit} aria-describedby={badLimit ? hint('limit') : undefined} className={INPUT} />
           {badLimit && <p id={hint('limit')} className="text-[11px] text-bad">Enter 0.1 to 86400 seconds, or leave it empty.</p>}
         </div>
@@ -93,7 +98,7 @@ function ActionForm({ project, initial, remembered, onDone }: { project: string;
       <div className="flex items-center gap-2">
         {/* Not disabled while saving: a disabled button drops focus, and Esc would then leave Settings. */}
         <Button type="submit" variant="primary" className="h-7" disabled={!valid}>{saving ? 'Saving' : initial ? 'Save changes' : 'Add action'}</Button>
-        <Button variant="ghost" className="h-7" onClick={() => onDone(null)}>Cancel</Button>
+        <Button variant="ghost" className="h-7" onClick={() => done(null)}>Cancel</Button>
         {remembered && <span className="text-xs text-muted">After a change, its next run asks again.</span>}
       </div>
     </form>
@@ -103,7 +108,7 @@ function ActionForm({ project, initial, remembered, onDone }: { project: string;
 /** One action. `focus` (a counter, 0 for none) puts focus on its Edit button: after Save, Forget
  *  approval or Add, the button that was pressed is gone. `onChange` reloads the list. */
 function ActionRow({ project, item, focus, onChange }: { project: string; item: ProjectAction; focus: number; onChange: (focus: string | null) => void }) {
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(() => kept(formKey(project, item.definition.name)) !== undefined);
   const [confirming, setConfirming] = useState(false);
   const busy = useRef(false);
   const editBtn = useRef<HTMLButtonElement>(null);
@@ -166,7 +171,7 @@ function Actions({ project, name }: { project: string; name: string }) {
   const [suggestions, setSuggestions] = useState<ActionDefinition[]>([]);
   const [suggestError, setSuggestError] = useState('');
   const [version, setVersion] = useState(0);
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState(() => kept(formKey(project)) !== undefined);
   const [focus, setFocus] = useState({ name: '', n: 0 });
   const newBtn = useRef<HTMLButtonElement>(null);
   const addBusy = useRef(false);

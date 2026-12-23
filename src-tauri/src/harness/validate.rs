@@ -1,4 +1,4 @@
-//! Collect and validate a candidate harness (design: research/harness2-2026-12-10.md, 5.3 step 5).
+//! Collect and validate a candidate harness.
 //!
 //! A harness is a map from a `/`-separated path under the project root to the file's bytes.
 //! Collection refuses links and anything that is not a plain file or folder. Validation applies
@@ -23,7 +23,7 @@ pub(crate) const SURFACE: [&str; 4] = [
 ];
 /// Progravity's own first-message prompt (`prompt::TEMPLATE`) as an editable file. It reaches
 /// every project and chat, so a run tests it but never writes it into the project: an adopted
-/// edit becomes a proposal for a release (research/harness2-2026-12-10.md, section 8).
+/// edit becomes a proposal for a release.
 pub(crate) const PROMPT_FILE: &str = "progravity/system-prompt.md";
 pub(super) const FILE_LIMIT: usize = 256 * 1024;
 const TOTAL_LIMIT: usize = 2 * 1024 * 1024;

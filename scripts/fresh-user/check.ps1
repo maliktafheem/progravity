@@ -1,4 +1,4 @@
-# Progravity fresh-user install check (docs/release.md section 4). Run as the test user:
+# Progravity fresh-user install check. Run as the test user:
 #   runas /user:ProgravityTest "powershell -NoProfile -ExecutionPolicy Bypass -File <path>\check.ps1"
 # Writes C:\Users\Public\progravity-check.txt. Reads names and sizes only, never file contents.
 $out = 'C:\Users\Public\progravity-check.txt'

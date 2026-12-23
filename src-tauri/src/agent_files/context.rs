@@ -115,6 +115,9 @@ impl Context {
                 self.section("", "[Instruction file truncated at 32 KiB.]");
             }
         }
+        for issue in &file.issues {
+            self.issue(scope, path, issue.clone());
+        }
         self.record(scope, path, file.text.len(), bytes != 0);
         true
     }
@@ -582,16 +585,13 @@ fn build(
             let Ok(path) = memory::file(scope, project) else {
                 continue;
             };
-            match home.read(&path, memory::LIMIT, true) {
+            match home.read(&path, FILE_LIMIT, false) {
                 Ok(Some(file)) => {
-                    let body = memory::prefix(&file.text);
-                    let header = if scope == Scope::Global {
-                        "Global memory:\n"
-                    } else {
-                        "Project memory:\n"
-                    };
+                    let body = memory::newest(&file.text);
+                    let name = if scope == Scope::Global { "Global" } else { "Project" };
+                    let left_out = if body.len() < file.text.len() { " (the newest notes; older ones are left out)" } else { "" };
                     let bytes = if include {
-                        ctx.section(header, body)
+                        ctx.section(&format!("{name} memory{left_out}:\n"), body)
                     } else {
                         0
                     };
@@ -675,21 +675,8 @@ pub fn first_message(
             aliases.join(", ")
         ));
     }
-    if crate::lean_context::enabled() {
-        let text = crate::lean_context::without_repeats(&message, &ctx.text);
-        message.push_str(&text);
-    } else {
-        message.push_str(&ctx.text);
-    }
-    if first_tree_enabled() {
-        if let Some(tree) = crate::tools::first_tree(root) { message.push_str(&tree); }
-    }
+    message.push_str(&ctx.text);
     (message, ctx.included)
-}
-
-/// Usage experiment (plan v1.0.1 task 22): off unless `PROGRAVITY_FIRST_TREE=1`.
-fn first_tree_enabled() -> bool {
-    std::env::var("PROGRAVITY_FIRST_TREE").as_deref() == Ok("1")
 }
 
 /// The first message of a Harness² run chat. A task run tests its candidate Progravity prompt,
@@ -898,23 +885,6 @@ fn path_context(
 #[cfg(test)]
 mod tests {
     use super::{super::tests::Fixture, *};
-
-    #[test]
-    fn the_first_message_has_no_project_tree_unless_the_developer_switch_is_on() {
-        if first_tree_enabled() { return; } // a developer running the tests with the switch on
-        let fixture = Fixture::new();
-        fixture.write("project/src/main.rs", "");
-        let root = fixture.0.join("project");
-        let project = store::Project {
-            id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false,
-        };
-        let (message, _) = first_message(&root, &project, false);
-        assert!(!message.contains(crate::tools::FIRST_TREE_HEADING));
-        assert!(!message.contains("src/main.rs"));
-        // With the switch on, the same project gets its tree.
-        assert!(crate::tools::first_tree(&root).unwrap().contains("src/main.rs"));
-    }
     use serde_json::json;
 
     /// A Harness² task run tests the candidate prompt kept beside its checkout; every other run chat
@@ -926,7 +896,7 @@ mod tests {
         let root = fixture.0.join("chat").join("checkout");
         let project = store::Project {
             id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false,
+            context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false,
         };
         let (shipped, _) = harness_message(&root, &project).unwrap();
         assert!(shipped.starts_with(&crate::prompt::system("p", false)));

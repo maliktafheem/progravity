@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { draftKey, MAX_DRAFTS, putDraft, type Drafts } from './drafts';
+import { draftKey, MAX_DRAFTS, putDraft, putKept, type Drafts, type Kept } from './drafts';
 
 describe('drafts', () => {
   it('keys a chat by its id and a new chat by its project', () => {
@@ -17,5 +17,15 @@ describe('drafts', () => {
     expect(Object.keys(d)).toHaveLength(MAX_DRAFTS);
     expect(d.k0).toBeUndefined();
     expect(d[`k${MAX_DRAFTS + 2}`].text).toBe(`t${MAX_DRAFTS + 2}`);
+  });
+
+  it('keeps other unfinished input until it is empty, the newest when full', () => {
+    let k: Kept = putKept({}, 'commit:p1', 'Fix the parser', 1);
+    expect(k['commit:p1'].value).toBe('Fix the parser');
+    k = putKept(k, 'commit:p1', '', 2);
+    expect(k).toEqual({});
+    for (let i = 0; i < MAX_DRAFTS + 1; i++) k = putKept(k, `k${i}`, { i }, 10 + i);
+    expect(Object.keys(k)).toHaveLength(MAX_DRAFTS);
+    expect(k.k0).toBeUndefined();
   });
 });

@@ -1,5 +1,5 @@
 // Goal mode: receipt-backed multi-turn objective execution with explicit budgets and evidence-based completion.
-import { blocksMarkdown } from './logic';
+import { blocksMarkdown, DELIVERY } from './logic';
 import type { CheckState, CheckSummary, Input, Message, Perm } from './tauri';
 
 export type GoalStatus = 'active' | 'paused' | 'completed' | 'budget_reached';
@@ -33,6 +33,9 @@ export interface GoalRun {
   workspace?: string | null;
   /** Backend queue item ID while the current goal turn waits in the queue. */
   pendingQueueId?: string | null;
+  /** The next turn's prompt, while background work of the chat can still let Gemini go on by itself: that reply is
+   *  the goal's next turn, and this goes out when none can come. */
+  waitingPrompt?: string | null;
   /** Backend turn number for the currently running goal turn. */
   activeTurn?: number | null;
   /** Exact assistant reply ID expected for the currently running goal turn. */
@@ -224,7 +227,7 @@ export function evaluateGoalTurn(
     return {
       action: 'pause',
       reason: "Delivery is uncertain. Settle it on the reply's card, then resume the goal.",
-      record: baseRecord(`Receipt delivery: ${delivery}`),
+      record: baseRecord(DELIVERY[delivery]),
     };
   }
   if (input?.request || input?.step_request) {
@@ -264,7 +267,7 @@ export function evaluateGoalTurn(
       if (goal.turnsUsed >= goal.maxTurns) {
         return {
           action: 'budget_reached',
-          reason: `Reached the turn budget (${goal.turnsUsed} of ${goal.maxTurns}). ${feedback}`,
+          reason: `Used all its turns (${goal.turnsUsed} of ${goal.maxTurns}). ${feedback}`,
           record: baseRecord(feedback),
         };
       }
@@ -287,7 +290,7 @@ export function evaluateGoalTurn(
     if (goal.turnsUsed >= goal.maxTurns) {
       return {
         action: 'budget_reached',
-        reason: `Reached the turn budget (${goal.turnsUsed} of ${goal.maxTurns}) without verification evidence.`,
+        reason: `Used all its turns (${goal.turnsUsed} of ${goal.maxTurns}), and the last reply did not show that the goal is done.`,
         record: baseRecord(feedback),
       };
     }
@@ -301,7 +304,7 @@ export function evaluateGoalTurn(
   if (goal.turnsUsed >= goal.maxTurns) {
     return {
       action: 'budget_reached',
-      reason: `Reached the turn budget (${goal.turnsUsed} of ${goal.maxTurns} turns).`,
+      reason: `Used all its turns (${goal.turnsUsed} of ${goal.maxTurns}).`,
       record: baseRecord(signal.note || 'Turn budget reached'),
     };
   }
@@ -329,7 +332,7 @@ export function hydrateGoals(saved: Record<string, GoalRun> | null | undefined):
     if (!run || typeof run !== 'object' || typeof run.objective !== 'string') continue;
     const perm: Perm = run.perm ?? 'ask';
     out[chatId] = run.status === 'active'
-      ? { ...run, perm, status: 'paused', activeTurn: null, expectedReplyId: null, pauseReason: 'Paused on app restart. Resume when ready.' }
+      ? { ...run, perm, status: 'paused', waitingPrompt: null, activeTurn: null, expectedReplyId: null, pauseReason: 'Paused on app restart. Resume when ready.' }
       : { ...run, perm };
   }
   return out;

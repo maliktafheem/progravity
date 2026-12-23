@@ -1,8 +1,7 @@
 //! Bind a tool request to the running turn that made it, using that turn's own processSession
 //! announcements. OAuth identifies the entry. Gemini MCP requests carry no page, conversation or
 //! reply ID, so a call is tied to a turn only when the evidence leaves exactly one possibility:
-//! the entry's own turn announced it and no other running or recently stopped turn could have
-//! (docs/research/tool-call-attribution.md).
+//! the entry's own turn announced it and no other running or recently stopped turn could have.
 pub(crate) mod channel;
 
 use crate::{
@@ -20,7 +19,7 @@ pub(crate) const LAG: Duration = Duration::from_millis(2500);
 const MAX_ANNOUNCEMENTS: usize = 128;
 /// How long an entry takes no call after a turn on it ended before its reply finished, with an
 /// announced call that never arrived. Gemini sets no known limit on how late such a call can
-/// come; this is a trial bound to measure live ("a call held across Stop", docs/status.md).
+/// come; this is a trial bound to measure live, with a call held across Stop.
 pub(crate) const OWED_FOR: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,6 +84,7 @@ static OWED: Mutex<[Option<Instant>; server::ENTRIES]> = Mutex::new([None; serve
 #[cfg(test)]
 pub(crate) fn forget_owed() {
     *OWED.lock().unwrap() = [None; server::ENTRIES];
+    *ENDED.lock().unwrap() = [None; server::ENTRIES]; // nor rest because that turn was cut off
 }
 
 /// Mark the entries this attempt announced calls through, but whose calls never arrived, as owed.
@@ -457,8 +457,8 @@ struct Candidate<'a> {
     slot: &'a mut Slot,
 }
 
-/// Strict attribution (docs/research/tool-call-attribution.md, "Require the receiving entry to
-/// equal the page's assigned entry"). A call that came through `entry` belongs only to the
+/// Strict attribution: the receiving entry must equal the page's assigned entry. A call that came
+/// through `entry` belongs only to the
 /// running turn assigned that entry, and only when nothing else running could have made it:
 /// no other turn announced a call through the same entry, no other turn's capture has a gap,
 /// and no earlier turn on the entry left an announced call unaccounted for.
@@ -642,7 +642,7 @@ async fn lookup(
 }
 
 /// Debug builds with PROGRAVITY_CALL_PROBE=1 log what binding sees, to measure the attribution
-/// directions live (docs/research/tool-call-attribution.md).
+/// directions live.
 #[cfg(debug_assertions)]
 pub fn probing() -> bool {
     std::env::var("PROGRAVITY_CALL_PROBE").as_deref() == Ok("1")

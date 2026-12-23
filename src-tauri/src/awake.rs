@@ -36,7 +36,7 @@ fn execution_state(awake: bool) -> windows::Win32::System::Power::EXECUTION_STAT
     if awake { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS }
 }
 
-/// Linux: hold a systemd sleep lock while a run is going (plan-mac-linux.md section 4). The lock
+/// Linux: hold a systemd sleep lock while a run is going. The lock
 /// lasts as long as the inhibitor child, which ends with the app thread that started it.
 #[cfg(target_os = "linux")]
 fn set_awake(awake: bool) {

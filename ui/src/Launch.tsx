@@ -1,11 +1,11 @@
 // The launch screen: the five startup steps live, until all are done or 2.5 s have passed (a first
-// run waits for all of them, owner 2026-12-14; otherwise the rest
+// run waits for all of them; otherwise the rest
 // then shows in the composer). A step that needs the user takes the whole window with one action.
 import { useShallow } from 'zustand/react/shallow';
 import { useState } from 'react';
 import { Check, ChevronRight, CircleAlert, Copy, LogIn, ShieldAlert, Wrench } from 'lucide-react';
 import { bridge, type StartupState, type StartupStep, type StartupStepId } from './tauri';
-import { cancelPendingSend, openSettings, showGemini, showNotice, useApp } from './store';
+import { cancelHeld, openSettings, showGemini, showNotice, useApp } from './store';
 import { Button, cx, Mark, SetupSteps } from './ui';
 
 export const STEP_LABEL: Record<StartupStep['id'], { doing: string; done: string }> = {
@@ -90,19 +90,37 @@ const NEED = {
 
 export const REPORT_NOTE = 'A short report about this app, Windows and the connection, made on this computer. It holds no chats, files, folder names or account details. Read it, then copy it into your message.';
 
-function FatalRestart() {
+/** What starting without a damaged file means. */
+const WITHOUT = {
+  'settings.json': 'Your settings and permission rules go back to their defaults. Your chats stay.',
+  'connection.json': 'You connect Gemini again as on a first start. Your chats stay.',
+  'schedules.json': 'Your schedules are gone from the app until you add them again. Your chats stay.',
+} as const;
+type FatalStart = NonNullable<StartupState['fatal']>;
+
+function FatalActions({ f }: { f: FatalStart }) {
   const [error, setError] = useState('');
+  const run = (cmd: 'startup_restart' | 'startup_without_file' | 'data_folder_open' | 'startup_quit') => () => {
+    setError(''); bridge.invoke(cmd, {}).catch(e => setError(String(e)));
+  };
   return (
-    <span className="flex flex-col gap-1">
-      <Button variant="primary" autoFocus className="h-9 px-4" onClick={() => { setError(''); bridge.invoke('startup_restart', {}).catch(e => setError(String(e))); }}>Restart Progravity</Button>
-      {error && <span role="alert" className="text-xs text-bad">{error}</span>}
-    </span>
+    <>
+      {f.file && <p className="mt-4 text-sm leading-relaxed text-text-2">Or start without {f.file}. {WITHOUT[f.file]} The damaged file is kept in the data folder.</p>}
+      <div className="mt-6 flex flex-wrap gap-2">
+        <Button variant="primary" autoFocus className="h-9 px-4" onClick={run('startup_restart')}>Restart Progravity</Button>
+        {f.file && <Button className="h-9 px-4" onClick={run('startup_without_file')}>Start without it</Button>}
+        {f.reason.startsWith('saved_state_') && <Button className="h-9 px-4" onClick={run('data_folder_open')}>Open data folder</Button>}
+        <Button className="h-9 px-4" onClick={run('startup_quit')}>Quit Progravity</Button>
+      </div>
+      {error && <p role="alert" className="mt-2 text-xs text-bad">{error}</p>}
+    </>
   );
 }
 
-/** The app could not start (its data folder, or a restart): what happened, Restart, Quit and the report.
+/** The app could not start (its data folder, or a restart): what happened, Restart, Quit and the report,
+ *  and for a data file its folder and, where nothing of the chats is lost, a start without it.
  *  Nothing else works in this state. */
-function Fatal({ f }: { f: NonNullable<StartupState['fatal']> }) {
+function Fatal({ f }: { f: FatalStart }) {
   const [copied, setCopied] = useState(false);
   const copy = () => { void navigator.clipboard.writeText(`${f.title}.\n\n${f.detail}`).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }); };
   return (
@@ -123,10 +141,7 @@ function Fatal({ f }: { f: NonNullable<StartupState['fatal']> }) {
           </div>
           <pre className="max-h-48 overflow-auto px-3 py-2.5 font-mono text-[12.5px] leading-snug break-words whitespace-pre-wrap text-text">{f.detail}</pre>
         </div>
-        <div className="mt-6 flex gap-2">
-          <FatalRestart />
-          <Button className="h-9 px-4" onClick={() => { bridge.invoke('startup_quit', {}).catch(() => {}); }}>Quit Progravity</Button>
-        </div>
+        <FatalActions f={f} />
         <details className="group mt-6 text-sm">
           <summary className="flex w-fit cursor-default list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
             Report a problem
@@ -193,18 +208,18 @@ export function Launch() {
 
 /** After launch, the step still running and a message waiting to go, in one line above the message box. */
 export function StartupLine() {
-  const { startup, pendingSend } = useApp(useShallow(s => ({ startup: s.startup, pendingSend: s.pendingSend })));
+  const { startup, held } = useApp(useShallow(s => ({ startup: s.startup, held: s.held.length })));
   const now = startup && !startup.ready ? startup.steps.find(s => s.status !== 'done') : undefined;
-  if (!now && !pendingSend) return null;
+  if (!now && !held) return null;
   return (
     <div role="status" className="pointer-events-auto mx-auto flex h-8 max-w-full items-center gap-2 rounded-full border border-line bg-surface px-3.5 text-xs text-text-2 shadow-[var(--pop-shadow)]">
       {now && <StepIcon s={now.status} />}
       <span className="truncate">
         {now ? (now.status === 'running' && now.detail ? now.detail : STEP_LABEL[now.id].doing + (now.status === 'failed' && now.detail ? `: ${now.detail}` : '')) : 'Waiting for Gemini to connect'}
-        {pendingSend && <span className="text-muted">{now ? '. Your message goes out once Gemini is ready' : ': your message goes out once it connects'}</span>}
+        {held > 0 && <span className="text-muted">{now ? `. ${held > 1 ? `Your ${held} messages go` : 'Your message goes'} out once Gemini is ready` : `: ${held > 1 ? `your ${held} messages go` : 'your message goes'} out once it connects`}</span>}
       </span>
       {now?.status === 'failed' && <StepAction step={now.id} action={now.action} compact />}
-      {pendingSend && <button type="button" onClick={cancelPendingSend} className="-mr-1.5 shrink-0 rounded-full px-2 py-0.5 font-medium text-text hover:bg-fill">Cancel</button>}
+      {held > 0 && <button type="button" onClick={cancelHeld} className="-mr-1.5 shrink-0 rounded-full px-2 py-0.5 font-medium text-text hover:bg-fill">{held > 1 ? 'Cancel all' : 'Cancel'}</button>}
     </div>
   );
 }

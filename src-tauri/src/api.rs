@@ -4,19 +4,24 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Webview};
 use tauri_plugin_opener::OpenerExt;
 
-/// Harness² is the Progravity team's own tool for improving Progravity, not a user feature
-/// (owner, 2026-12-13): the app shows and runs it only when started with PROGRAVITY_DEVELOPER=1.
+/// Started with PROGRAVITY_DEVELOPER=1, for the Progravity team's own tools.
 pub(crate) fn developer() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(test) || *ON.get_or_init(|| std::env::var("PROGRAVITY_DEVELOPER").is_ok_and(|v| v == "1"))
 }
 
-pub(crate) fn developer_only() -> Result<(), String> {
-    if developer() { Ok(()) } else { Err("Harness² is a developer tool. Start Progravity with PROGRAVITY_DEVELOPER=1 to use it.".into()) }
+/// Harness² is the team's own tool for improving Progravity, not a user feature: the app shows and
+/// runs it only in developer mode, and only in a build that has it.
+pub(crate) fn harness() -> bool {
+    cfg!(harness) && developer()
+}
+
+pub(crate) fn harness_only() -> Result<(), String> {
+    if harness() { Ok(()) } else { Err("Harness² is a developer tool. Start a development build of Progravity with PROGRAVITY_DEVELOPER=1 to use it.".into()) }
 }
 
 /// Delete every chat in the active Gemini account (Gemini's history, not Progravity's chats).
-/// Developer mode only: no button; the team uses it to empty a test account (owner 2026-12-15).
+/// Developer mode only: no button; the team uses it to empty a test account.
 #[tauri::command]
 pub async fn gemini_chats_delete_all(app: AppHandle, webview: Webview) -> Result<usize, String> {
     crate::attach::main_only(&webview)?;
@@ -30,28 +35,42 @@ pub fn state_get(app: AppHandle) -> Value {
     let relay = crate::relay::current(&app);
     json!({ "projects": store::projects(), "chats": store::chat_list(), "connection": connect::current(),
             "relay": relay.relay, "relayNotice": relay.relay_notice, "tokenKept": relay.token_kept,
-            "developer": developer() })
+            "developer": harness(), "running": crate::chat::running_reply() })
 }
 
-#[tauri::command]
-pub fn chat_get(id: String) -> Result<Value, String> {
-    let mut chat = store::owner_chat(&id).ok_or("That chat no longer exists.")?;
-    for event in chat.messages.iter_mut().flat_map(|m| &mut m.tools) {
+/// Make a saved message ready for the UI: its steps checked, its blocks in today's format.
+pub(crate) fn expose_message(m: &mut store::Message) {
+    for event in &mut m.tools {
         crate::tools::check_plan_event(event);
         crate::research::expose(event);
+    }
+    if m.format < crate::gemini::blocks::FORMAT {
+        crate::gemini::blocks::upgrade(&mut m.blocks);
+        if let Some(segments) = m.segments.as_mut() { crate::gemini::blocks::upgrade(segments); }
+    }
+}
+
+#[tauri::command(async)]
+pub fn chat_get(id: String) -> Result<Value, String> {
+    if !store::is_owners(&id) { return Err("That chat no longer exists.".into()); }
+    let mut chat = store::open_chat(&id)?;
+    chat.messages.iter_mut().for_each(expose_message);
+    // The app closed in the middle of this reply: its text so far is there, and is not the whole answer.
+    for m in chat.messages.iter_mut().filter(|m| m.partial && m.error.is_none() && !crate::chat::reply_is_running(&m.id)) {
+        m.error = Some("The app closed before Gemini finished this reply.".into());
     }
     // Internal hollow-origin continuation state stays strictly on disk and never reaches the UI.
     chat.hollow_token = None;
     chat.hollow_reply_id = None;
     chat.hollow_turn_index = 0;
     let unread = chat.unread();
-    for m in chat.messages.iter_mut().filter(|m| m.format < crate::gemini::blocks::FORMAT) {
-        crate::gemini::blocks::upgrade(&mut m.blocks);
-        if let Some(segments) = m.segments.as_mut() { crate::gemini::blocks::upgrade(segments); }
-    }
+    let input = chat.input.shown();
+    chat.background.clear();
     let mut chat = json!(chat);
     chat["unread"] = json!(unread);
-    crate::chat::interaction::expose_step(&mut chat["input"]);
+    chat["asks"] = json!(crate::chat::open_asks(&id));
+    chat["wakes"] = crate::chat::wake::state(&id);
+    chat["input"] = input;
     Ok(chat)
 }
 
@@ -65,7 +84,7 @@ pub fn chat_seen(app: AppHandle, webview: Webview, chat: Option<String>) -> Resu
         crate::notifications::set_viewed_chat(None);
         return Ok(());
     };
-    if store::owner_chat(&id).is_none() { return Err("That chat no longer exists.".into()); }
+    if !store::is_owners(&id) { return Err("That chat no longer exists.".into()); }
     crate::notifications::set_viewed_chat(Some(id.clone()));
     if crate::notifications::main_focused() { seen_on_focus(&app); }
     Ok(())
@@ -73,12 +92,14 @@ pub fn chat_seen(app: AppHandle, webview: Webview, chat: Option<String>) -> Resu
 
 /// The main window has focus: the chat it shows is seen.
 pub fn seen_on_focus(app: &AppHandle) {
-    let Some(id) = crate::notifications::viewed() else { return };
-    match store::mark_seen(&id) {
+    let Some(id) = crate::notifications::viewed().filter(|id| store::is_unread(id)) else { return };
+    let app = app.clone();
+    // The window's thread waits for no disk.
+    tauri::async_runtime::spawn_blocking(move || match store::mark_seen(&id) {
         Ok(Some(summary)) => { let _ = app.emit("chat-organized", summary); }
         Ok(None) => {}
         Err(e) => crate::log::add(format!("unread: {e}")),
-    }
+    });
 }
 
 #[tauri::command]
@@ -94,20 +115,28 @@ fn organize(app: &AppHandle, summary: Value) -> Value {
     summary
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_rename(app: AppHandle, webview: Webview, id: String, title: String) -> Result<Value, String> {
     crate::attach::main_only(&webview)?;
     store::organize_chat(&id, |chat| chat.rename(&title)).map(|summary| organize(&app, summary))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_pin(app: AppHandle, webview: Webview, id: String, pinned: bool) -> Result<Value, String> {
     crate::attach::main_only(&webview)?;
     store::organize_chat(&id, |chat| { chat.pinned = pinned; Ok(()) }).map(|summary| organize(&app, summary))
 }
 
+/// The mode the user picked for a chat that runs no reply of its own (`chat_set_permission` changes a
+/// running one, and the chat with it).
+#[tauri::command(async)]
+pub fn chat_choose_permission(app: AppHandle, webview: Webview, chat: String, permission: crate::chat::Permission) -> Result<Value, String> {
+    crate::attach::main_only(&webview)?;
+    crate::chat::choose_permission(&chat, permission).map(|summary| organize(&app, summary))
+}
+
 /// Keep Paused on the start-up list of interrupted chats: each reply stays as it is and is not listed again.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_keep_paused(app: AppHandle, webview: Webview, ids: Vec<String>) -> Result<(), String> {
     crate::attach::main_only(&webview)?;
     if ids.len() > 1000 { return Err("Too many chats at once.".into()); }
@@ -118,13 +147,13 @@ pub fn chat_keep_paused(app: AppHandle, webview: Webview, ids: Vec<String>) -> R
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_archive(app: AppHandle, webview: Webview, id: String, archived: bool) -> Result<Value, String> {
     crate::attach::main_only(&webview)?;
     crate::chat::organize_archive(&id, archived).map(|summary| organize(&app, summary))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_move(app: AppHandle, webview: Webview, id: String, project: String) -> Result<Value, String> {
     crate::attach::main_only(&webview)?;
     let _git = crate::git::mutation()?;
@@ -140,6 +169,7 @@ pub async fn chat_context(id: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || crate::tokens::chat(tokens, estimated)).await.map_err(|e| e.to_string())
 }
 
+/// Delete a chat: in Gemini at once (notebooks.rs), here into the bin for 30 days (chat/bin.rs).
 #[tauri::command]
 pub async fn chat_delete(app: AppHandle, webview: Webview, id: String) -> Result<(), String> {
     crate::attach::main_only(&webview)?;
@@ -154,7 +184,7 @@ pub async fn chat_delete(app: AppHandle, webview: Webview, id: String) -> Result
     let chat = worktree.map(|worktree| (id.clone(), worktree)).into_iter().collect();
     let checkouts = crate::git::prepare_chat_deletion(&project, chat).await?;
     let conversations = store::conversations(|c| c.id == id || c.parent.as_deref() == Some(id.as_str()));
-    let dropped = crate::notebooks::forget(&app, conversations, &[], || store::delete_chat(&id))?;
+    let dropped = crate::notebooks::forget(&app, conversations, &[], || store::bin_chat(&id))?;
     crate::notebooks::kick(&app);
     crate::chat::interaction::withdrawn(&app, &dropped);
     crate::agents::forget(|job| job.parent == id);
@@ -170,41 +200,67 @@ pub async fn chat_delete(app: AppHandle, webview: Webview, id: String) -> Result
 #[tauri::command]
 pub async fn project_add(webview: tauri::Webview, path: String) -> Result<store::Project, String> {
     crate::attach::main_only(&webview)?;
-    let root = std::fs::canonicalize(&path).map_err(|_| "This folder could not be opened.")?;
+    Ok(store::add_project(project_folder(&path)?))
+}
+
+/// A folder that may be a project, as the store keeps it. Also for one that comes back with a chat from
+/// the bin or out of an export, so none gets in by a way with fewer checks.
+pub(crate) fn project_folder(path: &str) -> Result<String, String> {
+    let root = std::fs::canonicalize(path).map_err(|_| "This folder could not be opened.")?;
     if !root.is_dir() {
         return Err("Choose a folder for the project.".into());
     }
     crate::tools::check_project_root(&root)?;
-    let home = std::env::var_os("USERPROFILE").and_then(|h| std::fs::canonicalize(h).ok());
-    if too_wide(&root, home.as_deref()) {
-        return Err("Choose a project folder, not a whole drive or your user folder: Gemini could then read everything in it.".into());
-    }
-    Ok(store::add_project(crate::browse::display_path(&root)))
+    not_too_wide(&root, "project")?;
+    Ok(crate::browse::display_path(&root))
 }
 
-/// A drive root or the user folder holds far more than a project, credentials included
-/// (security review 2026-12-13). Folders inside them are fine.
+/// Asked when a folder is added (`root` is canonical); one added earlier stays.
+fn not_too_wide(root: &std::path::Path, kind: &str) -> Result<(), String> {
+    let home = std::env::var_os("USERPROFILE").and_then(|h| std::fs::canonicalize(h).ok());
+    if too_wide(root, home.as_deref()) {
+        return Err(format!("Choose a {kind} folder, not a whole drive or your user folder: Gemini could then read everything in it."));
+    }
+    Ok(())
+}
+
+/// A drive root, the user folder or a folder that holds it (`C:\Users`) holds far more than a
+/// project, credentials included (security review 2026-12-13). Folders inside them are fine.
 fn too_wide(root: &std::path::Path, home: Option<&std::path::Path>) -> bool {
-    root.parent().is_none() || home == Some(root)
+    root.parent().is_none() || home.is_some_and(|home| home.starts_with(root))
 }
 
 #[test]
 fn a_drive_root_or_the_user_folder_is_too_wide_for_a_project() {
     use std::path::Path;
-    let home = Path::new(r"C:\Users\someone");
-    assert!(too_wide(Path::new(r"C:\"), Some(home)));
-    assert!(too_wide(Path::new(r"\\?\D:\"), Some(home)));
-    assert!(too_wide(home, Some(home)));
-    assert!(!too_wide(&home.join("code").join("app"), Some(home)));
-    assert!(!too_wide(Path::new(r"D:\work"), None));
+    let (drives, users, elsewhere) = if cfg!(windows) { (&[r"C:\", r"\\?\D:\"][..], r"C:\Users", r"D:\work") }
+        else { (&["/"][..], "/home", "/srv/work") };
+    let home = Path::new(users).join("someone");
+    for drive in drives { assert!(too_wide(Path::new(drive), Some(&home)) && too_wide(Path::new(drive), None), "{drive}"); }
+    assert!(too_wide(&home, Some(&home)));
+    assert!(too_wide(Path::new(users), Some(&home)), "a folder that holds the user folder");
+    assert!(!too_wide(&home.join("code").join("app"), Some(&home)));
+    assert!(!too_wide(&Path::new(users).join("some"), Some(&home)), "a name that only starts the same");
+    assert!(!too_wide(Path::new(elsewhere), Some(&home)) && !too_wide(Path::new(elsewhere), None));
 }
 
-/// Forget a project and its chats and clean up their managed Git worktrees.
+#[test]
+fn a_context_folder_follows_the_same_width_rule() {
+    let home = std::fs::canonicalize(std::env::var_os("USERPROFILE").unwrap()).unwrap();
+    for wide in [home.as_path(), home.parent().unwrap()] {
+        assert!(not_too_wide(wide, "context").unwrap_err().starts_with("Choose a context folder, not a whole drive"));
+    }
+    not_too_wide(&home.join("docs"), "context").unwrap();
+}
+
+/// Forget a project, delete its chats as `chat_delete` does and clean up their managed Git worktrees.
+/// Returns the chats that went to the bin, for Undo.
 #[tauri::command]
-pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Result<(), String> {
+pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Result<Vec<String>, String> {
     crate::attach::main_only(&webview)?;
-    #[cfg(windows)]
-    let (harness, results) = crate::harness::reserve_project_removal(&id).await?;
+    let started = store::now();
+    #[cfg(harness)]
+    let (harness, results, left) = crate::harness::reserve_project_removal(&id, developer()).await?;
     let _work = crate::update::project_work()?;
     let _git = crate::git::mutation()?;
     let _idle = crate::chat::reserve_workspace(&id, None)?;
@@ -214,10 +270,11 @@ pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Res
         .filter(|c| c.project == id && c.harness_run.is_none())
         .filter_map(|c| c.worktree.clone().map(|worktree| (c.id.clone(), worktree))).collect());
     let checkouts = crate::git::prepare_chat_deletion(&id, chats).await?;
-    crate::checks::forget_project(&id)?;
     let conversations = store::conversations(|c| c.project == id);
+    #[cfg(harness)]
+    let conversations = [conversations, left].concat();
     let dropped = crate::notebooks::forget(&app, conversations, std::slice::from_ref(&id), || store::remove_project(&id, || {
-        #[cfg(windows)]
+        #[cfg(harness)]
         {
             crate::harness::remove_results(results);
             drop(harness);
@@ -234,7 +291,7 @@ pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Res
     crate::chat::attention_changed(&app);
     tauri::async_runtime::spawn_blocking(crate::vision::preview::sweep);
     tauri::async_runtime::spawn_blocking(crate::tools::checkpoints::sweep);
-    Ok(())
+    Ok(crate::chat::bin::of_project(&id, started))
 }
 
 /// Show a project's folder in File Explorer. Only a known project's folder, never a path from the UI.
@@ -248,6 +305,8 @@ pub fn project_open(app: AppHandle, webview: Webview, id: String, chat: Option<S
 #[tauri::command]
 pub fn project_context_folder_add(webview: Webview, project: String, path: String) -> Result<store::Project, String> {
     crate::attach::main_only(&webview)?;
+    // A folder that cannot be opened gets its own answer below.
+    if let Ok(root) = std::fs::canonicalize(&path) { not_too_wide(&root, "context")?; }
     store::add_context_folder(&project, std::path::Path::new(&path))
 }
 
@@ -292,7 +351,7 @@ pub struct Settings {
     /// (commit), and in software the app still draws at 60 frames a second (measured 2026-12-01).
     pub hardware_acceleration: bool,
     /// How many subagents may run at once (1 to `MAX_SUBAGENTS`). Each runs on its own Gemini page with its own
-    /// custom-app entry (ADR 0006), linked on first use.
+    /// custom-app entry, linked on first use.
     pub subagents: u8,
     #[serde(deserialize_with = "notification_settings")]
     pub notifications: Notifications,
@@ -306,12 +365,13 @@ pub struct Settings {
     pub tray_note_shown: bool,
     /// Whether the user acknowledged the first-run data & risk notice (R7).
     pub privacy_accepted: bool,
-    /// The first-run choice between the stable address and the quick tunnel is made (owner,
-    /// 2026-12-14: privacy, then Cloudflare, then sign-in). Settings saved before 1.0.2 had no
+    /// The first-run choice between the stable address and the quick tunnel is made
+    /// (the order is privacy, then Cloudflare, then sign-in). Settings saved before 1.0.2 had no
     /// such step, so a missing value counts as made.
     #[serde(default = "made")]
     pub connection_chosen: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(deserialize_with = "crate::permissions::saved_rules")]
     pub permission_rules: Vec<crate::permissions::PermissionRule>,
     #[serde(default)]
     pub local_bridge_enabled: bool,
@@ -322,14 +382,16 @@ pub struct Settings {
     #[serde(default = "harness_weekly_default")]
     pub harness_weekly: u8,
     /// The model and thinking level of every Harness² chat, matched by name against Gemini's live
-    /// menu (owner, 2026-12-19: Helium High for every role). A run records them when it starts.
+    /// menu (Helium High for every role by default). A run records them when it starts.
     #[serde(default = "harness_model_default")]
     pub harness_model: String,
     #[serde(default = "harness_level_default")]
     pub harness_level: String,
-    /// Keep Progravity's chats in Gemini notebooks, one per project (notebooks.rs). On by default
-    /// (owner, 2026-12-19).
+    /// Keep Progravity's chats in Gemini notebooks, one per project (notebooks.rs). On by default,
+    /// so Gemini's own history stays tidy.
     pub notebooks: bool,
+    /// Background work that ends sends the chat's next message by itself (chat/wake.rs).
+    pub wake_chats: bool,
 }
 
 fn made() -> bool { true }
@@ -347,9 +409,13 @@ pub enum ReplyNotifications {
     Always,
 }
 
+// A word a newer version may have saved (`store::word_or`).
+fn saved_replies<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ReplyNotifications, D::Error> { store::word_or(d, ReplyNotifications::Background) }
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Notifications {
+    #[serde(deserialize_with = "saved_replies")]
     pub replies: ReplyNotifications,
     pub approvals: bool,
     pub questions: bool,
@@ -375,13 +441,13 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true } }
+    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true } }
 }
 
 /// The most subagents at once: one per extra relay entry (`gemini::PAGES` is the main page and three
-/// more). Owner, 2026-12-06, kept 2 because a third parallel `start_agent` hung in Gemini's consent
+/// more). It was 2 while a third parallel `start_agent` hung in Gemini's consent
 /// card under the page engine; under the hollow engine three started in one step ran at once and
-/// answered right (release build, 2026-12-12), so the owner's "fix and extend it" raised it to 3.
+/// answered right (release build, 2026-12-12), which raised it to 3.
 pub const MAX_SUBAGENTS: u8 = 3;
 
 /// Subagents at once, as saved (1 to `MAX_SUBAGENTS`).
@@ -428,6 +494,23 @@ pub fn load_settings() -> Result<(), String> {
 /// Settings are validated on startup and published only after a successful save.
 pub fn settings() -> Settings {
     loaded_settings().unwrap_or_default()
+}
+
+/// Tests only: this many subagents at once, until the guard drops.
+#[cfg(test)]
+pub(crate) fn test_subagents(n: u8) -> impl Drop { test_settings(move |s| s.subagents = n) }
+
+/// Tests only: other settings, until the guard drops.
+#[cfg(test)]
+pub(crate) fn test_settings<F: FnOnce(&mut Settings)>(change: F) -> impl Drop + use<F> {
+    struct Restore(Option<Settings>);
+    impl Drop for Restore {
+        fn drop(&mut self) { *SETTINGS.lock().unwrap() = self.0.take(); }
+    }
+    let mut current = SETTINGS.lock().unwrap();
+    let before = Restore(current.clone());
+    change(current.get_or_insert_default());
+    before
 }
 
 pub fn loaded_settings() -> Option<Settings> {
@@ -561,6 +644,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
         tauri::Manager::state::<crate::server::Shared>(&app).lock().unwrap().prepare_workers(count);
     }
     if notebooks_on { crate::notebooks::kick(&app); }
+    crate::chat::interaction::wake_queue();
     Ok(())
 }
 

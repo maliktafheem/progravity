@@ -1,4 +1,4 @@
-//! Persistent, single-run Harness² scheduler (design: docs/research/harness2-2026-12-10.md).
+//! Persistent, single-run Harness² scheduler.
 //! Base → Propose (INV, DOM) → Probe → Compose → Final → blind Select → Reflect → Done.
 mod blind;
 mod evidence;
@@ -483,22 +483,32 @@ fn get(run: &str) -> Result<Run, String> {
         .ok_or("Unknown harness run.".into())
 }
 
+/// The run's conversations still on Gemini.
+fn undeleted(run: &Run) -> Vec<String> {
+    conversations(run).into_iter().filter(|path| !run.deleted.contains(path)).collect()
+}
+
+fn unfinished(run: &Run) -> bool {
+    !run.terminal() || run.in_flight || !undeleted(run).is_empty()
+}
+
+/// Run folders to delete with the project, and Gemini conversations to delete with it. With
+/// developer mode off nothing advances or shows a run, so an unfinished one goes too instead of
+/// holding the project for good.
 pub(crate) async fn reserve_project_removal(
     project: &str,
-) -> Result<(tokio::sync::MutexGuard<'static, ()>, Vec<PathBuf>), String> {
+    developer: bool,
+) -> Result<(tokio::sync::MutexGuard<'static, ()>, Vec<PathBuf>, Vec<String>), String> {
     let guard = CONTROL.lock().await;
     let mut results = Vec::new();
+    let mut left = Vec::new();
     for run in read_runs(Some(project))? {
-        if !run.terminal()
-            || run.in_flight
-            || conversations(&run)
-                .iter()
-                .any(|path| !run.deleted.contains(path))
-        {
+        if developer && unfinished(&run) {
             return Err(
                 "Finish the harness run and its Gemini cleanup before removing the project.".into(),
             );
         }
+        left.extend(undeleted(&run));
         if !run.local_cleaned {
             clean_local(&run)?;
         }
@@ -510,7 +520,7 @@ pub(crate) async fn reserve_project_removal(
     if id(project) && folder.exists() {
         results.push(folder);
     }
-    Ok((guard, results))
+    Ok((guard, results, left))
 }
 
 fn reserve_result(dir: &Path, results: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -552,22 +562,23 @@ fn aborted_project_removal_leaves_the_review_copy_intact() {
     assert!(!result.exists());
 }
 
+/// With developer mode off, the account's unfinished runs end here: without the account nothing can
+/// go on or delete their conversations.
 pub(crate) async fn reserve_account_removal(
+    app: &AppHandle,
     account: &str,
+    developer: bool,
 ) -> Result<tokio::sync::MutexGuard<'static, ()>, String> {
     let guard = CONTROL.lock().await;
-    if read_runs(None)?
-        .iter()
-        .filter(|run| run.account == account)
-        .any(|run| {
-            !run.terminal()
-                || run.in_flight
-                || conversations(run)
-                    .iter()
-                    .any(|path| !run.deleted.contains(path))
-        })
-    {
-        return Err("Stop the harness run and finish its Gemini cleanup before removing its Google account.".into());
+    let runs = read_runs(None)?.into_iter().filter(|run| run.account == account && unfinished(run));
+    for mut run in runs {
+        if developer {
+            return Err("Stop the harness run and finish its Gemini cleanup before removing its Google account.".into());
+        }
+        if !run.terminal() { run.stage = Stage::Stopped; }
+        run.in_flight = false;
+        run.deleted = conversations(&run);
+        save(app, &run)?;
     }
     Ok(guard)
 }
@@ -703,7 +714,7 @@ pub(crate) async fn harness_run_start(
     task: Option<String>,
 ) -> Result<Run, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     start(&app, project, chat, task).await
 }
 
@@ -715,7 +726,7 @@ pub(crate) async fn start(
     task: Option<String>,
 ) -> Result<Run, String> {
     // The command and the scheduler both start here.
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     let _guard = CONTROL.lock().await;
     if read_runs(None)?
         .iter()
@@ -792,19 +803,12 @@ pub(crate) async fn start(
 }
 
 #[tauri::command]
-pub(crate) async fn harness_run_get(webview: Webview, run: String) -> Result<Run, String> {
-    crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
-    get(&run).map(with_waiting)
-}
-
-#[tauri::command]
 pub(crate) async fn harness_run_list(
     webview: Webview,
     project: String,
 ) -> Result<Vec<Run>, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     if !id(&project) {
         return Err("Invalid project identifier.".into());
     }
@@ -825,7 +829,7 @@ async fn change(
     action: Action,
 ) -> Result<Run, String> {
     crate::attach::main_only(webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     let _guard = CONTROL.lock().await;
     let mut run = get(id)?;
     if run.terminal() {
@@ -1254,8 +1258,7 @@ async fn step(app: &AppHandle, mut run: Run) -> Result<(), String> {
         let joined = |result: Result<Result<jobs::Done, String>, _>| {
             result.unwrap_or_else(|_| Err("A run step ended unexpectedly.".to_owned()))
         };
-        // Two hidden chats at once overlap their tool turns, which waits for the attribution fix
-        // (docs/status.md, Next 1): until then they run one after another.
+        // Side by side where this app may run subagents at once, else one after another.
         if crate::agents::enabled() {
             let handles: Vec<_> = assigned.iter().map(spawn).collect();
             for handle in handles {
@@ -1503,21 +1506,8 @@ pub(crate) struct Workspace {
     pub source_git: Vec<PathBuf>,
 }
 
-fn paths(chat: &store::Chat) -> impl Iterator<Item = &str> {
-    chat.url
-        .as_deref()
-        .into_iter()
-        .chain(chat.previous_urls.iter().map(String::as_str))
-        .chain(
-            chat.messages
-                .iter()
-                .filter_map(|m| m.receipt.as_ref())
-                .flat_map(|r| {
-                    r.attempts
-                        .iter()
-                        .filter_map(|a| a.conversation_path.as_deref())
-                }),
-        )
+fn paths(chat: &store::Row) -> impl Iterator<Item = &str> {
+    chat.conversations().chain(&chat.tried).map(String::as_str)
 }
 
 /// The run's model and level as Gemini's live menu spells them, when the account offers both.
@@ -1570,8 +1560,8 @@ fn the_run_model_comes_from_the_setting_and_an_unavailable_one_fails_the_preflig
     assert!(serde_json::from_value::<Run>(saved).unwrap().model.is_none());
 }
 
-fn owned_conversations(run: &Run, chats: &[store::Chat]) -> Vec<String> {
-    let is_owned = |chat: &store::Chat| {
+fn owned_conversations(run: &Run, chats: &[store::Row]) -> Vec<String> {
+    let is_owned = |chat: &store::Row| {
         chat.project == run.project
             && chat.harness_run.as_deref() == Some(&run.id)
             && run.chats.contains(&chat.id)
@@ -1879,12 +1869,12 @@ fn hidden_attempt_uses_only_its_run_checkout_and_cleanup_preserves_owner_files()
 fn history_cleanup_excludes_owner_and_other_account_conversations() {
     use serde_json::json;
     let mut run = test_run();
-    let make = |id: &str, account: &str, run: Option<&str>, url: &str| -> store::Chat {
-        serde_json::from_value(
+    let make = |id: &str, account: &str, run: Option<&str>, url: &str| -> store::Row {
+        store::Row::of(&serde_json::from_value::<store::Chat>(
             json!({"id":id,"project":"Project00001","title":"t","account_id":account,
             "harness_run":run,"url":url,"updated":1,"messages":[]}),
         )
-        .unwrap()
+        .unwrap())
     };
     let owned = "/app/aaaabbbb";
     let unrelated = "/app/ccccdddd";

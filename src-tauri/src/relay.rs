@@ -1,7 +1,6 @@
 //! Stable public address: a relay (relay/worker.js) on the user's own Cloudflare account. Set up
 //! from the app with an API token kept in the protected connection file for future upgrades.
 //! The app answers relayed requests over a WebSocket with its own router.
-//! Design and limits: docs/research/stable-address.md.
 use crate::{gemini::hollow::append_hollow_log, log, server, winhttp::WebSocket};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +16,9 @@ static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const WORKER: &str = include_str!("../relay/worker.js");
 const SCRIPT: &str = "progravity";
 const LEGACY_SCRIPT: &str = "gemini-on-steroids";
-pub(crate) const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 6;
+/// Requests one entry answers at once: the Worker's 8 for accepted credentials and 4 for the rest.
+pub(crate) const SLOTS: usize = 12;
 const API: &str = "api.cloudflare.com";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -53,7 +54,7 @@ pub struct Conf {
     /// restart: Google keeps the entry and refreshes its token, so nothing is needed in Gemini.
     #[serde(default)]
     pub linked: Option<String>,
-    /// The tool names Gemini read when the entry was linked (`tools::fingerprint`). Google keeps
+    /// The tools Gemini read when the entry was linked, with their arguments (`tools::fingerprint`). Google keeps
     /// that list and sends a call only to an entry whose list has the tool: after an update added
     /// generate_video, Gemini sent it to another, newer entry, whose card this chat's turn had to
     /// refuse (live 2026-12-15). A different list links the entry again.
@@ -159,7 +160,7 @@ fn confirmed_refusal(credential: &Credential, error: &SetupError,
     }
 }
 
-/// The Worker of entry `i` (ADR 0006): each entry has its own host, since Gemini keeps one link
+/// The Worker of entry `i`: each entry has its own host, since Gemini keeps one link
 /// per host.
 pub fn script(i: usize) -> String { script_name(SCRIPT, i) }
 pub fn legacy_script(i: usize) -> String { script_name(LEGACY_SCRIPT, i) }
@@ -293,6 +294,17 @@ impl Setup {
     }
 }
 
+const TAKEN: &str = "Another computer, or an earlier installation, already uses this Cloudflare account's address, and only one can. \
+    To use it here, which disconnects the other one, paste the token and set it up once more.";
+
+/// Whether the account already runs our Workers and this PC did not set them up: replacing them
+/// takes the address from the installation that did.
+fn taken_elsewhere(saved: &server::Saved, a: &Account) -> bool {
+    let here = saved.relay_setup.as_ref().is_some_and(|s| s.account == a.id && s.subdomain == a.subdomain)
+        || (0..server::ENTRIES).any(|i| saved.entry(i).relay.as_ref().is_some_and(|r| r.origin == a.origin(i)));
+    !here && (0..server::ENTRIES).any(|i| a.scripts.iter().any(|s| s["id"] == script(i)))
+}
+
 fn save_setup(state: &server::Shared, setup: &Setup) -> Result<(), String> {
     state.lock().unwrap().update_saved(|saved| saved.relay_setup = Some(setup.clone()))
 }
@@ -421,6 +433,11 @@ pub async fn relay_setup(app: AppHandle, token: String) -> Result<(), String> {
         state.lock().unwrap().save()?;
         let token = input.trim();
         let a = account(token, account_id(token)?)?;
+        // Said once per account; setting up again after that is the answer.
+        static WARNED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+        if taken_elsewhere(&state.lock().unwrap().saved, &a) && WARNED.lock().unwrap().replace(a.id.clone()).as_ref() != Some(&a.id) {
+            return Err(TAKEN.into());
+        }
         let result = deploy(&handle, &state, token, &a, false);
         finish_setup(&state, result, Credential { account: a.id, token: Zeroizing::new(token.to_owned()) })
     }).await.map_err(|e| e.to_string())?;
@@ -428,6 +445,8 @@ pub async fn relay_setup(app: AppHandle, token: String) -> Result<(), String> {
     result.map_err(|e| if matches!(e, SetupError::Api { .. }) && e.auth_refusal() {
         // Refused before any Worker step, so nothing changed; a kept token stays (finish_setup runs only on success).
         "Cloudflare did not accept this token. Create one with the link above and paste it here.".into()
+    } else if matches!(&e, SetupError::Local(said) if said == TAKEN) {
+        TAKEN.into()
     } else { format!("{e} Choose Set up again to finish.") })
 }
 
@@ -535,7 +554,7 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
         let ws = ws.clone();
         std::thread::spawn(move || while let Some(m) = ws.recv() { if tx.blocking_send(m).is_err() { break; } })
     };
-    let (send, mut outgoing) = tokio::sync::mpsc::channel::<String>(9);
+    let (send, mut outgoing) = tokio::sync::mpsc::channel::<String>(SLOTS + 1);
     let writer = async {
         while let Some(out) = outgoing.recv().await {
             let ws = ws.clone();
@@ -757,6 +776,26 @@ mod tests {
     }
 
     #[test]
+    fn workers_this_pc_did_not_set_up_belong_to_another_installation() {
+        let dir = crate::test_dir::test_dir();
+        let state = server::load(dir.path().join("connection.json")).unwrap();
+        let mut saved = state.lock().unwrap().saved.clone();
+        let account = |scripts: &[String]| Account { id: "1".repeat(32), subdomain: "example".into(), scripts: scripts.iter().map(|s| json!({ "id": s })).collect() };
+        assert!(!taken_elsewhere(&saved, &account(&["my-own-worker".into()])), "a new address is free");
+        let used = account(&[script(2)]);
+        assert!(taken_elsewhere(&saved, &used));
+        // This PC's own setup, begun or finished, is no other installation.
+        saved.relay_setup = Some(Setup::resume(&saved, &used, false).unwrap());
+        assert!(!taken_elsewhere(&saved, &used));
+        saved.relay_setup = None;
+        let conf = |origin: String| Conf { origin, secret: "s".into(), linked: None, tools: None, title: String::new(), set_up_at: None, set_up_version: None };
+        saved.entry_mut(0).relay = Some(conf(used.origin(0)));
+        assert!(!taken_elsewhere(&saved, &used));
+        saved.entry_mut(0).relay = Some(conf("https://progravity.other.workers.dev".into()));
+        assert!(taken_elsewhere(&saved, &used), "moving to an account another PC uses");
+    }
+
+    #[test]
     fn publishing_status_expires_even_during_repeated_403s() {
         let forbidden = || "the relay answered 403".to_string();
         let (publishing, retry_fast) = connect_error(forbidden(), Some(100), 120_099);
@@ -842,7 +881,7 @@ mod tests {
 /// Worker's `/connect` protocol (`relay/worker.js`): the Bearer secret, the version header,
 /// text frames, `ping`/`pong`. Unix only: it uses the same WebSocket client the app uses there
 /// (tokio-tungstenite), which also serves the fake; on Windows the app's client is WinHTTP and
-/// these cases stay live (docs/testing.md). Only real Cloudflare and the network stay live.
+/// these cases stay live checks. Only real Cloudflare and the network stay live.
 #[cfg(all(test, not(windows)))]
 mod fake_relay {
     use super::*;
@@ -977,7 +1016,7 @@ mod fake_relay {
     /// Runs `keep` for the fake relay; dropping the returned receiver stops it.
     fn keep_with(conf: Conf, router: axum::Router) -> (tokio::sync::watch::Receiver<Result<(), String>>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = tokio::sync::watch::channel(Err(CONNECTING.to_string()));
-        let slots = Arc::new(tokio::sync::Semaphore::new(8));
+        let slots = Arc::new(tokio::sync::Semaphore::new(SLOTS));
         let task = tokio::spawn(keep(crate::gemini::sim::app(), ENTRY, conf, router, Arc::new(tx), slots));
         (rx, task)
     }
@@ -1078,6 +1117,11 @@ mod fake_relay {
         assert_eq!(answer["status"], 401);
         assert!(answer["headers"].to_string().contains("invalid_token"), "Google is asked to sign in again");
         assert!(*repair.borrow(), "the expired token of the current grant starts the re-link");
+        // The Worker asks about an unknown credential without the body (worker.js): a valid one gets
+        // past the check and fails on the empty body.
+        let bearer = format!("Bearer {}", server::test_access(&state, ENTRY));
+        conn.request("3", "POST", "/mcp", &[("authorization", bearer.as_str()), ("content-type", "application/json")]);
+        assert_eq!(conn.answer().await.unwrap()["status"], 200);
         stop(up, task).await;
     }
 

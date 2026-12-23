@@ -12,8 +12,7 @@ use validate::Files;
 const LIBRARY_CONTEXT: usize = 64 * 1024;
 /// A task run's prompt template, in the run chat's folder next to `checkout/`.
 pub(crate) const PROMPT_BESIDE_CHECKOUT: &str = "system-prompt.md";
-/// How a turn's error starts when Gemini's usage limit cut it off (`chat.rs` writes it).
-pub(super) const USAGE_LIMIT: &str = "Gemini usage limit: ";
+pub(super) use crate::chat::USAGE_LIMIT;
 /// Tools an editor may use: read and write inside its own folder.
 const EDITOR_TOOLS: [&str; 9] = [
     "list_files",
@@ -315,7 +314,7 @@ pub(super) fn shared_library() -> Result<PathBuf, String> {
 }
 
 /// Progravity's tool descriptions, for editors to read: they reach every project too, but a run
-/// cannot test an edit to them yet (research/harness2-2026-12-10.md, section 8.2).
+/// cannot test an edit to them yet.
 fn tool_reference() -> String {
     let mut text = String::from("# Progravity's tool descriptions (read only)\n\nGemini reads these with every conversation, in every project. A run cannot test an edit to them yet, so they are not on the harness surface: put an idea for one in your notes, marked \"not tested\".\n");
     for tool in crate::tools::advertised().as_array().into_iter().flatten() {
@@ -378,7 +377,7 @@ fn context(run: &Run, dir: &Path, root: &Path, working: bool) -> Result<(), Stri
             )?;
         }
     }
-    // Lessons about Progravity's own prompt, from runs on every project (section 8.2).
+    // Lessons about Progravity's own prompt, from runs on every project.
     if let Some(shared) = read_text(&shared_library()?.join("EXPERIENCE.md"))?.filter(|t| !t.trim().is_empty()) {
         write(&context.join("library").join("progravity").join("EXPERIENCE.md"), tail(&shared, LIBRARY_CONTEXT).as_bytes())?;
     }

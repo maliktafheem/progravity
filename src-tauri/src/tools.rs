@@ -8,6 +8,8 @@ use std::{
     time::SystemTime,
 };
 
+pub(crate) mod arguments;
+mod edit;
 pub(crate) mod search;
 pub(crate) mod checkpoints;
 
@@ -37,7 +39,7 @@ tokio::task_local! {
 
 pub async fn call_admitted(mut a: crate::chat::Admit, name: &str, args: &Value) -> Result<Value, String> {
     if crate::mcp_client::TOOLS.contains(&name) {
-        if !well_typed(name, args) { return Err("Invalid MCP tool arguments.".into()); }
+        arguments::check(name, args)?;
         let info = crate::chat::run_info(a.dest.turn).ok_or(crate::chat::STOPPED)?;
         return tokio::select! {
             biased;
@@ -58,6 +60,7 @@ pub async fn call_admitted(mut a: crate::chat::Admit, name: &str, args: &Value) 
 /// Run a tool for `owner` in its canonical project folder, answering before `deadline`.
 pub async fn call_in(owner: String, root: PathBuf, deadline: std::time::Instant, name: &str, args: &Value) -> Result<Value, String> {
     let context = context_argument(name, args)?;
+    arguments::check(name, args)?;
     if name == "view_media" {
         let path = args["path"].as_str().ok_or("path is missing.")?.to_string();
         let check = tokio::task::spawn_blocking(move || {
@@ -190,40 +193,6 @@ fn replacements(args: &Value) -> Result<Vec<Replacement>, String> {
     }).collect()
 }
 
-fn replace(text: &str, edit: &Replacement) -> Result<(String, usize), String> {
-    let crlf = |t: &str| t.replace("\r\n", "\n").replace('\n', "\r\n");
-    // Preserve the existing edit convention for model text copied from a Windows file.
-    let normalized;
-    let (old, new) = if !text.contains(&edit.old) && text.contains("\r\n") {
-        normalized = (crlf(&edit.old), crlf(&edit.new));
-        (&normalized.0, &normalized.1)
-    } else {
-        (&edit.old, &edit.new)
-    };
-    let windows_new;
-    let new = if new.contains('\n') && text.contains("\r\n")
-        && text.match_indices('\n').all(|(i, _)| i > 0 && text.as_bytes()[i - 1] == b'\r') {
-        windows_new = crlf(new);
-        &windows_new
-    } else { new };
-    let mut matches = text.match_indices(old);
-    let Some((first, _)) = matches.next() else {
-        return Err("old_string was not found. Read the file again and copy the text exactly.".into());
-    };
-    let n = 1 + matches.count();
-    if n > 1 && !edit.all {
-        return Err(format!("old_string occurs {n} times. Include more surrounding lines, or set replace_all."));
-    }
-    if !edit.all && text[first + old.chars().next().unwrap().len_utf8()..].contains(old) {
-        return Err("old_string has overlapping matches. Include more surrounding lines, or set replace_all.".into());
-    }
-    let size = text.len() - n * old.len();
-    if size.saturating_add(n.saturating_mul(new.len())) > MAX_EDIT_BYTES {
-        return Err("The replacement would exceed the 2 MiB edit limit.".into());
-    }
-    Ok((text.replace(old, new), n))
-}
-
 // Remember the latest edit per chat and file. Bound the total across all chats.
 const MAX_RECENT_EDITS: usize = 32;
 static LAST_EDIT: Mutex<VecDeque<Edit>> = Mutex::new(VecDeque::new());
@@ -251,7 +220,10 @@ fn seen_version(f: &Path, version: Option<FileVersion>) -> bool {
     }))
 }
 
+/// The most text one result carries.
 pub(crate) const MAX_READ: u64 = 256 * 1024;
+/// The largest text file the read and search tools open; Gemini reads a large one in parts.
+pub(crate) const MAX_FILE: u64 = 8 * 1024 * 1024;
 /// Left out of discovery as noise; still readable by the single-file tool.
 const HIDDEN: &[&str] = &["node_modules", "target"];
 
@@ -265,7 +237,7 @@ pub(crate) fn dimmed(name: &str) -> bool {
 
 /// Names Gemini may never reach, in any letter case: Git internals, SSH keys, the app's own data
 /// folder (sign-in, relay secrets, chats) when a project contains it, secret files.
-fn blocked(name: &str) -> bool {
+pub(crate) fn blocked(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     n == ".git" || n == ".ssh" || private_app_dir(name) || n.starts_with(".progravity-edit-") || n.starts_with(".gos-edit-")
         || n.starts_with(".env") || n.contains(':')
@@ -302,11 +274,15 @@ pub(crate) fn valid_name(name: &str, pattern: bool) -> bool {
 
 pub(crate) fn check_rel(rel: &Path, pattern: bool) -> Result<(), String> {
     let text = rel.to_str().ok_or("Path is not Unicode.")?;
-    if text.starts_with(['/', '\\'])
-        || text.split(['/', '\\']).any(|part| !matches!(part, "" | ".") && !valid_name(part, pattern))
-        || crate::agent_files::project_owner_config(text)
-    {
-        return Err("Path not allowed. Use a project-relative path without reserved or blocked names.".into());
+    if text.starts_with(['/', '\\']) {
+        return Err("Path not allowed. Use a path relative to the project folder.".into());
+    }
+    if let Some(part) = text.split(['/', '\\']).find(|part| !matches!(*part, "" | ".") && !valid_name(part, pattern)) {
+        let part: String = part.chars().filter(|c| !c.is_control()).take(80).collect();
+        return Err(format!("Path not allowed. Use a project-relative path; \"{part}\" is a reserved or blocked name."));
+    }
+    if crate::agent_files::project_owner_config(text) {
+        return Err("Path not allowed. Only the user can change this settings file.".into());
     }
     Ok(())
 }
@@ -315,7 +291,8 @@ pub(crate) fn check_rel(rel: &Path, pattern: bool) -> Result<(), String> {
 /// link named `notes.txt` cannot lead to `.env` or out of the project.
 fn check_canonical(root: &Path, canon: &Path) -> Result<(), String> {
     let inner = canon.strip_prefix(root).map_err(|_| "Path leaves the project.".to_string())?;
-    check_rel(inner, false)
+    // Not which name: the caller wrote another one, and a link or a short name led here.
+    check_rel(inner, false).map_err(|_| "Path not allowed. It leads to a reserved or blocked place.".into())
 }
 
 fn project_root() -> Result<PathBuf, String> {
@@ -510,8 +487,9 @@ pub(crate) fn resolve_existing(root: &Path, rel: &Path) -> Result<Option<PathBuf
 
 /// `.agents/ignore` hides files from Gemini, so Gemini may read it but never change it: emptying
 /// it would undo what it hides (security review 2026-12-13). The owner edits it outside the app.
-fn refuse_ignore_rules(rel: &str) -> Result<(), String> {
-    let parts: Vec<String> = rel.split(['/', '\\']).filter(|p| !matches!(*p, "" | ".")).map(str::to_ascii_lowercase).collect();
+/// Checked again on the resolved path, where an 8.3 name such as `AGENTS~1` has become `.agents`.
+fn refuse_ignore_rules(path: &Path) -> Result<(), String> {
+    let parts: Vec<String> = path.to_string_lossy().split(['/', '\\']).filter(|p| !matches!(*p, "" | ".")).map(str::to_ascii_lowercase).collect();
     if parts.windows(2).any(|w| w[0] == crate::agent_files::PROJECT_DIR && w[1] == "ignore") {
         return Err(".agents/ignore is the owner's: Gemini can read it but not change it.".into());
     }
@@ -521,12 +499,13 @@ fn refuse_ignore_rules(rel: &str) -> Result<(), String> {
 /// Like `resolve`, for a file that may not exist yet: the deepest existing part of the path must
 /// be inside the project and not blocked, and no part may be a broken link (a write would follow it).
 fn resolve_new(rel: &str) -> Result<PathBuf, String> {
-    refuse_ignore_rules(rel)?;
     let rel = Path::new(rel);
+    refuse_ignore_rules(rel)?;
     if !rel.components().any(|part| matches!(part, Component::Normal(_))) {
         return Err("path is empty.".into());
     }
     let path = resolve_at(&project_root()?, rel, true)?;
+    refuse_ignore_rules(&path)?;
     ignored_path(&path, path.is_dir())?;
     Ok(path)
 }
@@ -633,22 +612,47 @@ pub(crate) const SHARE_ALL: u32 = 1 | 2 | 4;
 pub(crate) const SHARE_EDIT: u32 = 1 | 4;
 
 fn check_text_size(meta: &std::fs::Metadata) -> Result<(), String> {
-    if !meta.is_file() || meta.len() > MAX_READ {
-        return Err("Not a readable text file (or larger than 256 KB).".into());
+    if !meta.is_file() || meta.len() > MAX_FILE {
+        return Err("Larger than 8 MB.".into());
     }
     Ok(())
 }
 
 fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.len() as u64 > MAX_READ {
-        return Err("Not a readable text file (or larger than 256 KB).".into());
+    if bytes.len() as u64 > MAX_FILE {
+        return Err("Larger than 8 MB.".into());
     }
     utf8_text(bytes)
 }
 
+const BINARY: &str = "File contains binary data.";
+
+fn utf16(bytes: &[u8]) -> Option<fn([u8; 2]) -> u16> {
+    match bytes {
+        [0xff, 0xfe, ..] => Some(u16::from_le_bytes),
+        [0xfe, 0xff, ..] => Some(u16::from_be_bytes),
+        _ => None,
+    }
+}
+
+/// A file's text: UTF-8, or UTF-16 with its byte order mark, as `>` in PowerShell 5.1 writes it.
 pub(crate) fn utf8_text(bytes: Vec<u8>) -> Result<String, String> {
+    if let Some(order) = utf16(&bytes) {
+        let units = bytes[2..].as_chunks::<2>().0.iter().map(|pair| order(*pair));
+        let mut text = String::with_capacity(bytes.len() / 2);
+        let mut chars = char::decode_utf16(units).peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                Ok('\0') => return Err(BINARY.into()),
+                Ok(c) => text.push(c),
+                Err(_) if chars.peek().is_none() => {} // a preview can end inside a character
+                Err(_) => return Err("File is not valid UTF-16 text.".into()),
+            }
+        }
+        return Ok(text);
+    }
     if bytes.contains(&0) {
-        return Err("File contains binary data.".into());
+        return Err(BINARY.into());
     }
     String::from_utf8(bytes).map_err(|_| "File is not UTF-8 text.".to_string())
 }
@@ -691,38 +695,6 @@ fn list_tree(root: &Path, dir: &str, depth: usize, ignores: &crate::agent_files:
 
 struct Tree { entries: Vec<String>, truncated: bool, unreadable: usize }
 
-/// The heading of the project tree in a chat's first message.
-pub(crate) const FIRST_TREE_HEADING: &str = "Project files, two levels deep (list_files shows more):";
-
-/// A compact project tree for a chat's first message (usage experiment, developer switch
-/// `PROGRAVITY_FIRST_TREE=1`): two levels, at most 200 entries and under 8 KiB. It hides what the
-/// file tools hide, and also `.gitignore`d paths and `node_modules`, using the rules a context
-/// folder's listing uses. None when the project cannot be listed.
-pub(crate) fn first_tree(root: &Path) -> Option<String> {
-    let ignores = crate::agent_files::ProjectIgnores::for_context(root).ok()?;
-    let tree = list_tree(root, "", 2, &ignores).ok()?;
-    Some(first_tree_text(tree))
-}
-
-fn first_tree_text(tree: Tree) -> String {
-    const ENTRIES: usize = 200;
-    const BYTES: usize = 8 * 1024 - 64; // room for the last line
-    let mut text = format!("\n{FIRST_TREE_HEADING}\n");
-    let mut shown = 0;
-    for entry in &tree.entries {
-        if shown == ENTRIES || text.len() + entry.len() + 1 > BYTES { break; }
-        text.push_str(entry);
-        text.push('\n');
-        shown += 1;
-    }
-    let more = tree.entries.len() - shown;
-    if more > 0 || tree.truncated {
-        let plus = if tree.truncated { "+" } else { "" };
-        text.push_str(&format!("… {more}{plus} more\n"));
-    }
-    text
-}
-
 /// The `list_files` result. A partial listing says so and how to narrow it, so Gemini does not
 /// take a cut list for the whole folder (repo review 2026-12-12).
 fn tree_result(rel: String, tree: Tree) -> Value {
@@ -737,15 +709,36 @@ fn tree_result(rel: String, tree: Tree) -> Value {
     result
 }
 
+/// What a read returns: the whole file, or the asked lines, as many as fit. A part says how long the
+/// file is and, when it stopped early, the line to go on from.
 fn read_result(path: &str, text: String, start: Option<u64>, end: Option<u64>) -> Value {
-    if start.is_none() && end.is_none() {
+    const LIMIT: usize = MAX_READ as usize;
+    if start.is_none() && end.is_none() && text.len() <= LIMIT {
         return json!({ "path": path, "content": text });
     }
+    let total = text.lines().count();
     let start = usize::try_from(start.unwrap_or(1).max(1)).unwrap_or(usize::MAX);
-    let end = end.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(text.lines().count());
-    let skip = start - 1;
-    let part = text.lines().skip(skip).take(end.saturating_sub(skip)).collect::<Vec<_>>().join("\n");
-    json!({ "path": path, "start_line": start, "end_line": end, "content": part })
+    let end = end.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(total);
+    let mut part = String::new();
+    let mut last = end;
+    for (i, line) in text.lines().enumerate().take(end).skip(start - 1) {
+        let first = i + 1 == start;
+        if part.len() + line.len() + 1 > LIMIT {
+            // A line that is too long on its own still shows its start.
+            if first { part.push_str(&line[..line.floor_char_boundary(LIMIT)]); }
+            last = if first { i + 1 } else { i };
+            break;
+        }
+        if !first { part.push('\n'); }
+        part.push_str(line);
+    }
+    let cut = part.len() == LIMIT || last < end;
+    let mut result = json!({ "path": path, "start_line": start, "end_line": last, "total_lines": total, "content": part });
+    if cut {
+        result["truncated"] = json!(true);
+        if last < total { result["next_start_line"] = json!(last + 1); }
+    }
+    result
 }
 
 pub(crate) fn open_plain_file(f: &Path, _share: u32) -> Result<(std::fs::File, std::fs::Metadata), String> {
@@ -779,6 +772,9 @@ async fn open_text(f: &Path, limit: u64, share: u32) -> Result<(std::fs::File, S
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(limit + 1).read_to_end(&mut bytes).await.map_err(|e| e.to_string())?;
     if bytes.len() as u64 > limit { return Err(too_large()); }
+    if share == SHARE_EDIT && utf16(&bytes).is_some() {
+        return Err("This file is UTF-16, which the file tools read but do not write. Save it as UTF-8 with a command first.".into());
+    }
     let text = utf8_text(bytes)?;
     let modified = modified.filter(|t| guard.metadata().and_then(|m| m.modified()).ok() == Some(*t));
     Ok((guard, text, modified))
@@ -854,9 +850,10 @@ fn write_new(rel: &str, bytes: &[u8]) -> Result<(), String> {
 /// Copy `from` to `rel` in `root` as a new file there, never a replacement, with a new file's checks:
 /// no link on the way and inside the project (a chat without a project moving into one).
 pub(crate) fn copy_new_into(root: &Path, rel: &Path, from: &Path) -> Result<PathBuf, String> {
-    refuse_ignore_rules(rel.to_str().ok_or("Path is not Unicode.")?)?;
+    refuse_ignore_rules(rel)?;
     let mut source = open_verified(from, std::fs::File::options().read(true)).map_err(|e| e.to_string())?;
     let to = resolve_at(root, rel, true)?;
+    refuse_ignore_rules(&to)?;
     if let Some(p) = to.parent() { make_parents(root, p)?; }
     let to = resolve_at(root, rel, true)?;
     let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(&to)
@@ -954,7 +951,7 @@ pub(crate) fn exec_shell() -> &'static str {
     #[cfg(not(windows))]
     return crate::shell::unix_shell_name();
     #[cfg(windows)]
-    return if crate::shell::is_pwsh() { "PowerShell 7" } else { "Windows PowerShell 5.1 (no && or ||: write a && b as a; if ($?) { b })" };
+    return if crate::shell::is_pwsh() { "PowerShell 7" } else { "Windows PowerShell 5.1 (no && or ||: write a && b as a; if ($?) { b }. Error output is already included: 2>&1 is not needed and makes $? false)" };
 }
 
 pub fn list() -> Value {
@@ -962,8 +959,8 @@ pub fn list() -> Value {
     let write = json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false });
     let shell = json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true });
     // Tool descriptions reach the model on every turn; the MCP server instructions do not (prompt.rs).
-    let exec = format!("Run {} in workdir relative to the project root. Waits up to yield_ms (default 30000, max 50000). expected_runtime_ms (default 120000, max 600000) ends the wait while the command keeps running. Use write_stdin with the running session_id. Do not start a second copy. Set keep_running: true for servers or watchers. Other commands expire 10 min after the turn or 60 min total. Never print secrets. Commit or push only when asked. Auto asks before commands that may delete files, discard Git changes, push, install software, change Git settings, touch .env, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects. Call ask_user first if a script or program does any of these.",
-        exec_shell());
+    let exec = format!("Run {} in workdir relative to the project root. Waits up to yield_ms (default 30000, max 50000). expected_runtime_ms (default 120000, max 600000) ends the wait while the command keeps running. Use write_stdin with the running session_id. Do not start a second copy. Only the main chat can use background or watch. Subagents poll with write_stdin. For a long build, test or deploy in the main chat set background: true. Follow the returned delivery instructions instead of polling. To hear of a line in a log or a server's output, set watch: plain text (any case) or /regex/, for example {} with watch: \"error\"; the app sends you the lines that match while you do nothing. watch_minutes (default 10, max 30) ends the watch, not the command. Set keep_running: true for servers or watchers. Other commands expire 60 min after their start, and those without background 10 min after the turn. Never print secrets. Commit or push only when asked. Auto asks before commands that may delete or overwrite files, discard Git changes, push, publish or deploy, install software, change Windows or Git settings, touch .env, keys, cloud logins, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects, and once before a program that is new to the project. If a script or program does any of these, call ask_user first. Subagents must report the risk to the parent instead of running it.",
+        exec_shell(), if cfg!(windows) { "Get-Content app.log -Wait -Tail 0" } else { "tail -n 0 -F app.log" });
     let mut list = json!([
         {
             "name": "list_files",
@@ -975,7 +972,7 @@ pub fn list() -> Value {
         {
             "name": "read_file",
             "title": "Read project file",
-            "description": "Read a UTF-8 text file (up to 256 KB). Optional 1-based start_line/end_line. For several files, use one read_many_files call instead.",
+            "description": "Read a UTF-8 text file (up to 8 MB). Optional 1-based start_line/end_line. One result carries up to 256 KB: when it is truncated, call again with start_line set to next_start_line. For several files, use one read_many_files call instead.",
             "inputSchema": { "type": "object", "required": ["path"], "properties": {
                 "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" } } },
             "annotations": ro
@@ -1014,7 +1011,7 @@ pub fn list() -> Value {
         {
             "name": "glob",
             "title": "Find project files",
-            "description": "Find UTF-8 files by glob. Use *.rs for any depth or src/**/*.rs for a path pattern. Ignores blocked and gitignored paths. Returns up to 200 project-relative paths.",
+            "description": "Find files by glob. Use *.rs for any depth or src/**/*.rs for a path pattern. Ignores blocked and gitignored paths. Returns up to 200 project-relative paths.",
             "inputSchema": { "type": "object", "required": ["pattern"], "properties": {
                 "pattern": { "type": "string" }, "dir_path": { "type": "string" },
                 "case_sensitive": { "type": "boolean" }, "max_results": { "type": "integer", "minimum": 1, "maximum": 200 } } },
@@ -1023,7 +1020,7 @@ pub fn list() -> Value {
         {
             "name": "grep_search",
             "title": "Search project text",
-            "description": "Find matching lines in UTF-8 project files. Uses regex unless fixed_strings is true. dir_path is project-relative; include_pattern is a glob relative to that directory. Defaults to case-insensitive. Returns up to 200 matches.",
+            "description": "Find matching lines in UTF-8 project files. Uses regex unless fixed_strings is true. dir_path is project-relative; include_pattern is a glob relative to that directory. Defaults to case-insensitive. Returns up to 200 matches; skipped counts the files it could not search.",
             "inputSchema": { "type": "object", "required": ["pattern"], "properties": {
                 "pattern": { "type": "string" }, "dir_path": { "type": "string" }, "include_pattern": { "type": "string" },
                 "fixed_strings": { "type": "boolean" }, "case_sensitive": { "type": "boolean" },
@@ -1034,7 +1031,7 @@ pub fn list() -> Value {
         {
             "name": "read_many_files",
             "title": "Read several project files",
-            "description": "Read UTF-8 project files in one call. Supply include (paths/globs) or files (exact paths, optionally with inclusive 1-based ranges), or both. Returns up to 32 files, subject to a shared 256 KB JSON budget. Ignores blocked and gitignored paths.",
+            "description": "Read UTF-8 project files in one call. Supply include (paths/globs) or files (exact paths, optionally with inclusive 1-based ranges), or both. Returns up to 32 files, the exact paths first, subject to a shared 256 KB JSON budget. not_read lists each exact path that is missing from the result, with the reason. Ignores blocked and gitignored paths.",
             "inputSchema": { "type": "object", "properties": {
                 "include": { "type": "array", "items": { "type": "string" }, "maxItems": 32 },
                 "files": { "type": "array", "maxItems": 32, "items": { "type": "object", "required": ["path"], "properties": {
@@ -1123,16 +1120,17 @@ pub fn list() -> Value {
             "description": exec,
             "inputSchema": { "type": "object", "required": ["cmd"], "properties": {
                 "cmd": { "type": "string" }, "workdir": { "type": "string" }, "yield_ms": { "type": "integer" },
-                "expected_runtime_ms": { "type": "integer" }, "keep_running": { "type": "boolean" } } },
+                "expected_runtime_ms": { "type": "integer" }, "keep_running": { "type": "boolean" }, "background": { "type": "boolean" },
+                "watch": { "type": "string" }, "watch_minutes": { "type": "integer" } } },
             "annotations": shell
         },
         {
             "name": "write_stdin",
             "title": "Command input",
-            "description": "Poll session_id with empty chars, send input, or stop with kill: true. Input requires approval in Auto. Waits up to yield_ms (default 5000, max 50000).",
+            "description": "Poll session_id with empty chars, send input, or stop with kill: true. Input requires approval in Auto. Waits up to yield_ms (default 5000, max 50000). In the main chat only, watch (as in exec_command) follows the lines that a running command prints from now on; an empty watch ends it.",
             "inputSchema": { "type": "object", "required": ["session_id"], "properties": {
                 "session_id": { "type": "integer" }, "chars": { "type": "string" }, "kill": { "type": "boolean" },
-                "yield_ms": { "type": "integer" } } },
+                "yield_ms": { "type": "integer" }, "watch": { "type": "string" }, "watch_minutes": { "type": "integer" } } },
             "annotations": shell
         },
         {
@@ -1178,7 +1176,7 @@ pub fn list() -> Value {
         {
             "name": "remember",
             "title": "Save a memory note",
-            "description": "Append a durable note to project or global memory when the user asks you to remember it.",
+            "description": "Append a durable note to memory when the user asks you to remember it. Scope project is for this project. Scope global is read in every project: use it only for what holds everywhere; it waits for the user's approval, except in Full access.",
             "inputSchema": { "type": "object", "required": ["text", "scope"], "properties": {
                 "text": { "type": "string" }, "scope": { "type": "string", "enum": ["project", "global"] }
             } },
@@ -1248,17 +1246,35 @@ pub fn list() -> Value {
 }
 
 /// The tools Gemini is offered: the project tools, and the subagent tools when they are on.
-/// The advertised tool names, sorted: what Google keeps from an entry's link (relay::Conf::tools).
-/// ponytail: computed once; the names are fixed for a run (debug builds' media experiment aside).
+/// The advertised tools with their arguments, sorted: what Google keeps from an entry's link
+/// (relay::Conf::tools). Without the arguments Gemini would never hear of a new one.
+/// ponytail: computed once; the list is fixed for a run (debug builds' media experiment aside).
 pub fn fingerprint() -> &'static str {
-    static NAMES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        let (tools, agents) = (list(), crate::agents::definitions());
-        let mut names: Vec<&str> = tools.as_array().unwrap().iter().chain(agents.as_array().unwrap())
-            .filter_map(|t| t["name"].as_str()).collect();
-        names.sort_unstable();
-        names.join(",")
-    });
-    &NAMES
+    static TOOLS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| fingerprint_of(&[list(), crate::agents::definitions()]));
+    &TOOLS
+}
+
+fn fingerprint_of(lists: &[Value]) -> String {
+    let mut tools: Vec<String> = lists.iter().filter_map(Value::as_array).flatten().filter_map(|t| {
+        let mut arguments: Vec<&str> = t["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(name, _)| name.as_str()).collect();
+        arguments.sort_unstable();
+        Some(format!("{}({})", t["name"].as_str()?, arguments.join(" ")))
+    }).collect();
+    tools.sort_unstable();
+    tools.join(",")
+}
+
+#[test]
+fn a_new_tool_or_argument_links_the_entries_again() {
+    let tool = |name: &str, arguments: Value| json!({ "name": name, "description": "Words", "inputSchema": { "type": "object", "properties": arguments } });
+    let of = |tools: &[Value]| fingerprint_of(&[json!(tools)]);
+    let (cmd, more) = (json!({ "cmd": { "type": "string" } }), json!({ "cmd": { "type": "string" }, "background": { "type": "boolean" } }));
+    let before = of(&[tool("read", json!({})), tool("run", cmd.clone())]);
+    assert_eq!(before, "read(),run(cmd)");
+    assert_eq!(of(&[tool("run", cmd.clone()), tool("read", json!({}))]), before, "the order does not matter");
+    assert_ne!(of(&[tool("read", json!({})), tool("run", more)]), before);
+    assert_ne!(of(&[tool("run", cmd)]), before);
+    assert!(fingerprint().contains("exec_command(background cmd "), "{}", fingerprint());
 }
 
 pub fn advertised() -> Value {
@@ -1269,9 +1285,6 @@ pub fn advertised() -> Value {
     #[cfg(debug_assertions)]
     if crate::experiment::enabled() {
         all.as_array_mut().unwrap().extend(crate::experiment::media::definitions());
-    }
-    if crate::lean_context::enabled() {
-        crate::lean_context::shorten(&mut all);
     }
     all
 }
@@ -1301,36 +1314,12 @@ pub(crate) fn context_argument<'a>(name: &str, args: &'a Value) -> Result<Option
     if !CONTEXT_TOOLS.contains(&name) {
         return Err("This tool does not accept context_folder.".into());
     }
-    if !well_typed(name, args) {
-        return Err("Invalid tool arguments. Check the tool's input schema.".into());
-    }
     let alias = value.as_str().ok_or("context_folder must be text.")?;
     if alias.is_empty() { return Ok(None); }
     if !crate::store::valid_context_folder_name(alias) {
         return Err("Use a context folder alias from list_context_folders.".into());
     }
     Ok(Some(alias))
-}
-
-/// Does every argument exist in the tool's input schema with the right JSON type? A call that
-/// fails this is never matched against a card (the card shows text, the tool reads types).
-pub fn well_typed(name: &str, args: &Value) -> bool {
-    if name == "edit_file" {
-        return replacements(args).is_ok();
-    }
-    let list = list();
-    let Some(props) = list.as_array().into_iter().flatten().find(|t| t["name"] == name).and_then(|t| t["inputSchema"]["properties"].as_object()) else {
-        return false;
-    };
-    args.as_object().is_some_and(|o| o.iter().all(|(k, v)| match props.get(k).and_then(|p| p["type"].as_str()) {
-        Some("string") => v.is_string(),
-        Some("integer") => v.is_u64() || v.is_i64(),
-        Some("number") => v.is_number(),
-        Some("boolean") => v.is_boolean(),
-        Some("array") => v.is_array(),
-        Some("object") => v.is_object(),
-        _ => false,
-    }))
 }
 
 fn plan_steps(args: &Value) -> Result<&Vec<Value>, String> {
@@ -1397,12 +1386,16 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
         }
         "read_file" => {
             let f = resolve(&s("path"))?;
-            let (_, text, modified) = open_text(&f, MAX_READ, SHARE_ALL).await?;
+            let (_, text, modified) = open_text(&f, MAX_FILE, SHARE_ALL).await?;
             let (a, b) = (args.get("start_line").and_then(Value::as_u64), args.get("end_line").and_then(Value::as_u64));
-            if args["context_folder"].as_str().is_none_or(str::is_empty) && a.is_none() && b.is_none() {
-                mark_seen(&f, FileVersion::of(modified, &text));
+            let version = FileVersion::of(modified, &text);
+            let total = text.lines().count();
+            let mut result = read_result(&s("path"), text, a, b);
+            if result.get("total_lines").is_none() {
+                if args["context_folder"].as_str().is_none_or(str::is_empty) { mark_seen(&f, version); }
+                result["total_lines"] = json!(total);
             }
-            Ok(read_result(&s("path"), text, a, b))
+            Ok(result)
         }
         "glob" | "grep_search" | "read_many_files" => search::run(name, args).await,
         "use_skill" => OWNER.with(|owner| crate::agent_files::use_skill(owner, args)),
@@ -1410,8 +1403,9 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
         "edit_file" => {
             let changes = replacements(args)?;
             let path = args["path"].as_str().unwrap();
-            refuse_ignore_rules(path)?;
+            refuse_ignore_rules(Path::new(path))?;
             let f = resolve(path)?;
+            refuse_ignore_rules(&f)?;
             // A repeated identical call (a retry) must not apply twice: "foo" -> "foobar" would
             // still match and give "foobarbar". The entire ordered batch is the retry key.
             let owner = OWNER.with(String::clone);
@@ -1419,18 +1413,14 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
             let previous = LAST_EDIT.lock().unwrap().iter()
                 .find(|edit| edit.owner == owner && edit.file == f && edit.replacements == key)
                 .map(|edit| edit.output);
-            let limit = if previous.is_some() { MAX_EDIT_BYTES as u64 } else { MAX_READ };
-            let (guard, text, modified) = open_text(&f, limit, SHARE_EDIT).await?;
+            let (guard, text, modified) = open_text(&f, MAX_EDIT_BYTES as u64, SHARE_EDIT).await?;
             if previous.is_some_and(|hash| hash == <[u8; 32]>::from(Sha256::digest(text.as_bytes()))) {
                 return Ok(json!({ "path": path, "replaced": 0, "note": "This exact edit was already applied." }));
-            }
-            if text.len() as u64 > MAX_READ {
-                return Err("The file changed since this edit and exceeds the 256 KB input limit.".into());
             }
             let mut out = std::borrow::Cow::Borrowed(text.as_str());
             let mut replaced = 0;
             for (i, change) in changes.iter().enumerate() {
-                let (next, count) = replace(&out, change).map_err(|e| {
+                let (next, count) = edit::replace(&out, change).map_err(|e| {
                     if args.get("edits").is_some() { format!("Edit {}: {e}", i + 1) } else { e }
                 })?;
                 out = std::borrow::Cow::Owned(next);
@@ -1464,15 +1454,20 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
                 return Err("That path is a folder.".into());
             }
             let existed = f.exists();
+            let mut content = std::borrow::Cow::Borrowed(content);
             let old = if existed {
                 let (guard, text, modified) = open_text(&f, MAX_EDIT_BYTES as u64, SHARE_EDIT).await?;
                 if !seen_version(&f, FileVersion::of(modified, &text)) {
+                    if text.len() as u64 > MAX_READ {
+                        return Err("This file is too large to read in one call, so it cannot be replaced whole. Change it with edit_file.".into());
+                    }
                     return Err("You have not read this file's current version. Read it in full with read_file or read_many_files before replacing it.".into());
                 }
+                content = edit::like_the_old(&text, &content).into();
                 if text != content {
-                    checkpoints::before_write(&f, Some(&text), content)?;
+                    checkpoints::before_write(&f, Some(&text), &*content)?;
                     invalidate_checks()?;
-                    commit_edit(&f, &guard, content)?;
+                    commit_edit(&f, &guard, &content)?;
                 }
                 text
             } else {
@@ -1480,13 +1475,13 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
                     make_parents(&project_root()?, p)?;
                 }
                 let f = resolve_new(&s("path"))?;
-                checkpoints::before_write(&f, None, content)?;
+                checkpoints::before_write(&f, None, &*content)?;
                 invalidate_checks()?;
                 commit_new(&f, content.as_bytes())?;
                 String::new()
             };
-            mark_seen(&f, FileVersion::of(mtime(&f), content));
-            Ok(json!({ "path": s("path"), "bytes": content.len(), "created": !existed, "diff": diff(&s("path"), &old, content) }))
+            mark_seen(&f, FileVersion::of(mtime(&f), &content));
+            Ok(json!({ "path": s("path"), "bytes": content.len(), "created": !existed, "diff": diff(&s("path"), &old, &content) }))
         }
         "save_report" => {
             // Only for the app's own deep_research job (Gemini cannot set this).
@@ -1547,15 +1542,23 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
                     v.as_u64().ok_or("expected_runtime_ms must be a non-negative integer.")).transpose()?,
                 keep_running: args.get("keep_running").map(|v|
                     v.as_bool().ok_or("keep_running must be a boolean.")).transpose()?.unwrap_or(false),
+                background: args["background"] == true,
+                watch: crate::shell::watch::Asked::of(args)?,
             };
             crate::shell::exec(&s("cmd"), &dir, &owner, &project_root()?, wait, options).await
         }
         "write_stdin" => {
             let id = args.get("session_id").and_then(Value::as_u64).ok_or("session_id is missing.")?;
             let kill = args.get("kill").and_then(Value::as_bool).unwrap_or(false);
-            let wait = budget(args.get("yield_ms").and_then(Value::as_u64), 5_000)?;
             let owner = OWNER.with(String::clone);
-            crate::shell::write_stdin(id, &owner, &project_root()?, &s("chars"), kill, wait).await
+            let watch = if !kill && args["watch"].is_string() {
+                crate::shell::set_watch(id, &owner, &project_root()?, crate::shell::watch::Asked::of(args)?)?
+            } else { None };
+            // Who watches need not wait here.
+            let wait = budget(args.get("yield_ms").and_then(Value::as_u64), if watch.is_some() { 1_000 } else { 5_000 })?;
+            let mut result = crate::shell::write_stdin(id, &owner, &project_root()?, &s("chars"), kill, wait).await?;
+            if let Some(watch) = watch.filter(|_| result["running"] == true) { result["watch"] = json!(watch); }
+            Ok(result)
         }
         "update_plan" => {
             let plan = plan_steps(args)?;
@@ -1610,44 +1613,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn the_first_message_tree_hides_what_the_file_tools_hide() {
-        let dir = crate::test_dir::test_dir();
-        let root = dir.path().canonicalize().unwrap();
-        for (path, text) in [
-            ("src/main.rs", ""), ("src/deep/x/three.rs", ""), ("README.md", ""),
-            (".env", "SECRET=1"), ("secret.pem", "key"), (".git/config", ""), ("node_modules/a/index.js", ""),
-            ("dist/out.js", ""), (".gitignore", "dist/\n"), ("private/p.txt", ""), (".agents/ignore", "private/\n"),
-        ] {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
-        }
-        let tree = first_tree(&root).unwrap();
-        assert!(tree.starts_with(&format!("\n{FIRST_TREE_HEADING}\n")), "{tree}");
-        for shown in ["\nsrc/\n", "\nsrc/main.rs\n", "\nsrc/deep/\n", "\nREADME.md\n"] {
-            assert!(tree.contains(shown), "{shown} missing: {tree}");
-        }
-        for hidden in [".env", "secret.pem", ".git/", "node_modules", "dist", "private", "three.rs", "src/deep/x/"] {
-            assert!(!tree.contains(hidden), "{hidden} shown: {tree}");
-        }
-        assert!(!tree.contains("… "), "a small project is listed whole: {tree}");
-    }
-
-    #[test]
-    fn the_first_message_tree_stops_at_200_entries_and_8_kib() {
-        let many = Tree { entries: (0..1005).map(|i| format!("f{i:04}.txt")).collect(), truncated: false, unreadable: 0 };
-        let text = first_tree_text(many);
-        assert_eq!(text.lines().filter(|l| l.starts_with('f')).count(), 200);
-        assert!(text.ends_with("… 805 more\n"), "{text}");
-        let long = Tree { entries: (0..150).map(|i| format!("{}{i:03}.txt", "n".repeat(120))).collect(), truncated: true, unreadable: 0 };
-        let text = first_tree_text(long);
-        assert!(text.len() < 8 * 1024, "{} bytes", text.len());
-        let shown = text.lines().filter(|l| l.starts_with('n')).count();
-        assert!(shown < 150);
-        assert!(text.ends_with(&format!("… {}+ more\n", 150 - shown)), "a cut listing says so");
-    }
 
     #[test]
     fn a_cut_folder_listing_says_it_is_partial_and_how_to_narrow_it() {
@@ -1724,7 +1689,7 @@ mod tests {
         assert!(make_parents(&root, &root.canonicalize().unwrap().join("plain.txt").join("sub")).is_err());
     }
 
-    /// Windows (Claude runs it): a junction swapped in between levels stops the write.
+    /// Windows: a junction swapped in between levels stops the write.
     #[cfg(windows)]
     #[test]
     fn a_junction_swapped_in_between_levels_stops_the_write() {
@@ -1845,10 +1810,10 @@ mod tests {
             ("read_file", json!({"path":"src/stable.txt"}), "content", json!("context needle")),
             ("glob", json!({"pattern":"*.txt"}), "files", json!(["src/stable.txt"])),
             ("grep_search", json!({"pattern":"context needle"}), "matches", json!([{"path":"src/stable.txt","line":1,"text":"context needle"}])),
-            ("read_many_files", json!({"include":["*.txt"]}), "files", json!([read_result("src/stable.txt", "context needle".into(), None, None)])),
+            ("read_many_files", json!({"include":["*.txt"]}), "files", json!([{"path":"src/stable.txt","content":"context needle"}])),
         ] {
             args["context_folder"] = json!(alias);
-            assert!(well_typed(tool, &args));
+            assert!(arguments::check(tool, &args).is_ok());
             let result = call(tool, args).await.unwrap();
             assert_eq!(result[key], wanted, "{tool}");
             assert_eq!(result["context_folder"], alias);
@@ -1885,7 +1850,7 @@ mod tests {
             ("view_media", json!({"path":"image.png"})),
         ] {
             args["context_folder"] = json!(alias);
-            assert!(!well_typed(tool, &args), "{tool}");
+            assert!(arguments::check(tool, &args).is_err(), "{tool}");
             assert!(call(tool, args).await.unwrap_err().contains("does not accept context_folder"), "{tool}");
         }
         assert!(!main.join("changed.txt").exists());
@@ -1982,7 +1947,7 @@ mod tests {
             let short_agents = PathBuf::from(String::from_utf16(&short[..len]).unwrap());
             let alias = short_agents.file_name().unwrap().to_str().unwrap();
             if !alias.eq_ignore_ascii_case(".agents") {
-                for config in ["hooks.json", "mcp.json"] {
+                for config in ["hooks.json", "mcp.json", "ignore"] {
                     assert!(resolve_new(&format!("{alias}/{config}")).is_err(), "{alias}/{config}");
                 }
                 assert!(resolve_new(&format!("{alias}/notes.txt")).is_ok());
@@ -2043,14 +2008,14 @@ mod tests {
             { "old_string": "one!\n2", "new_string": "one!\nsecond" },
             { "old_string": "second\n2", "new_string": "second\nthird" }
         ] });
-        assert!(well_typed("edit_file", &batch));
+        assert!(arguments::check("edit_file", &batch).is_ok());
         let mut bad = batch.clone();
         bad["edits"][1]["replace_all"] = json!("true");
-        assert!(!well_typed("edit_file", &bad));
+        assert!(arguments::check("edit_file", &bad).is_err());
         assert!(call("edit_file", bad).await.unwrap_err().starts_with("Edit 2:"));
         let mut mixed = batch.clone();
         mixed["old_string"] = json!("one");
-        assert!(!well_typed("edit_file", &mixed));
+        assert!(arguments::check("edit_file", &mixed).is_err());
         let mut ambiguous = batch.clone();
         ambiguous["edits"][1]["old_string"] = json!("2");
         let error = call("edit_file", ambiguous.clone()).await.unwrap_err();
@@ -2086,7 +2051,7 @@ mod tests {
         assert_eq!(call("edit_file", expand.clone()).await.unwrap()["replaced"], 1);
         assert_eq!(call("edit_file", expand.clone()).await.unwrap()["replaced"], 0);
         std::fs::write(&path, format!("{large}one!")).unwrap();
-        assert!(call("edit_file", expand).await.unwrap_err().contains("input limit"));
+        assert_eq!(call("edit_file", expand).await.unwrap()["replaced"], 1);
 
         // A repeated identical edit (a retry) does not apply twice.
         std::fs::write(root.join("rep.txt"), "foo").unwrap();
@@ -2161,6 +2126,102 @@ mod tests {
         assert!(root.join("made.txt").exists(), "commands run in the project folder");
         }).await;
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn the_ignore_file_is_refused_by_its_resolved_path_too() {
+        for path in [".agents/ignore", ".AGENTS\\Ignore", "./.agents//ignore", "/work/app/.agents/ignore", r"\\?\C:\app\.agents\ignore"] {
+            assert!(refuse_ignore_rules(Path::new(path)).is_err(), "{path}");
+        }
+        for path in ["ignore", ".agents/ignored.md", ".agents/rules/ignore"] {
+            assert!(refuse_ignore_rules(Path::new(path)).is_ok(), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_utf_16_file_is_read_and_searched_but_never_rewritten() {
+        use std::time::{Duration, Instant};
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path().canonicalize().unwrap();
+        let encode = |text: &str, big: bool| -> Vec<u8> {
+            format!("\u{feff}{text}").encode_utf16().flat_map(|unit| if big { unit.to_be_bytes() } else { unit.to_le_bytes() }).collect()
+        };
+        std::fs::write(root.join("out.txt"), encode("1 failed: café 😀\r\nend\r\n", false)).unwrap();
+        std::fs::write(root.join("big.txt"), encode("failed too", true)).unwrap();
+        std::fs::write(root.join(".gitignore"), encode("hidden/\r\n", false)).unwrap();
+        std::fs::create_dir(root.join("hidden")).unwrap();
+        std::fs::write(root.join("hidden/x.txt"), "failed").unwrap();
+        let call = |name: &'static str, args: Value| {
+            let root = root.clone();
+            async move { call_in("utf16-test".into(), root, Instant::now() + Duration::from_secs(20), name, &args).await }
+        };
+        assert_eq!(call("read_file", json!({"path": "out.txt"})).await.unwrap()["content"], "1 failed: café 😀\r\nend\r\n");
+        let found = call("grep_search", json!({"pattern": "failed"})).await.unwrap();
+        let paths: Vec<_> = found["matches"].as_array().unwrap().iter().map(|m| m["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["big.txt", "out.txt"], "and the UTF-16 .gitignore hides its folder");
+        let before = std::fs::read(root.join("out.txt")).unwrap();
+        for (name, args) in [("edit_file", json!({"path": "out.txt", "old_string": "end", "new_string": "x"})),
+            ("write_file", json!({"path": "out.txt", "content": "x"}))]
+        {
+            assert!(call(name, args).await.unwrap_err().contains("UTF-16"), "{name}");
+        }
+        assert_eq!(std::fs::read(root.join("out.txt")).unwrap(), before);
+        assert!(utf8_text(vec![0xff, 0xfe, 0, 0]).is_err() && utf8_text(vec![0xff, 0xfe, 0, 0xd8, 0x61, 0]).is_err());
+        assert_eq!(utf8_text(vec![0xff, 0xfe, 0x61, 0, 0, 0xd8]).unwrap(), "a");
+    }
+
+    #[tokio::test]
+    async fn a_large_file_is_read_in_parts_searched_and_edited() {
+        use std::time::{Duration, Instant};
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path().canonicalize().unwrap();
+        let call = |name: &'static str, args: Value| {
+            let root = root.clone();
+            async move { call_in("large-test".into(), root, Instant::now() + Duration::from_secs(20), name, &args).await }
+        };
+        let text: String = (1..=30_000).map(|n| format!("fn line_{n}() {{}}\n")).collect();
+        assert!(text.len() as u64 > 2 * MAX_READ);
+        std::fs::write(root.join("big.rs"), &text).unwrap();
+        // Following next_start_line gives the whole file.
+        let (mut whole, mut start) = (String::new(), json!(null));
+        for _ in 0..4 {
+            let args = if start.is_null() { json!({"path": "big.rs"}) } else { json!({"path": "big.rs", "start_line": start}) };
+            let part = call("read_file", args).await.unwrap();
+            assert_eq!(part["total_lines"], 30_000);
+            assert!(part["content"].as_str().unwrap().len() as u64 <= MAX_READ);
+            whole.push_str(part["content"].as_str().unwrap());
+            whole.push('\n');
+            start = part["next_start_line"].clone();
+            assert_eq!(part["truncated"] == true, !start.is_null());
+            if start.is_null() { break; }
+        }
+        assert_eq!(whole, text);
+        let range = call("read_file", json!({"path": "big.rs", "start_line": 29_999, "end_line": 40_000})).await.unwrap();
+        assert_eq!(range, json!({"path": "big.rs", "start_line": 29_999, "end_line": 30_000, "total_lines": 30_000,
+            "content": "fn line_29999() {}\nfn line_30000() {}"}));
+        let found = call("grep_search", json!({"pattern": "line_29999\\b"})).await.unwrap();
+        assert_eq!(found["matches"][0]["line"], 29_999);
+        let edit = json!({"path": "big.rs", "old_string": "fn line_29999() {}", "new_string": "fn last() {}"});
+        assert_eq!(call("edit_file", edit).await.unwrap()["replaced"], 1);
+        assert!(std::fs::read_to_string(root.join("big.rs")).unwrap().ends_with("fn last() {}\nfn line_30000() {}\n"));
+        // Parts are not the whole file, so it cannot be replaced unseen.
+        let error = call("write_file", json!({"path": "big.rs", "content": "x"})).await.unwrap_err();
+        assert!(error.contains("edit_file"), "{error}");
+        // A line longer than a result shows its start.
+        std::fs::write(root.join("min.js"), format!("{}é\nnext", "x".repeat(MAX_READ as usize - 1))).unwrap();
+        let part = call("read_file", json!({"path": "min.js"})).await.unwrap();
+        assert_eq!((part["content"].as_str().unwrap().len(), &part["next_start_line"]), (MAX_READ as usize - 1, &json!(2)));
+        assert_eq!(part["truncated"], true);
+        std::fs::write(root.join("small.txt"), "a\nb\n").unwrap();
+        assert_eq!(call("read_file", json!({"path": "small.txt"})).await.unwrap(), json!({"path": "small.txt", "content": "a\nb\n", "total_lines": 2}));
+        call("write_file", json!({"path": "small.txt", "content": "c"})).await.unwrap();
+        // One changed line of a Windows file is one changed line.
+        std::fs::write(root.join("dos.txt"), "\u{feff}a\r\nb\r\n").unwrap();
+        call("read_file", json!({"path": "dos.txt"})).await.unwrap();
+        let written = call("write_file", json!({"path": "dos.txt", "content": "a\nB\n"})).await.unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("dos.txt")).unwrap(), "\u{feff}a\r\nB\r\n");
+        assert_eq!(written["diff"].as_str().unwrap().matches("\n+").count(), 2, "the header and one line: {written}");
+        call("write_file", json!({"path": "dos.txt", "content": "a\nB\n"})).await.unwrap();
     }
 
     /// generate_image and save_image save as Codex's image skill does: a new file only, its

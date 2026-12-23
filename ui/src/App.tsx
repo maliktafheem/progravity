@@ -3,9 +3,9 @@ import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Tooltip } from '@base-ui/react/tooltip';
 import { ArrowDownToLine, Hand, PanelRight, SquareTerminal } from 'lucide-react';
-import { announcement, CHAT_MIN, columnMax, COLUMNS, PLAIN, inputWaits, isTextEntry, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
+import { announcement, CHAT_MIN, columnMax, COLUMNS, findChat, PLAIN, inputWaits, isTextEntry, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp } from './store';
+import { answerQuit, chatIsEmpty, closeHandoffDialog, closeHarnessStart, closeRewindDialog, closeSettings, closeWorktreeDialog, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, NARROW_QUERY, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp } from './store';
 import { Composer } from './Composer';
 import { Thread } from './Thread';
 import { NewChat } from './NewChat';
@@ -20,11 +20,12 @@ import { CommandPalette } from './Palette';
 import { HandoffDialog } from './HandoffDialog';
 import { RewindDialog } from './RewindDialog';
 import { WorktreeDialog } from './WorktreeDialog';
+import { QuitDialog } from './QuitDialog';
 import { HarnessStartDialog, IfDeveloper } from './HarnessViews';
 import { TerminalPane } from './TerminalPane';
 import { ContextMenuHost, TitleBar } from './Chrome';
 import { cx, IconButton, Resizer, Safe, Tip } from './ui';
-import { BrowseDialog } from './Browse';
+import { BrowseDialog, cancelBrowse } from './Browse';
 
 /** Settings chooses the theme; "system" leaves it to Windows (CSS media query). */
 export function applyTheme(theme: string) {
@@ -54,15 +55,15 @@ function Announcer() {
 /** Gemini waits for the user in the open chat (an approval, a question). How long it has worked is said
  *  once, in the reply's own line, not here as well. */
 function Waiting() {
-  const waits = useApp(s => inputWaits(s.input) || (!!s.chat && waitingChats(s.chats, s.running, s.live).includes(s.chat)));
-  // Below 560 px (400 % zoom) the words give way to the hand, as the app's name does, so the window
-  // buttons stay on screen; screen readers still hear them.
-  return waits ? <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium whitespace-nowrap text-auto"><Hand size={13} aria-hidden="true" /><span className="max-[559px]:sr-only">Waiting for you</span></span> : null;
+  const waits = useApp(s => inputWaits(s.input) || (!!s.chat && waitingChats(s.chats, s.running, s.live, s.asks).includes(s.chat)));
+  // Below 800 px the words give way to the hand: they pushed the chat's title away, and at 560 px the
+  // panel button over the window buttons. Screen readers still hear them.
+  return waits ? <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium whitespace-nowrap text-auto"><Hand size={13} aria-hidden="true" /><span className="max-[799px]:sr-only">Waiting for you</span></span> : null;
 }
 
 /** Other chats that wait for the user's decision; a click opens the first of them. */
 function WaitingElsewhere() {
-  const others = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live).filter(id => id !== s.chat)
+  const others = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks).filter(id => id !== s.chat)
     .map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
   if (!others.length) return null;
   const first = others[0];
@@ -80,7 +81,7 @@ function WaitingElsewhere() {
 }
 
 // Below this width the panel folds away and opens over the chat (R4).
-const NARROW = window.matchMedia('(max-width: 999px)');
+const NARROW = window.matchMedia(NARROW_QUERY);
 const subscribeNarrow = (on: () => void) => { NARROW.addEventListener('change', on); return () => NARROW.removeEventListener('change', on); };
 function useNarrow() { return useSyncExternalStore(subscribeNarrow, () => NARROW.matches); }
 
@@ -219,14 +220,16 @@ function TerminalToggle() {
 function Title() {
   const view = useApp(s => s.view);
   const p = useApp(s => s.projects.find(x => x.id === s.project));
-  const c = useApp(s => s.chats.find(x => x.id === s.chat));
+  const chat = useApp(s => s.chat);
+  const c = useApp(s => findChat(s, s.chat));
   if (view === 'settings' || !p) return <span className="ml-auto flex items-center gap-3"><WaitingElsewhere /><UpdatePill /></span>;
   return (
     <>
-      <span className="max-w-[35%] shrink-0 truncate text-muted">{p.name}</span>
-      <span className="text-line-2" aria-hidden="true">/</span>
+      {/* Below 440 px (the smallest window at 200 % text) the chat's title takes the project's room too. */}
+      <span className="max-w-[35%] shrink-0 truncate text-muted max-[439px]:sr-only">{p.name}</span>
+      <span className="text-line-2 max-[439px]:hidden" aria-hidden="true">/</span>
       {/* Grows from zero, so a narrow bar shortens the title before the buttons at its right. */}
-      <span className="min-w-0 flex-1 truncate font-medium">{c ? c.title : 'New chat'}</span>
+      <span className="min-w-0 flex-1 truncate font-medium">{chat ? c && (c.title || 'Untitled chat') : 'New chat'}</span>
       <span className="ml-auto flex min-w-0 items-center gap-2 pl-4"><Waiting /><WaitingElsewhere /><UpdatePill /><TerminalToggle /><PanelToggle /></span>
     </>
   );
@@ -331,9 +334,14 @@ function useShortcuts() {
         e.preventDefault();
         void runUndoToast();
       }
-      else if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('[data-popup-open], [role="dialog"], [role="menu"]')) {
+      else if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && !document.querySelector('[data-popup-open], [role="dialog"], [role="menu"]')) {
         const st = useApp.getState();
-        if (st.view === 'settings') { closeSettings(); return; }
+        if (st.view === 'settings') {
+          // In a text field Esc only leaves the field (it may have been meant for a spelling popup).
+          if (isTextEntry(document.activeElement as HTMLElement | null)) document.querySelector<HTMLElement>('[data-region="settings-page"]')?.focus();
+          else closeSettings();
+          return;
+        }
         if (st.view === 'chat' && st.chat && st.messages.length > 0 && st.find === null && !document.activeElement?.closest('[data-ask]')) {
           const now = Date.now();
           if (now - lastEsc <= 450) { lastEsc = 0; e.preventDefault(); openRewindDialog(st.chat); }
@@ -344,6 +352,12 @@ function useShortcuts() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+}
+
+/** The conversation, guarded per chat: an error in one is not on screen in the next. */
+function OpenChat() {
+  const chat = useApp(s => s.chat);
+  return <Safe key={chat} what="chat"><Thread /></Safe>;
 }
 
 export function App() {
@@ -375,7 +389,7 @@ export function App() {
   // A failed start covers everything: nothing else of the app is ready to use.
   // Wait for core settings before unlocking the workspace so the R7 privacy gate is never skipped.
   // A first run goes privacy, stable address (or Skip), then Gemini, and opens the workspace only
-  // when everything is ready (owner, 2026-12-14); the core starts nothing before the first two.
+  // when everything is ready; the core starts nothing before the first two.
   const launching = fatal || !launched || firstRun || relinking || (needsUser && view !== 'settings') || (!coreLoaded && !coreError);
   const gating = launching || !!coreError || needsPrivacy || needsConnection;
   const sidebar = useApp(s => s.sidebar);
@@ -385,22 +399,28 @@ export function App() {
   const navOpen = useApp(s => s.navOpen);
   // Widening the window puts the sidebar back in its column; the overlay is for compact windows only.
   useEffect(() => { if (!compact) setNavOpen(false); }, [compact]);
-  // A new chat in a project shows its message box in the middle (NewChat); once it has a chat, the box moves down.
-  const newChat = useApp(s => !s.chat && s.projects.length > 0);
+  // A chat without messages shows its message box in the middle (NewChat); with its first one, the box moves down.
+  const newChat = useApp(s => s.projects.length > 0 && (!s.chat || chatIsEmpty(s)));
   return (
     <Tooltip.Provider delay={450}>
       <div className="flex h-full flex-col">
-        <TitleBar>{!gating && <Title />}</TitleBar>
-        {fatal || (!coreLoaded && !coreError) ? <div className="min-h-0 flex-1"><Launch /></div>
-          : coreError ? <div className="min-h-0 flex-1"><SettingsLoadError message={coreError} /></div>
-          : needsPrivacy ? <div className="min-h-0 flex-1"><PrivacyGate /></div>
-          : needsConnection ? <div className="min-h-0 flex-1"><ConnectionStep /></div>
-          : launching ? <div className="min-h-0 flex-1"><Launch /></div> : (
+        <TitleBar>{!gating && <Safe what="title"><Title /></Safe>}</TitleBar>
+        {gating ? (
+          <div className="min-h-0 flex-1">
+            <Safe what="screen">
+              {fatal || (!coreLoaded && !coreError) ? <Launch />
+                : coreError ? <SettingsLoadError message={coreError} />
+                : needsPrivacy ? <PrivacyGate />
+                : needsConnection ? <ConnectionStep />
+                : <Launch />}
+            </Safe>
+          </div>
+        ) : (
           <div className="relative flex min-h-0 flex-1">
-            {view === 'settings' ? <SettingsNav /> : sidebar && !compact ? <><Safe what="sidebar"><Sidebar /></Safe><SidebarEdge /></> : <div className="w-2 shrink-0" />}
+            {view === 'settings' ? <Safe what="list of sections"><SettingsNav /></Safe> : sidebar && !compact ? <><Safe what="sidebar"><Sidebar /></Safe><SidebarEdge /></> : <div className="w-2 shrink-0" />}
             <main style={{ minWidth: compact ? 0 : CHAT_MIN }} className="panel-surface mr-2 mb-2 flex flex-1 flex-col overflow-hidden rounded-[14px]">
               {view === 'settings' ? <SettingsPage /> : <>
-                {newChat ? <Safe what="new chat"><NewChat /></Safe> : <><Safe what="chat"><Thread /></Safe><Safe what="message box"><Composer /></Safe></>}
+                {newChat ? <Safe what="new chat"><NewChat /></Safe> : <><OpenChat /><Safe what="message box"><Composer /></Safe></>}
                 <Safe what="terminal"><TerminalPane /></Safe><Announcer />
               </>}
             </main>
@@ -409,14 +429,17 @@ export function App() {
           </div>
         )}
       </div>
-      <ContextMenuHost />
-      <BrowseDialog />
-      {!gating && <CommandPalette />}
-      {!gating && <HandoffDialog />}
-      {!gating && <RewindDialog />}
-      {!gating && <WorktreeDialog />}
-      {!gating && <IfDeveloper><HarnessStartDialog /></IfDeveloper>}
-      <ShortcutSheet />
+      <Safe what="menu" onClose={() => {}}><ContextMenuHost /></Safe>
+      <Safe what="folder dialog" onClose={cancelBrowse}><BrowseDialog /></Safe>
+      {!gating && <>
+        <Safe what="command palette" onClose={() => setPalette(false)}><CommandPalette /></Safe>
+        <Safe what="dialog" onClose={closeHandoffDialog}><HandoffDialog /></Safe>
+        <Safe what="dialog" onClose={closeRewindDialog}><RewindDialog /></Safe>
+        <Safe what="dialog" onClose={closeWorktreeDialog}><WorktreeDialog /></Safe>
+        <Safe what="dialog" onClose={closeHarnessStart}><IfDeveloper><HarnessStartDialog /></IfDeveloper></Safe>
+      </>}
+      <Safe what="question about quitting" onClose={() => void answerQuit(false)}><QuitDialog /></Safe>
+      <Safe what="list of shortcuts" onClose={() => useApp.setState({ keys: false })}><ShortcutSheet /></Safe>
     </Tooltip.Provider>
   );
 }

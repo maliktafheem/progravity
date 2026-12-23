@@ -1,9 +1,9 @@
 // Data & risk notice (R7): shared between the first-run welcome gate and Settings -> Privacy.
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ChevronRight, FolderOpen, ShieldCheck } from 'lucide-react';
 import { PERMS } from './logic';
-import { acceptPrivacy, loadCoreSettings, openDataFolder, useApp } from './store';
+import { acceptPrivacy, loadCoreSettings, openDataFolder, startPerm, useApp } from './store';
 import { Button, Link, Mark, SetupSteps } from './ui';
 import { Group, Row } from './Settings';
 
@@ -68,10 +68,12 @@ function PrivacyItem({ item }: { item: { title: string; text: string } }) {
 
 /** Shown once before the first chat (R7) until acknowledged. */
 export function PrivacyGate() {
-  const { newChatMode, perm, firstRun } = useApp(useShallow(s => ({ newChatMode: s.newChatMode, perm: s.perm, firstRun: s.firstRun })));
+  const { perm, firstRun } = useApp(useShallow(s => ({ perm: startPerm(s), firstRun: s.firstRun })));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const effectivePerm = newChatMode === 'last' ? perm : newChatMode;
+  // Continue has the focus, which scrolls it into view: with large text the notice opened at its end.
+  const page = useRef<HTMLElement>(null);
+  useLayoutEffect(() => { page.current!.scrollTop = 0; }, []);
   const proceed = async () => {
     setBusy(true);
     setError('');
@@ -80,7 +82,7 @@ export function PrivacyGate() {
     setBusy(false);
   };
   return (
-    <main className="flex h-full items-center justify-center overflow-y-auto bg-frame px-6 py-8" aria-labelledby="privacy-gate-title">
+    <main ref={page} className="flex h-full items-center justify-center overflow-y-auto bg-frame px-6 py-8" aria-labelledby="privacy-gate-title">
       <div className="my-auto flex w-full max-w-[600px] flex-col rounded-2xl border border-line bg-panel p-6 shadow-[var(--shadow)]">
         {firstRun && <div className="mb-5"><SetupSteps at={0} /></div>}
         <div className="flex items-center gap-2.5">
@@ -109,7 +111,7 @@ export function PrivacyGate() {
         <div className="mt-5 flex items-center justify-between gap-4">
           <span className="flex items-center gap-1.5 text-xs text-muted">
             <ShieldCheck size={14} className="shrink-0 text-ok" aria-hidden="true" />
-            New chats start in {PERMS[effectivePerm].label}
+            New chats start in {PERMS[perm].label}
           </span>
           <Button variant="primary" autoFocus disabled={busy} className="h-9 px-5" onClick={() => void proceed()}>
             Continue
@@ -144,7 +146,6 @@ export function SettingsLoadError({ message }: { message: string }) {
 
 /** Settings -> Privacy (R7). */
 export function PrivacySettings() {
-  const notice = useApp(s => s.notice);
   return (
     <>
       <Group
@@ -174,7 +175,6 @@ export function PrivacySettings() {
           </Button>
         </Row>
       </Group>
-      {notice && <p role="status" className="sr-only">{notice}</p>}
     </>
   );
 }

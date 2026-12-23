@@ -56,24 +56,42 @@ const sameStyle = (a: Style, b: Style) =>
   a.tone === b.tone && !!a.bold === !!b.bold && !!a.dim === !!b.dim && !!a.underline === !!b.underline;
 
 type Cell = { ch: string; style: Style; pad?: true };
+/** A screen line; `spans` is what it draws, until it is written to again. */
+type Row = { cells: Cell[]; spans?: TermSpan[] };
 
 /** Parses raw ConPTY output into styled lines, with a cursor: PowerShell redraws the typed line on every
  *  key by moving the cursor back (CUB, CHA or CUP) and writing it again, so moves, erases (K, J, X),
  *  deletes (P) and inserts (@) must land where the cursor is (2026-12-14: "whoami" showed as
  *  "whwhowhoawhoamwhoami"). `rows` is the terminal's height, for absolute rows (CUP, VPA). */
-export function parseTerminalOutput(raw: string, rows = 24): TermSpan[][] {
-  // Strip OSC sequences (\x1b]...\x07 or \x1b]...\x1b\\) and character-set selections.
-  const cleaned = raw
-    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b[()][0-9A-Za-z]/g, '');
+export const parseTerminalOutput = (raw: string, rows = 24): TermSpan[][] => terminalScreen(rows)(raw);
 
-  let grid: Cell[][] = [[]];
+/** The same for a buffer that grows: only what is new is parsed, and a line that did not change keeps its
+ *  identity, so it is not drawn again. */
+export function terminalReader() {
+  let seen = '', height = 0, write = terminalScreen(0);
+  return (raw: string, rows: number): TermSpan[][] => {
+    if (rows !== height || !raw.startsWith(seen)) { write = terminalScreen(rows); seen = ''; height = rows; }
+    const lines = write(raw.slice(seen.length));
+    seen = raw;
+    return lines;
+  };
+}
+
+/** An escape sequence that the output ends in the middle of: it waits for the rest. */
+const UNFINISHED = /\x1b(?:\[[^@-~]{0,64}|\][^\x07\x1b]{0,4096}\x1b?|[()])?$/;
+
+/** A screen that takes output piece by piece and answers with all its lines. */
+function terminalScreen(rows: number): (output: string) => TermSpan[][] {
+  let grid: Row[] = [{ cells: [] }];
   let style: Style = {};
   let r = 0, c = 0, top = 0;
+  let rest = '';
   const blank = (): Cell => ({ ch: ' ', style: {}, pad: true });
+  const reach = () => { while (grid.length <= r) grid.push({ cells: [] }); };
   const row = () => {
-    while (grid.length <= r) grid.push([]);
-    return grid[r];
+    reach();
+    grid[r].spans = undefined;
+    return grid[r].cells;
   };
   const pad = (line: Cell[], to: number) => { while (line.length < to) line.push(blank()); };
   const down = (n: number) => {
@@ -81,72 +99,102 @@ export function parseTerminalOutput(raw: string, rows = 24): TermSpan[][] {
     if (r - top >= rows) top = r - rows + 1;
   };
 
-  let i = 0;
-  while (i < cleaned.length) {
-    const ch = cleaned[i];
-    if (ch === '\x1b' && cleaned[i + 1] === '[') {
-      let j = i + 2;
-      while (j < cleaned.length && !/[@-~]/.test(cleaned[j])) j++;
-      if (j >= cleaned.length) break;
-      const params = cleaned.slice(i + 2, j);
-      const cmd = cleaned[j];
-      i = j + 1;
-      if (cmd === 'm') { style = applySgr(style, params); continue; }
-      if (/^[?>=]/.test(params)) continue; // private modes: cursor shown or hidden, and the like
-      const nums = params.split(';').map(n => Number.parseInt(n, 10));
-      const n = Number.isNaN(nums[0]) || nums[0] === 0 ? 1 : nums[0];
-      const at = nums[0] || 0; // erase modes default to 0
-      const line = row();
-      switch (cmd) {
-        case 'A': r = Math.max(top, r - n); break;
-        case 'B': down(n); break;
-        case 'C': c += n; break;
-        case 'D': c = Math.max(0, c - n); break;
-        case 'E': down(n); c = 0; break;
-        case 'F': r = Math.max(top, r - n); c = 0; break;
-        case 'G': c = n - 1; break;
-        case 'd': r = top + n - 1; break;
-        case 'H': case 'f': r = top + n - 1; c = (Number.isNaN(nums[1]) || !nums[1] ? 1 : nums[1]) - 1; break;
-        case 'K':
-          if (at === 0) line.length = Math.min(line.length, c);
-          else if (at === 1) { pad(line, c + 1); for (let k = 0; k <= c; k++) line[k] = blank(); }
-          else line.length = 0;
-          break;
-        case 'J':
-          if (at === 2 || at === 3) { grid = [[]]; r = c = top = 0; }
-          else if (at === 0) { line.length = Math.min(line.length, c); grid.length = Math.min(grid.length, r + 1); }
-          break;
-        case 'X': for (let k = c; k < Math.min(line.length, c + n); k++) line[k] = blank(); break;
-        case 'P': line.splice(c, n); break;
-        case '@': if (c < line.length) line.splice(c, 0, ...Array.from({ length: n }, blank)); break;
-      }
-      continue;
-    }
-    i += 1;
-    if (ch === '\r') { c = 0; continue; }
-    if (ch === '\n') { down(1); continue; }
-    if (ch === '\x08') { c = Math.max(0, c - 1); continue; }
-    if (ch === '\x07' || ch === '\x1b') continue;
-    if (ch === '\t') { c = (Math.floor(c / 8) + 1) * 8; continue; }
-    const line = row();
-    pad(line, c);
-    line[c] = { ch, style };
-    c += 1;
-  }
-  row(); // the cursor's line exists, even when empty
+  return output => {
+    const raw = rest + output;
+    rest = UNFINISHED.exec(raw)?.[0] ?? '';
+    // Strip OSC sequences (\x1b]...\x07 or \x1b]...\x1b\\) and character-set selections.
+    const cleaned = raw.slice(0, raw.length - rest.length)
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+      .replace(/\x1b[()][0-9A-Za-z]/g, '');
 
-  return grid.map(line => {
-    // Blanks the parser padded in or erased to are not output at the end of a line.
-    let end = line.length;
-    while (end > 0 && line[end - 1].pad) end--;
-    const spans: TermSpan[] = [];
-    for (const cell of line.slice(0, end)) {
-      const last = spans[spans.length - 1];
-      if (last && sameStyle(last, cell.style)) last.text += cell.ch;
-      else spans.push({ text: cell.ch, ...cell.style });
+    let i = 0;
+    while (i < cleaned.length) {
+      const ch = cleaned[i];
+      if (ch === '\x1b' && cleaned[i + 1] === '[') {
+        let j = i + 2;
+        while (j < cleaned.length && !/[@-~]/.test(cleaned[j])) j++;
+        if (j >= cleaned.length) break;
+        const params = cleaned.slice(i + 2, j);
+        const cmd = cleaned[j];
+        i = j + 1;
+        if (cmd === 'm') { style = applySgr(style, params); continue; }
+        if (/^[?>=]/.test(params)) continue; // private modes: cursor shown or hidden, and the like
+        const nums = params.split(';').map(n => Number.parseInt(n, 10));
+        const n = Number.isNaN(nums[0]) || nums[0] === 0 ? 1 : nums[0];
+        const at = nums[0] || 0; // erase modes default to 0
+        const line = row();
+        switch (cmd) {
+          case 'A': r = Math.max(top, r - n); break;
+          case 'B': down(n); break;
+          case 'C': c += n; break;
+          case 'D': c = Math.max(0, c - n); break;
+          case 'E': down(n); c = 0; break;
+          case 'F': r = Math.max(top, r - n); c = 0; break;
+          case 'G': c = n - 1; break;
+          case 'd': r = top + n - 1; break;
+          case 'H': case 'f': r = top + n - 1; c = (Number.isNaN(nums[1]) || !nums[1] ? 1 : nums[1]) - 1; break;
+          case 'K':
+            if (at === 0) line.length = Math.min(line.length, c);
+            else if (at === 1) { pad(line, c + 1); for (let k = 0; k <= c; k++) line[k] = blank(); }
+            else line.length = 0;
+            break;
+          case 'J':
+            if (at === 2 || at === 3) { grid = [{ cells: [] }]; r = c = top = 0; }
+            else if (at === 0) { line.length = Math.min(line.length, c); grid.length = Math.min(grid.length, r + 1); }
+            break;
+          case 'X': for (let k = c; k < Math.min(line.length, c + n); k++) line[k] = blank(); break;
+          case 'P': line.splice(c, n); break;
+          case '@': if (c < line.length) line.splice(c, 0, ...Array.from({ length: n }, blank)); break;
+        }
+        continue;
+      }
+      i += 1;
+      if (ch === '\r') { c = 0; continue; }
+      if (ch === '\n') { down(1); continue; }
+      if (ch === '\x08') { c = Math.max(0, c - 1); continue; }
+      if (ch === '\x07' || ch === '\x1b') continue;
+      if (ch === '\t') { c = (Math.floor(c / 8) + 1) * 8; continue; }
+      const line = row();
+      pad(line, c);
+      line[c] = { ch, style };
+      c += 1;
     }
-    return spans;
-  });
+    reach(); // the cursor's line exists, even when empty
+    return grid.map(line => (line.spans ??= spansOf(line.cells)));
+  };
+}
+
+function spansOf(line: Cell[]): TermSpan[] {
+  // Blanks the parser padded in or erased to are not output at the end of a line.
+  let end = line.length;
+  while (end > 0 && line[end - 1].pad) end--;
+  const spans: TermSpan[] = [];
+  for (const cell of line.slice(0, end)) {
+    const last = spans[spans.length - 1];
+    if (last && sameStyle(last, cell.style)) last.text += cell.ch;
+    else spans.push({ text: cell.ch, ...cell.style });
+  }
+  return spans;
+}
+
+/** How much output the pane keeps, in characters. */
+const KEEP = 128 * 1024;
+/** `buffer` with new output. When it is full a quarter goes at once, so that most output only adds to what
+ *  is on screen, and from the start of a line, so that no cut escape sequence shows. */
+export function appendOutput(buffer: string, output: string): string {
+  const all = buffer + output;
+  if (all.length <= KEEP) return all;
+  const from = all.length - KEEP * 0.75;
+  const line = all.indexOf('\n', from);
+  return all.slice(line < 0 || line - from > 2000 ? from : line + 1);
+}
+
+/** A session's first state with the output that reached the window before it: what the state already ends with
+ *  is not added twice. */
+export function withEarly(buffer: string, early: string): string {
+  let k = Math.min(buffer.length, early.length);
+  while (k && !buffer.endsWith(early.slice(0, k))) k--;
+  return appendOutput(buffer, early.slice(k));
 }
 
 export interface KeyEventLike {

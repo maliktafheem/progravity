@@ -1,6 +1,6 @@
 // Pure rules of the UI, kept apart from React so they can be tested.
 import { FilePen, Map as MapIcon, ShieldCheck, ShieldOff, Zap, type LucideIcon } from 'lucide-react';
-import type { StorageReport, StoragePartId, ActionApproval, CheckSummary, TurnReceipt, Ask, Block, ChatSummary, CommandSummary, Inline, Input, Message, Modes, Perm, PlanStep, StartupState, SuggestedRule, ToolEvent, Usage } from './tauri';
+import type { BinEntry, StorageReport, StoragePartId, ActionApproval, AgentInfo, CheckSummary, TurnReceipt, Ask, Block, ChatSummary, CommandSummary, GitFile, Inline, Input, Message, Modes, Perm, PlanStep, QuitWork, StartupState, SuggestedRule, ToolEvent, Usage } from './tauri';
 
 // What Gemini may do in a turn. The backend enforces it; these are the words the user sees.
 /** Each mode in full (`text`) and in one line for the mode menu (`short`; the menu shows the full text of
@@ -9,14 +9,21 @@ export const PERMS: Record<Perm, { label: string; short: string; text: string }>
   plan: { label: 'Plan', short: 'Reads and plans, changes nothing', text: 'Gemini can list files, read files, and update the plan. New file changes and commands are blocked.' },
   ask: { label: 'Ask first', short: 'Asks before every change or command', text: 'Gemini asks before changing files, running commands, reading web pages or taking screenshots.' },
   accept_edits: { label: 'Accept edits', short: 'Edits files, asks before commands', text: "Gemini edits files without asking, and you can undo a reply's edits. It asks before commands, web pages and screenshots. If this project has approved hooks or MCP servers, an edit can change what they run." },
-  auto: { label: 'Auto', short: 'Asks before risky commands', text: 'Gemini works without asking, except before screenshots and commands that may delete files, discard Git changes, push, install software, change Git settings, touch secrets or Progravity\'s own settings, or do something unclear.' },
+  auto: { label: 'Auto', short: 'Asks before risks and new programs', text: 'Gemini works without asking, except before screenshots, notes for every project and commands that may delete or overwrite files, discard Git changes, push, publish, deploy, install software, change system or Git settings, touch secrets or Progravity\'s own settings, or do something unclear. It asks once about each program that is new to the project.' },
   full_access: { label: 'Full access', short: 'Runs commands without asking', text: 'Gemini can delete files, discard changes, push and take screenshots without asking. Media generation still needs your confirmation.' },
 };
 export const PERM_ICON: Record<Perm, LucideIcon> = { plan: MapIcon, ask: ShieldCheck, accept_edits: FilePen, auto: Zap, full_access: ShieldOff };
 export const PERM_TONE: Record<Perm, string> = { plan: 'text-plan', ask: 'text-text-2', accept_edits: 'text-text-2', auto: 'text-auto', full_access: 'text-bad' };
-export const isPerm = (v: unknown): v is Perm => typeof v === 'string' && Object.hasOwn(PERMS, v);
 
-/** A saved choice wins; otherwise the old Auto switch decides once (on means Auto, else Ask first). */
+/** The modes a new chat may start in by itself: never Auto or Full access. */
+/** The modes from the strictest to the loosest, as the core ranks them (chat.rs `Permission::rank`). */
+const STRICT_FIRST: readonly Perm[] = ['plan', 'ask', 'accept_edits', 'auto', 'full_access'];
+export const stricter = (a: Perm, b: Perm): Perm => (STRICT_FIRST.indexOf(a) < STRICT_FIRST.indexOf(b) ? a : b);
+
+export const NEW_CHAT_PERMS = ['plan', 'ask', 'accept_edits'] as const satisfies readonly Perm[];
+export type NewChatPerm = (typeof NEW_CHAT_PERMS)[number];
+export const isNewChatPerm = (v: unknown): v is NewChatPerm => NEW_CHAT_PERMS.includes(v as NewChatPerm);
+
 /** The built-in project of chats without a project (store.rs PLAIN). */
 export const PLAIN = 'chats';
 
@@ -28,8 +35,8 @@ export const COMMAND_ASKS = {
   music: ['music', 'Generate music with generate_music (with a path if the project needs it):\n\n'],
   research: ['deepresearch', 'Run a deep research with deep_research and save its report as a new Markdown file in the project (a fitting path such as docs/research/<topic>.md):\n\n'],
 } as const;
-/** A message as the user typed it: the chat shows `/imagine a cat`, not the instruction Gemini got
- *  (owner, 2026-12-20: "Show what I typed"). Other text is unchanged. */
+/** A message as the user typed it: the chat shows `/imagine a cat`, not the instruction Gemini got.
+ *  Other text is unchanged. */
 export function typedText(text: string): string {
   for (const [command, ask] of Object.values(COMMAND_ASKS)) {
     if (text.startsWith(ask)) return `/${command} ${text.slice(ask.length)}`;
@@ -44,8 +51,11 @@ export function chatRoot(p: { path: string; plain?: boolean } | undefined, chat:
   return chat?.worktree?.path ?? p.path;
 }
 
-export function initialPerm(saved: unknown, oldAuto: unknown): Perm {
-  return isPerm(saved) ? saved : oldAuto === true ? 'auto' : 'ask';
+/** What still runs when the user quits, and what quitting does to it. */
+export function quitText({ chats, commands }: QuitWork): string {
+  const chat = chats === 1 ? 'a chat' : `${chats} chats`;
+  if (!chats) return 'A command is still running. Quitting ends it.';
+  return `Gemini is still working in ${chat}${commands ? ' and a command is running' : ''}. Quitting stops ${chats > 1 || commands ? 'them' : 'it'}. The text so far is kept, and you can continue ${chats === 1 ? 'the chat' : 'each chat'} next time.`;
 }
 
 export type ConnState = 'ok' | 'busy' | 'you' | 'bad';
@@ -109,7 +119,7 @@ export function stepArg(t: ToolEvent): string {
   switch (t.name) {
     case 'list_context_folders': return '';
     case 'exec_command': return s(a.cmd);
-    case 'write_stdin': return `${a.kill ? 'stop' : 'session'} ${a.session_id ?? ''}`;
+    case 'write_stdin': return `${a.kill ? 'stop' : 'session'} ${a.session_id ?? ''}${s(a.watch) && !a.kill ? `, watch for ${s(a.watch)}` : ''}`;
     case 'update_plan': return s(a.explanation);
     case 'glob': return withCtx(s(a.pattern) + where(a.dir_path));
     case 'grep_search': return withCtx(s(a.pattern) + where(a.dir_path));
@@ -144,8 +154,9 @@ const FOR_GEMINI = /^(Ask the user|Do not retry|Proceed with implementation|Stay
 
 /** The core's text for Gemini (a refused call, an approval, a stopped command), worded for the person
  *  who uses the app: "the user" becomes "you", and sentences that only instruct Gemini are left out
- *  (owner, 2026-12-14). Gemini itself still gets the original. */
-export function forYou(text: string): string {
+ *  Gemini itself still gets the original. What the core calls a turn is a reply here. */
+export function forYou(said: string): string {
+  const text = said.replace(/\b(the|this|that) turn\b/gi, '$1 reply');
   if (!/\buser\b/i.test(text) && !/(^|\s)(Ask the user|Do not retry)/.test(text)) return text;
   const sentences = text.split(/(?<=[.!?])\s+/);
   const kept = sentences.filter(s => !FOR_GEMINI.test(s));
@@ -155,6 +166,24 @@ export function forYou(text: string): string {
     .replace(/\bThe user\b/g, 'You').replace(/\bthe user\b/g, 'you')
     .replace(/ in Progravity\./g, '.');
 }
+
+/** The way on from a failed reply: Continue picks up the work it did, Try again asks the same once more. */
+export type NextAction = 'Try again' | 'Continue';
+/** What a failed reply's text and button say. The chat's last reply always has a button, and its text names that
+ *  one; an older reply has none, so its text does not send the user looking for it. */
+export function failureText(error: string, action: NextAction | null): string {
+  const text = forYou(error);
+  if (!action) {
+    const kept = text.replace(/, (?:and )?then press (?:Try again|Continue)\b[^.]*\./gi, '.')
+      .split(/(?<=[.!?])\s+/).filter(s => !/^(?:then )?(?:press )?(?:try again|continue)\b[^.]*\.$/i.test(s)).join(' ');
+    return kept || text;
+  }
+  return text.replace(/\b(p)ress (?:Try again|Continue)\b/gi, `$1ress ${action}`)
+    .replace(/(^|[.!?] )(?:Try again|Continue)\b(?= in a moment|[.,])/g, action === 'Try again' ? '$1Try again' : '$1Press Continue');
+}
+/** Continue when the reply got anywhere (its steps must not run twice), else Try again. */
+export const nextAction = (m: Pick<Message, 'blocks' | 'tools'>): NextAction =>
+  ((Array.isArray(m.blocks) && m.blocks.length) || m.tools?.length ? 'Continue' : 'Try again');
 
 /** Whether a step's text is the app's own message rather than a tool's output: refusals and errors,
  *  and the plan approval's answer. */
@@ -176,6 +205,8 @@ export function detailLines(t: ToolEvent): Line[] {
 }
 
 const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image', generate_video: 'generate a video', generate_music: 'generate music', deep_research: 'run a deep research and save its report into a file', save_image: 'save an image into a file',
+  // A project's own notes are never asked about.
+  remember: 'save a note for every project',
   // Listing may start the local MCP servers (programs on this computer), so the card says so.
   mcp_list_tools: 'start your local MCP servers and list their tools' };
 
@@ -198,6 +229,12 @@ export interface AskView {
   /** Safe project-scoped allow rule suggested by the core for one-click "Always allow". */
   suggestRule: SuggestedRule | null;
   args: Record<string, unknown>;
+}
+
+/** Why Auto asks about a command that is not risky: a program it did not see in this project before (programs.rs). */
+export function firstUse(programs: string[], plain: boolean): string {
+  const names = programs.map(showUnseen), last = names.pop()!;
+  return `First use of ${names.length ? `${names.join(', ')} and ${last}` : last} in ${plain ? 'your chats without a project' : 'this project'}. Allow remembers ${names.length ? 'them' : 'it'}.`;
 }
 
 /** A program and its arguments as one readable line (display only: arguments with spaces are quoted). */
@@ -223,12 +260,66 @@ export function ruleCoverage(rule: SuggestedRule): string {
   }
 }
 
+// Characters that are not drawn, or that change the order the rest is drawn in: controls (not tab or line
+// feed), bidirectional and zero-width marks, fillers and variation selectors. An emoji's own are part of it.
+const EMOJI = /\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier}|\u200D\p{Extended_Pictographic})+|[0-9#*]\uFE0F\u20E3/u;
+const UNSEEN = /(?![\t\n])[\p{Cc}\p{Cf}\u034F\u115F\u1160\u2028\u2029\u3164\uFE00-\uFE0F\uFFA0\u{E0100}-\u{E01EF}]/u;
+const UNSEEN_OR_EMOJI = new RegExp(`${EMOJI.source}|(${UNSEEN.source})`, 'gu');
+/** `text` with each such character as a mark (⟨U+202E⟩), so what is read is what runs. CR LF is a line end. */
+export function showUnseen(text: string): string {
+  return text.replace(/\r\n/g, '\n').replace(UNSEEN_OR_EMOJI, (all, c?: string) =>
+    c ? `⟨U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩` : all);
+}
+
+const hasUnseen = (x: unknown): boolean => typeof x === 'string' ? showUnseen(x) !== x.replace(/\r\n/g, '\n')
+  : !!x && typeof x === 'object' && Object.entries(x).some(([k, v]) => hasUnseen(k) || hasUnseen(v));
+
+/** More empty lines than this in a row are counted instead of drawn, so they push nothing out of view. */
+const EMPTY_LINES = 3;
+function askLines(kind: LineKind, mark: string, text: string): Line[] {
+  const out: Line[] = [];
+  let empty: Line[] = [];
+  const flush = () => {
+    if (empty.length > EMPTY_LINES) out.push({ kind: 'hunk', text: `${empty.length} empty lines${kind === 'add' ? ' added' : kind === 'del' ? ' removed' : ''}` });
+    else out.push(...empty);
+    empty = [];
+  };
+  for (const t of showUnseen(text).split('\n')) {
+    if (t.trim()) { flush(); out.push({ kind, text: mark + t }); } else empty.push({ kind, text: mark + t });
+  }
+  flush();
+  return out;
+}
+
+/** What an approval card shows. Nothing in it is hidden from the user: unseen characters are marked, and
+ *  a card that has some says so first. */
 export function askView(ask: Ask): AskView {
+  const v = askFields(ask);
+  const see = (s: string | null) => s && showUnseen(s);
+  const shown: AskView = {
+    ...v, title: showUnseen(v.title), path: see(v.path), workdir: see(v.workdir), session: see(v.session), starts: see(v.starts),
+    rest: v.rest.map(showUnseen), notes: v.notes.map(showUnseen),
+    suggestRule: v.suggestRule && { ...v.suggestRule, label: showUnseen(v.suggestRule.label), pattern: showUnseen(v.suggestRule.pattern) },
+  };
+  if (hasUnseen([ask.args, ask.title])) shown.notes.unshift('This holds characters that cannot be seen or that change the reading order. They are shown as marks, such as ⟨U+202E⟩.');
+  return shown;
+}
+
+/** A watch, in words: what Gemini waits for in the output, and how long. */
+function watchNotes(take: (k: string) => unknown, a: Record<string, unknown>): string[] {
+  if (typeof a.watch !== 'string') return [];
+  const text = String(take('watch')).trim(), minutes = take('watch_minutes') ?? 10;
+  if (!text) return ['Ends the watch of its output. The command goes on.'];
+  if (a.background === true) take('background');
+  return [`Gemini watches its output for "${text}" for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}. Lines that match, and its end, can start the next reply.`];
+}
+
+function askFields(ask: Ask): AskView {
   const tool = (ask.tool || '').replace(/ /g, '_');
   const a = ask.args && typeof ask.args === 'object' ? ask.args : {};
   const shown = new Set<string>(['yield_ms']); // yield_ms is only how long to wait for output
   const take = (k: string) => { shown.add(k); return a[k]; };
-  const lines = (kind: LineKind, mark: string, text: string) => text.split('\n').map(t => ({ kind, text: mark + t }));
+  const lines = askLines;
   const v: AskView = {
     title: ASK_TEXT[tool] ? `Allow ${ask.worker ? `subagent ${ask.worker}` : 'Gemini'} to ${ASK_TEXT[tool]}?`
       : ask.worker ? `Allow subagent ${ask.worker} to use a tool?` : ask.title || 'Allow Gemini to use a tool?',
@@ -272,9 +363,15 @@ export function askView(ask: Ask): AskView {
     v.path = take('url') as string;
   } else if (tool === 'write_file' && typeof a.content === 'string') {
     v.preview = lines('add', '+', take('content') as string);
+  } else if (tool === 'remember' && a.scope === 'global' && typeof a.text === 'string') {
+    take('scope');
+    v.preview = lines(null, '', take('text') as string);
+    v.notes.push('Gemini will read this note in every new chat, in all your projects.');
   } else if (tool === 'exec_command' && typeof a.cmd === 'string') {
     v.preview = lines(null, '> ', take('cmd') as string);
     if (a.workdir) v.workdir = String(take('workdir'));
+    v.notes.push(...watchNotes(take, a));
+    if (a.background === true && !a.watch) { take('background'); v.notes.push('Runs on after the reply, for 60 minutes at most. Its end can start the next reply.'); }
   } else if (tool === 'mcp_call' && typeof a.server === 'string' && typeof a.tool === 'string') {
     v.path = `${take('server')}/${take('tool')}`;
     if (a.arguments && typeof a.arguments === 'object') {
@@ -286,6 +383,7 @@ export function askView(ask: Ask): AskView {
     if ([true, 'true'].includes(take('kill') as never)) v.notes.push('Stops the command.');
     if (typeof a.chars === 'string' && a.chars) v.preview = lines(null, '> ', take('chars') as string);
     else shown.add('chars');
+    v.notes.push(...watchNotes(take, a));
   }
   v.rest = Object.keys(a).filter(k => !shown.has(k)).map(k => `${k}: ${JSON.stringify(a[k])}`);
   return v;
@@ -308,12 +406,8 @@ export function sendChoice(modes: Modes | null, choice: ModeChoice): { mode: str
   if (!modes) return { mode: choice.mode || null, level: choice.level || null };
   return { mode: selectedMode(modes, choice), level: selectedLevel(modes, choice) };
 }
-export function modeLabel(modes: Modes | null, choice: ModeChoice): string {
-  const { mode, level } = sendChoice(modes, choice);
-  return [mode, level].filter(Boolean).join(' ') || 'Model';
-}
 
-const DELIVERY: Record<TurnReceipt['delivery'], string> = {
+export const DELIVERY: Record<TurnReceipt['delivery'], string> = {
   not_sent: 'Not sent', pending: 'Sending', delivered: 'Delivered', uncertain: 'Delivery uncertain',
   marked_delivered: 'You marked it as delivered', resent: 'Sent again as a new message',
 };
@@ -480,6 +574,15 @@ export function planLine(plan: PlanStep[] | null): string | null {
   return `Step ${at + 1} of ${plan.length}: ${plan[at].step.split('\n')[0].trim()}`;
 }
 
+/** How many changed files these lines stand for: a folder of new files is one line. */
+export const fileCount = (files: GitFile[]) => files.reduce((n, f) => n + (f.files ?? 1), 0);
+/** "1 file", "1,204 files". */
+export const filesText = (n: number) => `${n.toLocaleString('en-US')} ${n === 1 ? 'file' : 'files'}`;
+
+/** Why the panel shows no Git state, in words. A computer without Git is no fault to put right. */
+export const gitTrouble = (error: string): string => /^Could not start Git: (program not found|No such file)/i.test(error)
+  ? 'Git was not found on this computer, so changes are not shown here.' : `Git could not be read. ${error}`;
+
 // ---------- queue ----------
 export type QueueKey = { chat: string; id: string };
 const sameKey = (a: QueueKey, b: QueueKey) => a.chat === b.chat && a.id === b.id;
@@ -518,10 +621,10 @@ export function elapsed(ms: number): string {
 }
 
 /** Where the thread scrolls on a render while it follows Gemini's reply (the user has not scrolled away).
- *  `answerTop`: where the live reply's answer starts in the thread's content (null: no answer text yet).
- *  It follows the end while Gemini works; once following would push the answer's first line above the top
- *  (less `margin`), it stops there with the answer's start in view (`anchor`), so a long answer is read from
- *  its start. `follow`: the user chose to follow the end in this turn (Jump to latest), which always wins. */
+ *  `answerTop`: where the answer of a reply that just ended starts in the thread's content (null while Gemini
+ *  works, or without an answer). It follows the end; an answer whose first line would then sit above the top
+ *  (less `margin`) is shown from that line instead (`anchor`), so it is read from its start. `follow`: the end
+ *  matters more (a card there waits for the user), which always wins. */
 export function followScroll(f: { scrollHeight: number; viewHeight: number; answerTop: number | null; margin: number; follow: boolean }): { top: number; anchor: boolean } {
   const end = Math.max(0, f.scrollHeight - f.viewHeight);
   if (f.follow || f.answerTop == null) return { top: end, anchor: false };
@@ -529,12 +632,12 @@ export function followScroll(f: { scrollHeight: number; viewHeight: number; answ
   return end > start ? { top: start, anchor: true } : { top: end, anchor: false };
 }
 
-/** Up in an empty message box: the chat's last sent message, to change and send again. Never over a draft
+/** Up in an empty message box: the chat's last sent message as it was typed, to change and send again. Never over a draft
  *  (Claude's VS Code extension changed Up to keep the draft), and null when nothing was sent yet. */
 export function recallLast(messages: Message[], draft: string): string | null {
   if (draft.trim()) return null;
-  const text = messages.findLast(m => m.role === 'user' && !!m.text?.trim())?.text;
-  return text ?? null;
+  const text = messages.findLast(m => m.role === 'user' && !m.wake && !!m.text?.trim())?.text;
+  return text == null ? null : typedText(text);
 }
 
 /** Where a key press lands: a text field keeps Ctrl+Z for its own text, so the app's Undo answers only elsewhere. */
@@ -619,7 +722,8 @@ export function workBrief(tools: ToolEvent[], timed: boolean): string {
 }
 
 /** "Worked for 1m 48s" when the time is known, else the step count (older replies kept no time). */
-export function workTitle(tools: ToolEvent[], ms?: number, stopped = false): string {
+export function workTitle(tools: ToolEvent[], ms?: number, stopped = false, cutOff = false): string {
+  if (cutOff) return `Cut off after ${plural(tools.length, 'step')}`;
   if (stopped) return ms != null ? `Stopped after ${elapsed(ms)}` : `Stopped after ${plural(tools.length, 'step')}`;
   return ms != null ? `Worked for ${elapsed(ms)}` : `Worked through ${plural(tools.length, 'step')}`;
 }
@@ -779,13 +883,19 @@ export function shownChat(s: { view: 'chat' | 'settings'; launched: boolean; sta
   return s.view === 'settings' || covered ? null : s.chat;
 }
 
-/** The chats that wait for the user, in list order: an undecided question, plan or step, and the
- *  running turn when it holds an approval or asks about another account. */
-export function waitingChats(chats: ChatSummary[], running: string | null,
-  live: { ask?: unknown; offer?: { automatic: boolean; answered?: string } | null } | null): string[] {
-  const ids = chats.filter(c => c.waiting).map(c => c.id);
-  const asks = !!live && (!!live.ask || (!!live.offer && !live.offer.automatic && !live.offer.answered));
-  if (running && asks && !ids.includes(running)) ids.push(running);
+/** The chat with this id, also an archived one: those are listed apart from `chats` (null until read). */
+export const findChat = (s: { chats: ChatSummary[]; archived: ChatSummary[] | null }, id: string | null | undefined): ChatSummary | undefined =>
+  (id ? s.chats.find(c => c.id === id) ?? s.archived?.find(c => c.id === id) : undefined);
+
+type LiveAsks = { ask?: unknown; offer?: { automatic: boolean; answered?: string } | null } | null;
+/** The running turn holds an approval or asks about another account. */
+const liveAsks = (live: LiveAsks) => !!live && (!!live.ask || (!!live.offer && !live.offer.automatic && !live.offer.answered));
+
+/** The chats that wait for the user, in list order: an undecided question, plan or step, a subagent's
+ *  approval (`asks`, by chat), and the running turn when it waits. */
+export function waitingChats(chats: ChatSummary[], running: string | null, live: LiveAsks, asks: Record<string, unknown[]> = {}): string[] {
+  const ids = chats.filter(c => c.waiting || asks[c.id]?.length).map(c => c.id);
+  if (running && liveAsks(live) && !ids.includes(running)) ids.push(running);
   return ids;
 }
 
@@ -806,7 +916,7 @@ const STOPPED_BY: Record<string, string> = {
   total_limit: 'It stopped by itself after running for 60 minutes.',
 };
 
-/** Why a command stopped, or when it will stop by itself (ADR 0021); null when there is nothing to say. */
+/** Why a command stopped, or when it will stop by itself; null when there is nothing to say. */
 export function commandLimit(c: CommandSummary): string | null {
   if (c.stop_reason) return STOPPED_BY[c.stop_reason] ?? null;
   if (c.ended_at != null || c.expires_at == null) return null;
@@ -823,7 +933,7 @@ export function commandFolder(folder: string, project: string | undefined): stri
   return f.toLowerCase().startsWith(`${root.toLowerCase()}\\`) ? f.slice(root.length + 1) : f;
 }
 
-// ---------- check results (ADR 0014) ----------
+// ---------- check results ----------
 export type CheckTone = 'ok' | 'bad' | 'muted' | 'stale';
 
 /** A check result in words: its state, and how it ended. "Out of date" keeps what it said before. */
@@ -912,6 +1022,17 @@ export function cleanOutput(text: string): string {
     .split('\n').map(line => line.slice(line.lastIndexOf('\r', line.length - 2) + 1).replace(/\r$/, '')).join('\n');
 }
 
+/** `next`, with each part that equals the same part of `prev` taken from `prev`. The core sends the whole
+ *  reply with every piece; what did not change keeps its identity this way, so it is not drawn again. */
+export function share<T>(prev: unknown, next: T): T {
+  if (prev === next || typeof prev !== 'object' || typeof next !== 'object' || !prev || !next || Array.isArray(prev) !== Array.isArray(next)) return next;
+  const a = prev as Record<string, unknown>, b = next as Record<string, unknown>, keys = Object.keys(b);
+  let same = keys.length === Object.keys(a).length;
+  const out = (Array.isArray(next) ? [] : {}) as Record<string, unknown>;
+  for (const k of keys) { out[k] = share(a[k], b[k]); if (out[k] !== a[k] || !(k in a)) same = false; }
+  return (same ? prev : out) as T;
+}
+
 /** While tools are running, the trailing text can still precede another step.
  *  Keep it in the work list until the completed reply gives us the final split. */
 export function liveSegments(seg: Message['segments'] | null | undefined, tools: number): Message['segments'] | null {
@@ -923,20 +1044,35 @@ export function liveSegments(seg: Message['segments'] | null | undefined, tools:
   return { work: [...seg.work, ...(seg.answer.length ? [{ blocks: seg.answer }] : []), ...rest], answer: [] };
 }
 
+/** The line under a chat whose own reply has ended while its subagents go on: how they stand, and the button
+ *  that ends them (none once all are stopping). Null when none is left. */
+export function agentsLeft(agents: Pick<AgentInfo, 'status'>[]): { text: string; stop: string | null } | null {
+  const n = (s: AgentInfo['status']) => agents.filter(a => a.status === s).length;
+  const running = n('running'), queued = n('queued'), stopping = n('stopping'), them = running + queued;
+  if (!them) return stopping ? { text: `Stopping ${plural(stopping, 'subagent')}`, stop: null } : null;
+  const text = running ? `${plural(running, 'subagent')} ${running === 1 ? 'is' : 'are'} still working${queued ? `, ${queued} more ${queued === 1 ? 'waits' : 'wait'} to start` : ''}`
+    : `${plural(queued, 'subagent')} ${queued === 1 ? 'waits' : 'wait'} to start`;
+  return { text, stop: them === 1 ? 'Stop it' : 'Stop them' };
+}
+
 /** What a screen reader needs to know about the open chat, sampled from the store. */
-export interface Spoken { chat: string | null; turn: number | null; running: boolean; asks: boolean; waits: boolean; error: string | null }
+export interface Spoken { chat: string | null; turn: number | null; running: boolean; /** Approvals waiting. */ asks: number; waits: boolean; error: string | null; /** The user stopped the last reply: that is no failure. */ stopped?: boolean }
 
 /** Samples the store for `announcement`. A chat counts as opened only once its messages are read:
  *  opening one clears them, and a question that loads with them is not news. */
 export function spokenOf(s: { chat: string | null; turn: number | null; running: string | null; input: Input | null; messages: Message[];
-  live: { ask?: unknown; offer?: { automatic: boolean; answered?: string } | null } | null }): Spoken {
+  live: LiveAsks; asks: Record<string, unknown[]> }): Spoken {
   const here = s.chat != null && s.running === s.chat;
+  const last = s.messages.findLast(m => m.role === 'gemini');
   return {
     chat: s.messages.length ? s.chat : null, turn: s.turn, running: here, waits: inputWaits(s.input),
-    asks: here && !!s.live && (!!s.live.ask || (!!s.live.offer && !s.live.offer.automatic && !s.live.offer.answered)),
-    error: here ? null : s.messages.findLast(m => m.role === 'gemini')?.error ?? null,
+    asks: (here && liveAsks(s.live) ? 1 : 0) + ((s.chat && s.asks[s.chat]?.length) || 0),
+    error: here ? null : failureOf(last, !!s.messages.findLast(m => m.role === 'user')?.wake), stopped: !here && last?.error === STOPPED_BY_USER,
   };
 }
+
+/** The last reply's error as its line on screen says it. `woken`: background work started it, so it is not sent again. */
+const failureOf = (m?: Message, woken = false) => (m?.role === 'gemini' && m.error ? failureText(m.error, woken ? 'Continue' : nextAction(m)) : null);
 
 /** The one sentence a screen reader hears when the open chat's turn changes: it started, it needs a
  *  decision, it ended or failed. Never the streamed text. Null when nothing worth saying changed. */
@@ -946,8 +1082,8 @@ export function announcement(prev: Spoken, now: Spoken): string | null {
   if (prev.chat !== now.chat) return started ? 'Gemini started.' : null;
   const say: string[] = [];
   if (started) say.push('Gemini started.');
-  if (prev.running && !now.running) say.push(now.error ? `Gemini failed: ${now.error}` : 'Gemini finished.');
-  if (!prev.asks && now.asks) say.push('Gemini needs your approval.');
+  if (prev.running && !now.running) say.push(now.stopped ? 'You stopped this reply.' : now.error?.startsWith('Delivery uncertain') ? now.error : now.error ? `Gemini failed: ${now.error}` : 'Gemini finished.');
+  if (now.asks > prev.asks) say.push('Gemini needs your approval.');
   if (!prev.waits && now.waits) say.push('Gemini is waiting for your answer.');
   return say.length ? say.join(' ') : null;
 }
@@ -957,7 +1093,7 @@ const mark = (t: string, m: string) => {
   const core = t.trim(), at = t.indexOf(core);
   return core ? t.slice(0, at) + m + core + m + t.slice(at + core.length) : t;
 };
-const inlineMarkdown = (c: Inline[]) => c.map(x => {
+const pieceMarkdown = (x: Inline) => {
   if (x.cite) return x.cite.map(n => `[${n}]`).join('');
   if (x.m) return `$${x.s}$`;
   if (x.br) return '  \n';
@@ -965,8 +1101,20 @@ const inlineMarkdown = (c: Inline[]) => c.map(x => {
   if (x.b) t = mark(t, '**');
   if (x.i) t = mark(t, '*');
   if (x.del) t = mark(t, '~~');
-  return x.href ? `[${t}](${mdUrl(x.href)})` : t;
-}).join('').replaceAll('****', ''); // adjacent bold pieces ("**a (**`b`**)**") read as one bold run
+  return t;
+};
+/** The pieces of a sentence as Markdown (blocks_text in agents.rs writes links the same way). A link runs over
+ *  every piece that has its address, code and formulas too; an address that is its own text stands alone. */
+function inlineMarkdown(c: Inline[]): string {
+  let out = '';
+  for (let i = 0, end; i < c.length; i = end) {
+    const { href, s } = c[i];
+    for (end = i + 1; href && c[end]?.href === href; end++);
+    const text = c.slice(i, end).map(pieceMarkdown).join('');
+    out += href && !(end === i + 1 && s === href) ? `[${text}](${mdUrl(href)})` : text;
+  }
+  return out.replaceAll('****', ''); // adjacent bold pieces ("**a (**`b`**)**") read as one bold run
+}
 
 /** A link destination that stays one in Markdown: brackets, spaces and angle brackets escaped. */
 const mdUrl = (url: string) => url.replace(/[()\s<>]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')}`);
@@ -1016,21 +1164,75 @@ function blocksText(blocks: Block[]): string {
   }).join('\n');
 }
 
-/** What a reply's fold shows (its steps, and the text between them), in lower case, for find in chat. */
 /** The user's steering messages in a reply, each with the step (counted from 1) whose result carried it to Gemini. */
 export function steersOf(tools: ToolEvent[]): { after: number; text: string }[] {
   return tools.flatMap((t, i) => (t.steered ?? []).filter(m => typeof m?.text === 'string' && m.text.trim()).map(m => ({ after: i + 1, text: m.text })));
 }
 
+/** What a reply's fold shows (its steps, and the text between them), as search compares it. */
 export function foldText(tools: ToolEvent[], work?: NonNullable<Message['segments']>['work']): string {
   const steps = tools.map(t => [stepVerb(t), stepArg(t), t.summary || (t.ok ? 'done' : 'failed'), ...(t.steered ?? []).map(m => m.text),
     ...detailLines(t).map(l => l.text), ...(t.args?.plan ?? []).map(p => p.step)].join('\n'));
   const between = (work ?? []).map(w => ('blocks' in w ? blocksText(w.blocks) : ''));
-  return [...steps, ...between].join('\n').toLowerCase();
+  return plainText([...steps, ...between].join('\n'));
 }
 
-/** The words find in chat looks for, in lower case ('' while the bar is shut or empty). */
-export const findQuery = (find: string | null) => (find ?? '').trim().toLowerCase();
+/** An answer's text, as search compares it. */
+export const answerText = (blocks: Block[]) => plainText(blocksText(blocks));
+
+/** Whether find in chat opens a reply's fold: what is looked for is in it. Several words count together, and
+ *  some of them may be in the answer, which shows anyway. */
+export function foldHolds(words: string[], fold: () => string, answer: () => string): boolean {
+  if (!words.length || (words.length === 1 && !searchable(words[0])) || !words.some(w => fold().includes(w))) return false;
+  return words.length === 1 || words.every(w => fold().includes(w) || answer().includes(w));
+}
+
+// ---------- search ----------
+/** Letters Unicode does not take apart, and the plain one people type for them. */
+const STROKES: Record<string, string> = { ø: 'o', ł: 'l', đ: 'd', ħ: 'h', ŧ: 't', ı: 'i', ς: 'σ' };
+const plainLetters = new Map<string, string>();
+/** One letter without its case and accents; '' for an accent written on its own. The core compares the same way
+ *  (chat/letters.txt). */
+function plainLetter(letter: string): string {
+  let plain = plainLetters.get(letter);
+  if (plain === undefined) {
+    const [small] = letter.toLowerCase(), [base, ...marks] = small.normalize('NFD');
+    plain = /^[\u0300-\u036f]$/.test(small) ? '' : small < '\u2000' && marks.length && /^[\u0300-\u036f]+$/.test(marks.join('')) ? base : STROKES[small] ?? small;
+    plainLetters.set(letter, plain);
+  }
+  return plain;
+}
+/** `text` as search compares it, without case and accents, and where each of its characters stands in `text`
+ *  (null: at the same place). */
+export function plainPlaces(text: string): { text: string; at: number[] | null } {
+  if (/^[\0-\x7f]*$/.test(text)) return { text: text.toLowerCase(), at: null };
+  let plain = '', i = 0;
+  const at: number[] = [];
+  for (const letter of text) {
+    const p = plainLetter(letter);
+    for (let k = 0; k < p.length; k++) at.push(i);
+    plain += p;
+    i += letter.length;
+  }
+  return { text: plain, at };
+}
+export const plainText = (text: string) => plainPlaces(text).text;
+
+/** What find in chat looks for ('' while the bar is shut or empty): the text as it was typed. */
+export const findQuery = (find: string | null) => plainText((find ?? '').trim());
+/** The words of a search in the messages: each counts, wherever it stands in a message. */
+export const searchWords = (query: string) => [...new Set(plainText(query).split(/\s+/).filter(Boolean))];
+/** Whether a search in the messages is worth it: not for a single letter, but for one Chinese or Japanese sign. */
+export const searchable = (query: string) => { const q = query.trim(); return q.length > 1 || q > '\u2e80'; };
+
+/** The day something was said: "Today", "Yesterday", "12 Dec", and the year when it is not this one. */
+export function dayText(time: number, now: number): string {
+  const day = (t: number) => new Date(t).setHours(0, 0, 0, 0), days = Math.round((day(now) - day(time)) / 86_400_000);
+  if (days <= 0) return 'Today';
+  if (days === 1) return 'Yesterday';
+  const at = new Date(time);
+  return at.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(at.getFullYear() !== new Date(now).getFullYear() ? { year: 'numeric' } : {}) });
+}
 
 /** Active chats in display order: pinned first, then most recently updated. */
 export function orderedChats(chats: ChatSummary[]): ChatSummary[] {
@@ -1113,13 +1315,23 @@ export function newChatSuggestions(p: {
     out.push({ key: 'script', label: 'Write a small script', text: 'Write a small script that ' });
     return out;
   }
-  if (p.uncommitted > 0) out.push({ key: 'review', label: 'Review my uncommitted changes', meta: `${p.uncommitted} ${p.uncommitted === 1 ? 'file' : 'files'}` });
+  if (p.uncommitted > 0) out.push({ key: 'review', label: 'Review my uncommitted changes', meta: filesText(p.uncommitted) });
   if (p.failedCheck) out.push({ key: 'check', label: `Fix the failing ${p.failedCheck} check`, text: `The ${p.failedCheck} check fails. Run it, find the cause and fix it.` });
   if (p.noAgents) out.push({ key: 'agents', label: 'Create AGENTS.md', meta: 'Gemini reads it in every chat', text: 'Write an AGENTS.md for this project: how to build, test and run it, and the rules to follow.' });
   if (p.lastChat) out.push({ key: 'continue', label: `Continue “${p.lastChat.title}”`, meta: ago(p.lastChat.updated, p.now), chat: p.lastChat.id });
   out.push({ key: 'explore', label: 'Explain how this project is organised', text: 'Explain how this project is organised and where to start reading.' });
   out.push({ key: 'bugs', label: 'Find likely bugs', text: 'Look for likely bugs and list them with the file and line.' });
   return out.slice(0, 4);
+}
+
+/** The draft with a suggestion's `text` in it. What the user typed stays: a command (/imagine) goes before it,
+ *  a sentence after it. Another suggestion's text (one of `all`) that was not touched gives way. */
+export function withSuggestion(draft: string, text: string, all: string[]): string {
+  let typed = all.some(t => t.trim() === draft.trim()) ? '' : draft;
+  if (!typed.trim()) return text;
+  if (!text.startsWith('/')) return typed.includes(text.trim()) ? typed : `${typed.replace(/\s+$/, '')}\n\n${text}`;
+  for (const t of all) if (t.startsWith('/') && typed.startsWith(t)) typed = typed.slice(t.length);
+  return text + typed.trimStart();
 }
 
 /** F6 and Shift+F6 move focus between the window's main regions in order, wrapping round.
@@ -1154,6 +1366,7 @@ export function interruptedHeading(n: number): string {
 /** Settings -> Storage: what each part of the data folder is, in plain words. */
 export const STORAGE_PARTS: Record<StoragePartId, { label: string; text: string }> = {
   chats: { label: 'Chats', text: 'Your chats, their backup copy and what Gemini can recall from older turns.' },
+  bin: { label: 'Deleted chats', text: 'Chats you deleted in the last 30 days, with their files and images.' },
   browser: { label: 'Google sign-in and browser data', text: 'The app’s own browser, which keeps you signed in to Gemini.' },
   undo: { label: 'Undo history', text: 'What Gemini’s edits replaced, so you can undo them, and files an undo removed (kept 30 days).' },
   checks: { label: 'Check results', text: 'The last output of each project’s checks.' },
@@ -1163,6 +1376,13 @@ export const STORAGE_PARTS: Record<StoragePartId, { label: string; text: string 
   harness: { label: 'Harness runs', text: 'Records of runs and their private copies.' },
   other: { label: 'Settings and other files', text: 'Settings, the saved connection, agent files and the rest.' },
 };
+
+/** When a chat went to the bin, and when it goes for good (at the first start after its 30 days). */
+export function binWhen(e: Pick<BinEntry, 'deleted_at' | 'goes_at'>, now: number): string {
+  const days = Math.floor((now - e.deleted_at) / 86_400_000), left = Math.ceil((e.goes_at - now) / 86_400_000);
+  const when = days < 1 ? 'today' : days === 1 ? 'yesterday' : `${days} days ago`;
+  return `deleted ${when}, kept ${left < 1 ? 'until the next start' : `${left}\u00a0more\u00a0${left === 1 ? 'day' : 'days'}`}`;
+}
 
 /** The parts that hold anything, largest first, with each one's share of the total in whole percent. */
 export function storageRows(report: StorageReport) {
@@ -1214,8 +1434,7 @@ export function researchPlan(plan: string): { title: string; steps: ResearchStep
   return { title, steps };
 }
 
-/** The columns the user can resize by dragging their inner edge (owner, 2026-12-20: "the side bars
- *  should have that arrow thing to resize"): the sidebar, the panel's lists, and its wide views (a
+/** The columns the user can resize by dragging their inner edge: the sidebar, the panel's lists, and its wide views (a
  *  file, a diff, a subagent). Each keeps its own width; when the window is too small for all of them, the columns give way
  *  together (flex shrink down to their `min`) and the chat keeps CHAT_MIN. */
 export type Column = 'sidebar' | 'panel' | 'view';

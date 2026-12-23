@@ -41,7 +41,7 @@ pub fn close_main(window: &tauri::Window) {
 }
 
 fn quit(app: &AppHandle) {
-    app.exit(0);
+    crate::quit::request(app);
 }
 
 fn tooltip(count: usize) -> String {

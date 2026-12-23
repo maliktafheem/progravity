@@ -22,6 +22,10 @@ function fixture(send) {
   return { relay, ws };
 }
 
+// Mark a credential as one the app accepted.
+const accepted = async (relay, value) => relay.accept(
+  Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value))).toString('hex'));
+
 test('relay preserves UTF-8 and redirect headers and drops wrong-connection replies', async () => {
   const bytes = new TextEncoder().encode('✓');
   const body = new ReadableStream({ start(c) { c.enqueue(bytes.slice(0, 1)); c.enqueue(bytes.slice(1)); c.close(); } });
@@ -42,7 +46,8 @@ test('relay preserves UTF-8 and redirect headers and drops wrong-connection repl
 
 test('relay bounds streamed bodies and releases failed sends and disconnected uploads', async () => {
   const { relay, ws } = fixture(() => { throw new Error('closed'); });
-  const request = body => new Request('https://relay.test/mcp', { method: 'POST', body, duplex: 'half' });
+  const request = body => new Request('https://relay.test/mcp', { method: 'POST', body, duplex: 'half', headers: { authorization: 'Bearer good' } });
+  await accepted(relay, 'Bearer good');
   assert.equal((await relay.fetch(request(new Uint8Array((2 << 20) + 1)))).status, 413);
   assert.equal((await relay.fetch(request(''))).status, 502);
   assert.equal(relay.waiting.size, 0);
@@ -79,8 +84,10 @@ test('relay rejects browser origins and oversized queries before forwarding, and
 test('relay ends stalled uploads at the deadline and keeps upload and app-call slots apart', async () => {
   const answers = [];
   const { relay, ws } = fixture(msg => answers.push(JSON.parse(msg).id));
-  relay.uploadDeadline = 50;
-  const request = body => new Request('https://relay.test/mcp', { method: 'POST', body, duplex: 'half' });
+  // Long enough that a slow computer still has all eight open when the ninth comes.
+  relay.uploadDeadline = 1000;
+  const request = body => new Request('https://relay.test/mcp', { method: 'POST', body, duplex: 'half', headers: { authorization: 'Bearer good' } });
+  await accepted(relay, 'Bearer good');
   // Eight calls the app has not answered yet.
   const calls = Array.from({ length: 8 }, () => relay.fetch(request('{}')));
   while (answers.length < 8) await new Promise(r => setTimeout(r, 1));
@@ -88,7 +95,8 @@ test('relay ends stalled uploads at the deadline and keeps upload and app-call s
   const stalled = Array.from({ length: 8 }, () => relay.fetch(request(new ReadableStream())));
   assert.equal((await relay.fetch(request(new ReadableStream()))).status, 503, 'upload slots are full');
   for (const res of await Promise.all(stalled)) assert.equal(res.status, 408);
-  assert.equal(relay.count(true), 0, 'a stalled upload frees its slot');
+  assert.equal(relay.count(w => w.uploading), 0, 'a stalled upload frees its slot');
+  assert.equal(relay.failures.size, 0, 'a slow accepted call is no failed sign-in');
   assert.equal((await relay.fetch(request('{}'))).status, 503, 'app-call slots are still full');
   for (const id of answers) relay.webSocketMessage(ws, JSON.stringify({ id, status: 200, body: 'ok' }));
   for (const res of await Promise.all(calls)) assert.equal(res.status, 200);
@@ -163,7 +171,7 @@ test('relay counts refused token requests as failed sign-ins, but not other erro
   const send = (path, status) => {
     statuses.push(status);
     return relay.fetch(new Request(`https://relay.test${path}`, {
-      method: 'POST', body: 'grant_type=refresh_token', headers: { 'cf-connecting-ip': '192.0.2.9' },
+      method: 'POST', body: 'grant_type=refresh_token', headers: { 'cf-connecting-ip': '192.0.2.9', authorization: 'Bearer example' },
     }));
   };
   for (let i = 0; i < 25; i++) assert.equal((await send('/mcp', 500)).status, 500, 'an app error is not a failed sign-in');
@@ -171,4 +179,75 @@ test('relay counts refused token requests as failed sign-ins, but not other erro
   assert.equal(relay.failures.size, 0);
   for (let i = 0; i < 20; i++) assert.equal((await send('/token', 400)).status, 400);
   assert.equal((await send('/token', 200)).status, 429);
+});
+
+test('strangers can neither stop accepted calls nor send the app a body', async () => {
+  const sent = [];
+  let hold = false;
+  const { relay, ws } = fixture(msg => {
+    const m = JSON.parse(msg);
+    sent.push(m);
+    const auth = m.headers.find(([k]) => k === 'authorization')?.[1];
+    if (!hold) queueMicrotask(() => relay.webSocketMessage(ws, JSON.stringify({ id: m.id, status: auth === 'Bearer good' ? 200 : 401, body: m.body })));
+  });
+  relay.formDeadline = 50;
+  const call = (path, ip, auth, body) => relay.fetch(new Request(`https://relay.test${path}`, {
+    method: 'POST', body, duplex: 'half', headers: { 'cf-connecting-ip': ip, ...(auth ? { authorization: auth } : {}) },
+  }));
+  const forever = () => new ReadableStream();
+  // No credential: answered here, as the app would, and counted.
+  const none = await call('/mcp', '203.0.113.1', null, forever());
+  assert.equal(none.status, 401);
+  assert.equal(none.headers.get('www-authenticate'), 'Bearer resource_metadata="https://relay.test/.well-known/oauth-protected-resource/mcp"');
+  assert.equal(relay.failures.get('203.0.113.1').count, 1);
+  assert.equal(sent.length, 0);
+  // An unknown credential: the app says no without ever seeing the body.
+  assert.equal((await call('/mcp', '203.0.113.2', 'Bearer guess', '\u0001'.repeat(1 << 20))).status, 401);
+  assert.deepEqual(sent.map(m => m.body), ['']);
+  // One the app accepts gets its body through, and is not asked about again.
+  assert.equal(await (await call('/mcp', '198.51.100.1', 'Bearer good', 'one')).text(), 'one');
+  assert.equal(await (await call('/mcp', '198.51.100.1', 'Bearer good', 'two')).text(), 'two');
+  assert.deepEqual(sent.map(m => m.body), ['', '', 'one', 'two']);
+
+  // Strangers fill everything they can reach: bodies that never end, and questions the app holds.
+  const stalled = ['203.0.113.3', '203.0.113.3', '203.0.113.3', '203.0.113.4', '203.0.113.4', '203.0.113.5'].map(ip => call('/token', ip, null, forever()));
+  hold = true;
+  const guesses = Array.from({ length: 6 }, (_, i) => call('/mcp', `203.0.113.${10 + i}`, `Bearer guess${i}`, forever()));
+  await new Promise(resolve => setTimeout(resolve, 5));
+  hold = false;
+  const real = await Promise.all(Array.from({ length: 8 }, () => call('/mcp', '198.51.100.1', 'Bearer good', 'work')));
+  assert.deepEqual(real.map(r => r.status), Array(8).fill(200), 'every accepted call still goes through');
+  assert.deepEqual((await Promise.all(stalled)).map(r => r.status), [408, 408, 503, 408, 408, 503], 'two bodies per address, four in all');
+  assert.equal(relay.failures.get('203.0.113.3').count, 2, 'a body that never ends is a failed try');
+  relay.drop(ws);
+  assert.deepEqual((await Promise.all(guesses)).map(r => r.status).sort(), [502, 502, 502, 502, 503, 503]);
+  assert.equal(relay.waiting.size, 0);
+  assert.equal((await call('/token', '203.0.113.9', null, 'a'.repeat(16 * 1024 + 1))).status, 413);
+});
+
+test('an accepted credential outlasts the relay going to sleep, a refused one does not', async () => {
+  const sent = [];
+  let status = 200, attachment = { conn: 'one' };
+  const make = () => {
+    const ws = { readyState: WebSocket.OPEN, deserializeAttachment: () => attachment, serializeAttachment: a => { attachment = structuredClone(a); },
+      send: msg => { sent.push(JSON.parse(msg).body); relay.webSocketMessage(ws, JSON.stringify({ id: JSON.parse(msg).id, status })); } };
+    const relay = new Relay({ getWebSockets: () => [ws], setWebSocketAutoResponse() {} }, {});
+    return relay;
+  };
+  const call = (relay, body) => relay.fetch(new Request('https://relay.test/mcp', { method: 'POST', body, headers: { authorization: 'Bearer good' } }));
+  // Calls that arrive together ask once.
+  const first = make();
+  assert.deepEqual((await Promise.all([call(first, 'a'), call(first, 'b')])).map(r => r.status), [200, 200]);
+  assert.deepEqual(sent.splice(0), ['', 'a', 'b']);
+  assert.ok(!JSON.stringify(attachment).includes('good'), 'only hashes are kept');
+  // A new object after the old one slept.
+  const woken = make();
+  assert.equal((await call(woken, 'c')).status, 200);
+  assert.deepEqual(sent.splice(0), ['c']);
+  status = 401;
+  assert.equal((await call(woken, 'd')).status, 401);
+  assert.deepEqual(attachment.accepted, []);
+  sent.length = 0;
+  assert.equal((await call(make(), 'e')).status, 401);
+  assert.deepEqual(sent, [''], 'asked again, without the body');
 });

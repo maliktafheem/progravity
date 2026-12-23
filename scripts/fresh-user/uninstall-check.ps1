@@ -1,4 +1,4 @@
-# Progravity uninstall checks for a fresh test user (docs/release.md section 4). Run as that user:
+# Progravity uninstall checks for a fresh test user. Run as that user:
 #   runas /user:ProgravityTest "powershell -NoProfile -ExecutionPolicy Bypass -File <path>\uninstall-check.ps1 kept"
 # Modes: link (make a junction the remover must not follow, then open the uninstaller), kept, deleted.
 # Results go to C:\Users\Public\progravity-uninstall-<mode>.txt. Names and flags only, never file contents.

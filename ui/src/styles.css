@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Progravity design tokens. See docs/design.md for the rules behind them.
+/* Progravity design tokens.
    Theme: data-theme on <html> ("light" or "dark") is set from Settings; without it, Windows decides. */
 :root {
   color-scheme: light;
@@ -95,7 +95,7 @@
   --text-md: 15px;
   --text-lg: 22px;
   --text-xl: 28px;
-  /* Hover colour fades stay short (design.md, Rules): Tailwind's own default is 150 ms. */
+  /* Hover colour fades stay short: Tailwind's own default is 150 ms. */
   --default-transition-duration: 110ms;
 }
 
@@ -141,6 +141,16 @@
   }
 }
 
+/* Shared controls. In this layer, so a class on one button (its height, padding, text size or colour) always
+   wins over these: two utilities of one kind would be decided by their order in the stylesheet instead. */
+@layer components {
+  .btn { @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-3 text-sm whitespace-nowrap transition-colors disabled:pointer-events-none disabled:opacity-50; }
+  .btn-primary { @apply bg-primary text-on-primary shadow-[0_1px_2px_rgb(0_0_0/0.18)] hover:opacity-92 active:opacity-85 font-medium; }
+  .btn-secondary { @apply bg-surface text-text border border-line-2 shadow-[var(--card-shadow)] hover:bg-raised active:bg-select font-medium; }
+  .btn-ghost { @apply text-text-2 hover:bg-fill hover:text-text active:bg-raised; }
+  .icon-btn { @apply inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-40; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
@@ -169,7 +179,7 @@
 .spin { animation: spin 1s linear infinite; }
 
 /* ---------- Gemini's answer ----------
-   Reading first (owner 2026-12-20: "soothing and readable"): 15 px at 1.7, about 90 characters a
+   Reading first: 15 px at 1.7, about 90 characters a
    line in the 780 px column (Claude's and ChatGPT's 768 px columns read the same); headings stand
    apart by size and space, not weight alone; code, maths and tables sit quieter than the words. */
 .prose { font-size: 15px; line-height: 1.7; letter-spacing: 0.001em; overflow-wrap: break-word; }
@@ -216,8 +226,8 @@
 .prose tbody tr:last-child td { border-bottom: 0; }
 
 /* What Gemini wrote between its steps reads as part of the work: the steps' 13 px in the quieter
-   colour, tight spacing, headings no bigger than the text (owner 2026-12-20: "it should feel the
-   part of the thinking and turns. then the final answer should be separate"). */
+   colour, tight spacing, headings no bigger than the text, so the
+   final answer stands apart from the work. */
 [data-between] .prose { font-size: 13px; line-height: 1.6; color: var(--text-2); }
 [data-between] .prose > * + * { margin-top: 0.5em; }
 [data-between] .prose :is(h1, h2, h3, h4, h5, h6) { font-size: 13px; margin-top: 0.8em; color: var(--text); }
@@ -272,7 +282,7 @@
 input::-ms-reveal, input::-ms-clear { display: none; }
 .tip { white-space: pre-line; overflow-wrap: anywhere; background: var(--primary); color: var(--on-primary); font-size: 12px; line-height: 1.4; padding: 5px 9px; border-radius: 7px; max-width: 280px; }
 
-/* The mark beside a turn (design.md): a grey dot once settled; while Gemini works its amber gradient turns. */
+/* The mark beside a turn: a grey dot once settled; while Gemini works its amber gradient turns. */
 @property --mark-a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
 @keyframes mark-turn { to { --mark-a: 360deg; } }
 .turn-mark { width: 16px; height: 16px; flex: none; background: var(--muted); clip-path: circle(38%); }
@@ -298,7 +308,10 @@ mtd { padding: 0.15em 0.4em; }
    colours (light 4.2:1, dark 3.6:1) fall under 4.5:1; the main colour keeps 6.5:1 or more. */
 ::highlight(find) { background-color: var(--find); color: var(--text); }
 ::highlight(find-now) { background-color: var(--find-now); color: var(--find-now-ink); }
+/* The same tint where a search shows a line of a message. */
+mark { background-color: var(--find); color: var(--text); border-radius: 2px; }
 @media (forced-colors: active) {
+  mark { background-color: Mark; color: MarkText; }
   ::highlight(find) { background-color: Mark !important; color: MarkText !important; }
   ::highlight(find-now) { background-color: Highlight !important; color: HighlightText !important; }
   :focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }

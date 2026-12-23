@@ -1,6 +1,6 @@
 //! Adds this app to the user's Gemini as a custom app by driving Gemini's settings in the
 //! hidden engine. An entry cannot be edited, so a new address means a new entry: once per stable
-//! address (relay.rs), or on every start with a quick tunnel. Flow: docs/gemini-ui.md.
+//! address (relay.rs), or on every start with a quick tunnel.
 use crate::{gemini, log, startup::{self, Progress, Reason, Step}};
 use serde_json::{json, Value};
 use std::{future::Future, sync::Arc, time::Duration};
@@ -11,7 +11,10 @@ use tauri::{AppHandle, Emitter, Manager};
 const STEPS: &str = include_str!("connect.js");
 
 static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
-const CHAT_URL: &str = "https://gemini.google.com/app";
+/// Gemini's page for signing in and linking. The steps read its labels, so it is asked for in
+/// English (Google's own `hl`); chats run on the hollow host's page, which has no labels.
+pub(crate) const CHAT_URL: &str = "https://gemini.google.com/app?hl=en";
+const OTHER_LANGUAGE: &str = "Gemini is set to another language, and Progravity can only set itself up in English. Change your Google Account’s language to English at myaccount.google.com/language, then retry.";
 
 // A settings change affects every open document. Each page records the last generation
 // it actually loaded, so a cancelled link or a failed reload is retried before a prompt.
@@ -134,7 +137,7 @@ async fn click(engine: &Arc<Engine>, app: &AppHandle, v: &Value, (dx, dy): (f64,
 }
 
 /// Check sign-in via the lightweight hollow host first so normal startup opens ZERO real Gemini
-/// pages (ADR 0023). Opens the real Gemini page only on demand for Google sign-in, and closes it
+/// pages. Opens the real Gemini page only on demand for Google sign-in, and closes it
 /// once sign-in finishes.
 pub async fn signed_in(engine: &Arc<Engine>, app: &AppHandle) -> Result<(), Reason> {
     if !crate::accounts::needs_sign_in(app) {
@@ -383,7 +386,7 @@ pub async fn add(engine: &Arc<Engine>, app: &AppHandle, entry: usize, mcp_url: &
 
 /// Gemini loads its connected apps with the document: after an entry was added or removed, a page
 /// loaded before got no tools or "Sorry, something went wrong" (0 of 6 trials, 2026-12-01; 6 of 6
-/// after a reload; docs/gemini-ui.md). Wait for the new, signed-in composer before releasing the
+/// after a reload). Wait for the new, signed-in composer before releasing the
 /// engine to a turn or to the usage reader.
 pub async fn reload(app: &AppHandle, page: Page, ask_user: bool) -> Result<(), Reason> {
     let generation = VERSIONS.current.load(Ordering::SeqCst);
@@ -432,6 +435,7 @@ enum Readiness {
     ServerError,
     SignedIn,
     GoToChat,
+    OtherLanguage,
 }
 
 fn classify(frame: &Value, probe: &Value) -> Readiness {
@@ -452,7 +456,9 @@ fn classify(frame: &Value, probe: &Value) -> Readiness {
         Some("accounts.google.com") if probe["googleAccounts"] == true => Readiness::SignIn,
         Some("gemini.google.com") if probe["serverError"] == true => Readiness::ServerError,
         Some("gemini.google.com") if url.path() == "/app" || url.path().starts_with("/app/") => {
-            if probe["signedIn"] == true { Readiness::SignedIn } else { Readiness::Pending }
+            if probe["signedIn"] == true { Readiness::SignedIn }
+            else if probe["otherLanguage"] == true { Readiness::OtherLanguage }
+            else { Readiness::Pending }
         }
         Some("gemini.google.com") => Readiness::GoToChat,
         _ => Readiness::Pending,
@@ -473,6 +479,8 @@ fn only_a_loaded_google_accounts_page_requests_sign_in() {
     assert_eq!(classify(&url("about:blank"), &empty), Pending);
     assert_eq!(classify(&url(CHAT_URL), &empty), Pending);
     assert_eq!(classify(&url(CHAT_URL), &signed_in), SignedIn);
+    assert_eq!(classify(&url(CHAT_URL), &json!({"otherLanguage": true})), OtherLanguage);
+    assert_eq!(classify(&url("https://gemini.google.com/customize"), &json!({"otherLanguage": true})), GoToChat);
     let accounts = json!({"googleAccounts": true});
     assert_eq!(classify(&url("https://accounts.google.com/ServiceLogin"), &empty), Pending);
     assert_eq!(classify(&url("https://accounts.google.com/ServiceLogin"), &accounts), SignIn);
@@ -630,7 +638,7 @@ async fn wait_for_page(app: &AppHandle, page: Page, mut next: Option<Navigation>
                 redirected = true;
                 next = Some(retry_navigation(app, page, ask_user).await);
             }
-            Readiness::Pending | Readiness::GoToChat => {
+            Readiness::Pending | Readiness::GoToChat | Readiness::OtherLanguage => {
                 if let Some(url) = sign_in_link(&probe).filter(|_| !followed_sign_in) {
                     if !ask_user { return Err(Reason::SignInRequired); }
                     next = Some(navigate(app, page, url).await.unwrap_or_else(|_| Navigation::Failed(String::new())));
@@ -639,11 +647,12 @@ async fn wait_for_page(app: &AppHandle, page: Page, mut next: Option<Navigation>
                     return Err(Reason::GeminiPageStalled);
                 } else {
                     startup::set(app, Step::Signin, Progress::Waiting);
-                    startup::fail(app, Step::Engine, Reason::GeminiPageStalled);
+                    if state == Readiness::OtherLanguage { startup::fail_as(app, Step::Engine, Reason::GeminiPageStalled, OTHER_LANGUAGE); }
+                    else { startup::fail(app, Step::Engine, Reason::GeminiPageStalled); }
                     // Keep observing the current document and reload only if the user asks.
                     stalled = true;
                     // A known non-chat document responds to the probe at once.
-                    if state == Readiness::GoToChat || sign_in_link(&probe).is_some() {
+                    if state != Readiness::Pending || sign_in_link(&probe).is_some() {
                         tokio::select! {
                             _ = retry.changed() => {
                                 next = Some(retry_navigation(app, page, ask_user).await);
@@ -754,13 +763,15 @@ mod setup_wait_tests {
         fn done(&mut self) { self.events.push("done"); }
     }
 
+    // On tokio's paused clock, so the waits take no real time and a slow or coarse timer (Windows
+    // sleeps in 15.6 ms steps) cannot push three 1 ms checks past the 40 ms limit.
     const FAST: SetupWait = SetupWait {
         every: Duration::from_millis(1),
         limit: Duration::from_millis(40),
         closed_every: Duration::from_millis(1),
     };
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_ready_account_never_sees_the_window() {
         let mut w = Fake::new(vec![Ok(true)]);
         wait_for_gemini_setup(&mut w, FAST).await;
@@ -768,14 +779,14 @@ mod setup_wait_tests {
         assert_eq!(w.checks, 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_failed_check_continues_as_before() {
         let mut w = Fake::new(vec![Err("hollow host closed".into())]);
         wait_for_gemini_setup(&mut w, FAST).await;
         assert!(w.events.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_window_stays_open_until_the_welcome_steps_are_done() {
         let mut w = Fake::new(vec![Ok(false), Ok(false), Ok(false), Ok(true)]);
         wait_for_gemini_setup(&mut w, FAST).await;
@@ -784,7 +795,7 @@ mod setup_wait_tests {
         assert_eq!(w.checks, 4);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn closing_the_window_shows_the_setup_issue_and_finishing_later_still_continues() {
         let mut w = Fake::new(vec![Ok(false), Ok(false), Ok(false), Ok(false), Ok(true)]);
         w.close_after = Some(2);
@@ -792,7 +803,7 @@ mod setup_wait_tests {
         assert_eq!(w.events, ["show", "waiting", "failed", "done"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn show_gemini_after_the_issue_brings_back_the_waiting_line() {
         let mut w = Fake::new(vec![Ok(false); 4].into_iter().chain([Ok(true)]).collect());
         w.close_after = Some(2);
@@ -801,7 +812,7 @@ mod setup_wait_tests {
         assert_eq!(w.events, ["show", "waiting", "failed", "show", "waiting", "done"]);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_time_limit_hides_the_window_and_shows_the_setup_issue() {
         let mut w = Fake::new(vec![]);
         // Never ready: the wait goes on behind the issue, so stop the test after the time limit.

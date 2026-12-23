@@ -1,23 +1,24 @@
 // The sidebar holds projects and their chats only. Everything else lives in Settings.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Toolbar } from '@base-ui/react/toolbar';
-import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FlaskConical, Folder, FolderInput, FolderPlus, GitBranch, GitFork, History, MessageSquare, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Ellipsis, FlaskConical, Folder, FolderInput, FolderPlus, GitBranch, GitFork, History, MessageSquare, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, TriangleAlert, X } from 'lucide-react';
 import type { ChatSummary, Project } from './tauri';
-import { age, bulkPlan, COLUMNS, connView, hasUsage, matchesSearch, pickRange, PLAIN, resetText, togglePick, waitingChats } from './logic';
+import { FoundInMessages, useSearch } from './Found';
+import { age, bulkPlan, COLUMNS, connView, hasUsage, matchesSearch, PERM_ICON, PERM_TONE, PERMS, pickRange, PLAIN, resetText, togglePick, waitingChats } from './logic';
 import { addProject, clearPicked, deleteChat, newChat, openHandoffDialog, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, organizeChat, organizePicked, prefs, removeProject, selectChat, selectProject, showGemini, useApp, openHarnessStart } from './store';
 import { Button, cx, IconButton, Kbd, Tip } from './ui';
 import { AccountMenu } from './Accounts';
 
 const DOT: Record<string, string> = { ok: 'bg-ok', busy: 'bg-accent animate-pulse', you: 'bg-auto', bad: 'bg-bad' };
 
-/** An inline "are you sure" row: Escape or Cancel goes back. */
-function Confirm({ text, action, onDo, onCancel, indent }: { text: string; action: string; onDo: () => void; onCancel: () => void; indent: string }) {
+/** An inline "are you sure" row: Escape or Cancel goes back. `note` says what can be brought back. */
+function Confirm({ text, note, action, onDo, onCancel, indent }: { text: string; note?: string; action: string; onDo: () => void; onCancel: () => void; indent: string }) {
   return (
-    <div role="group" aria-label={text} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); onCancel(); } }}
-      className={cx('flex min-h-8 items-center gap-1 rounded-lg bg-bad/8 py-1 pr-1 text-sm', indent)}>
-      <span className="min-w-0 flex-1 leading-snug text-bad">{text}</span>
+    <div role="group" aria-label={note ? `${text} ${note}` : text} onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); onCancel(); } }}
+      className={cx('flex min-h-8 flex-wrap items-center justify-end gap-1 rounded-lg bg-bad/8 py-1 pr-1 text-sm', indent)}>
+      <span className={cx('min-w-0 leading-snug text-bad', note ? 'basis-full pt-0.5 pr-1' : 'flex-1')}>{text}{note && <span className="mt-0.5 block text-xs text-text-2">{note}</span>}</span>
       <button type="button" className="rounded-md px-2 py-0.5 text-xs font-medium text-bad hover:bg-bad/15" onClick={onDo} autoFocus>{action}</button>
       <button type="button" className="rounded-md px-2 py-0.5 text-xs text-text-2 hover:bg-raised" onClick={onCancel}>Cancel</button>
     </div>
@@ -80,7 +81,7 @@ function ChatMenu({ c, running, onRename, onDelete }: { c: ChatSummary; running:
               </Menu.Item>
             )}
             <Menu.Item className="menu-item text-sm" onClick={() => openHandoffDialog(c.id, 'fork')}>
-              <GitFork size={14} className="mt-0.5" aria-hidden="true" />Fork into fresh chat
+              <GitFork size={14} className="mt-0.5" aria-hidden="true" />Continue in a new chat…
             </Menu.Item>
             <Menu.Item className="menu-item text-sm" onClick={() => openRewindDialog(c.id)}>
               <History size={14} className="mt-0.5" aria-hidden="true" />Rewind chat &amp; checkpoints
@@ -171,12 +172,23 @@ function PickedBar() {
   );
 }
 
+/** A chat in Auto or Full access says so; the modes that ask first stay unmarked. */
+function LooseMode({ c }: { c: ChatSummary }) {
+  if (c.archived || (c.permission !== 'auto' && c.permission !== 'full_access')) return null;
+  const Icon = PERM_ICON[c.permission], name = `${PERMS[c.permission].label} mode`;
+  return (
+    <Tip label={name}>
+      <span role="img" aria-label={name} data-loose className={cx('shrink-0', PERM_TONE[c.permission])}><Icon size={12} aria-hidden="true" /></span>
+    </Tip>
+  );
+}
+
 function ChatRow({ c, now, withProject }: { c: ChatSummary; now: number; withProject?: boolean }) {
   // Pinned and archived chats sit outside their project, so they name it.
   const project = useApp(s => withProject ? s.projects.find(p => p.id === c.project)?.name : undefined);
-  const { active, isRunning, waiting, picked } = useApp(useShallow(s => ({ active: s.chat === c.id, isRunning: s.running === c.id, waiting: waitingChats([c], s.running, s.running === c.id ? s.live : null).length > 0, picked: s.picked.includes(c.id) })));
+  const { active, isRunning, waiting, picked } = useApp(useShallow(s => ({ active: s.chat === c.id, isRunning: s.running === c.id, waiting: waitingChats([c], s.running, s.running === c.id ? s.live : null, s.asks).length > 0, picked: s.picked.includes(c.id) })));
   // A reply that ended while you were elsewhere; working and waiting say more, so they come first.
-  const unread = !!c.unread && !active && !isRunning && !waiting;
+  const unread = !!c.unread && !active && !isRunning && !waiting && !c.unread_file;
   const [mode, setMode] = useState<'' | 'confirm' | 'rename'>('');
   // A cut title shows in full as a tooltip; one that fits needs none.
   const [cut, setCut] = useState(false);
@@ -190,7 +202,8 @@ function ChatRow({ c, now, withProject }: { c: ChatSummary; now: number; withPro
   if (mode === 'confirm') {
     return (
       <li>
-        <Confirm text={c.worktree ? 'Delete here and in Gemini, worktree too?' : c.project === PLAIN ? 'Delete here and in Gemini, files too?' : 'Delete here and in Gemini?'} action="Delete" indent="pl-7" onDo={() => void deleteChat(c.id)} onCancel={back} />
+        <Confirm text={c.unread_file ? 'Take it off the list?' : c.worktree ? 'Delete here and in Gemini, worktree too?' : c.project === PLAIN ? 'Delete here and in Gemini, files too?' : 'Delete here and in Gemini?'}
+          note={c.unread_file ? 'Its file stays in Progravity’s data folder.' : c.worktree ? 'You can bring the chat back here for 30 days, without its worktree.' : 'You can bring it back here for 30 days.'} action="Delete" indent="pl-7" onDo={() => void deleteChat(c.id)} onCancel={back} />
       </li>
     );
   }
@@ -217,8 +230,10 @@ function ChatRow({ c, now, withProject }: { c: ChatSummary; now: number; withPro
       >
         {picked && <span className="sr-only">Selected: </span>}
         {(isRunning || waiting) && <span role="img" data-dot={waiting ? 'waiting' : undefined} className={cx('absolute left-3', waiting ? 'size-[7px] rounded-full bg-auto' : 'gem-dot')} aria-label={waiting ? 'Waiting for you' : 'Working'} />}
+        {c.unread_file && !isRunning && !waiting && <Tip label="This chat could not be read"><span role="img" aria-label="This chat could not be read" className="absolute left-2.5 text-auto"><TriangleAlert size={12} aria-hidden="true" /></span></Tip>}
         {unread && <span role="img" data-dot="unread" className="absolute left-3 size-[7px] rounded-full bg-text-2" aria-label="New reply" />}
         <span data-title className={cx('min-w-0 flex-1 truncate', unread && 'font-medium text-text')}>{c.title || 'Untitled chat'}</span>
+        <LooseMode c={c} />
         {c.worktree && (
           <Tip label={`Worktree: ${c.worktree.branch}`}>
             <span role="img" aria-label={`Worktree ${c.worktree.branch}`} className="shrink-0 text-accent group-focus-within:invisible group-hover:invisible">
@@ -234,6 +249,30 @@ function ChatRow({ c, now, withProject }: { c: ChatSummary; now: number; withPro
   );
 }
 
+/** So many chats of a list are drawn at first, and with each Show more. A row costs time with every change of the
+ *  list, and a history has no upper limit. */
+const ROWS = 50;
+
+/** The newest chats of a list, the open one wherever it stands, and the rest on request. */
+function ChatRows({ chats, now, withProject }: { chats: ChatSummary[]; now: number; withProject?: boolean }) {
+  const [limit, setLimit] = useState(ROWS);
+  const at = useApp(s => (chats.length > limit ? chats.findIndex((c, i) => i >= limit && c.id === s.chat) : -1));
+  const left = chats.length - limit;
+  return (
+    <>
+      {chats.slice(0, limit).map(c => <ChatRow key={c.id} c={c} now={now} withProject={withProject} />)}
+      {at >= 0 && <ChatRow key={chats[at].id} c={chats[at]} now={now} withProject={withProject} />}
+      {left > 0 && (
+        <li>
+          <button type="button" data-more-chats onClick={() => setLimit(limit + ROWS)} className="flex h-7 w-full items-center rounded-lg pl-7 text-left text-xs text-muted hover:bg-fill hover:text-text">
+            {left > ROWS ? `Show ${ROWS} more (${left} left)` : `Show ${left} more`}
+          </button>
+        </li>
+      )}
+    </>
+  );
+}
+
 /** A heading with its chats: Pinned at the top, Archived (folded) at the end. */
 function ChatSection({ label, chats, now, open, toggle, withProject }: { label: string; chats: ChatSummary[]; now: number; open: boolean; toggle?: () => void; withProject?: boolean }) {
   if (!chats.length) return null;
@@ -246,7 +285,7 @@ function ChatSection({ label, chats, now, open, toggle, withProject }: { label: 
           <ChevronRight size={13} className={cx('shrink-0 transition-transform', open && 'rotate-90')} />
         </button>
       ) : <p className="flex h-7 items-center pl-2 text-xs font-medium text-muted">{label}</p>}
-      {open && <ul className="mt-0.5 flex flex-col gap-px">{chats.map(c => <ChatRow key={c.id} c={c} now={now} withProject={withProject} />)}</ul>}
+      {open && <ul className="mt-0.5 flex flex-col gap-px"><ChatRows chats={chats} now={now} withProject={withProject} /></ul>}
     </section>
   );
 }
@@ -263,7 +302,8 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
     return (
       <section>
         <Confirm indent="pl-2" action="Remove" onDo={() => void removeProject(p.id)}
-          text={`Remove ${p.name}${all ? ` and its ${all === 1 ? 'chat' : `${all} chats`} everywhere` : ''}?`}
+          text={`Remove ${p.name}${all ? ` and delete its ${all === 1 ? 'chat' : `${all} chats`} here and in Gemini` : ''}?`}
+          note={`${all ? `You can bring ${all === 1 ? 'the chat' : 'the chats'} back here for 30 days. ` : ''}Its schedules, named actions and permission rules go for good. Your files stay where they are.`}
           onCancel={() => { setConfirm(false); requestAnimationFrame(() => head.current?.focus()); }} />
       </section>
     );
@@ -298,7 +338,7 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
                 {/* Removing a project deletes its chats from the app, so it is confirmed, and not while one of them runs. */}
                 <Menu.Item className="menu-item text-sm text-bad" disabled={hasRunning} onClick={() => setConfirm(true)}>
                   <X size={14} className="mt-0.5" />
-                  <span>Remove from list<span className="block text-xs text-muted">{hasRunning ? 'Not while Gemini works in one of its chats.' : 'Its chats are deleted here and in Gemini; the folder stays on disk.'}</span></span>
+                  <span>Remove from list<span className="block text-xs text-muted">{hasRunning ? 'Not while Gemini works in one of its chats.' : 'Its chats are deleted too; the folder stays on disk.'}</span></span>
                 </Menu.Item>
               </Menu.Popup>
             </Menu.Positioner>
@@ -307,7 +347,7 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
       </div>
       {open && (
         <ul className="mt-0.5 mb-2 flex flex-col gap-px">
-          {chats.length ? chats.map(c => <ChatRow key={c.id} c={c} now={now} />) : <li className="py-1 pl-7 text-xs text-muted">{total ? 'Its chats are pinned above' : 'No chats yet'}</li>}
+          {chats.length ? <ChatRows chats={chats} now={now} /> : <li className="py-1 pl-7 text-xs text-muted">{total ? 'Its chats are pinned above' : 'No chats yet'}</li>}
         </ul>
       )}
     </section>
@@ -333,7 +373,7 @@ function PlainChats({ chats, now, open, toggle, searching }: { chats: ChatSummar
       </div>
       {open && (
         <ul className="mt-0.5 mb-2 flex flex-col gap-px">
-          {chats.length ? chats.map(c => <ChatRow key={c.id} c={c} now={now} />)
+          {chats.length ? <ChatRows chats={chats} now={now} />
             : <li className="flex items-center gap-1.5 py-1 pl-7 text-xs text-muted"><MessageSquare size={12} aria-hidden="true" />{total ? 'Its chats are pinned above' : 'Ask anything, no folder needed'}</li>}
         </ul>
       )}
@@ -395,6 +435,9 @@ export function Sidebar() {
   const widths = useApp(s => s.widths);
   const [showArchived, setShowArchived] = useState(false);
   const [q, setQ] = useState('');
+  // Each time the user comes back to the field, its words are looked for again.
+  const [visits, setVisits] = useState(0);
+  const search = useSearch(q, !useApp(s => s.palette), visits);
   const [closed, setClosed] = useState<string[]>(() => prefs.get('progravity.closedProjects', []));
   const now = useNow(60_000);
   const toggle = (id: string) => {
@@ -406,9 +449,19 @@ export function Sidebar() {
   const shownArchived = useMemo(() => (q.trim() ? archived.filter(c => matchesSearch(c, q)) : archived), [archived, q]);
   const pinned = shown.filter(c => c.pinned);
   const cv = connView(conn || '');
+  // The title bar's brand sits over this column at its real width: dragged, or squeezed by a small window.
+  const column = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const el = column.current!, root = document.documentElement;
+    const follow = () => root.style.setProperty('--sidebar-now', `${el.offsetWidth}px`);
+    follow();
+    const o = new ResizeObserver(follow);
+    o.observe(el);
+    return () => { o.disconnect(); root.style.removeProperty('--sidebar-now'); };
+  }, []);
   return (
     // In a short window (large text) the chat list keeps some height and the sidebar scrolls as a whole.
-    <aside data-region="sidebar" style={{ width: widths.sidebar, minWidth: COLUMNS.sidebar.min }} className="flex flex-col overflow-y-auto px-2.5 pt-1.5 pb-2.5" aria-label="Projects and chats"
+    <aside ref={column} data-region="sidebar" style={{ width: widths.sidebar, minWidth: COLUMNS.sidebar.min }} className="flex flex-col overflow-y-auto px-2.5 pt-1.5 pb-2.5" aria-label="Projects and chats"
       onKeyDown={e => { if (e.key === 'Escape' && !e.defaultPrevented && useApp.getState().picked.length) { e.preventDefault(); clearPicked(); } }}>
 
       <button type="button" onClick={() => void newChat()}
@@ -424,6 +477,7 @@ export function Sidebar() {
           spellCheck={false}
           value={q}
           onChange={e => setQ(e.target.value)}
+          onFocus={() => setVisits(n => n + 1)}
           onKeyDown={e => { if (e.key === 'Escape') setQ(''); }}
           placeholder="Search chats…"
           className="min-w-0 flex-1 bg-transparent text-[13px] text-text outline-none placeholder:text-muted"
@@ -448,6 +502,7 @@ export function Sidebar() {
           open={!!q.trim() || !closed.includes(PLAIN)} toggle={() => toggle(PLAIN)} />
         <ChatSection label="Archived" withProject chats={shownArchived} now={now} open={showArchived || !!q.trim()} toggle={() => setShowArchived(!showArchived)} />
         {q.trim() && !shown.length && !shownArchived.length && <p className="px-2 py-1 text-xs text-muted">No chat titles match.</p>}
+        <FoundInMessages search={search} />
       </nav>
 
       <div className="mt-2 flex flex-col gap-0.5 border-t border-line pt-2">

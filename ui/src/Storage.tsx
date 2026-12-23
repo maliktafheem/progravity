@@ -1,9 +1,12 @@
-// Settings -> Storage (flow feature 15): how much room each part of the data folder takes, and clean-up that
-// only removes what nothing can use. Chats, the Google sign-in and worktrees are never removed from here.
+// Settings -> Storage (flow feature 15): the bin (Bin.tsx), export and import (Portable.tsx), how much room each
+// part of the data folder takes, and clean-up that only removes what nothing can use. Chats in the list, the
+// Google sign-in and worktrees are never removed from here.
 import { useEffect, useState } from 'react';
 import { FolderOpen, RefreshCw } from 'lucide-react';
 import { fileSize, storageRows } from './logic';
 import { cleanStorage, clearUndoHistory, loadStorage, openDataFolder, useApp } from './store';
+import { DeletedChats } from './Bin';
+import { ExportImport } from './Portable';
 import { Group, Row } from './Settings';
 import { Button } from './ui';
 
@@ -16,6 +19,8 @@ export function StorageSettings() {
   const undo = report?.parts.find(p => p.id === 'undo')?.bytes ?? 0;
   return (
     <>
+      <DeletedChats />
+      <ExportImport />
       <Group
         title={report ? `${fileSize(report.total)}${report.partial ? ' or more' : ''} in the app data folder` : 'The app data folder'}
         note={<>Everything lives in <span className="font-mono">%USERPROFILE%\.progravity</span>. Your project folders are not counted.</>}
@@ -40,7 +45,7 @@ export function StorageSettings() {
       </Group>
       <Group title="Free up space">
         <Row label="Remove leftovers"
-          text={<>Previews, undo history and recall notes of chats you deleted, files an undo removed more than 30 days ago, and check results of removed projects. Nothing you can still open is removed.{report && report.leftovers > 0 ? <> Check results of removed projects take {fileSize(report.leftovers)} now.</> : null}</>}>
+          text={<>Previews, undo history and recall notes of chats that are gone for good, files an undo removed more than 30 days ago, and check results of removed projects. Nothing you can still open is removed.{report && report.leftovers > 0 ? <> Check results of removed projects take {fileSize(report.leftovers)} now.</> : null}</>}>
           <Button disabled={busy} onClick={() => void run(cleanStorage)}>Remove leftovers</Button>
         </Row>
         <Row label="Clear undo history"

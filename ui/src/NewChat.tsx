@@ -4,8 +4,8 @@ import { useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { BookOpen, Bug, CircleX, FileCode, FileSearch2, FileText, FolderPlus, GitBranch, History, Image, Telescope, Zap, type LucideIcon } from 'lucide-react';
 import { bridge } from './tauri';
-import { newChatSuggestions, type Suggestion } from './logic';
-import { addProject, openSettings, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
+import { fileCount, newChatSuggestions, withSuggestion, type Suggestion } from './logic';
+import { addProject, boxPerm, openSettings, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
 import { Composer } from './Composer';
 import { Button, Mark } from './ui';
 
@@ -37,11 +37,11 @@ function FasterStarts() {
   );
 }
 
-function pick(s: Suggestion) {
+function choose(s: Suggestion, all: Suggestion[]) {
   if (s.key === 'review') return void reviewChanges('uncommitted');
   if (s.chat) return void selectChat(s.chat);
   if (!s.text) return;
-  setDraft(s.text);
+  setDraft(withSuggestion(useApp.getState().draft, s.text, all.flatMap(x => x.text ?? [])));
   const box = document.getElementById('prompt') as HTMLTextAreaElement | null;
   box?.focus();
   requestAnimationFrame(() => box?.setSelectionRange(box.value.length, box.value.length));
@@ -53,12 +53,13 @@ export function NewChat() {
   const { project, plain, name, branch, uncommitted, failedCheck, lastChat, firstChat } = useApp(useShallow(s => ({
     project: s.project,
     plain: !!s.projects.find(p => p.id === s.project)?.plain,
-    firstChat: s.chats.length === 0,
+    // Only while it is true: the line below names the mode.
+    firstChat: s.chats.length === 0 && boxPerm(s) === 'ask',
     name: s.projects.find(p => p.id === s.project)?.name ?? 'your project',
     branch: s.git?.repo ? s.git.branch : null,
-    uncommitted: s.git?.repo ? s.git.uncommitted.length : 0,
+    uncommitted: s.git?.repo ? fileCount(s.git.uncommitted) : 0,
     failedCheck: s.checks?.find(c => c.state === 'failed')?.name ?? null,
-    lastChat: s.chats.filter(c => c.project === s.project && !c.archived)
+    lastChat: s.chats.filter(c => c.project === s.project && !c.archived && c.id !== s.chat)
       .reduce<typeof s.chats[number] | null>((a, c) => (!a || c.updated > a.updated ? c : a), null),
   })));
   // A project without an instructions file (AGENTS.md, GEMINI.md or CLAUDE.md) is offered one.
@@ -105,7 +106,7 @@ export function NewChat() {
             const Icon = ICONS[s.key];
             return (
               <li key={s.key}>
-                <button type="button" onClick={() => pick(s)}
+                <button type="button" onClick={() => choose(s, suggestions)}
                   className="group -mx-1 flex h-9 w-[calc(100%+8px)] min-w-0 items-center gap-3 rounded-lg px-2.5 text-left text-sm text-text-2 transition-colors hover:bg-fill hover:text-text">
                   <Icon size={15} className="shrink-0 text-muted group-hover:text-accent" aria-hidden="true" />
                   <span className="min-w-0 truncate">{s.label}</span>

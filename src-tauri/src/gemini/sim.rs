@@ -1,4 +1,4 @@
-//! Offline Gemini engine simulator, for tests only (handoff task 6).
+//! Offline Gemini engine simulator, for tests only.
 //!
 //! The Rust side reaches Gemini only through `hollow.js` steps (`hollow::run_step`). In test
 //! builds `run_step` and `hollow::open` ask this module first: while a [`Sim`] is installed, every
@@ -8,7 +8,7 @@
 //!
 //! Every downlink chunk is built by hand below in the shapes `gemini/protocol.rs` parses. Nothing
 //! here comes from a captured frame: raw downlink frames carry location data and may never be
-//! stored (AGENTS.md §2). Release builds never compile this file.
+//! stored. Release builds never compile this file.
 //!
 //! A scenario lists one [`Reply`] per `start_turn` Gemini will get, in order. A reply is a list of
 //! [`Ev`]: a chunk of frames, a tool call Gemini makes to our MCP server (sent through the entry's
@@ -55,6 +55,11 @@ pub(crate) enum Reply {
     Stream(Vec<Ev>),
     /// `start_turn` answers `{ ok: false, stage }` (for example a rejected uplink).
     Refuse(Value),
+    /// `start_turn` never answers (the step ran into its time limit); whether the page had posted
+    /// the prompt by then.
+    NoAnswer { posted: bool },
+    /// `start_turn` is still on its way, the prompt not posted, until its stream is closed.
+    OnItsWay,
 }
 
 /// Where a network cut stops `hollow.js`'s uplink POSTs (task 31), as the page meets it.
@@ -102,9 +107,18 @@ struct State {
     notebooks: Vec<(String, String)>,
     moves: Vec<(String, String)>,
     closed: Vec<String>,
+    /// Streams whose prompt left the page (`close_stream` says so).
+    posted: std::collections::HashSet<String>,
     usage: Option<Value>,
+    /// Scripted answers of the next `batchexecute` reads, as (RPC, answer), before the usual ones.
+    rpcs: VecDeque<(&'static str, Value)>,
     research_start: Option<String>,
+    saved_answer: Option<String>,
     uploads: Vec<Upload>,
+    /// The next answers of `fetch_video` (an error is the step failing), then "missing".
+    videos: VecDeque<Result<Value, String>>,
+    /// The next answers of `upload_part` in place of taking the part.
+    parts_failing: VecDeque<Result<Value, String>>,
     /// Uploads under way, by upload ID: the file name and the bytes so far, until the last part
     /// or `upload_abort`.
     parts: HashMap<String, (String, Vec<u8>)>,
@@ -134,8 +148,23 @@ impl Sim {
     pub(crate) fn set_usage(&self, usage: Value) {
         with(|s| s.usage = Some(usage));
     }
+    /// The next read of `rpc` (`batchexecute`) answers this instead of the scripted list.
+    pub(crate) fn answer_rpc(&self, rpc: &'static str, answer: Value) {
+        with(|s| s.rpcs.push_back((rpc, answer)));
+    }
+    /// What the next reads of a video's or a track's chat answer.
+    pub(crate) fn videos(&self, answers: impl IntoIterator<Item = Result<Value, String>>) {
+        with(|s| s.videos = answers.into_iter().collect());
+    }
+    /// The next `upload_part` steps fail like this, one each.
+    pub(crate) fn fail_parts(&self, answers: impl IntoIterator<Item = Result<Value, String>>) {
+        with(|s| s.parts_failing = answers.into_iter().collect());
+    }
     pub(crate) fn set_research_start(&self, reply: &str) {
         with(|s| s.research_start = Some(reply.into()));
+    }
+    pub(crate) fn set_saved_answer(&self, text: &str) {
+        with(|s| s.saved_answer = Some(text.into()));
     }
     /// Every `start_turn` Gemini received, oldest first: the scenario's request count.
     pub(crate) fn sends(&self) -> Vec<Send> {
@@ -220,11 +249,17 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
         "ping" => Ok(json!({ "bootstrapped": true, "streams": with(|s| s.streams.len()) })),
         "bootstrap" => Ok(json!({ "bgReady": false, "hasApiKey": true, "hasServerToken": true })),
         "batchexecute" => Ok(match args["rpcId"].as_str() {
+            Some(rpc) if with(|s| s.rpcs.front().is_some_and(|(next, _)| *next == rpc)) => with(|s| s.rpcs.pop_front().unwrap().1),
             Some("otAQ7b") => json!({ "ok": true, "body": models_body() }),
             Some("cYRIkd") => json!({ "ok": true, "body": connectors_body(app) }),
             other => json!({ "ok": false, "error": format!("unscripted RPC {other:?}") }),
         }),
         "fetch_usage" => Ok(with(|s| s.usage.clone()).unwrap_or_else(|| usage(10, None))),
+        "fetch_video" => with(|s| s.videos.pop_front()).unwrap_or_else(|| Ok(json!({ "ok": true, "state": "missing" }))),
+        "saved_answer" => Ok(with(|s| match &s.saved_answer {
+            Some(text) => json!({ "state": "answered", "text": text }),
+            None => json!({ "state": "unfinished" }),
+        })),
         "fetch_research_start" => Ok(with(|s| match &s.research_start {
             Some(reply) => json!({ "ok": true, "state": "running", "replyId": reply }),
             None => json!({ "ok": true, "state": "plan" }),
@@ -234,7 +269,7 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             if with(|s| s.cut) == Some(Cut::BeforePrompt) {
                 return Err(super::hollow::StepThrew::new("start_turn", "NetworkError").to_string());
             }
-            with(|s| {
+            let answer = with(|s| {
                 s.sends.push(Send {
                     prompt: args["prompt"].as_str().unwrap_or_default().into(),
                     conversation: args["conversationId"].as_str().map(str::to_owned),
@@ -251,13 +286,24 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
                 }
                 match s.replies.pop_front() {
                     Some(Reply::Stream(events)) => {
+                        s.posted.insert(id.clone());
                         s.streams.insert(id, events.into());
                         Ok(json!({ "ok": true, "stage": "ok", "ofs0Status": 200, "ofs1Status": 200 }))
                     }
                     Some(Reply::Refuse(answer)) => Ok(answer),
+                    Some(Reply::NoAnswer { posted }) => {
+                        if posted { s.posted.insert(id); }
+                        Err(super::NO_ANSWER.into())
+                    }
+                    Some(Reply::OnItsWay) => Ok(Value::Null),
                     None => Err(format!("the scenario has no Gemini reply for request {}", s.sends.len())),
                 }
-            })
+            });
+            if !matches!(answer, Ok(Value::Null)) { return answer; }
+            while !with(|s| s.closed.iter().any(|closed| closed == args["id"].as_str().unwrap_or_default())) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(super::NO_ANSWER.into())
         }
         "drain_stream" => drain(app, args["id"].as_str().unwrap_or_default()).await,
         "finish_turn" => match with(|s| s.cut) {
@@ -268,10 +314,12 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             with(|s| {
                 let id = args["id"].as_str().unwrap_or_default().to_string();
                 s.streams.remove(&id);
+                let posted = s.posted.contains(&id);
                 s.closed.push(id);
-            });
-            Ok(json!({ "ok": true }))
+                Ok(json!({ "ok": true, "posted": posted }))
+            })
         }
+        "upload_part" if with(|s| !s.parts_failing.is_empty()) => with(|s| s.parts_failing.pop_front().unwrap()),
         "upload_part" => {
             // Checks the parts as `hollow.js` does: in order, every part but the last full-size,
             // the sizes adding up to the file's size.
@@ -452,7 +500,7 @@ pub(crate) struct Frame {
 pub(crate) struct Card {
     pub entry_title: String,
     /// The tool's name as Gemini shows it, with spaces (`write file`), or a whole sentence that
-    /// starts with "Let Gemini use" for Gemini's other card wordings (docs/gemini-ui.md).
+    /// starts with "Let Gemini use" for Gemini's other card wordings.
     pub tool: String,
     pub details: String,
     pub options: Vec<String>,
@@ -549,9 +597,8 @@ impl Downlink {
 pub(crate) fn app() -> AppHandle {
     static APP: OnceLock<AppHandle> = OnceLock::new();
     APP.get_or_init(|| {
-        // One fixed folder, emptied at each test run, inside target/ (not TEMP) so it goes with the build.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-sim-app");
-        let _ = std::fs::remove_dir_all(&path);
+        // Two Cargo test processes must never replace each other's connection while issuing a grant.
+        let path = std::path::PathBuf::from(crate::test_dir::home()).join("sim-app");
         std::fs::create_dir_all(&path).unwrap();
         let conn = crate::server::load(path.join("connection.json")).expect("test connection.json");
         let app = tauri::Builder::default()

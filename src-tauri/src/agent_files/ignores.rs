@@ -169,6 +169,19 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_does_not_open_the_first_path() {
+        let fixture = Fixture::new();
+        fixture.write(".agents/ignore", "\u{feff}private/\r\nlocal.txt\r\n");
+        let ignores = load(&fixture.0, None, true, |_, _, _, _| ());
+        for path in ["private/a.txt", "local.txt"] {
+            assert!(ignores.check(&fixture.0.join(path), false).is_err(), "{path}");
+        }
+        fixture.write(".agents/rules/a.md", "\u{feff}---\nname: a\n---\nbody");
+        let text = Source::project(&fixture.0).read(Path::new("rules/a.md"), FILE_LIMIT, false).unwrap().unwrap().text;
+        assert_eq!(frontmatter(&text).unwrap().0.required("name"), Ok("a"));
+    }
+
+    #[test]
     fn each_scope_protects_paths_with_gitignore_matching() {
         let fixture = Fixture::new();
         let home = fixture.home();

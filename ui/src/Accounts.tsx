@@ -1,4 +1,4 @@
-// Google accounts (ADR 0008): the switcher at the foot of the sidebar, Settings → Accounts, and the
+// Google accounts: the switcher at the foot of the sidebar, Settings → Accounts, and the
 // card that offers another account when Gemini's usage limit is reached during a reply.
 // Names and emails come from Gemini's own page and are shown only here, on this computer.
 import { useEffect, useRef, useState } from 'react';

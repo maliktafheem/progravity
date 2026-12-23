@@ -11,10 +11,25 @@ pub(crate) const OUTPUT_CAP: usize = 64 * 1024;
 const PAGE: usize = 8 * 1024;
 
 fn folder(root: &Path, chat: &str) -> Option<PathBuf> {
+    folder_in(&store::beside(root), chat)
+}
+
+fn folder_in(home: &Path, chat: &str) -> Option<PathBuf> {
     (chat.len() <= 64
         && !chat.is_empty()
         && chat.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
-    .then(|| root.join("recall").join(chat))
+    .then(|| home.join("recall").join(chat))
+}
+
+/// Open a file of a chat, also where it was kept before the chats had files of their own.
+fn find(root: &Path, path: &Path) -> io::Result<fs::File> {
+    open(path).or_else(|e| {
+        let older = root.join(path.strip_prefix(store::beside(root)).map_err(io::Error::other)?);
+        if e.kind() != io::ErrorKind::NotFound || older == path {
+            return Err(e);
+        }
+        open(&older)
+    })
 }
 
 fn output_path(root: &Path, chat: &str, id: &str) -> Option<PathBuf> {
@@ -86,7 +101,7 @@ impl SavedJob {
 
 fn archived_job(root: &Path, chat: &str, id: &str) -> Option<SavedJob> {
     let path = job_path(root, chat, id)?;
-    let saved: SavedJob = serde_json::from_reader(io::BufReader::new(open(&path).ok()?)).ok()?;
+    let saved: SavedJob = serde_json::from_reader(io::BufReader::new(find(root, &path).ok()?)).ok()?;
     (saved.parent == chat && saved.id == id).then_some(saved)
 }
 
@@ -119,11 +134,11 @@ pub(super) fn output(root: &Path, chat: &str, event: &Value) -> Option<String> {
     output_by_id(root, chat, event["recall_output"].as_str()?)
 }
 
-pub(super) fn output_by_id(root: &Path, chat: &str, id: &str) -> Option<String> {
+pub(crate) fn output_by_id(root: &Path, chat: &str, id: &str) -> Option<String> {
     let path = output_path(root, chat, id)?;
     use std::io::Read;
     let mut bytes = Vec::new();
-    open(&path)
+    find(root, &path)
         .ok()?
         .take(OUTPUT_CAP as u64)
         .read_to_end(&mut bytes)
@@ -149,12 +164,14 @@ fn check_directory(path: &Path, create: bool) -> io::Result<()> {
 
 fn checked_parent(chat: &Path, create: bool) -> io::Result<PathBuf> {
     let recall = chat.parent().expect("recall directory");
+    let home = recall.parent().expect("app-data directory");
+    if home.file_name().is_some_and(|name| name == store::HISTORY) {
+        check_directory(home, false)?;
+    }
     check_directory(recall, create)?;
     check_directory(chat, create)?;
     // Construct the expected path from the app-data root, never from a followed chat link.
-    Ok(recall
-        .parent()
-        .expect("app-data directory")
+    Ok(home
         .canonicalize()?
         .join("recall")
         .join(chat.file_name().expect("chat id")))
@@ -193,6 +210,12 @@ pub(crate) fn archive(root: &Path, chat: &str, index: u64, msg: &Message) -> Res
     let path = folder(root, chat)
         .ok_or("Invalid chat record.")?
         .join(format!("{index}.json"));
+    let bytes = serde_json::to_vec(&plain(msg)).map_err(|_| "Could not encode the recall record.")?;
+    write(&path, &bytes).map_err(|e| format!("Could not save recall history ({}).", e.kind()))
+}
+
+/// A message as it is kept once it left the chat.
+pub(crate) fn plain(msg: &Message) -> Message {
     let mut msg = msg.clone();
     msg.handoff = None;
     msg.receipt = None;
@@ -213,17 +236,91 @@ pub(crate) fn archive(root: &Path, chat: &str, index: u64, msg: &Message) -> Res
             event.remove("images");
         }
     }
-    let bytes = serde_json::to_vec(&msg).map_err(|_| "Could not encode the recall record.")?;
-    write(&path, &bytes).map_err(|e| format!("Could not save recall history ({}).", e.kind()))
+    msg
 }
 
-pub(super) fn archived(root: &Path, chat: &Chat, index: u64) -> Option<Message> {
-    let file = open(&folder(root, &chat.id)?.join(format!("{index}.json"))).ok()?;
+pub(crate) fn archived(root: &Path, chat: &Chat, index: u64) -> Option<Message> {
+    archived_in(root, &chat.id, index)
+}
+
+pub(super) fn archived_in(root: &Path, chat: &str, index: u64) -> Option<Message> {
+    let file = find(root, &folder(root, chat)?.join(format!("{index}.json"))).ok()?;
     serde_json::from_reader(io::BufReader::new(file)).ok()
 }
 
+/// How many messages one [`chat_earlier`] page holds.
+const EARLIER: u64 = 50;
+
+/// Messages that left the chat at its limit, oldest first, for reading only: the page that ends before
+/// message `before` (the newest one without it), and nothing before `after`. `from` is its first message.
+#[tauri::command]
+pub async fn chat_earlier(webview: tauri::Webview, chat: String, before: Option<u64>, after: Option<u64>) -> Result<Value, String> {
+    crate::attach::main_only(&webview)?;
+    tauri::async_runtime::spawn_blocking(move || earlier(&chat, before, after))
+        .await
+        .map_err(|_| "The earlier messages could not be read.")?
+}
+
+fn earlier(chat: &str, before: Option<u64>, after: Option<u64>) -> Result<Value, String> {
+    let chat = store::owner_chat(chat).ok_or("That chat no longer exists.")?;
+    let root = store::with_recall_folder(&chat.id, Path::to_path_buf).ok_or("That chat no longer exists.")?;
+    let end = before.unwrap_or(u64::MAX).min(chat.recall_archived);
+    let start = after.unwrap_or(0).min(end);
+    let mut from = end.saturating_sub(EARLIER).max(start);
+    let read = |i| archived(&root, &chat, i).map(|m| (i, m));
+    let mut found: Vec<_> = (from..end).filter_map(read).collect();
+    // A reply comes with the message it answers.
+    if from > start && found.first().is_some_and(|(_, m)| m.role == "gemini") {
+        from -= 1;
+        found.splice(0..0, read(from));
+    }
+    // `at`: where each stands in the chat, since one that cannot be read is missing.
+    let (at, mut messages): (Vec<_>, Vec<_>) = found.into_iter().unzip();
+    messages.iter_mut().for_each(crate::api::expose_message);
+    Ok(json!({ "messages": messages, "from": from, "at": at }))
+}
+
+/// What an older version of the app kept for chat `from` of chats.json becomes chat `to`'s here: `count`
+/// older messages, also where a save that failed left others under their numbers, and command outputs.
+pub(crate) fn take_over(root: &Path, from: &str, to: &str, count: u64) -> Result<(), String> {
+    let (from, to) = folder_in(root, from).zip(folder(root, to)).ok_or("Invalid chat record.")?;
+    if check_directory(&from, false).is_err() || from == to {
+        return Ok(());
+    }
+    for entry in fs::read_dir(&from).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let number = name.strip_suffix(".json").and_then(|n| n.parse::<u64>().ok());
+        if !number.is_some_and(|n| n < count) && !name.starts_with("command-") { continue; }
+        // One that cannot be read here could not be read there.
+        let Ok(bytes) = bytes(&entry.path()) else { continue };
+        write(&to.join(name), &bytes).map_err(|e| format!("Could not save recall history ({}).", e.kind()))?;
+    }
+    Ok(())
+}
+
+fn bytes(path: &Path) -> io::Result<Vec<u8>> {
+    use io::Read;
+    let mut bytes = vec![];
+    open(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Copy one kept file to a new one. The copy is no second name: [`open`] refuses a file that has two, and
+/// one like that is copied as an empty file, which nothing can be read from either.
+pub(crate) fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    use io::Write;
+    let bytes = match bytes(from) {
+        Err(e) if e.kind() == io::ErrorKind::Other => vec![],
+        bytes => bytes?,
+    };
+    let mut file = fs::File::create_new(to)?;
+    file.write_all(&bytes).and_then(|()| file.sync_all())
+}
+
 pub(crate) fn remove(root: &Path, chat: &str) {
-    if let Some(path) = folder(root, chat) {
+    let folders = [folder(root, chat), folder_in(root, chat)];
+    for path in folders.into_iter().flatten() {
         if let Err(e) = checked_parent(&path, false).and_then(fs::remove_dir_all) {
             if e.kind() != io::ErrorKind::NotFound {
                 crate::log::add(format!("recall: cleanup failed ({})", e.kind()));
@@ -232,8 +329,9 @@ pub(crate) fn remove(root: &Path, chat: &str) {
     }
 }
 
+/// Only where this version keeps them: what stands beside chats.json is the older version's.
 fn sweep_at(root: &Path, exists: impl Fn(&str) -> bool) {
-    let directory = root.join("recall");
+    let directory = store::beside(root).join("recall");
     if check_directory(&directory, false).is_err() {
         return;
     }
@@ -250,7 +348,7 @@ fn sweep_at(root: &Path, exists: impl Fn(&str) -> bool) {
 
 pub(crate) fn sweep() {
     if let Ok(root) = store::data_dir() {
-        sweep_at(&root, |id| store::chat_project(id).is_some());
+        sweep_at(&root, store::leavings_kept);
     }
 }
 
@@ -292,7 +390,7 @@ fn items(root: &Path, chat: &Chat, index: u64, msg: &Message) -> Vec<Item> {
         result.push(item(
             "",
             "user",
-            "User message".into(),
+            if msg.wake.is_empty() { "User message" } else { "Background work ended" }.into(),
             msg.text.clone(),
             msg.time,
         ));
@@ -578,7 +676,9 @@ fn retrieve(
         matches.extend(goal().and_then(consider));
     }
     if matches.len() < limit {
-        if let Some(dir) = folder(root, &chat.id).and_then(|p| checked_parent(&p, false).ok()) {
+        let mut seen = std::collections::HashSet::new();
+        let folders = [folder(root, &chat.id), folder_in(root, &chat.id)];
+        for dir in folders.into_iter().flatten().filter_map(|p| checked_parent(&p, false).ok()) {
             for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
                 if matches.len() >= limit {
                     break;
@@ -587,6 +687,7 @@ fn retrieve(
                     return Err("Recall took too long.".into());
                 }
                 let name = entry.file_name();
+                if !seen.insert(name.clone()) { continue; }
                 let id = name
                     .to_str()
                     .and_then(|n| n.strip_prefix("agent-")?.strip_suffix(".json"));
@@ -699,6 +800,47 @@ mod tests {
         .unwrap();
         assert_eq!(archived["items"][0]["id"], "jfirst");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn earlier_messages_come_back_in_pages_and_only_the_users_own() {
+        let _store = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = crate::test_dir::test_dir();
+        store::load(dir.path().join("chats.json")).unwrap();
+        let project = store::add_project(dir.path().display().to_string()).id;
+        let id = store::start_turn(None, &[], None, &project, "Long", Default::default(), None).unwrap();
+        store::update_chat_atomic(&id, |c| {
+            c.messages = (0..200).map(|i| Message { role: if i % 2 == 0 { "user" } else { "gemini" }.into(), text: format!("m{i}"), ..Default::default() }).collect();
+            c.messages[199].blocks = json!([{ "t": "p", "c": [{ "s": "old block" }] }]);
+            Ok(())
+        }).unwrap();
+        assert_eq!(earlier(&id, None, None).unwrap(), json!({ "messages": [], "from": 0, "at": [] }));
+        // Every new turn moves the oldest one out.
+        for _ in 0..101 {
+            let reply = Message { role: "gemini".into(), ..Default::default() };
+            store::start_turn(Some(&id), &[], None, &project, "", [Message { role: "user".into(), ..Default::default() }, reply], None).unwrap();
+        }
+        let texts = |page: &Value| page["messages"].as_array().unwrap().iter().map(|m| m["text"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+        let page = |before: Option<u64>| earlier(&id, before, None).unwrap();
+        let last = page(None);
+        assert_eq!(last["from"], 152);
+        assert_eq!((texts(&last)[0].as_str(), texts(&last)[47].as_str(), last["messages"].as_array().unwrap().len()), ("m152", "m199", 50));
+        // An odd place would start with a reply: its message comes along.
+        let odd = page(Some(103));
+        assert_eq!((odd["from"].clone(), texts(&odd)[0].as_str(), texts(&odd).last().unwrap().as_str()), (json!(52), "m52", "m102"));
+        assert_eq!((page(Some(30))["from"].clone(), texts(&page(Some(30))).len()), (json!(0), 30));
+        // Only what is new since a page that ended there.
+        assert_eq!(texts(&earlier(&id, Some(160), Some(157)).unwrap()), ["m157", "m158", "m159"]);
+        // One that cannot be read is missing, and each of the others says where it stands.
+        fs::remove_file(folder(dir.path(), &id).unwrap().join("158.json")).unwrap();
+        let rest = earlier(&id, Some(160), Some(157)).unwrap();
+        assert_eq!((texts(&rest), rest["at"].clone()), (vec!["m157".to_owned(), "m159".to_owned()], json!([157, 159])));
+        let last = page(None);
+        // Never past the chat's own mark, and never another kind of chat.
+        assert_eq!(page(Some(9_999)), last);
+        assert!(earlier("missing", None, None).is_err());
+        store::update_chat_atomic(&id, |c| { c.harness_run = Some("run".into()); Ok(()) }).unwrap();
+        assert!(earlier(&id, None, None).is_err());
     }
 
     #[test]

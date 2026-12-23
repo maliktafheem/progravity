@@ -122,9 +122,6 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 
 ### Work on your code
 
-- Ask for parallel subagents to split a task. With a stable Cloudflare connection, Progravity prepares up to three workers after sign-in. You can name a model and thinking level from your account for each worker. Each uses your Gemini allowance. Workers inherit your chat permissions. For a read-only worker, use a saved agent with a tool allowlist that permits only reads.
-- Watch the Orbit mark beside the message box for activity even when you scroll away from the latest reply.
-
 - Read, search, change and create files anywhere in the project
 - Run builds, tests and scripts, with live output and a time limit
 - Attach files to a message: pictures, PDFs, Word and Excel files, code, audio and video. Large files, such as a long video, upload in small pieces with a progress line, so the app stays light
@@ -136,7 +133,8 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 - Add up to five read-only folders to a project, such as your docs or another project, for Gemini to read but not change
 - Gemini asks you a question with choices when it needs a decision from you
 - Run a command yourself: start a message with `!`, such as `!git status`
-- Split a big task: Gemini hands parts to helpers, and up to three work at the same time (you choose how many in Settings)
+- **Subagents:** ask Gemini to split a big task, and it hands parts to subagents, up to three at the same time (you choose how many in Settings). They need [instant connect](#3-turn-on-instant-connect-or-skip-it). You can name a model and thinking level for each. Subagents follow your chat's mode and use your Gemini allowance. You can go on writing in the chat while they work. For one that only reads, save an agent whose tool list has only reading tools
+- See at a glance that Gemini is working: the Orbit mark beside the message box moves, even when you have scrolled away from the latest reply
 - **Goal mode:** set a goal, and Gemini keeps working until it is met
 
 <picture>
@@ -146,14 +144,14 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 
 ### Stay in control
 
-Choose a mode in the message box:
+Choose a mode in the message box. Each chat keeps its own:
 
 | Mode | What Gemini can do without asking |
 | --- | --- |
 | **Plan** | Read files and make a plan. It cannot change anything. |
 | **Ask first** | Read files. It asks before each change and each command. This is the default. |
 | **Accept edits** | Read and change files. It asks before commands. |
-| **Auto** | Most things. It asks before risky commands and before touching sensitive files. |
+| **Auto** | Most things. It asks before risky commands, before touching sensitive files, and once before a program that is new to the project. |
 | **Full access** | Project tools and screenshots run without asking. Image, video and music generation still need your confirmation. |
 
 <table>
@@ -177,6 +175,8 @@ Choose a mode in the message box:
 
 - **Rules:** always allow a command such as `npm test`, or always block something, for one project or for all of them.
 - **Undo:** put back every file change from a reply with one click. If an undo deletes a file the reply made, a copy is kept for 30 days and you can put it back.
+- **Deleted chats:** a chat you delete is gone from Gemini at once, but stays in Progravity for 30 days. Bring it back with Undo, or in **Settings › Storage**.
+- **Export and import:** take your projects, chats, settings and notes to another computer in one file, in **Settings › Storage**. The file is not encrypted, and your Google sign-in and permission rules are never in it.
 - **Rewind:** go back to an earlier message. Take back the chat, the files or both, or start a new chat from that point (`/rewind`, or press Esc twice).
 - **Protected files:** in every mode, Gemini cannot open `.env` files, SSH keys, cloud logins, certificates, your Git folder or Progravity's own folder. In Auto mode, a command that touches them asks you first.
 
@@ -198,14 +198,15 @@ Choose a mode in the message box:
 
 - **Models:** choose Gemini's model and how hard it thinks in the message box. Progravity starts with the best model your account has.
 - **Long chats:** when a chat gets very long, Progravity continues it in a new Gemini conversation with a summary and Gemini's own notes. Gemini can still look up anything from earlier. Type `/compact` to do it yourself, with notes of your own. A ring in the message box shows how full the chat is.
-- **Fork:** continue a chat in a fresh Gemini conversation from a summary you can read and change first.
+- **Continue in a new chat:** start another chat from a summary of this one, which you can read and change first.
 - **Several Google accounts:** switch with one click, or let Progravity switch when one account reaches its limit.
 - **Tidy Gemini history:** each project's chats sit in their own Gemini notebook ("Progravity: " and the project's name), so they don't crowd your other Gemini chats. Delete a chat or remove a project in Progravity, and Gemini deletes it too. You can turn the notebooks off in **Settings › General**.
 - **Usage meter:** see how much of your Gemini limit is used and when it resets.
+- **Long builds and tests:** Gemini can leave one running and end its reply. When it is done, Gemini reads the result and goes on by itself. It can also watch a log or a dev server and act on an error as it appears. After five times without a word from you it waits. You can turn this off in **Settings › General**.
 - **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task. Move waiting messages up or down, also ahead of another chat's.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
 - Answers show formulas as real maths, and tables, lists and code as Gemini writes them
-- Light and dark themes that follow Windows, text size, a sidebar and panel you can widen by dragging their edge, find in chat (Ctrl+F), a command menu (Ctrl+K), and a list of keyboard shortcuts (Ctrl+/).
+- Light and dark themes that follow Windows, text size, a sidebar and panel you can widen by dragging their edge, find in chat (Ctrl+F), search inside all your chats (in the sidebar, or with Ctrl+K), a command menu (Ctrl+K), and a list of keyboard shortcuts (Ctrl+/).
 - Every part of the app works from the keyboard, and it follows Windows contrast themes.
 - **Updates:** Progravity updates itself and checks each update's signature before it installs it.
 
@@ -278,6 +279,8 @@ No. Gemini runs in a hidden window inside Progravity.
 <summary><b>How do I update Progravity?</b></summary>
 <br>
 Inside the app. You don't need to uninstall anything. When a new version is out, an <b>Update</b> button appears at the top of the window (Progravity checks when it starts and once a day). Click it to open <b>Settings › About</b>, then choose <b>Restart to update</b>. Progravity checks the update's signature, installs it and restarts. Your chats, settings and Google sign-in stay. If Gemini is still working or messages are waiting in the queue, the update waits until they are done.
+
+When you first upgrade from 1.0.12 or earlier, Progravity saves each chat in a separate file and relinks your Gemini connections in the background. Relinking can take a few minutes. The old <code>chats.json</code> stays on your PC for rollback. It can still contain chats you delete later. Version 1.0.12 sees the history as it was at the upgrade.
 </details>
 
 <details>
@@ -301,10 +304,10 @@ To build it yourself, you need Windows, [Rust](https://rustup.rs/) and [Node.js]
 ```powershell
 npm ci
 npm --prefix ui ci
-npm run build
+npm run build:fast
 ```
 
-`npm run build` makes the small, fully optimised build that releases use; it takes a few minutes. While you work on a change, `npm run build:fast` builds much faster (the app is in `src-tauri\target\fast-release`); use it for trying things out, not for a release.
+The app is then `src-tauri\target\fast-release\progravity.exe`. For an installer with the small, fully optimised build that releases use, run `npm run build:local`; it takes several minutes. (Plain `npm run build` also signs the installer for the app's updater, so it stops without the project's private key.)
 
 <br>
 

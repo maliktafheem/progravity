@@ -18,8 +18,33 @@ const GRACE: Duration = Duration::from_secs(10);
 pub struct TestDir(PathBuf, Duration);
 
 pub fn test_dir() -> TestDir {
-    let dir = tempfile::Builder::new().prefix("progravity-test-").tempdir().unwrap();
-    TestDir(dir.keep(), GRACE)
+    let dir = tempfile::Builder::new().prefix("progravity-test-").tempdir().unwrap().keep();
+    TestDir(real(dir), GRACE)
+}
+
+/// The app saves the real path a folder picker gives and refuses a path that resolves to another
+/// one, so the tests use the real path too. Windows may give TEMP in its short 8.3 form
+/// (C:\Users\RUNNER~1\...), which resolves to the long name.
+fn real(dir: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    let dir = PathBuf::from(crate::browse::display_path(&dir.canonicalize().unwrap()));
+    dir
+}
+
+/// The user folder that holds the app's data folder in tests: one per test run, made on first use.
+/// Nothing runs when a test process ends, so the next run removes those of runs that are over.
+pub fn home() -> std::ffi::OsString {
+    const PREFIX: &str = "progravity-test-home-";
+    static HOME: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        for entry in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 3600));
+            if old && entry.file_name().to_string_lossy().starts_with(PREFIX) { let _ = std::fs::remove_dir_all(entry.path()); }
+        }
+        let home = tempfile::Builder::new().prefix(PREFIX).tempdir().unwrap().keep();
+        std::fs::create_dir(home.join(crate::agent_files::HOME_DIR)).unwrap();
+        real(home)
+    });
+    HOME.clone().into_os_string()
 }
 
 impl TestDir {

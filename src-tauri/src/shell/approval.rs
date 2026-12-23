@@ -4,6 +4,11 @@ pub(crate) fn command_needs_approval(command: &str) -> bool {
     parse_segments(command, false).is_none_or(|segments| segments.iter().any(|s| segment_needs_approval(s)))
 }
 
+/// The commands of a line as Auto reads them, or None for one it cannot read (which then asks).
+pub(crate) fn visible_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    parse_segments(command, false)
+}
+
 pub(crate) fn command_segments(command: &str) -> Option<Vec<Vec<String>>> {
     parse_segments(command, true)
 }
@@ -126,7 +131,7 @@ pub(crate) fn shell_wrapper(name: &str) -> bool {
     matches!(name, "." | "iex" | "invoke-expression" | "icm" | "invoke-command" | "start-process"
         | "start" | "saps" | "cmd" | "pwsh" | "powershell" | "wsl" | "bash" | "sh" | "call"
         | "for" | "if" | "switch" | "while" | "do" | "function" | "trap" | "foreach-object"
-        | "%" | "foreach" | "env" | "sudo" | "runas" | "npx" | "pnpx" | "bunx")
+        | "%" | "foreach" | "env" | "sudo" | "doas" | "runas" | "npx" | "pnpx" | "bunx" | "eval" | "parallel")
 }
 
 pub(crate) fn segment_needs_approval(words: &[String]) -> bool {
@@ -134,6 +139,10 @@ pub(crate) fn segment_needs_approval(words: &[String]) -> bool {
     let name = executable_name(head);
     if shell_wrapper(&name) || args.iter().any(|arg| arg == "--%") { return true; }
     if words.iter().any(|arg| owner_path(arg)) { return true; }
+    if super::asks::also_asks(words) { return true; }
+    // `nohup rm x`, `CI=1 git push`: what counts is the command that starts.
+    if super::programs::started(words).is_some_and(|inner| inner.len() < words.len() && segment_needs_approval(inner)) { return true; }
+    if super::asks::run_by_find(words).iter().any(|inner| segment_needs_approval(inner)) { return true; }
     match name.as_str() {
         "remove-item" | "clear-content" | "rm" | "del" | "erase" | "rd" | "rmdir" | "ri"
         | "remove" | "clc" | "unlink" | "shred" | "deltree" => true,
@@ -189,9 +198,9 @@ pub(crate) fn segment_needs_approval(words: &[String]) -> bool {
 
 /// A path whose change outlasts Auto, or a secret: the app's own folder (global hooks and MCP
 /// servers run in every later chat), hook and MCP settings, `.agents/ignore`, Git's folder and
-/// `.env` files (security review 2026-12-13, decided by Claude for the owner). Matched by path
+/// `.env` files (security review 2026-12-13). Matched by path
 /// component, so `.gitignore`, `.github` and `.env.example` stay free.
-fn owner_path(arg: &str) -> bool {
+pub(super) fn owner_path(arg: &str) -> bool {
     let arg = arg.to_ascii_lowercase();
     let parts: Vec<&str> = arg.split(['/', '\\']).collect();
     parts.iter().any(|p| {
@@ -224,7 +233,8 @@ fn git_needs_approval(args: &[String]) -> bool {
         "branch" => {
             has_git_flag(args, &["--delete", "--force"])
                 || args.iter().any(|a| {
-                    a.starts_with('-') && !a.starts_with("--") && a.contains(['d', 'D', 'f'])
+                    // -M and -C rename or copy over a branch that is there.
+                    a.starts_with('-') && !a.starts_with("--") && a.contains(['d', 'D', 'f', 'M', 'C'])
                 })
         }
         "stash" => args
@@ -349,6 +359,36 @@ mod tests {
             "git config core.fsmonitor ./run.ps1",
             "git config --global user.name someone",
             "git config --unset core.hooksPath",
+            // Behind what only starts another command, and behind variables.
+            "nohup rm scratch",
+            "Get-ChildItem | xargs rm",
+            "find . -name '*.tmp' | xargs -n 1 -P 4 rm -f",
+            "time git push",
+            "time -f %e git push",
+            "CI=1 git push origin main",
+            "A=1 B=2 nohup nice -n 10 rm scratch",
+            "exec rm scratch",
+            "command rm scratch",
+            "timeout --signal KILL 10s git push",
+            "timeout 60 npm install example",
+            "cross-env NODE_ENV=production npm ci",
+            "eval 'rm scratch'",
+            "parallel rm",
+            "doas ls",
+            // What a file search deletes or runs, and what goes over something that is there.
+            "find . -name '*.log' -delete",
+            "find . -name '*.log' -exec rm -f '{}' +",
+            "find . -type f -execdir chmod 600 .env +",
+            "find . -name a -exec wc -l '{}' + -exec rm '{}' +",
+            "nohup find . -exec git push +",
+            "fd -e log -x rm",
+            "fd -e log --exec-batch rm",
+            "fd -e log --exec=rm",
+            "git branch -M main",
+            "git branch -C old new",
+            "git tag -f v1",
+            "git tag --force v1",
+            "git tag -af v1 -m x",
         ] {
             assert!(command_needs_approval(command), "{command}");
         }
@@ -381,6 +421,18 @@ mod tests {
             "Get-ChildItem .github/workflows",
             "Get-Content .env.example",
             "echo 'see .env for details'",
+            "nohup npm run dev",
+            "time cargo test",
+            "CI=1 npm test",
+            "git ls-files | xargs wc -l",
+            "timeout 60 npm test",
+            "command -v rm",
+            "find . -name '*.log' -exec wc -l '{}' +",
+            "find . -name 'rm'",
+            "fd -e ts -x wc -l",
+            "git branch -m new-name",
+            "git tag -a v1 -m 'first -f'",
+            "git tag -l 'v*'",
         ] {
             assert!(!command_needs_approval(command), "{command}");
         }

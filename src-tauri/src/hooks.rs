@@ -211,6 +211,22 @@ fn project_hooks(project: &store::Project, root: &Path) -> Result<ProjectConfig,
     })
 }
 
+/// What to say at the start of a turn when hooks the owner approved no longer run, because their
+/// file changed or is gone (a `git pull` or a branch switch does that): once per change, until
+/// the file is approved again.
+pub(crate) fn paused_notice(project: &store::Project, root: &Path) -> Option<&'static str> {
+    static SAID: LazyLock<Mutex<std::collections::HashMap<String, String>>> = LazyLock::new(Default::default);
+    if !project.approved_configs.contains_key("hooks.json") { return None; }
+    // An approved file that cannot be read blocks tools and says so there.
+    let (state, notice) = match agent_files::project_config(project, root, "hooks.json").ok()? {
+        ProjectConfig::Pending { sha256, .. } => (sha256, "This project's hooks changed, so they are paused and do not check this reply. Review them in Settings, Instructions."),
+        ProjectConfig::Absent => (String::new(), "This project's approved hooks file is gone, so its hooks do not check this reply. See Settings, Instructions."),
+        ProjectConfig::Approved(_) => { SAID.lock().unwrap().remove(&project.id); return None; }
+        ProjectConfig::Off => return None,
+    };
+    (SAID.lock().unwrap().insert(project.id.clone(), state.clone()) != Some(state)).then_some(notice)
+}
+
 struct HookOutput {
     ran: bool,
     feedback: String,
@@ -355,7 +371,7 @@ mod tests {
         ]}).to_string();
         fs::write(&project, &body).unwrap();
         let mut saved = store::Project { id: "p".into(), name: "p".into(), path: String::new(),
-            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], approved_configs: Default::default(), plain: false };
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false };
         let config = |saved: &store::Project| agent_files::project_config(saved, fixture.path(), "hooks.json");
 
         // A file the owner never approved (e.g. shipped by a cloned repository) never runs.
@@ -393,6 +409,38 @@ mod tests {
         saved.approved_configs.clear();
         assert!(matches!(project_hooks(&saved, fixture.path()), Ok(ProjectConfig::Off)));
         assert!(tools::check_rel(Path::new(".agents/hooks.json"), false).is_err());
+    }
+
+    #[test]
+    fn approved_hooks_that_stop_running_are_said_once_per_change() {
+        let fixture = crate::test_dir::test_dir();
+        let file = agent_files::owner_config_path(fixture.path(), "hooks.json");
+        fs::create_dir(file.parent().unwrap()).unwrap();
+        let write = |command: &str| fs::write(&file, json!({ "PreToolUse": [{ "command": command }] }).to_string()).unwrap();
+        let mut project = store::Project { id: "paused-notice".into(), name: "p".into(), path: String::new(),
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false };
+        let approve = |project: &mut store::Project| {
+            let ProjectConfig::Pending { sha256, .. } = agent_files::project_config(project, fixture.path(), "hooks.json").unwrap() else { panic!() };
+            project.approved_configs.insert("hooks.json".into(), sha256);
+        };
+        write("exit 2");
+        assert_eq!(paused_notice(&project, fixture.path()), None, "hooks nobody approved never ran");
+        approve(&mut project);
+        assert_eq!(paused_notice(&project, fixture.path()), None);
+        write("exit 0");
+        assert!(paused_notice(&project, fixture.path()).unwrap().contains("changed"));
+        assert_eq!(paused_notice(&project, fixture.path()), None, "said once");
+        write("exit 1");
+        assert!(paused_notice(&project, fixture.path()).is_some(), "another change");
+        fs::remove_file(&file).unwrap();
+        assert!(paused_notice(&project, fixture.path()).unwrap().contains("gone"));
+        // Back to the approved file, then changed the same way again.
+        write("exit 2");
+        assert_eq!(paused_notice(&project, fixture.path()), None);
+        write("exit 1");
+        assert!(paused_notice(&project, fixture.path()).is_some());
+        project.instructions_enabled = false;
+        assert_eq!(paused_notice(&project, fixture.path()), None, "turned off by the owner");
     }
 
     #[tokio::test]

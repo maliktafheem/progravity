@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,6 +14,8 @@ import {
   readConfig, releases, report, runChecks, updaterChecks, verifySignature,
 } from './updater-check.mjs';
 import { backupKey, checkKey } from './updater-key.mjs';
+import { contract, differences } from './contract.mjs';
+import { checkBuilt, checkSnapshotFiles, recordBuild } from './release-source.mjs';
 
 test('release preflight accepts CRLF and paths with spaces, and refuses unsafe inputs', async t => {
   const root = await mkdtemp(join(tmpdir(), 'progravity release '));
@@ -373,6 +375,56 @@ test('a release is tagged only on the public repository\'s snapshot of that vers
   assert.throws(() => snapshotCommit(repo, { sha: 'abc123', commit: { message: 'Progravity 1.0.1\n\nextra' } }, '1.0.1'), /not the snapshot/);
 });
 
+test('only the tested installer is published, and only on the source it was built from', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'progravity release '));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { execFileSync } = await import('node:child_process');
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args],
+    { cwd: root, encoding: 'utf8' });
+  const commit = async (path, text) => {
+    await writeFile(join(root, path), text);
+    git('add', path);
+    git('commit', '-q', '-m', 'Progravity 1.2.3');
+  };
+  const listing = () => ({ truncated: false, tree: [{ path: 'src', type: 'tree', sha: 'x' }, ...git('ls-tree', '-r', 'HEAD').trim().split('\n')
+    .map(line => /^\d+ blob (\w+)\t(.+)$/.exec(line)).map(([, sha, path]) => ({ path, type: 'blob', sha }))
+    .filter(entry => !entry.path.startsWith('docs/') && entry.path !== 'AGENTS.md')] });
+  git('init', '-q');
+  await mkdir(join(root, 'docs'));
+  await mkdir(join(root, 'src'));
+  await commit('AGENTS.md', 'rules');
+  await commit('src/main.rs', 'one');
+
+  const snapshot = listing();
+  checkSnapshotFiles(git, snapshot);
+  const out = join(root, 'bundle');
+  await mkdir(out);
+  await writeFile(join(out, 'setup.exe'), 'tested');
+  const hash = createHash('sha256').update('tested').digest('hex');
+  const check = expected => checkBuilt(git, out, 'setup.exe', expected);
+  await assert.rejects(check(hash), /No built-from\.json/);
+  await recordBuild(out, 'setup.exe', git('rev-parse', 'HEAD').trim());
+  await check(hash);
+  await assert.rejects(check('0'.repeat(64)), /not the tested installer/);
+  await assert.rejects(checkBuilt(git, out, 'other.exe', hash), /no built other\.exe/);
+
+  // Notes written after the build change neither.
+  await commit('docs/notes.md', 'tested');
+  checkSnapshotFiles(git, snapshot);
+  await check(hash);
+
+  // A fix after the build or the snapshot does, although the snapshot's message still fits.
+  await commit('src/main.rs', 'two');
+  assert.throws(() => checkSnapshotFiles(git, snapshot), /not HEAD's source: src\/main\.rs\./);
+  await assert.rejects(check(hash), /source changed since setup\.exe was built: src\/main\.rs\./);
+  assert.throws(() => checkSnapshotFiles(git, { ...listing(), truncated: true }), /did not list the whole/);
+  checkSnapshotFiles(git, listing());
+
+  // Another installer in its place, under a hash someone passes for it.
+  await writeFile(join(out, 'setup.exe'), 'rebuilt');
+  await assert.rejects(check(createHash('sha256').update('rebuilt').digest('hex')), /another build/);
+});
+
 test('release signing settings are opt-in, validated, and never carry secrets', () => {
   assert.equal(signingConfig({}), null);
   const thumbprint = '0123456789abcdef0123456789abcdef01234567';
@@ -405,13 +457,18 @@ test('release signing settings are opt-in, validated, and never carry secrets', 
   assert.throws(() => checkAuthenticode({ ...ok, Thumbprint: 'FFFF' }, thumbprint.toUpperCase()), /signed by certificate FFFF/);
   assert.throws(() => checkAuthenticode([], null), /No Authenticode/);
 
-  assert.deepEqual(parseArgs(['notes.md']), { notes: 'notes.md', publish: false, requireSigning: false, dryRun: false });
+  assert.deepEqual(parseArgs(['notes.md']), { notes: 'notes.md', built: null, publish: false, requireSigning: false, dryRun: false });
   assert.deepEqual(parseArgs(['notes.md', '--require-signing', '--publish']),
-    { notes: 'notes.md', publish: true, requireSigning: true, dryRun: false });
+    { notes: 'notes.md', built: null, publish: true, requireSigning: true, dryRun: false });
   assert.deepEqual(parseArgs(['notes.md', '--dry-run', '--require-signing']),
-    { notes: 'notes.md', publish: false, requireSigning: true, dryRun: true });
+    { notes: 'notes.md', built: null, publish: false, requireSigning: true, dryRun: true });
+  const hash = 'AB'.repeat(32);
+  assert.deepEqual(parseArgs(['notes.md', '--publish-built', hash, '--require-signing']),
+    { notes: 'notes.md', built: hash.toLowerCase(), publish: false, requireSigning: true, dryRun: false });
   for (const args of [[], ['--publish'], ['--dry-run'], ['notes.md', '--publish', '--publish'], ['notes.md', '--sign'],
-    ['notes.md', '--dry-run', '--publish']]) {
+    ['notes.md', '--dry-run', '--publish'], ['notes.md', '--publish-built'], ['notes.md', '--publish-built', 'abc'],
+    ['notes.md', '--publish-built', '--publish'], ['notes.md', '--publish-built', hash, '--publish'],
+    ['notes.md', '--publish-built', hash, '--dry-run'], ['notes.md', '--publish-built', hash, '--publish-built', hash]]) {
     assert.throws(() => parseArgs(args), /Usage/);
   }
 });
@@ -517,6 +574,27 @@ test('hollow.js bootstraps again from a fresh /app when its page loaded signed o
   assert.equal((await step('ping', {})).bootstrapped, true);
 });
 
+test('a fresh hollow.js bootstrap replaces refused tokens and never returns to the old ones', async () => {
+  const wiz = n => ({ d2zJAe: `AIzaSyTestKey${n}`, SNlM0e: `xsrf-${n}`, PI9WOb: `server-${n}` });
+  let app = { status: 503, tokens: {} };
+  const window = { WIZ_global_data: wiz('old') };
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window, document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, setTimeout,
+    fetch: async () => ({ status: app.status, url: 'https://gemini.google.com/app', text: async () => `<script>${JSON.stringify(app.tokens)}</script>` }),
+  });
+  await step('bootstrap', {});
+  assert.equal(window.__pgHollow.tokens.SNlM0e, 'xsrf-old');
+  await step('bootstrap', { fresh: true });
+  assert.equal(window.__pgHollow.tokens.SNlM0e, 'xsrf-old', 'an error page takes no token away');
+  app = { status: 200, tokens: wiz('new') };
+  const boot = await step('bootstrap', { fresh: true });
+  assert.deepEqual({ ...window.__pgHollow.tokens }, wiz('new'));
+  assert.ok(!JSON.stringify(boot).includes('new'), 'only flags leave the page');
+  await step('bootstrap', {});
+  assert.equal(window.__pgHollow.tokens.SNlM0e, 'xsrf-new', 'the document still holds the old ones');
+});
+
 test('hollow.js bootstrap reports setupNeeded, as a boolean only, for an account that never opened Gemini', async () => {
   // Signed in (SAPISID) and not sent to sign-in, but /app has no SNlM0e: Gemini's welcome,
   // terms or age page is in the way. The result carries no page text, URL or token.
@@ -596,6 +674,18 @@ test('hollow.js enforces narrow allowlists for batchexecute, delete_failed_chat,
   assert.equal(badMedia.ok, false);
   assert.equal(badMedia.stage, 'url_not_allowed');
   assert.equal(fetched, 0);
+});
+
+test('hollow.js batchexecute returns nothing of a refused request but its status', async () => {
+  let status = 400;
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: { tokens: { SNlM0e: 'xsrf-old' }, streams: new Map() } }, document: { cookie: '' },
+    location: { origin: 'https://gemini.google.com' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, setTimeout,
+    fetch: async () => new Response(`)]}'\n[["er","xsrf-new-token"]]`, { status }),
+  });
+  for (status of [400, 403, 500]) assert.deepEqual({ ...await step('batchexecute', { rpcId: 'otAQ7b' }) }, { ok: false, status });
+  status = 200;
+  assert.ok((await step('batchexecute', { rpcId: 'otAQ7b' })).body.includes('er'));
 });
 
 test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and never returns its link', async () => {
@@ -697,6 +787,21 @@ test('hollow.js reads only the matching research plan and report and never retur
   assert.equal((await step('fetch_research_start', { ...args, replyId: 'r_99999999' })).ok, false);
   candidate[8] = [1];
   assert.equal((await step('fetch_research', args)).state, 'working');
+  candidate[1] = ['saved text'];
+  assert.equal((await step('saved_answer', args)).state, 'unfinished');
+  candidate[8] = [2];
+  assert.equal((await step('saved_answer', args)).text, 'saved text');
+  assert.equal((await step('saved_answer', { ...args, replyId: 'r_99999999' })).state, 'missing');
+  turns[1][2] = [['unique prompt']];
+  const byPrompt = { conversationId: args.conversationId, turnPrompt: 'unique prompt' };
+  assert.equal((await step('saved_answer', byPrompt)).text, 'saved text');
+  turns[0][2] = turns[1][2];
+  assert.equal((await step('saved_answer', byPrompt)).state, 'missing');
+  candidate[1] = ['http://googleusercontent.com/action_card_content/abc'];
+  assert.equal((await step('saved_answer', args)).state, 'card');
+  candidate[1] = ['https://example.googleusercontent.com/download?private'];
+  assert.equal((await step('saved_answer', args)).state, 'unsupported');
+  candidate[1] = null;
   const page = [null, null, null, [['icon', 'https://example.org', 'Example']]];
   candidate[30] = [[null, null, null, null, 'Report [cite: 1]', [['[cite: 1]'], [page]]]];
   const ready = await step('fetch_research', args);
@@ -938,6 +1043,11 @@ test('hollow.js standalone BotGuard decodes Waa/Create challenge, passes JRb fla
   assert.equal(injected, false);
 });
 
+// A page that can start a turn, on a clock where every wait but the robot check's 15 s limit is over at once.
+const signedIn = { tokens: { d2zJAe: 'test', PI9WOb: 'test' }, bgMgrKey: 'stub' };
+const robotCheck = { default_BardChatUi: { stub: () => ({ snapshot: async () => '!mock' }) } };
+const soon = (fn, ms) => { if (ms < 15000) queueMicrotask(fn); };
+
 test('hollow reconnects from the last complete sequence in a batch and drops partial frames', async () => {
   const streams = new Map();
   const polls = [];
@@ -947,21 +1057,21 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
   };
   const first = frame([[1, [[[99, 'nested']]]], [2, ['noop']]]);
   const last = frame([[3, ['close']]]);
-  const window = { __pgHollow: { streams, tokens: { d2zJAe: 'test' } } };
+  const window = { __pgHollow: { streams, ...signedIn }, ...robotCheck };
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window,
     document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
     crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
-    setTimeout: fn => queueMicrotask(fn),
+    setTimeout: soon,
     fetch: async (url, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+      if (opts.method === 'POST') return { status: 200 };
       polls.push(new URL(url).searchParams.get('AID'));
       if (polls.length > 1 && polls.length < 7) throw new TypeError('temporary outage');
-      if (polls.length > 7) return { status: 500 };
       return new Response(polls.length === 1 ? first + last.slice(0, 6) : last);
     },
   });
-  assert.ok((await step('open_stream', { id: 'test' })).ok);
+  assert.ok((await step('start_turn', { id: 'test', prompt: 'test', batchOfs01: true })).ok);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(polls, ['0', '2', '2', '2', '2', '2', '2']);
   const drained = window.__pgHollow.drain('test');
@@ -973,22 +1083,70 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
   assert.equal(drained.reconnecting, false);
 });
 
+test('hollow reads a long reply to its end, through busy answers and more than 40 polls', async () => {
+  const frame = items => { const body = JSON.stringify(items); return `${body.length}\n${body}`; };
+  const state = { streams: new Map(), ...signedIn };
+  const answers = [200, 503, 429, 408, ...Array(45).fill(200)];
+  const polls = [], handshakes = [], waits = [];
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: state, ...robotCheck }, document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    setTimeout: (fn, ms) => { if (ms < 15000) waits.push(ms); soon(fn, ms); },
+    fetch: async (url, opts) => {
+      if (opts.body === 'count=0') {
+        handshakes.push(url);
+        if (handshakes.length === 1) return { status: 503, headers: { get: () => null }, text: async () => '' };
+        return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+      }
+      if (opts.method === 'POST') return { status: 200 };
+      polls.push(new URL(url).searchParams.get('AID'));
+      const status = answers.shift();
+      if (status === undefined) return new Response(frame([[3, ['close']]]));
+      return new Response(status !== 200 ? 'busy' : polls.length === 1 ? frame([[1, ['one']]]) : polls.length === 5 ? frame([[2, ['two']]]) : '', { status });
+    },
+  });
+  assert.ok((await step('start_turn', { id: 'test', prompt: 'test', batchOfs01: true })).ok);
+  for (let i = 0; i < 20 && !state.streams.get('test').done; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(handshakes.length, 2, 'a busy handshake is tried once more');
+  assert.equal(polls.length, 50);
+  assert.deepEqual(polls.slice(0, 6), ['0', '1', '1', '1', '1', '2']);
+  const drained = state.drain('test');
+  assert.equal(drained.data, frame([[1, ['one']]]) + frame([[2, ['two']]]) + frame([[3, ['close']]]));
+  assert.deepEqual([drained.error, drained.pollErrors, drained.reconnecting], [null, 3, false]);
+  assert.equal(Math.max(...waits.slice(-40)), 6400, 'empty answers slow the polls down');
+});
+
+test('hollow gives up a handshake that fails twice', async () => {
+  for (const answer of [503, 400, 'throw']) {
+    let tries = 0;
+    const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+      window: { __pgHollow: { streams: new Map(), ...signedIn }, ...robotCheck }, document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout: soon,
+      fetch: async () => { tries++; if (answer === 'throw') throw new TypeError('offline'); return { status: answer, headers: { get: () => null }, text: async () => '' }; },
+    });
+    if (answer === 'throw') await assert.rejects(step('start_turn', { id: 'a', prompt: 'test', batchOfs01: true }), /offline/);
+    else assert.deepEqual({ ...await step('start_turn', { id: 'a', prompt: 'test', batchOfs01: true }) }, { ok: false, stage: 'handshake', status: answer });
+    assert.equal(tries, answer === 400 ? 1 : 2, String(answer));
+  }
+});
+
 test('hollow ends the stream on a frame over the core\'s 2 MiB limit instead of buffering it', async () => {
   for (const body of [`${3 * 1024 * 1024}\n[[1,`, '9'.repeat(40)]) {
     const streams = new Map();
     let polls = 0;
     const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
-      window: { __pgHollow: { streams, tokens: { d2zJAe: 'test' } } },
+      window: { __pgHollow: { streams, ...signedIn }, ...robotCheck },
       document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
       crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
-      setTimeout: fn => queueMicrotask(fn),
+      setTimeout: soon,
       fetch: async (url, opts) => {
         if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+        if (opts.method === 'POST') return { status: 200 };
         polls++;
         return new Response(body);
       },
     });
-    assert.ok((await step('open_stream', { id: 'test' })).ok);
+    assert.ok((await step('start_turn', { id: 'test', prompt: 'test', batchOfs01: true })).ok);
     await new Promise(resolve => setImmediate(resolve));
     const drained = await step('drain_stream', { id: 'test' });
     assert.equal(drained.error, 'frame_too_large');
@@ -1025,6 +1183,66 @@ test('failed hollow starts release the downlink, successful starts keep it for d
     assert.equal(streams.size, failure ? 0 : 1);
   }
   await step('close_stream', { id: 'test' });
+});
+
+test('closing a hollow start before its prompt goes out stops the prompt and leaves no stream', async () => {
+  // Hold the page at one point of the start, close the stream there, and let it go on.
+  for (const point of ['token', 'handshake', 'post', null]) {
+    const state = { streams: new Map(), tokens: { d2zJAe: 'test', PI9WOb: 'test' }, bgMgrKey: 'stub' };
+    let release, reached;
+    const held = new Promise(resolve => { reached = resolve; });
+    const at = here => here === point ? new Promise(resolve => { release = resolve; reached(); }) : undefined;
+    let prompts = 0;
+    const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+      window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async () => { await at('token'); return '!mock'; } }) } },
+      document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' },
+      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+      setTimeout: (fn, ms) => ms < 1000 ? setTimeout(fn, ms) : setTimeout(fn, ms).unref(),
+      fetch: async (_, opts) => {
+        if (opts.body === 'count=0') { await at('handshake'); return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' }; }
+        if (opts.method === 'GET') return new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(new Error('closed'))));
+        prompts++;
+        await Promise.race([at('post'), new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(new DOMException('x', 'AbortError'))))]);
+        return { status: 200 };
+      },
+    });
+    if (point === null) await step('close_stream', { id: 'test' }); // the close can even come first
+    const started = step('start_turn', { id: 'test', prompt: 'test', batchOfs01: true });
+    if (point) {
+      await held;
+      assert.deepEqual({ ...await step('close_stream', { id: 'test' }) }, { ok: true, posted: point === 'post' }, point);
+      release();
+    }
+    const res = await started;
+    assert.equal(res.ok, false, point);
+    if (point !== 'post') assert.equal(res.stage, 'cancelled', point);
+    assert.equal(prompts, point === 'post' ? 1 : 0, point);
+    assert.equal(state.streams.size, 0, point);
+    assert.equal((await step('ping', {})).streams, 0);
+  }
+});
+
+test('ping drops a stream nobody reads any more, and never one that is read', async () => {
+  const stream = () => ({ chunks: [], controller: new AbortController() });
+  const [left, read] = [stream(), stream()];
+  const state = { streams: new Map([['left', left], ['read', read]]), tokens: {} };
+  let now = 1_000_000;
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: state }, document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    URL, setTimeout, Date: class extends Date { static now() { return now; } },
+  });
+  const ping = async () => (await step('ping', {})).streams;
+  assert.equal(await ping(), 2);
+  now += 60 * 60 * 1000; // the computer slept: the reader wakes with the page
+  await step('drain_stream', { id: 'read' });
+  await step('drain_stream', { id: 'left' });
+  assert.equal(await ping(), 2);
+  now += 2 * 60 * 1000;
+  await step('drain_stream', { id: 'read' });
+  assert.equal(await ping(), 2);
+  now += 2 * 60 * 1000;
+  assert.equal(await ping(), 1);
+  assert.ok(left.controller.signal.aborted && !read.controller.signal.aborted && state.streams.has('read'));
 });
 
 test('hollow.js errors leave the page only as allowlisted codes, never the text they failed on', async () => {
@@ -1074,7 +1292,7 @@ test('hollow.js errors leave the page only as allowlisted codes, never the text 
   codeOf('start_turn bgStage', refused.bgStage);
 
   // A start whose uplink fails on the network, and downlinks that fail on the network or with a status.
-  for (const downlink of ['throw', 500]) {
+  for (const downlink of ['throw', 500, 403]) {
     const streams = new Map();
     const state = { streams, tokens: { d2zJAe: 'test', PI9WOb: 'test' }, bgMgrKey: 'stub' };
     let uplinkThrows = true;
@@ -1104,8 +1322,8 @@ test('hollow.js errors leave the page only as allowlisted codes, never the text 
       await new Promise(r => setTimeout(r, 50));
     }
     clean('drain_stream', drained);
-    assert.equal(drained.error, downlink === 'throw' ? 'fetch_failed' : 'http_500');
-    assert.deepEqual(delays.slice(-7), downlink === 'throw' ? [1000, 2000, 4000, 8000, 8000, 8000, 8000] : []);
+    assert.equal(drained.error, downlink === 'throw' ? 'fetch_failed' : `http_${downlink}`);
+    assert.deepEqual(delays.slice(-7), downlink === 403 ? [] : [1000, 2000, 4000, 8000, 8000, 8000, 8000]);
     await step('close_stream', { id: 't' });
   }
 
@@ -1212,14 +1430,14 @@ test('hollow.js sends an upload to Google part by part, in order, keeps no part,
   const urls = posted.filter(p => p.headers['X-Goog-Upload-Command'] !== 'start').map(p => p.url);
   assert.deepEqual([urls[0] === urls[2], urls[1] === urls[3], urls[0] === urls[1]], [true, true, false]);
 
-  // A failed middle part or a failed finalize ends the upload, and the URL stays in the page.
-  partStatus = 503;
+  // A refused middle part or finalize ends the upload, and the URL stays in the page.
+  partStatus = 400;
   const mid = await send('upload-f1', parts);
-  assert.deepEqual({ ...mid }, { ok: false, stage: 'upload_part', status: 503 });
+  assert.deepEqual({ ...mid }, { ok: false, stage: 'upload_part', status: 400 });
   partStatus = 200;
-  finalize = 500;
+  finalize = 403;
   const fin = await send('upload-f2', parts.slice(2));
-  assert.deepEqual({ ...fin }, { ok: false, stage: 'upload_finalize', status: 500 });
+  assert.deepEqual({ ...fin }, { ok: false, stage: 'upload_finalize', status: 403 });
   assert.equal(state.uploads.size, 0);
   finalize = 200;
 
@@ -1240,6 +1458,70 @@ test('hollow.js sends an upload to Google part by part, in order, keeps no part,
   // At most a few unfinished uploads are kept; the oldest goes first.
   for (const id of ['upload-p1', 'upload-p2', 'upload-p3', 'upload-p4', 'upload-p5']) await send(id, parts.slice(0, 1), 2, 4 * MiB + 1);
   assert.deepEqual([...state.uploads.keys()], ['upload-p2', 'upload-p3', 'upload-p4', 'upload-p5']);
+});
+
+test('hollow.js sends the rest of a part again from where Google has it', async () => {
+  const MiB = 1024 * 1024, PART = 4 * MiB;
+  const file = Buffer.alloc(2 * PART + 10, 1).fill(2, PART).fill(3, 2 * PART);
+  // Google's side: what it has, and what the next requests answer ('drop': no answer; a number: that
+  // status; [n, answer]: it takes n bytes first).
+  let got, faults, commands;
+  const fetch = async (url, { headers, body }) => {
+    const command = headers['X-Goog-Upload-Command'];
+    commands.push(command);
+    if (command === 'start') got = Buffer.alloc(0);
+    const fault = faults.shift();
+    const [take, answer] = Array.isArray(fault) ? fault : [fault ? 0 : Infinity, fault];
+    if (command.startsWith('upload')) {
+      assert.equal(Number(headers['X-Goog-Upload-Offset']), got.length, 'each request starts where Google is');
+      got = Buffer.concat([got, Buffer.from(body).subarray(0, take)]);
+    }
+    if (answer === 'drop') throw new TypeError('SECRET_URL');
+    const out = { 'x-goog-upload-url': 'https://push.clients6.google.com/upload/?upload_id=SECRET', 'x-goog-upload-status': 'active', 'x-goog-upload-size-received': String(got.length) };
+    return { ok: !answer, status: answer || 200, headers: { get: n => out[n] ?? null }, text: async () => '/contrib_service/ttl_1d/abc' };
+  };
+  const state = { tokens: { qKIAYe: 'push', Ylro7b: 'pctx' }, streams: new Map() };
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: state }, document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, fetch,
+  });
+  const part = (id, index, resume) => step('upload_part', { uploadId: id, index, total: 3, size: file.length, resume,
+    base64: file.subarray(index * PART, (index + 1) * PART).toString('base64'), ...(index ? {} : { filename: 'clip.mp4' }) });
+  const upload = async (id, plan) => {
+    [faults, commands] = [plan, []];
+    for (let index = 0; index < 3; index++) {
+      let res = await part(id, index);
+      for (let tries = 0; res.retry && tries < 4; tries++) {
+        assert.ok(!JSON.stringify(res).includes('SECRET'));
+        res = await part(id, index, true);
+      }
+      if (!res.ok || index === 2) return res;
+    }
+  };
+  for (const [name, plan] of [
+    ['nothing arrived', [0, 0, 'drop']],
+    ['half of it arrived', [0, 0, [2 * MiB, 'drop']]],
+    ['all of it arrived, the answer did not', [0, 0, [Infinity, 503]]],
+    ['the question fails too', [0, 0, [MiB, 'drop'], 503, 'drop']],
+    ['the start fails', ['drop', 503]],
+    ['the end fails', [0, 0, 0, [Infinity, 'drop']]],
+  ]) {
+    const done = await upload(`upload-${name.length}x`, plan);
+    assert.equal(done.fileRef, '/contrib_service/ttl_1d/abc', name);
+    assert.ok(got.equals(file), `${name}: Google has the exact file`);
+    assert.equal(state.uploads.size, 0, name);
+  }
+  assert.equal(commands.at(-1), 'finalize', 'nothing left to send, only to finish');
+  // A start that hung until the core gave up waiting begins again.
+  [faults, commands] = [[], []];
+  state.uploads.set('upload-hung', { total: 3, size: file.length, controller: new AbortController(), next: -1, touched: Date.now() });
+  assert.ok((await part('upload-hung', 0, true)).ok);
+  assert.deepEqual(commands, ['start', 'upload']);
+  state.uploads.clear();
+  // An upload Google no longer has open cannot go on.
+  const lost = await upload('upload-lost', [0, 0, 'drop', 404]);
+  assert.deepEqual({ ...lost }, { ok: false, stage: 'upload_query', status: 404 });
+  assert.equal(state.uploads.size, 0);
 });
 
 test('smoke rejects invalid approval choices before connecting to the app', async () => {
@@ -1299,12 +1581,13 @@ test('the readiness probe distinguishes failed, signed-out and signed-in documen
   let location = new URL('chrome-error://chromewebdata/');
   let signedIn = true, editor = 'rich-textarea';
   const link = 'https://accounts.google.com/ServiceLogin';
-  const document = { querySelector: selector => {
+  let signInLink = true;
+  const document = { documentElement: { lang: 'en-GB' }, querySelector: selector => {
     if (selector === 'rich-textarea' || selector.startsWith('[role="textbox"]')) return selector === editor ? {} : null;
     if (selector.startsWith('a[aria-label')) return signedIn
       ? { getAttribute: () => 'Google Account: Test User (test@example.com)' }
       : null;
-    return { href: link };
+    return signInLink ? { href: link } : null;
   } };
   const context = vm.createContext({ document, location });
   const ready = vm.runInContext(source('../src-tauri/src/connect.js'), context);
@@ -1317,6 +1600,14 @@ test('the readiness probe distinguishes failed, signed-out and signed-in documen
   assert.equal((await ready('ready', {})).signedIn, false);
   assert.equal((await ready('ready', {})).signInUrl, link);
   assert.equal(location.pathname, '/app');
+  // Signed in, with Gemini in another language: no "Google Account" label, and nothing asks to sign in.
+  document.documentElement.lang = 'de';
+  assert.equal((await ready('ready', {})).otherLanguage, false, 'signed out comes first');
+  signInLink = false;
+  assert.equal((await ready('ready', {})).otherLanguage, true);
+  document.documentElement.lang = 'en';
+  assert.equal((await ready('ready', {})).otherLanguage, false, 'still loading in English');
+  signInLink = true;
   signedIn = true;
   const signed = await ready('ready', {});
   assert.equal(signed.signedIn, true);
@@ -1499,6 +1790,79 @@ test('debug captures are written only when the leak scan is clean', async t => {
   await assert.rejects(readFile(shared));
 });
 
+test('the core\'s commands and events are the ones the UI types and uses', () => {
+  const both = contract(fileURLToPath(new URL('..', import.meta.url)));
+  assert.deepEqual(differences(both), []);
+});
+
+test('a command, argument or event that differs between the core and the UI is named', () => {
+  const both = {
+    main: 'let commands = tauri::generate_handler![\n  api::chat_get,\n  #[cfg(windows)]\n  shell::run::command_stop, files::files_find,\n];',
+    sources: [`#[tauri::command]
+pub async fn chat_get(app: AppHandle, id: String) -> Result<Value, String> {}
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn command_stop(state: State<'_, Core>, chat_id: String, id: u64) {
+    let _ = app.emit_to(EventTarget::webview_window("main"), "command-update", json!({ "a": "one :) (" }));
+}
+#[tauri::command]
+fn files_find(webview: tauri::Webview, query: String, limit: Option<usize>, kinds: Option<Vec<String>>) {
+    app.emit(
+        "chat", ());
+}`],
+    types: `export interface Commands {
+  chat_get: [{ id: string }, Chat];
+  /** Two ways; the second carries more. */
+  command_stop: [{ chatId: string; id: number } | { chatId: string; id: number }, void];
+  files_find: [{ query: string; limit?: number; kinds?: string[] | null }, { paths: string[] }];
+}
+export interface Events {
+  'command-update': { a: number[]; then?: () => void };
+  chat: null;
+}`,
+    page: "invoke('chat_get'); invoke(`command_${what}`); invoke('files_find'); listen('command-update'); on('chat')",
+  };
+  assert.deepEqual(differences(both), []);
+  const changed = (part, from, to) => {
+    assert.ok(String(both[part]).includes(from), from);
+    return differences({ ...both, [part]: part === 'sources' ? both.sources.map(text => text.replace(from, to)) : both[part].replace(from, to) });
+  };
+  assert.deepEqual(changed('sources', 'fn chat_get(', 'fn chat_read('), ['chat_get is registered, but no #[tauri::command] function has that name']);
+  assert.deepEqual(changed('types', 'chat_get:', 'chat_read:'), ['command chat_get is missing in tauri.ts',
+    'command chat_read is in tauri.ts, but the core does not register it', 'command chat_read is typed, but the UI never calls it']);
+  assert.deepEqual(changed('sources', 'chat_id: String', 'chat: String'), ['command_stop: tauri.ts lacks the argument chat',
+    'command_stop: the core has no argument chatId']);
+  assert.deepEqual(changed('types', '| { chatId: string; id: number }', '| { chatId: string }'),
+    ['command_stop: id may be left out in tauri.ts, but the core needs it']);
+  assert.deepEqual(changed('sources', 'limit: Option<usize>', 'limit: usize'), ['files_find: limit may be left out in tauri.ts, but the core needs it']);
+  assert.deepEqual(changed('sources', 'id: u64', 'id: String'), ['command_stop: id is string in the core and number in tauri.ts']);
+  assert.deepEqual(changed('sources', '"chat"', '"chat-done"'), ['event chat-done is missing in tauri.ts', 'event chat is in tauri.ts, but the core never sends it']);
+  assert.deepEqual(changed('page', "on('chat')", ''), ['event chat is typed, but the UI does not listen for it']);
+  assert.throws(() => changed('sources', '"chat"', 'name'), /no plain text/);
+});
+
+test('the README\'s build commands exist, and the installer one needs no updater key', async () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const { scripts } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  const readme = readFileSync(join(root, 'README.md'), 'utf8').split('To build it yourself')[1];
+  const named = [...readme.matchAll(/npm run ([\w:]+)/g)].map(match => match[1]);
+  assert.deepEqual(named.filter(name => !scripts[name]), []);
+  assert.ok(named.includes('build:local') && named[0] === 'build:fast');
+  // The updater key is only needed to sign updater files. Run through this system's shell as npm
+  // does, so the quoting is checked on Windows too.
+  assert.match(scripts['build:local'], /^tauri /);
+  const { execSync } = await import('node:child_process');
+  const echo = `"${process.execPath}" -p "JSON.stringify(process.argv.slice(1))" --`;
+  const args = JSON.parse(execSync(scripts['build:local'].replace('tauri', echo), { encoding: 'utf8' }));
+  assert.deepEqual([args[0], args[1], JSON.parse(args[2])], ['build', '--config', { bundle: { createUpdaterArtifacts: false } }]);
+
+  // The team's own tools, the default Cargo features, stay out of every build that is given out.
+  assert.match(readFileSync(join(root, 'src-tauri/Cargo.toml'), 'utf8'), /^default = \["harness"\]$/m);
+  for (const name of ['build', 'build:local', 'build:fast']) assert.match(scripts[name], / -- .*--no-default-features$/, name);
+  const release = readFileSync(join(root, 'scripts/release.mjs'), 'utf8');
+  assert.match(release, /build\.push\('--', '--no-default-features'\);\r?\n  execFileSync\(process\.execPath, build,/);
+});
+
 test('publish-public refuses a different checkout, branch or local files before replacing anything', async () => {
   const { checkTarget } = await import('./publish-public.mjs');
   const remote = 'https://github.com/maliktafheem/progravity.git';
@@ -1513,6 +1877,21 @@ test('publish-public refuses a different checkout, branch or local files before 
   }
 });
 
+test('publish-public refuses a mistyped flag before it touches the checkout', async t => {
+  const { parseArgs: parse } = await import('./publish-public.mjs');
+  assert.deepEqual(parse(['out']), { target: 'out', push: false });
+  assert.deepEqual(parse(['out', '--push']), { target: 'out', push: true });
+  for (const args of [[], ['--push'], ['out', '--dry-run'], ['out', '--push', '--dry-run'], ['out', '--push', '--push']]) {
+    assert.throws(() => parse(args), /Usage/);
+  }
+  const { spawnSync } = await import('node:child_process');
+  const out = await mkdtemp(join(tmpdir(), 'progravity-public-'));
+  t.after(() => rm(out, { recursive: true, force: true }));
+  const run = spawnSync(process.execPath, [join(import.meta.dirname, 'publish-public.mjs'), out, '--dry-run'], { encoding: 'utf8' });
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /Usage/);
+});
+
 test('publish-public stops if the privacy scan fails', async () => {
   const { personalFiles } = await import('./publish-public.mjs');
   const failure = status => () => { throw Object.assign(new Error('grep failed'), { status }); };
@@ -1523,8 +1902,34 @@ test('publish-public stops if the privacy scan fails', async () => {
 
 test('publish-public keeps notes, docs and agent files private', async () => {
   const { isPrivate } = await import('./publish-public.mjs');
-  for (const p of ['docs/status.md', 'docs', '.claude/skills/x/SKILL.md', 'AGENTS.md', 'CLAUDE.md', '.agents/rules/a.md']) assert.equal(isPrivate(p), true, p);
+  for (const p of ['docs/notes.md', 'docs', '.claude/skills/x/SKILL.md', 'AGENTS.md', 'CLAUDE.md', '.agents/rules/a.md']) assert.equal(isPrivate(p), true, p);
   for (const p of ['README.md', 'CHANGELOG.md', 'LICENSE', '.github/assets/icon.png', 'src-tauri/src/main.rs', 'docsy/a.md', 'ui/src/docs.ts']) assert.equal(isPrivate(p), false, p);
+});
+
+test('publish-public refuses an owner\'s dated or quoted remark and the name of a private document', async () => {
+  const { privateRemarks } = await import('./publish-public.mjs');
+  const who = 'owner'; // In parts, since this file is published and checked too.
+  const files = {
+    'docs/README.md': '',
+    ['docs/design.' + 'md']: `(${who}, 2026-12-14: "all of it")`,
+    'src/dated.rs': `fn a() {}\n/// Kept short (${who}, 2026-12-14).\nfn b() {}`,
+    'src/wrapped.rs': `    /// The first run comes first (${who},\r\n    /// 2026-12-14: privacy first).\r\n`,
+    'src/quoted.ts': `// The ${who} asked for "no plain windows".`,
+    'src/record.js': `// See ADR ${'0012'}.\n// Two on one line: docs/design.${'md'}, design.${'md'}`,
+    'src/fine.rs': 'let owner = chat("2026-12-14"); // Seen live 2026-12-14. The owner approves the exact text.\n' +
+      '// Reads AGENTS.md, README.md and docs/other.md. A date (2026-12-14) and the "owner" column stay.',
+    'icon.png': `\0(${who}, 2026-12-14)`,
+  };
+  assert.deepEqual(privateRemarks(Object.keys(files), path => files[path]),
+    ['src/dated.rs:2', 'src/wrapped.rs:1', 'src/quoted.ts:1', 'src/record.js:1', 'src/record.js:2']);
+});
+
+test('the published files hold no private remark and name no private document', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { privateRemarks } = await import('./publish-public.mjs');
+  const root = join(import.meta.dirname, '..');
+  const paths = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(path => path && existsSync(join(root, path)));
+  assert.deepEqual(privateRemarks(paths, path => readFileSync(join(root, path), 'utf8')), []);
 });
 
 test('publish-public looks for this PC\'s user and home folder in every written form', async () => {

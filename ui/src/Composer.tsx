@@ -1,18 +1,20 @@
 // The composer: attachments, message box, model and mode menus, context ring and send / stop. Above
 // it, the two things that must not be missed: an approval Gemini waits for, and errors.
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Popover } from '@base-ui/react/popover';
-import { ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Music, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
+import { ArchiveRestore, ArrowDown, ArrowUp, Check, ChevronDown, CornerDownLeft, Film, GitFork, Hand, Image as ImageIcon, Info, ListPlus, ListTodo, MessageSquareText, Music, Plus, RotateCcw, Shrink, Sparkles, Square, SquareTerminal, Target, X } from 'lucide-react';
 import type { Perm } from './tauri';
-import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount } from './logic';
-import { cancelMediaGen, composerActivity, confirmMediaGen, dismissUndoToast, goToRunning, loadModes, MAX_FILES, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
+import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, PERM_TONE, PERMS, planLine, recallLast, resetText, sendChoice, tokenCount, waitingChats } from './logic';
+import { boxPerm, cancelMediaGen, composerActivity, confirmMediaGen, dismissUndoToast, goToRunning, holdsDraft, MAX_FILES, modelMenuOpened, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
+import { besideAgents } from './beside';
 import { GoalProgressBar, GoalSetupCard } from './GoalBar';
 import { QueueList } from './Input';
 import { PickerList, usePicker } from './Picker';
 import { StartupLine } from './Launch';
 import { InterruptedChats } from './Interrupted';
+import { InBackground, WakeWaits } from './Wakes';
 import { Button, cx, IconButton, Mark, Tip } from './ui';
 
 const trigger = 'inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md px-2 text-sm text-text-2 transition-colors hover:bg-raised hover:text-text data-popup-open:bg-raised disabled:opacity-50';
@@ -39,11 +41,12 @@ export function MenuPopup({ children, label, side = 'top', align = 'start' }: { 
 export const groupLabel = 'px-3.5 pt-2 pb-1 text-xs font-medium text-muted';
 
 function ModelMenu() {
-  const { modes, choice, conn, sending } = useApp(useShallow(s => ({ modes: s.modes, choice: s.choice, conn: s.conn, sending: s.sending })));
+  const { modes, failed, choice, conn, sending, running } = useApp(useShallow(s => ({ modes: s.modes, failed: s.modesFailed, choice: s.choice, conn: s.conn, sending: s.sending, running: s.running != null })));
   const { mode, level } = sendChoice(modes, choice);
   const levels = levelsOf(modes, mode);
+  const retry = failed && conn === 'connected' && !running;
   return (
-    <Menu.Root onOpenChange={open => { if (open && !modes) void loadModes(); }}>
+    <Menu.Root onOpenChange={open => { if (open) modelMenuOpened(); }}>
       {/* The tooltip names the model where a narrow composer shows only the icon. */}
       <Tip label={`${mode ?? 'Model'}${level ? ` ${level}` : ''}`}>
         <Menu.Trigger data-model-menu aria-keyshortcuts="Control+Shift+I" className={cx(trigger, 'min-w-0')} disabled={sending}>
@@ -54,14 +57,19 @@ function ModelMenu() {
       </Tip>
       <MenuPopup label="Model and thinking level">
         {!modes ? (
-          <p className="px-3.5 py-2 text-sm text-muted">{conn === 'connected' ? 'Loading models' : 'Models appear once Gemini is connected'}</p>
+          // One item for every state, so the focus stays on it while the list is read again.
+          <Menu.Item className="menu-item text-sm" closeOnClick={false} disabled={!retry} onClick={modelMenuOpened}>
+            {retry && <RotateCcw size={14} className="mt-0.5" />}
+            <span className="col-start-2 min-w-0 whitespace-normal">{conn !== 'connected' ? 'Models appear once Gemini is connected' : running ? 'Models appear once Gemini has finished its reply'
+              : failed ? <>Try again<span className="block text-xs text-muted">The list of models could not be read. Your choice is kept.</span></> : 'Loading models'}</span>
+          </Menu.Item>
         ) : (
           <>
             <Menu.Group>
               <Menu.GroupLabel className={groupLabel}>Model</Menu.GroupLabel>
               <Menu.RadioGroup value={mode} onValueChange={v => pick('mode', v as string)}>
                 {/* A model with thinking levels keeps the menu open so its level can be picked next;
-                    the level pick closes it (owner 2026-12-13). */}
+                    the level pick closes it. */}
                 {modes.modes.map(m => <Choice key={m.label} value={m.label} label={m.label} hint={m.limited || m.hint} disabled={!!m.limited}
                   closeOnClick={m.levels.length === 0} />)}
               </Menu.RadioGroup>
@@ -74,6 +82,7 @@ function ModelMenu() {
                 </Menu.RadioGroup>
               </Menu.Group>
             )}
+            {failed && <p className="mt-1 border-t border-line px-3.5 pt-2 pb-1 text-xs text-muted">The list could not be read again just now, so it may be out of date.</p>}
           </>
         )}
       </MenuPopup>
@@ -115,7 +124,7 @@ export function Choice({ value, label, hint, icon, disabled, detail, closeOnClic
 }
 
 function ModeMenu() {
-  const { perm, sending } = useApp(useShallow(s => ({ perm: s.perm, sending: s.sending })));
+  const { perm, sending } = useApp(useShallow(s => ({ perm: boxPerm(s), sending: s.sending })));
   const Icon = PERM_ICON[perm];
   return (
     <Menu.Root>
@@ -141,15 +150,35 @@ function ModeMenu() {
   );
 }
 
+/** What the app says above the message box lies over the end of the thread. The thread leaves that much
+ *  room under its last line (`stackRoom`), so a card's buttons or a cut-off reply's Continue are never
+ *  covered. The pills marked `data-seek` show only while the user is elsewhere in the thread: they do
+ *  not count, or showing one would move the thread. */
+function AboveBox({ children }: { children: ReactNode }) {
+  const stack = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const measure = () => {
+      const room = [...stack.current!.children].reduce((sum, c) => (c.matches('[data-seek]') ? sum : sum + (c as HTMLElement).offsetHeight + 8), 0);
+      if (useApp.getState().stackRoom !== room) useApp.setState({ stackRoom: room });
+    };
+    const o = new ResizeObserver(measure);
+    o.observe(stack.current!);
+    measure();
+    return () => o.disconnect();
+  }, []);
+  return <div ref={stack} data-above-box className="pointer-events-none absolute right-8 bottom-full left-8 flex flex-col gap-2 pb-3 max-[559px]:right-4 max-[559px]:left-4">{children}</div>;
+}
+
 /** Shown when Gemini waits for an answer whose card is out of view: an approval or a usage-limit
- *  offer (scrolled away or in another chat), or the open chat's question or plan scrolled away. */
+ *  offer (scrolled away or in another chat), or the open chat's question, plan or subagent's approval
+ *  scrolled away. */
 function AskPill() {
-  const { live, chat, running, messages, request } = useApp(useShallow(s => ({
-    live: s.live, chat: s.chat, running: s.running, messages: s.messages, request: s.input?.request,
+  const { approval, chat, running, messages, request, asks } = useApp(useShallow(s => ({
+    approval: waitingChats([], s.running, s.live).length > 0, chat: s.chat, running: s.running, messages: s.messages, request: s.input?.request, asks: (s.chat && s.asks[s.chat]?.length) || 0,
   })));
   const [away, setAway] = useState(false);
-  const approval = !!live?.ask || (!!live?.offer && !live.offer.automatic && !live.offer.answered);
-  const open = !!request && request.staged == null;
+  const plan = !!request && request.staged == null;
+  const open = plan || asks > 0;
   // Checked again whenever the thread changes (a chat's messages arrive after it opens) and on any
   // scroll: the thread element itself is replaced when a chat opens.
   useEffect(() => {
@@ -165,7 +194,7 @@ function AskPill() {
     document.addEventListener('scroll', check, { capture: true, passive: true });
     window.addEventListener('resize', check);
     return () => { document.removeEventListener('scroll', check, { capture: true }); window.removeEventListener('resize', check); };
-  }, [approval, open, chat, running, messages]);
+  }, [approval, open, asks, chat, running, messages]);
   if (!away) return null;
   const go = async () => {
     if (approval && !open) await goToRunning();
@@ -176,9 +205,9 @@ function AskPill() {
     });
   };
   return (
-    <button type="button" onClick={() => void go()}
+    <button type="button" data-seek onClick={() => void go()}
       className="pointer-events-auto mx-auto flex h-8 items-center gap-2 rounded-full border border-auto/40 bg-surface px-3.5 text-sm font-medium text-auto shadow-[var(--pop-shadow)]">
-      <Hand size={14} />{open && !approval ? (request?.kind === 'plan' ? 'Gemini is waiting for you to approve its plan' : 'Gemini is waiting for your answer') : 'Gemini is waiting for your answer'}
+      <Hand size={14} />{plan && !approval && request?.kind === 'plan' ? 'Gemini is waiting for you to approve its plan' : 'Gemini is waiting for your answer'}
     </button>
   );
 }
@@ -189,7 +218,7 @@ function JumpPill() {
   if (!up) return null;
   return (
     <Tip label="Jump to latest">
-      <button type="button" aria-label="Jump to latest" onClick={() => useApp.setState(s => ({ toBottom: s.toBottom + 1 }))}
+      <button type="button" data-seek aria-label="Jump to latest" onClick={() => useApp.setState(s => ({ toBottom: s.toBottom + 1 }))}
         className="pointer-events-auto mx-auto flex size-8 items-center justify-center rounded-full border border-line bg-surface text-text-2 shadow-[var(--pop-shadow)] transition-colors hover:text-text">
         <ArrowDown size={15} />
       </button>
@@ -214,7 +243,8 @@ function RunningCommands() {
     <section aria-label={running.length === 1 ? '1 command running' : `${running.length} commands running`}
       className="pointer-events-auto flex flex-col rounded-xl border border-line bg-surface py-1 shadow-[var(--pop-shadow)]">
       {shown.map(c => (
-        <div key={c.id} className="flex h-8 items-center gap-2.5 pr-1 pl-3 text-[13px]">
+        <Fragment key={c.id}>
+        <div className="flex h-8 items-center gap-2.5 pr-1 pl-3 text-[13px]">
           <span className="size-3 shrink-0 rounded-full border-2 border-run/25 border-t-run spin" aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{c.command}</span>
           <span className="shrink-0 text-xs text-muted tabular-nums">{c.stopped ? 'Stopping' : `for ${elapsed(now - c.started_at)}`}</span>
@@ -227,35 +257,41 @@ function RunningCommands() {
             </button>
           )}
         </div>
+        {(c.background || c.watch) && !c.stopped && <InBackground c={c} />}
+        </Fragment>
       ))}
       {running.length > shown.length && <p className="px-3 pb-1 text-xs text-muted">and {running.length - shown.length} more running; see the thread for each</p>}
     </section>
   );
 }
 
-/** After /compact or Fork: the next message starts a fresh Gemini conversation. */
+/** After Compact, in a chat continued from another, or in one whose conversation is gone: the next message starts a fresh Gemini conversation. */
 function CompactLine() {
-  const { notes, fork, here, snapshot } = useApp(useShallow(s => ({
-    notes: s.compactNotes, fork: s.forkPreamble, here: s.running != null && s.running === s.chat,
+  const { notes, fork, detached, here, snapshot } = useApp(useShallow(s => ({
+    notes: s.compactNotes, fork: s.forkPreamble, detached: s.detached, here: s.running != null && s.running === s.chat,
     snapshot: s.chat == null ? undefined : s.snapshots[s.chat],
   })));
-  if (snapshot == null && ((notes == null && fork == null) || here)) return null;
+  if (snapshot == null && ((notes == null && fork == null && !detached) || here)) return null;
   return (
     <div role="status" className="pointer-events-auto mx-auto flex h-8 max-w-full items-center gap-2 rounded-full border border-line bg-surface px-3.5 text-xs text-text-2 shadow-[var(--pop-shadow)]">
       {snapshot != null ? <span className="size-3 shrink-0 rounded-full border-2 border-run/25 border-t-run spin" aria-hidden="true" />
         : fork != null ? <GitFork size={13} className="shrink-0 text-muted" aria-hidden="true" />
+        : detached ? <ArchiveRestore size={13} className="shrink-0 text-muted" aria-hidden="true" />
         : <Shrink size={13} className="shrink-0 text-muted" aria-hidden="true" />}
       {snapshot != null
         ? <span className="truncate">Gemini is writing notes for its next conversation<span className="text-muted">. A message you send waits for them</span></span>
         : fork != null
         ? <span className="truncate">Your next message starts a fresh Gemini conversation with a summary of the turns kept here</span>
+        : detached
+        ? <span className="truncate">{detached === 'bin' ? 'Back from the bin.' : 'Imported chat.'} Your next message starts a new Gemini conversation with a summary of this chat</span>
         : <span className="truncate">Your next message starts a fresh Gemini conversation with a summary of this chat{notes && <span className="text-muted">, with your notes</span>}</span>}
       {snapshot != null && <button type="button" onClick={() => stopSnapshot(snapshot)} className="-mr-1.5 shrink-0 rounded-full px-2 py-0.5 font-medium text-text hover:bg-fill">Skip</button>}
     </div>
   );
 }
 
-function Notice() {
+/** The app's last notice, above the message box or at the foot of a Settings page. */
+export function Notice() {
   const notice = useApp(s => s.notice);
   const ok = useApp(s => s.noticeOk);
   if (!notice) return null;
@@ -292,7 +328,7 @@ function UndoToast() {
   return (
     <div role="status" className="pointer-events-auto mx-auto flex items-center gap-2 rounded-full border border-line bg-surface py-1 pr-1.5 pl-3.5 text-xs text-text shadow-[var(--pop-shadow)]">
       <span className="max-w-[320px] truncate">{toast.text}</span>
-      {/* The key shows in our own tooltip, never a native title (design.md, Rules). */}
+      {/* The key shows in our own tooltip, never a native title. */}
       <Tip label={`${toast.actionLabel} (Ctrl+Z)`}>
         <button type="button" onClick={() => void runUndoToast()} aria-keyshortcuts="Control+Z"
           className="inline-flex h-6 items-center gap-1 rounded-full bg-fill px-2.5 font-medium text-accent hover:bg-raised">
@@ -398,7 +434,7 @@ function ContextRing() {
                 <dd className="font-mono tabular-nums">{tokenCount(context.tokens)} / {tokenCount(context.window)}</dd>
               </div>
               <div className="flex justify-between gap-3">
-                <dt className="text-muted">Auto-handoff threshold</dt>
+                <dt className="text-muted">Compacts by itself at</dt>
                 <dd className="font-mono tabular-nums">{handoffAt == null ? 'Off' : tokenCount(handoffAt)}</dd>
               </div>
             </dl>
@@ -412,12 +448,12 @@ function ContextRing() {
               {chat && compactNotes == null ? (
                 <button type="button" onClick={() => { setOpen(false); openHandoffDialog(chat, 'compact'); }}
                   className="inline-flex h-7 items-center gap-1.5 rounded-md bg-fill px-2.5 font-medium text-text hover:bg-raised">
-                  <Shrink size={12} aria-hidden="true" />Preview handoff / Fork
+                  <Shrink size={12} aria-hidden="true" />Compact…
                 </button>
-              ) : <span className="text-muted">{compactNotes != null ? 'Fresh chat queued' : ''}</span>}
+              ) : <span className="text-muted">{compactNotes != null ? 'Compacts with your next message' : ''}</span>}
               <button type="button" onClick={() => { setOpen(false); openSettings('general'); }}
                 className="rounded-md px-1.5 py-1 text-muted hover:text-text">
-                Threshold
+                Change limit
               </button>
             </div>
           </Popover.Popup>
@@ -520,12 +556,15 @@ function Attachments() {
   );
 }
 
+/** How long the button takes no click after it turned from Send into Stop, in ms. */
+const STOP_AFTER = 400;
+
 export function Composer() {
   const activity = useApp(composerActivity);
-  const { draft, running, sending, switching, conn, project, projects, perm, enterOn, chat, files, comments, dragging, attaching, pendingSend, queued, bangBusy } = useApp(useShallow(s => ({
-    queued: s.queue?.items.length ?? 0,
-    draft: s.draft, running: s.running, sending: s.sending, switching: s.switching, conn: s.conn, project: s.project, pendingSend: s.pendingSend,
-    projects: s.projects, perm: s.perm, enterOn: s.enterSends, chat: s.chat, files: s.attachments.length, comments: s.comments.filter(c => ownComment(c, s)).length, dragging: s.dragging, attaching: s.attaching, bangBusy: s.bangBusy,
+  const { draft, running, sending, switching, conn, project, projects, perm, enterOn, chat, files, comments, dragging, attaching, waits, queued, bangBusy, beside } = useApp(useShallow(s => ({
+    queued: s.queue?.items.length ?? 0, beside: s.running ? null : besideAgents(s.queue, s.chat, boxPerm(s)),
+    draft: s.draft, running: s.running, sending: s.sending, switching: s.switching, conn: s.conn, project: s.project, waits: holdsDraft(s),
+    projects: s.projects, perm: boxPerm(s), enterOn: s.enterSends, chat: s.chat, files: s.attachments.length, comments: s.comments.filter(c => ownComment(c, s)).length, dragging: s.dragging, attaching: s.attaching, bangBusy: s.bangBusy,
   })));
   const box = useRef<HTMLTextAreaElement>(null);
   // Opening a chat (or a new one) puts the cursor in the message box.
@@ -536,19 +575,24 @@ export function Composer() {
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 260) + 'px';
   }, [draft]);
-  const picker = usePicker(box, draft);
+  const picker = usePicker(box, draft, enterOn);
   if (!projects.length) return null;
   const isRunning = running != null;
   // Gemini works in this chat: a typed message steers it or waits in the queue.
   const here = isRunning && running === chat;
+  // Send turns into Stop where it stands: a click meant for Send must not stop a reply that began just before it.
+  const stopFrom = useRef(0);
+  useLayoutEffect(() => { stopFrom.current = here ? performance.now() + STOP_AFTER : 0; }, [here]);
   const typed = !!draft.trim();
   const bangMode = !here && draft.trimStart().startsWith('!');
   // While Gemini works here, comments alone can steer it or wait in the queue too.
   const steerable = typed || comments > 0;
   const ready = conn === 'connected';
-  // Gemini works in another chat, or messages already wait: this one joins the queue.
-  const queues = !bangMode && ((isRunning && !here) || queued > 0);
-  const canSend = !sending && !bangBusy && (here || (!attaching && !switching && !pendingSend && !!project && (bangMode ? !!draft.trim().slice(1).trim() : (!!draft.trim() || files > 0 || comments > 0))));
+  // Gemini works in another chat, messages already wait, or subagents work that this one cannot go beside
+  // (another chat's, or in another mode): it joins the queue.
+  const queues = !bangMode && ((isRunning && !here) || queued > 0 || beside === 'mode' || beside === 'other');
+  const waitsFor = beside === 'mode' ? 'the subagents are done' : beside === 'other' ? 'another chat’s subagents are done' : 'Gemini is free';
+  const canSend = !sending && !bangBusy && (here || (!attaching && !switching && !waits && !!project && (bangMode ? !!draft.trim().slice(1).trim() : (!!draft.trim() || files > 0 || comments > 0))));
   const proj = projects.find(p => p.id === project);
   // A chat without a project is not about a project.
   const name = proj?.plain ? null : proj?.name;
@@ -578,7 +622,7 @@ export function Composer() {
   const small = 'inline-flex h-7 items-center gap-1 rounded-md px-2 text-xs font-medium text-text-2 hover:bg-raised hover:text-text';
   return (
     <div data-region="composer" className="relative mx-auto w-full max-w-[780px] px-8 pb-5 max-[559px]:px-4 max-[559px]:pb-3">
-      <div className="pointer-events-none absolute right-8 bottom-full left-8 flex flex-col gap-2 pb-3 max-[559px]:right-4 max-[559px]:left-4">
+      <AboveBox>
         <StartupLine />
         <InterruptedChats />
         <CompactLine />
@@ -589,13 +633,14 @@ export function Composer() {
         <UndoToast />
         <Notice />
         <RunningCommands />
+        <WakeWaits />
         <PlanLine />
         <JumpPill />
-      </div>
+      </AboveBox>
       
       <form
         data-perm={perm}
-        onSubmit={e => { e.preventDefault(); void send(); }}
+        onSubmit={e => { e.preventDefault(); if (performance.now() >= stopFrom.current) void send(); }}
         className={cx('composer-dock @container relative rounded-2xl border transition-[border-color,box-shadow] duration-120',
           dragging ? 'border-dashed border-accent ring-2 ring-accent/20' : bangMode ? 'border-accent/65 ring-2 ring-accent/15' : cx(
             perm === 'plan' ? 'border-plan/45 focus-within:border-plan/75 focus-within:ring-2 focus-within:ring-plan/15'
@@ -630,11 +675,12 @@ export function Composer() {
           onChange={e => setDraft(e.target.value)}
           onKeyDown={onKey}
           onSelect={picker.sync}
+          {...picker.field}
           onPaste={e => {
             const pasted = [...e.clipboardData.files];
             if (pasteAttaches([...e.clipboardData.types], pasted.length)) { e.preventDefault(); void pasteFiles(pasted); }
           }}
-          placeholder={here ? 'Queue a message, or steer Gemini now' : queues ? 'Queue a message for when Gemini is free' : name ? `Ask Gemini to work on ${name}` : proj?.plain ? 'Ask Gemini anything' : 'Ask Gemini about this project'}
+          placeholder={here ? 'Queue a message, or steer Gemini now' : queues ? `Queue a message for when ${waitsFor}` : beside === 'now' ? 'Message Gemini now, the subagents work on' : name ? `Ask Gemini to work on ${name}` : proj?.plain ? 'Ask Gemini anything' : 'Ask Gemini about this project'}
           className={cx('block max-h-[min(260px,30vh)] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 leading-relaxed outline-none placeholder:text-muted',
             bangMode ? 'font-mono text-[13.5px]' : 'text-[14.5px]')}
         />
@@ -649,7 +695,9 @@ export function Composer() {
           {activity ? (
             <span role="status" data-activity className="inline-flex h-7 shrink-0 items-center gap-1.5 px-2 text-xs font-medium text-text-2">
               <Mark size={16} className="motion-safe:animate-pulse" />
-              <span className="@max-md:sr-only">{activity}</span>
+              {/* With Queue and Steer beside it, the word gives way first: the moving mark still says it. "Sending"
+                  stays at every width: the thread shows nothing of the message yet. */}
+              <span className={running ? (here && steerable ? '@max-2xl:sr-only' : '@max-md:sr-only') : undefined}>{activity}</span>
             </span>
           ) : (
             <Tip label="Gemini keeps working over several replies until a goal is met, within a turn limit you set (also /goal)">
@@ -658,7 +706,8 @@ export function Composer() {
               </button>
             </Tip>
           )}
-          <span className="ml-auto" />
+          {/* One group, so a row that is too short moves it whole and Stop never lands alone at the left. */}
+          <span data-send-group className="ml-auto flex items-center gap-1">
           <ContextRing />
           {here && steerable && (
             <>
@@ -670,7 +719,7 @@ export function Composer() {
               </Tip>
             </>
           )}
-          <Tip label={here ? 'Stop' : bangMode ? (bangBusy ? 'Running local command…' : `Run local command (${enterOn ? 'Enter' : 'Ctrl+Enter'})`) : pendingSend ? 'Sends once Gemini is ready' : !ready ? 'Send when ready: it goes out once Gemini is connected' : queues ? `Queue: it goes out when Gemini is free (${enterOn ? 'Enter' : 'Ctrl+Enter'})` : enterOn ? 'Send (Enter)' : 'Send (Ctrl+Enter)'}>
+          <Tip label={here ? 'Stop' : bangMode ? (bangBusy ? 'Running local command…' : `Run local command (${enterOn ? 'Enter' : 'Ctrl+Enter'})`) : waits ? 'Sends once Gemini is ready' : !ready ? 'Send when ready: it goes out once Gemini is connected' : queues ? `Queue: it goes out when ${waitsFor} (${enterOn ? 'Enter' : 'Ctrl+Enter'})` : enterOn ? 'Send (Enter)' : 'Send (Ctrl+Enter)'}>
             <button
               type="submit"
               disabled={!canSend}
@@ -683,6 +732,7 @@ export function Composer() {
               {here ? <Square size={11.5} fill="currentColor" /> : bangMode ? <SquareTerminal size={15} /> : queues ? <ListPlus size={15} /> : <ArrowUp size={15.5} strokeWidth={2.25} />}
             </button>
           </Tip>
+          </span>
         </div>
       </form>
     </div>

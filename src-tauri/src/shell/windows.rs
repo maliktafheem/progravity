@@ -11,7 +11,24 @@ use windows::{core::{PCWSTR, PWSTR}, Win32::{
     System::{JobObjects::*, SystemInformation::GetSystemDirectoryW, Threading::*},
 }};
 
+#[cfg(harness)]
 pub(super) mod sandbox;
+/// Only Harness² runs commands in a container, so without it neither type has a value.
+#[cfg(not(harness))]
+mod sandbox {
+    use std::{io, path::Path};
+    use windows::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
+
+    pub(in crate::shell) enum Policy {}
+    impl Policy {
+        pub(super) fn check_program(&self, _: &Path) -> io::Result<()> { match *self {} }
+    }
+    pub(super) enum Environment {}
+    impl Environment {
+        pub(super) fn create(policy: &Policy) -> io::Result<Self> { match *policy {} }
+        pub(super) fn attach(&self, _: LPPROC_THREAD_ATTRIBUTE_LIST) -> io::Result<()> { match *self {} }
+    }
+}
 
 pub(super) struct Job(OwnedHandle, Option<sandbox::Environment>);
 
@@ -187,6 +204,12 @@ fn environment(explicit: Option<&[(OsString, OsString)]>) -> Vec<u16> {
         !overrides.iter().any(|(key, _)| name.eq_ignore_ascii_case(OsStr::new(key)))
     }).collect();
     vars.extend(overrides.into_iter().filter_map(|(key, value)| Some((key.into(), value?.into()))));
+    if explicit.is_none() {
+        let set = |name: &str| vars.iter().any(|(key, _)| key.eq_ignore_ascii_case(OsStr::new(name)));
+        let missing: Vec<(OsString, OsString)> = super::script::missing_defaults(set).map(|(key, value)| (key.into(), value.into())).collect();
+        vars.extend(missing);
+        super::user_path::refresh(&mut vars);
+    }
     vars.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
     let mut block = Vec::new();
     for (key, value) in vars {
@@ -215,9 +238,10 @@ pub(crate) fn capture_process(command: &mut Command) -> io::Result<Output> {
 
 pub(super) fn spawn(cmd: &str, cwd: &Path) -> io::Result<Process> {
     let shell = shell()?;
-    let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
-    spawn_program(shell, &["-NoLogo", "-NoProfile", "-Command", &script], cwd)
+    spawn_program(shell, &["-NoLogo", "-NoProfile", "-Command", &script(shell, cmd)], cwd)
 }
+
+pub(super) fn script(shell: &Path, cmd: &str) -> String { super::script::powershell(cmd, !super::pwsh(shell)) }
 
 pub(super) fn spawn_program(program: &Path, args: &[impl AsRef<OsStr>], cwd: &Path) -> io::Result<Process> {
     spawn_program_io(program, args, cwd, false, None)
@@ -420,4 +444,54 @@ fn a_job_left_with_only_the_linker_s_telemetry_helper_has_ended() {
     assert!(!run("VCTIP.EXE"), "only the helper is left, so the command has ended");
     assert!(!run("mspdbsrv.exe"));
     assert!(run("server.exe"), "any other process keeps the command running");
+}
+
+#[cfg(test)]
+fn run_text(cmd: &str, dir: &Path) -> (String, i32) {
+    use std::io::Read;
+    // The job stays open while reading: closing it ends the child.
+    let Process { output: mut out, process, job: _job, .. } = spawn(cmd, dir).unwrap();
+    let mut bytes = Vec::new();
+    out.read_to_end(&mut bytes).unwrap();
+    (String::from_utf8(bytes).unwrap(), wait_exit(&process).unwrap())
+}
+
+#[test]
+fn commands_write_and_read_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    let text = |bytes: &[u8]| crate::tools::utf8_text(bytes.to_vec()).unwrap().trim_start_matches('\u{feff}').trim_end().to_owned();
+    run_text("'caf\u{e9}' > out.txt; Set-Content set.txt 'caf\u{e9}'; Add-Content set.txt 'na\u{ef}ve'", dir.path());
+    assert_eq!(text(&read("out.txt")), "caf\u{e9}");
+    assert_eq!(text(&read("set.txt")).replace("\r\n", "\n"), "caf\u{e9}\nna\u{ef}ve");
+    // A UTF-8 file without a mark survives a rewrite.
+    std::fs::write(dir.path().join("a.ts"), "let x = 'caf\u{e9}';\n").unwrap();
+    run_text("(Get-Content a.ts) -replace 'let','var' | Set-Content a.ts", dir.path());
+    assert_eq!(text(&read("a.ts")), "var x = 'caf\u{e9}';");
+    // Text piped to a program starts with the text.
+    let (piped, _) = run_text("'x' | findstr /N .", dir.path());
+    assert_eq!(piped.trim(), "1:x");
+    assert_eq!(run_text("'caf\u{e9}'", dir.path()).0.trim(), "caf\u{e9}");
+}
+
+#[test]
+fn a_command_reports_the_exit_code_of_its_program() {
+    let dir = tempfile::tempdir().unwrap();
+    for (cmd, code) in [
+        ("cmd /c exit 101", 101), ("cmd /c exit 0", 0), ("exit 3", 3), ("Get-Item missing-file", 1), ("no-such-program", 1),
+        ("'x' | findstr y", 1), ("cmd /c exit 5; Write-Output done", 0),
+        // Error output of a program that succeeded, also joined to its output.
+        ("cmd /c 'echo note 1>&2 & exit 0'", 0), ("cmd /c 'echo note 1>&2 & exit 0' 2>&1", 0), ("cmd /c 'echo note 1>&2 & exit 7' 2>&1", 7),
+        ("cmd /c 'echo note 1>&2 & exit 0' 2>&1; Get-Item missing-file", 1),
+        // Every way a command can end.
+        ("cmd /c exit 5 # note", 5), ("cmd /c exit 5 `", 5), ("cmd /c exit 5;", 5), ("if ($true) { cmd /c exit 5 }", 5),
+        ("cmd /c exit 5\n<# note #>", 5), ("$text = @'\nexit 9\n'@\ncmd /c exit 5", 5), ("@'\nabc\n'@", 0),
+        ("Write-Output a,", 1), ("Write-Output a |", 1), ("if ($true) { Write-Output a", 1), ("Write-Output 'a", 1), ("Write-Output \"a", 1), ("Write-Output a <#", 1),
+    ] {
+        assert_eq!(run_text(cmd, dir.path()).1, code, "{cmd}");
+    }
+    // A table that is still being laid out is not lost when a program then fails.
+    let (text, code) = run_text("[pscustomobject]@{ alpha = 'first' }; cmd /c exit 5", dir.path());
+    assert!(text.contains("alpha") && text.contains("first"), "{text}");
+    assert_eq!(code, 5);
 }

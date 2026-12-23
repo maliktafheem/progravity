@@ -1,6 +1,5 @@
 // Steps of the custom-app connect flow, run inside Gemini's page by connect.rs.
 // A step returns { click: [x, y] } when the next action needs a trusted click, other data, or throws.
-// Selectors and flow: docs/gemini-ui.md.
 async (step, a) => {
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const until = async (what, f, ms = 20000) => {
@@ -57,8 +56,12 @@ async (step, a) => {
       }
       const gemini = location.origin === 'https://gemini.google.com';
       const signInUrl = gemini && !account && document.querySelector('a[href^="https://accounts.google.com/ServiceLogin"], a[href^="https://accounts.google.com/signin/"], a[href^="https://accounts.google.com/v3/signin/"]')?.href;
+      const chat = gemini && (location.pathname === '/app' || location.pathname.startsWith('/app/'));
+      const language = document.documentElement?.lang || '';
       return {
-        signedIn: gemini && (location.pathname === '/app' || location.pathname.startsWith('/app/'))
+        // The composer is there and nobody is asked to sign in, but every label is in another language.
+        otherLanguage: chat && !account && !signInUrl && !!language && !/^en\b/i.test(language) && !!document.querySelector('rich-textarea'),
+        signedIn: chat
           && !!account && !!(document.querySelector('rich-textarea')
             || document.querySelector('[role="textbox"][contenteditable="true"][aria-label="Ask Gemini"]')),
         googleAccounts: location.origin === 'https://accounts.google.com',

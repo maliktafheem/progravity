@@ -1,7 +1,7 @@
 //! An upper estimate of how many tokens a chat's Gemini conversation holds, for the context ring
 //! and compaction. Gemini 4's tokenizer is not public. Gemma 4's is, and a one-time measurement
 //! against Gemini 4's own counts (2026-12-04) set the per-script safety factors and the fixed costs
-//! below; docs/research/token-counting.md has the data. Owner decision: always the upper estimate,
+//! below. The count is always the upper estimate,
 //! so compaction comes early rather than late.
 //!
 //! Gemma 4's vocabulary and merges ship packed in assets/gemma4.tok (scripts/pack-tokenizer.py).
@@ -480,7 +480,7 @@ mod tests {
         }
     }
 
-    /// Every text of the 2026-12-04 measurement (a local copy made from docs/research/data):
+    /// Every text of the 2026-12-04 measurement (a local copy):
     /// PROGRAVITY_TOKEN_DATA=<path to a JSON list of {text, gemma}> cargo test -- --ignored
     #[test]
     #[ignore]

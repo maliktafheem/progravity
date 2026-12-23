@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 #[derive(Default)]
 pub(super) struct Trace {
+    pub recovered_steps: usize,
     pub before: Option<u64>,
     pub final_index: Option<u64>,
     pub earlier: Vec<(u64, Value)>,
@@ -107,6 +108,12 @@ impl Trace {
     /// line before it folds at once instead of when Gemini next writes.
     pub fn live_split(&self) -> Option<Value> {
         self.live.as_ref().and_then(|blocks| self.live(blocks, 0))
+    }
+
+    /// The reply's blocks and their split so far, for saving them before the reply ends.
+    pub fn live_text(&self) -> Option<(Value, Option<Value>)> {
+        let blocks = self.live.as_ref().filter(|b| b.as_array().is_some_and(|b| !b.is_empty()))?;
+        Some((blocks.clone(), self.live_split()))
     }
 
     /// The reply as it streams, split into the text between steps and the answer so far.

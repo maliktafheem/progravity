@@ -15,7 +15,7 @@ pub(crate) use recovery::{browser_exit, recovery_changes, watch_process, PAGE_FA
 pub(crate) use recovery::recovery_listeners;
 
 /// A Gemini page: the main page (user chats) and up to three extra pages (a second chat or
-/// subagents). Page `i` uses custom-app entry `i` (ADR 0006): its tool calls are admitted only for
+/// subagents). Page `i` uses custom-app entry `i`: its tool calls are admitted only for
 /// the turn running on this page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Page(u8);
@@ -76,7 +76,7 @@ impl Page {
     fn window_state(self) -> &'static WindowState { &WINDOWS[self.i()] }
 }
 /// Arguments for the one browser that runs the app's window and the engine. Both must use the
-/// same ones, so they are fixed for the whole run. Measured 2026-12-01, details in docs/status.md:
+/// same ones, so they are fixed for the whole run. Measured 2026-12-01:
 /// - no GPU unless the user turns on hardware acceleration: its process took 300-420 MB with the
 ///   engine and about 130 MB (commit) for the app's window alone. In software the app's window
 ///   still draws at 60 frames a second; a long fast scroll costs about 2.5 times the CPU.
@@ -84,12 +84,12 @@ impl Page {
 ///   whole previous page in memory.
 /// - HTTP cache capped (`CACHE_CAP`). Chromium sizes the code cache by its own rule, so
 ///   `trim_code_cache` keeps that one in bounds.
-/// - Chromium's low-end device mode (measured 2026-12-03, docs/research/browser-engines.md): the
+/// - Chromium's low-end device mode (measured 2026-12-03): the
 ///   app's peak during a long answer fell from 717-825 MB to 389-437 MB at the same speed, for
 ///   2 to 9 more CPU seconds per turn; the app's window is pixel-identical with and without it.
 ///
 /// - use WebView2's default renderer allocation. Forcing one process per site kept closed
-///   setup pages in the long-lived hollow renderer (docs/research/windows-reliability.md).
+///   setup pages in the long-lived hollow renderer.
 /// - keep the 1 GB JavaScript heap ceiling. Low-end mode alone capped the heap at 259 MB
 ///   in the original multi-page engine. The higher limit does not reserve memory.
 ///
@@ -155,7 +155,7 @@ pub async fn open_on(app: &AppHandle, page: Page, visible: bool, create: bool) -
         let shown = rx.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
         if shown != visible { return Err("Gemini's window did not change visibility".into()); }
     } else if create {
-        let url: tauri::Url = "https://gemini.google.com/app".parse().map_err(|e| format!("{e}"))?;
+        let url: tauri::Url = crate::connect::CHAT_URL.parse().map_err(|e| format!("{e}"))?;
         let profile = crate::accounts::profile(app);
         let initial = "about:blank".parse().expect("blank URL");
         let builder = WebviewWindowBuilder::new(app, page.label(), WebviewUrl::External(initial))
@@ -269,7 +269,7 @@ pub(super) async fn verify_profile(w: &tauri::WebviewWindow, id: [u8; 16]) -> Re
     if matches!(tokio::time::timeout(Duration::from_secs(10), rx).await, Ok(Ok(true))) {
         Ok(())
     } else {
-        Err("WebView2 could not open the selected Google profile.".into())
+        Err("Progravity could not open the page of this Google account. Restart Progravity.".into())
     }
 }
 
@@ -642,6 +642,8 @@ impl FilterOpen for Result<(), String> {
     fn filter_open(self) -> Self { match self { Err(e) if e == NOT_OPEN => Ok(()), r => r } }
 }
 const NOT_OPEN: &str = "Gemini is not open";
+/// A page step that ran for two minutes without an answer: whether it did its work is unknown.
+pub(crate) const NO_ANSWER: &str = "Gemini did not answer in time. Try again.";
 
 /// Raw DevTools protocol call on a Gemini page (e.g. Input.dispatchMouseEvent, Page.captureScreenshot).
 /// Retries for a few seconds while a just-created WebView2 is still starting.
@@ -661,7 +663,7 @@ async fn cdp_request(app: &AppHandle, label: &str, method: String, params: serde
         let mut tries = 0;
         let raw = loop {
             let r = tokio::time::timeout(Duration::from_secs(120), cdp_once(app, label, method.clone(), params.clone()))
-                .await.map_err(|_| "Gemini did not answer in time".to_string())?;
+                .await.map_err(|_| NO_ANSWER.to_string())?;
             match r {
                 // WebView2 answers E_INVALIDARG while the page is being replaced (a step that sets
                 // `location.href` reloads Gemini's page), so the whole call, and with it the step,

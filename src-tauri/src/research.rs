@@ -1,11 +1,11 @@
 //! deep_research: Gemini web's Deep research tool, which reads the web for 5 to 60 minutes on
-//! Google's side and writes a sourced report (live 2026-12-19, docs/research/gemini-ideas-2026-12-19.md).
+//! Google's side and writes a sourced report (live 2026-12-19).
 //! A research goes, in a Gemini chat of its own: the plan turn (the question, with any project files
 //! as sources), a turn for each change the user asks for, then the Start research turn; a job then
 //! reads the chat every two minutes, saves the report as a new project file for the reply that
 //! asked, and tells the user. The plan waits for the user (Start, Change, Cancel on its card) when
-//! they asked with /deepresearch or the chat is in Ask first, and starts at once otherwise (owner
-//! 2026-12-20: "find a more perfect way"). Each stage lives in that reply's saved step, so a restart
+//! they asked with /deepresearch or the chat is in Ask first, and starts at once
+//! otherwise. Each stage lives in that reply's saved step, so a restart
 //! goes on from it, and the next message in the chat tells Gemini where the report is.
 use crate::{chat::{self, Admit, Permission}, gemini::hollow, log, notifications, store};
 use serde_json::{json, Value};
@@ -100,7 +100,7 @@ pub async fn call(a: &Admit, args: &Value) -> Result<Value, String> {
     let checked = crate::tools::save_report(a.dest.chat.clone(), a.project.clone(), a.dest.msg.clone(), asked, vec![]).await?;
     let path = checked["path"].as_str().ok_or("path is not valid.")?.to_string();
     let claim = Claim::take(&a.dest.chat).ok_or("A deep research is already starting in this chat.")?;
-    if store::research_steps(&OPEN).iter().any(|(c, _, _)| *c == a.dest.chat) {
+    if !store::chat_research(&a.dest.chat, &OPEN).is_empty() {
         return Err("A deep research is already planned or running in this chat. The user starts, changes or cancels a plan on its card, and the app tells you when a report is in.".into());
     }
     let info = chat::run_info(a.dest.turn).ok_or(chat::STOPPED)?;
@@ -419,8 +419,8 @@ fn cancelled(job: &Job) -> bool {
 /// What the next message in a chat tells Gemini about its researches that ended since the last
 /// one: where each report is, or why there is none. Each is told once.
 pub fn note_for(chat: &str) -> (Option<String>, Vec<String>) {
-    let ended: Vec<(String, Value)> = store::research_steps(&["done", "failed"]).into_iter()
-        .filter(|(c, _, ev)| c == chat && ev["research"]["told"] != true).map(|(_, reply, ev)| (reply, ev)).collect();
+    let ended: Vec<(String, Value)> = store::chat_research(chat, &["done", "failed"]).into_iter()
+        .filter(|(_, ev)| ev["research"]["told"] != true).collect();
     if ended.is_empty() { return Default::default(); }
     let mut lines = Vec::new();
     let mut ids = Vec::new();
@@ -575,6 +575,20 @@ async fn fail(app: &AppHandle, job: &Job, text: &str, gone: bool) {
     notifications::show(app, &job.chat, notifications::Event::Research(false));
 }
 
+/// Gemini's research chat was deleted with the step's own chat (chat/bin.rs): an open research has ended,
+/// and nothing of it can go on.
+pub(crate) fn conversation_gone(ev: &mut Value) {
+    if !ev["research"].is_object() { return; }
+    if ev["research"]["state"].as_str().is_none_or(|s| OPEN.contains(&s)) {
+        ev["ok"] = json!(false);
+        ev["summary"] = json!("Research cancelled");
+        ev["research"]["state"] = json!("cancelled");
+    }
+    if let Some(r) = ev["research"].as_object_mut() {
+        for field in ["conversation", "reply", "token", "account"] { r.remove(field); }
+    }
+}
+
 /// Keep internal continuation and workspace data out of card events and chat_get.
 pub(crate) fn expose(ev: &mut Value) {
     if let Some(r) = ev.get_mut("research").and_then(Value::as_object_mut) {
@@ -617,7 +631,7 @@ async fn update(app: &AppHandle, job: &Job, change: impl Fn(&mut Value)) {
                 emit(app, job, ev);
                 return;
             }
-            Err(_) if store::chat(&job.chat).is_none() => return,
+            Err(_) if !store::chat_exists(&job.chat) => return,
             Err(_) => tokio::time::sleep(Duration::from_secs(3)).await,
         }
     }

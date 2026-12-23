@@ -31,7 +31,7 @@ function legalFiles(directory) {
 
 const metadata = JSON.parse(execFileSync('cargo', [
   'metadata', '--locked', '--format-version', '1', '--filter-platform', 'x86_64-pc-windows-msvc',
-  '--features', 'tauri/custom-protocol', '--manifest-path', 'src-tauri/Cargo.toml',
+  '--no-default-features', '--features', 'tauri/custom-protocol', '--manifest-path', 'src-tauri/Cargo.toml',
 ], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }));
 const nodes = new Map(metadata.resolve.nodes.map(node => [node.id, node]));
 const runtime = new Set([metadata.resolve.root]);
@@ -45,7 +45,7 @@ runtime.delete(metadata.resolve.root);
 // (reqwest's webpki-roots) pulls in crates the Windows exe never builds. `cargo tree` resolves
 // features for the Windows target alone: keep only the crates it lists.
 const shipped = new Set(execFileSync('cargo', [
-  'tree', '--locked', '-e', 'normal', '--target', 'x86_64-pc-windows-msvc', '-F', 'tauri/custom-protocol',
+  'tree', '--locked', '-e', 'normal', '--target', 'x86_64-pc-windows-msvc', '--no-default-features', '-F', 'tauri/custom-protocol',
   '--prefix', 'none', '-f', '{p}', '--manifest-path', 'src-tauri/Cargo.toml',
 ], { cwd: root, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }).split('\n')
   .map(line => /^(\S+) v(\S+)/.exec(line.trim())).filter(Boolean).map(([, name, version]) => `${name}@${version}`));
@@ -56,8 +56,6 @@ const crateDir = name => dirname(crates.find(pkg => pkg.name === name).manifest_
 // These exact crate archives omit their project's license file.
 const omitted = {
   'alloc-stdlib@0.3.0': join(crateDir('alloc-no-stdlib'), 'LICENSE'),
-  // The LICENSE of github.com/google/flatbuffers at tag v25.12.19.
-  'flatbuffers@25.12.19': join(assets, 'flatbuffers-LICENSE.txt'),
   // The LICENSE of github.com/tmke8/math-core at tag v0.9.1 (commit 9678390), both crates.
   'math-core@0.9.1': join(assets, 'math-core-LICENSE.txt'),
   'math-core-renderer-internal@0.9.1': join(assets, 'math-core-LICENSE.txt'),
@@ -116,9 +114,6 @@ component(`cloudflared@${version}`, 'Apache-2.0',
 component('Microsoft Edge WebView2 SDK loader@1.0.3800.47', 'BSD-3-Clause',
   'https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47',
   ['webview2-sdk-LICENSE.txt', 'webview2-sdk-NOTICE.txt'].map(file => join(assets, file)));
-component('Harness² prompts (adapted)@harness2-1', 'Apache-2.0',
-  'https://github.com/google-research/harness2 (harness2/core/prompts.py; Progravity adapts the stage prompts in src-tauri/src/harness/prompts.rs)',
-  [join(assets, 'harness2-LICENSE.txt')]);
 component('NSIS@3.13 installer engine and LZMA compression', 'Zlib AND CPL-1.0',
   'https://sourceforge.net/projects/nsis/files/NSIS%203/3.13/ (source and license)',
   [join(assets, 'nsis-LICENSE.txt')]);

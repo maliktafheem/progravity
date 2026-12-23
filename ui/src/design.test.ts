@@ -1,6 +1,6 @@
-// The design rules that can be read from the source (docs/design.md, Rules): no blur, motion only on
+// The design rules that can be read from the source: no blur, motion only on
 // opacity and transform (never on layout), our own menus instead of <select>, and our own tooltips
-// instead of the native title. Layout and colour need the real window: see accessibility-checklist.md.
+// instead of the native title. Layout and colour need the real window.
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
@@ -17,7 +17,7 @@ describe('design rules in the source', () => {
     expect(css).toContain('@media (forced-colors: active)');
   });
 
-  it('draws no blur: the app renders in software (ADR 0005)', () => {
+  it('draws no blur: the app renders in software', () => {
     expect(offenders(matches(/backdrop-(?:blur|filter)[\w[\]().-]*|filter:\s*[^;]*blur\([^)]*\)|[\s"'`]blur-(?:sm|md|lg|xl|2xl|3xl|\[[^\]]*\])/g))).toEqual([]);
   });
 
@@ -40,7 +40,7 @@ describe('design rules in the source', () => {
     expect(css).toMatch(/:has\(> \[data-fold\]:focus-visible\) \{ outline-color: Highlight; \}/);
   });
 
-  it('puts no middle dots between facts: words and commas join them (design.md, Rules)', () => {
+  it('puts no middle dots between facts: words and commas join them', () => {
     expect(offenders(matches(/.{0,40}·.{0,40}/g))).toEqual([]);
   });
 
@@ -51,6 +51,41 @@ describe('design rules in the source', () => {
   it('keeps 12.5 px for monospace: sans text is 12 (meta) or 13 (UI)', () => {
     const lines = (src: string) => src.split('\n').filter(l => l.includes('text-[12.5px]') && !l.includes('font-mono')).map(l => l.trim().slice(0, 120));
     expect(offenders(lines)).toEqual([]);
+  });
+
+  it('lets one button have its own size and colour: the shared ones wait in the components layer', () => {
+    // Two utilities of one kind on an element are decided by their order in the stylesheet: `text-bad` on a
+    // button that also had `text-text` never showed, nor did `h-7` beside `h-8`.
+    const layer = /@layer components \{([\s\S]*?)\n\}/.exec(css)![1];
+    for (const c of ['btn', 'btn-primary', 'btn-secondary', 'btn-ghost', 'icon-btn']) expect(layer).toContain(`.${c} { @apply `);
+    const body = (name: string) => new RegExp(`export function ${name}\\(([\\s\\S]*?)\\n\\}`).exec(sources['./ui.tsx'])![1];
+    expect(body('Button')).toContain("className={cx('btn', `btn-${variant}`, className)}");
+    expect(body('IconButton')).toContain("className={cx('icon-btn', className)}");
+  });
+
+  it('names only colours the theme has: an unknown one draws nothing', () => {
+    const known = new Set(['transparent', 'black', 'white', 'current', 'clip-text', ...[...css.matchAll(/--color-([a-z0-9-]+)/g)].map(m => m[1])]);
+    expect(offenders(src => [...src.matchAll(/[\s"'`:]bg-([a-z][a-z0-9-]*)/g)].map(m => m[1]).filter(c => !known.has(c)))).toEqual([]);
+  });
+
+  it('lists every shortcut the window handles', () => {
+    const list = /const KEYS[^=]*= \[([\s\S]*?)\n\];/.exec(sources['./Settings.tsx'])![1];
+    const listed = [...list.matchAll(/\['([^']+)', '/g)].map(m => m[1].toLowerCase().split(' ').at(-1)!);
+    const handler = /function useShortcuts\(\) \{([\s\S]*?)\n\}/.exec(sources['./App.tsx'])![1];
+    // As the list writes them; "+" is the same key as "=", and the digits are one row.
+    const named: Record<string, string | null> = { escape: 'esc', '-': '−', '+': null, '1': '1–9', '9': '1–9' };
+    const handled = [...new Set([...handler.matchAll(/(?:\bk|e\.key) (?:===|>=|<=) '([^']+)'/g)].map(m => m[1].toLowerCase()).map(k => (k in named ? named[k] : k)))].filter(k => k !== null);
+    expect(handled.length).toBeGreaterThan(15);
+    expect(handled.filter(k => !listed.includes(k))).toEqual([]);
+    // The composer's, the approval card's, the queue's and the sidebar's own keys.
+    for (const k of ['Tab', 'F2', 'Alt ↑', 'Alt ↓', '@', '/']) expect(list, k).toContain(`['${k}', '`);
+    expect(list).toMatch(/\['Ctrl Enter', 'Allow /);
+  });
+
+  it('shows by keyboard focus what it shows on hover: a control only the mouse finds is no control', () => {
+    const hoverOnly = (src: string) => [...src.matchAll(/["'`]([^"'`\n]*)["'`]/g)].map(m => m[1])
+      .filter(c => /(?:^|\s)(?:hidden|invisible|opacity-0)(?=\s|$)/.test(c) && /group-hover(?:\/\w+)?:/.test(c) && !/focus/.test(c));
+    expect(offenders(hoverOnly)).toEqual([]);
   });
 
   it('shows no native <select>: menus and choices are the app\'s own', () => {

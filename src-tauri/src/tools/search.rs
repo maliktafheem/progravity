@@ -1,15 +1,15 @@
 use super::{
     check_link, check_rel, check_text_size, decode_text, hidden, open_verified, project_root,
-    read_result, remember, resolve_at, time_left, well_typed, FileVersion, FILES, MAX_READ, OWNER, SEEN,
+    read_result, remember, resolve_at, time_left, FileVersion, BINARY, FILES, MAX_FILE, OWNER, SEEN,
 };
-use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -36,40 +36,64 @@ struct FileRange {
 
 struct Batch {
     include: GlobSet,
-    files: HashMap<PathBuf, FileRange>,
+    /// The exact paths in the order asked, each with its place in the project.
+    files: Vec<(PathBuf, FileRange)>,
+    /// Exact paths Gemini may not read, with the reason.
+    refused: Vec<Value>,
 }
 
 enum Query {
-    Glob(GlobMatcher),
+    Glob(GlobSet),
     Grep {
         pattern: Regex,
-        include: Option<GlobMatcher>,
+        include: Option<GlobSet>,
         context: usize,
     },
-    Read(Batch),
 }
+
+const TOO_LARGE: &str = "Too large for one result. Read it in parts with read_file and start_line.";
+const NO_ROOM: &str = "No room was left in this result. Read it in another call.";
+const NOT_OPENED: &str = "Linked, or it could not be opened.";
 
 struct Results {
     items: Vec<Value>,
-    seen: Vec<(PathBuf, FileVersion)>,
     remaining: usize,
     truncated: bool,
+    /// Files that matched but could not be searched: the reason, how many, and the first names.
+    skipped: BTreeMap<String, (usize, Vec<String>)>,
 }
 
 impl Results {
-    fn push(&mut self, cap: usize, value: Value) -> WalkState {
-        // Include JSON escaping in the budget; bound the MCP text and structured response alike.
+    /// Include JSON escaping in the budget; bound the MCP text and structured response alike.
+    fn add(&mut self, cap: usize, value: Value) -> bool {
         let bytes = value.to_string().len() + 1;
-        if self.truncated || self.items.len() >= cap || bytes > self.remaining {
+        if self.items.len() >= cap || bytes > self.remaining { return false; }
+        self.remaining -= bytes;
+        self.items.push(value);
+        true
+    }
+
+    fn new(context: bool) -> Self {
+        Self { items: Vec::new(), remaining: MAX_OUTPUT - if context { 224 } else { 128 }, truncated: false, skipped: BTreeMap::new() }
+    }
+
+    fn push(&mut self, cap: usize, value: Value) -> WalkState {
+        if self.truncated || !self.add(cap, value) {
             self.truncated = true;
             return WalkState::Quit;
         }
-        self.remaining -= bytes;
-        self.items.push(value);
         WalkState::Continue
     }
 
-    fn finish(mut self, label: &str, key: &str) -> (Value, Vec<(PathBuf, FileVersion)>) {
+    fn skip(&mut self, reason: String, path: String) {
+        let (count, names) = self.skipped.entry(reason).or_default();
+        *count += 1;
+        names.push(path);
+        names.sort_unstable();
+        names.truncate(5);
+    }
+
+    fn finish(mut self, label: &str, key: &str) -> Value {
         fn path(v: &Value) -> &str {
             v.as_str().or_else(|| v["path"].as_str()).unwrap_or("")
         }
@@ -83,10 +107,16 @@ impl Results {
             self.items.len(),
             if self.truncated { " (partial)" } else { "" }
         );
-        (
-            json!({ key: self.items, "truncated": self.truncated, "summary": summary }),
-            self.seen,
-        )
+        let mut result = json!({ key: self.items, "truncated": self.truncated, "summary": summary });
+        if !self.skipped.is_empty() {
+            result["skipped"] = self.skipped.into_iter().map(|(reason, (files, names))| {
+                let mut skipped = json!({ "reason": reason, "files": files });
+                // Pictures and programs hold no text to miss.
+                if reason != BINARY && reason != NOT_OPENED { skipped["first"] = json!(names); }
+                skipped
+            }).collect();
+        }
+        result
     }
 }
 
@@ -121,7 +151,7 @@ fn scoped_path(root: &Path, rel: &Path) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
-fn glob(pattern: &str, sensitive: bool) -> Result<globset::Glob, String> {
+fn add_glob(globs: &mut GlobSetBuilder, pattern: &str, sensitive: bool) -> Result<(), String> {
     relative(pattern, true)?;
     let pattern = pattern.replace('\\', "/");
     let pattern = pattern.trim_start_matches("./");
@@ -130,11 +160,32 @@ fn glob(pattern: &str, sensitive: bool) -> Result<globset::Glob, String> {
     } else {
         format!("**/{pattern}")
     };
-    GlobBuilder::new(&pattern)
+    let build = |pattern: &str| GlobBuilder::new(pattern)
         .literal_separator(true)
         .case_insensitive(!sensitive)
-        .build()
-        .map_err(|e| format!("Invalid glob: {e}"))
+        .build();
+    // `app/[id]/page.tsx` names a real folder in many web projects: a bracket stands for itself too.
+    let brackets = pattern.contains('[');
+    if brackets {
+        let literal: String = pattern.chars().map(|c| match c {
+            '[' => "[[]".to_owned(),
+            ']' => "[]]".to_owned(),
+            c => c.to_string(),
+        }).collect();
+        globs.add(build(&literal).map_err(|e| format!("Invalid glob: {e}"))?);
+    }
+    match build(&pattern) {
+        Ok(glob) => { globs.add(glob); }
+        Err(_) if brackets => {}
+        Err(e) => return Err(format!("Invalid glob: {e}")),
+    }
+    Ok(())
+}
+
+fn glob(pattern: &str, sensitive: bool) -> Result<GlobSet, String> {
+    let mut globs = GlobSetBuilder::new();
+    add_glob(&mut globs, pattern, sensitive)?;
+    globs.build().map_err(|e| e.to_string())
 }
 
 fn bounded(
@@ -160,18 +211,22 @@ fn batch(root: &Path, args: &Value, ignores: &crate::agent_files::ProjectIgnores
     if !(1..=MAX_BATCH).contains(&(include.len() + files.len())) {
         return Err("Supply 1 to 32 paths or globs in include and files combined.".into());
     }
-    let mut paths = HashMap::new();
+    let mut asked = Vec::new();
     let mut globs = GlobSetBuilder::new();
+    let place = |path: &str| {
+        let place = scoped_path(root, &relative(path, false)?)?;
+        ignores.check(&place, false)?;
+        Ok::<_, String>(place)
+    };
     for item in include {
         let item = item
             .as_str()
             .ok_or("Each include entry must be a path or glob string.")?;
-        if item.contains(['*', '?', '[', '{']) {
-            globs.add(glob(item, !cfg!(windows))?);
+        // A file whose own name has brackets is that file.
+        if item.contains(['*', '?']) || (item.contains(['[', '{']) && !place(item).is_ok_and(|path| path.is_file())) {
+            add_glob(&mut globs, item, !cfg!(windows))?;
         } else {
-            let path = scoped_path(root, &relative(item, false)?)?;
-            ignores.check(&path, false)?;
-            paths.insert(path, FileRange::default());
+            asked.push(FileRange { path: item.to_owned(), ..Default::default() });
         }
     }
     for file in files {
@@ -187,14 +242,28 @@ fn batch(root: &Path, args: &Value, ignores: &crate::agent_files::ProjectIgnores
         {
             return Err("Line ranges must be positive and ordered.".into());
         }
-        let path = scoped_path(root, &relative(&range.path, false)?)?;
-        ignores.check(&path, false)?;
-        paths.insert(path, range);
+        asked.push(range);
     }
-    Ok(Batch {
-        include: globs.build().map_err(|e| e.to_string())?,
-        files: paths,
-    })
+    let globs = globs.build().map_err(|e| e.to_string())?;
+    let mut batch = Batch { include: globs, files: Vec::new(), refused: Vec::new() };
+    let mut refusal = None;
+    for range in asked {
+        match place(&range.path) {
+            // The same file asked for twice is read once, as asked last.
+            Ok(path) => match batch.files.iter_mut().find(|(known, _)| *known == path) {
+                Some((_, known)) => *known = range,
+                None => batch.files.push((path, range)),
+            },
+            Err(reason) => {
+                batch.refused.push(json!({ "path": range.path, "reason": reason }));
+                refusal.get_or_insert(reason);
+            }
+        }
+    }
+    match refusal {
+        Some(reason) if batch.files.is_empty() && batch.include.is_empty() => Err(reason),
+        _ => Ok(batch),
+    }
 }
 
 fn open_plain(path: &Path) -> io::Result<File> {
@@ -202,7 +271,7 @@ fn open_plain(path: &Path) -> io::Result<File> {
 }
 
 fn read_plain(path: &Path) -> Result<(String, Option<SystemTime>), String> {
-    let file = open_plain(path).map_err(|e| e.to_string())?;
+    let file = open_plain(path).map_err(|_| NOT_OPENED)?;
     read_handle(file)
 }
 
@@ -212,7 +281,7 @@ fn read_handle(file: File) -> Result<(String, Option<SystemTime>), String> {
     let timestamp = meta.modified().ok();
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     (&file)
-        .take(MAX_READ + 1)
+        .take(MAX_FILE + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     let timestamp =
@@ -313,32 +382,11 @@ fn walk(
     agent_ignores: crate::agent_files::ProjectIgnores,
 ) -> Result<Results, String> {
     let expired = || Instant::now() >= until || cancelled.load(Ordering::Relaxed);
-    let context = agent_ignores.is_context();
-    let results = Mutex::new(Results {
-        items: Vec::new(),
-        seen: Vec::new(),
-        remaining: MAX_OUTPUT - if context { 224 } else { 128 },
-        truncated: false,
-    });
-    let exact_dirs: Option<HashSet<PathBuf>> = match query {
-        Query::Read(batch) if batch.include.is_empty() => Some(
-            batch
-                .files
-                .keys()
-                .flat_map(|p| {
-                    p.ancestors()
-                        .skip(1)
-                        .take_while(|p| p.starts_with(root))
-                        .map(Path::to_owned)
-                })
-                .collect(),
-        ),
-        _ => None,
-    };
+    let results = Mutex::new(Results::new(agent_ignores.is_context()));
     let truncated = walk_entries(
         root,
         scope,
-        exact_dirs,
+        None,
         until,
         cancelled,
         usize::MAX,
@@ -347,50 +395,129 @@ fn walk(
             let Ok(relative) = path.strip_prefix(scope) else {
                 return WalkState::Continue;
             };
-            let range = match query {
-                Query::Glob(glob) if !glob.is_match(relative) => return WalkState::Continue,
-                Query::Grep {
-                    include: Some(glob),
-                    ..
-                } if !glob.is_match(relative) => return WalkState::Continue,
-                Query::Read(batch) => match batch.files.get(path) {
-                    Some(range) => Some(range),
-                    None if batch.include.is_match(relative) => None,
-                    None => return WalkState::Continue,
-                },
-                _ => None,
+            let filter = match query {
+                Query::Glob(glob) => Some(glob),
+                Query::Grep { include, .. } => include.as_ref(),
             };
-            let Ok((text, time)) = read_plain(path) else {
+            if filter.is_some_and(|glob| !glob.is_match(relative)) {
                 return WalkState::Continue;
-            };
+            }
             let Some(rel) = path.strip_prefix(root).ok().and_then(Path::to_str) else {
                 return WalkState::Continue;
             };
             let rel = rel.replace('\\', "/");
+            let skip = |reason| {
+                results.lock().unwrap().skip(reason, rel.clone());
+                WalkState::Continue
+            };
             match query {
+                Query::Glob(_) if super::entry_metadata(path).is_err() => skip(NOT_OPENED.into()),
                 Query::Glob(_) => results.lock().unwrap().push(cap, json!(rel)),
                 Query::Grep {
                     pattern, context, ..
-                } => find_lines(pattern, *context, &rel, &text, cap, &results, expired),
-                Query::Read(_) => {
-                    let start = range.and_then(|r| r.start_line);
-                    let end = range.and_then(|r| r.end_line);
-                    let mut results = results.lock().unwrap();
-                    let version = if !context && start.is_none() && end.is_none() { FileVersion::of(time, &text) } else { None };
-                    let state = results.push(cap, read_result(&rel, text, start, end));
-                    if state == WalkState::Continue {
-                        if let Some(version) = version {
-                            results.seen.push((path.to_owned(), version));
-                        }
-                    }
-                    state
-                }
+                } => match read_plain(path) {
+                    Ok((text, _)) => find_lines(pattern, *context, &rel, &text, cap, &results, expired),
+                    Err(reason) => skip(reason),
+                },
             }
         },
     )?;
     let mut results = results.into_inner().unwrap();
     results.truncated |= truncated;
     Ok(results)
+}
+
+/// `read_many_files`: the exact paths first, in the order asked, then what the globs match, by name.
+/// Every exact path that is not in the result is named with the reason.
+fn read_batch(
+    root: &Path,
+    batch: Batch,
+    until: Instant,
+    cancelled: &Arc<AtomicBool>,
+    agent_ignores: crate::agent_files::ProjectIgnores,
+) -> Result<(Value, Vec<(PathBuf, FileVersion)>), String> {
+    let context = agent_ignores.is_context();
+    let exact_dirs = batch.include.is_empty().then(|| {
+        batch
+            .files
+            .iter()
+            .flat_map(|(p, _)| {
+                p.ancestors()
+                    .skip(1)
+                    .take_while(|p| p.starts_with(root))
+                    .map(Path::to_owned)
+            })
+            .collect()
+    });
+    // The walk applies the ignore rules; what it does not reach may not be read.
+    let found = Mutex::new((HashSet::new(), Vec::new()));
+    let expired = walk_entries(root, root, exact_dirs, until, cancelled, usize::MAX, agent_ignores, |path| {
+        if batch.files.iter().any(|(exact, _)| exact == path) {
+            found.lock().unwrap().0.insert(path.to_owned());
+        } else if path.strip_prefix(root).is_ok_and(|rel| batch.include.is_match(rel)) {
+            found.lock().unwrap().1.push(path.to_owned());
+        }
+        WalkState::Continue
+    })?;
+    let (reached, mut matched) = found.into_inner().unwrap();
+    matched.sort_unstable();
+    let mut results = Results::new(context);
+    let mut seen = Vec::new();
+    let mut not_read = batch.refused;
+    // Ok(false): there was no room.
+    let mut read = |results: &mut Results, path: &Path, range: &FileRange| -> Result<bool, String> {
+        let rel = path.strip_prefix(root).ok().and_then(Path::to_str).ok_or("Path is not Unicode.")?.replace('\\', "/");
+        let (text, time) = read_plain(path)?;
+        let version = if context { None } else { FileVersion::of(time, &text) };
+        let part = read_result(&rel, text, range.start_line, range.end_line);
+        if part["truncated"] == true { return Err(TOO_LARGE.into()); }
+        let whole = part.get("total_lines").is_none();
+        if !results.add(MAX_BATCH, part) { return Ok(false); }
+        if let (true, Some(version)) = (whole, version) { seen.push((path.to_owned(), version)); }
+        Ok(true)
+    };
+    for (path, range) in &batch.files {
+        let reason = if reached.contains(path) {
+            match read(&mut results, path, range) {
+                Ok(true) => continue,
+                Ok(false) => { results.truncated = true; NO_ROOM.into() }
+                Err(reason) => reason,
+            }
+        } else if expired {
+            TIMEOUT.into()
+        } else {
+            match std::fs::symlink_metadata(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => "Not found.".into(),
+                Ok(meta) if meta.is_dir() => "A folder. Use a glob such as src/*.rs, or list_files.".into(),
+                Ok(meta) if meta.is_file() => "Left out by a .gitignore; read_file can read it.".into(),
+                _ => NOT_OPENED.into(),
+            }
+        };
+        not_read.push(json!({ "path": range.path, "reason": reason }));
+    }
+    // A glob names no file, so what it matched without room is only counted, and files without text
+    // are left out as in a search.
+    let mut left = 0;
+    for (i, path) in matched.iter().enumerate() {
+        let late = Instant::now() >= until || cancelled.load(Ordering::Relaxed);
+        if late || results.items.len() >= MAX_BATCH || left >= MAX_BATCH {
+            left += matched.len() - i;
+            break;
+        }
+        match read(&mut results, path, &FileRange::default()) {
+            Ok(false) => left += 1,
+            Err(reason) if reason == TOO_LARGE => left += 1,
+            _ => {}
+        }
+    }
+    results.truncated |= expired || left > 0;
+    let mut summary = format!("{} files read", results.items.len());
+    if !not_read.is_empty() { summary.push_str(&format!(", {} not read", not_read.len())); }
+    if results.truncated { summary.push_str(" (partial)"); }
+    let mut result = json!({ "files": results.items, "truncated": results.truncated, "summary": summary });
+    if !not_read.is_empty() { result["not_read"] = json!(not_read); }
+    if left > 0 { result["unread_matches"] = json!(left); }
+    Ok((result, seen))
 }
 
 #[expect(clippy::too_many_arguments, reason = "shared walker with caller-specific filters and limits")]
@@ -528,9 +655,7 @@ pub(crate) fn walk_project_files(
 }
 
 pub(super) async fn run(name: &str, args: &Value) -> Result<Value, String> {
-    if !well_typed(name, args) {
-        return Err("Invalid tool arguments. Check the tool's input schema.".into());
-    }
+    super::arguments::check(name, args)?;
     let left = time_left().unwrap_or(Duration::from_secs(55));
     let deadline = Instant::now() + left;
     let until = deadline
@@ -578,14 +703,18 @@ pub(super) async fn run(name: &str, args: &Value) -> Result<Value, String> {
                 .filter(|p| !p.is_empty() && p.len() <= MAX_SELECTOR)
                 .ok_or("pattern must be 1 to 1024 bytes.")
         };
+        if name == "read_many_files" {
+            let batch = batch(&root, &args, &agent_ignores)?;
+            return read_batch(&root, batch, until, &stop, agent_ignores);
+        }
         let (query, cap, label, key) = match name.as_str() {
             "glob" => (
-                Query::Glob(glob(pattern()?, sensitive)?.compile_matcher()),
+                Query::Glob(glob(pattern()?, sensitive)?),
                 bounded(&args, "max_results", MAX_RESULTS, 1, MAX_RESULTS)?,
                 "files",
                 "files",
             ),
-            "grep_search" => {
+            _ => {
                 let pattern = pattern()?;
                 let escaped;
                 let pattern = if args["fixed_strings"].as_bool() == Some(true) {
@@ -602,7 +731,7 @@ pub(super) async fn run(name: &str, args: &Value) -> Result<Value, String> {
                     .map_err(|e| format!("Invalid regex: {e}"))?;
                 let include = args["include_pattern"]
                     .as_str()
-                    .map(|filter| glob(filter, !cfg!(windows)).map(|g| g.compile_matcher()))
+                    .map(|filter| glob(filter, !cfg!(windows)))
                     .transpose()?;
                 let context = bounded(&args, "context", 0, 0, 5)?;
                 (
@@ -616,14 +745,8 @@ pub(super) async fn run(name: &str, args: &Value) -> Result<Value, String> {
                     "matches",
                 )
             }
-            _ => (
-                Query::Read(batch(&root, &args, &agent_ignores)?),
-                MAX_BATCH,
-                "files read",
-                "files",
-            ),
         };
-        Ok::<_, String>(walk(&root, &scope, &query, cap, until, &stop, agent_ignores)?.finish(label, key))
+        Ok::<_, String>((walk(&root, &scope, &query, cap, until, &stop, agent_ignores)?.finish(label, key), Vec::new()))
     });
     let (value, seen) = tokio::time::timeout_at(deadline.into(), worker)
         .await
@@ -709,7 +832,7 @@ mod tests {
         .unwrap();
         root.put("binary.txt", b"needle\0");
         root.put("invalid.txt", [0xff]);
-        root.put("oversized.txt", vec![b'x'; MAX_READ as usize + 1]);
+        root.put("oversized.txt", vec![b'x'; MAX_FILE as usize + 1]);
         root.put(".ENVrc", "needle");
         root.put("Credentials.json", "needle");
         root.put("Key.PEM", "needle");
@@ -733,7 +856,9 @@ mod tests {
             .unwrap();
         assert_eq!(glob["files"], json!(["src/safe.txt"]));
         let glob = root.call("glob", json!({ "pattern": "*" })).await.unwrap();
-        assert_eq!(glob["files"], json!([".gitignore", "src/safe.txt"]));
+        // A name says nothing about what a file holds, so glob lists pictures too.
+        assert_eq!(glob["files"], json!([".gitignore", "binary.txt", "invalid.txt", "oversized.txt", "src/safe.txt"]));
+        assert_eq!(glob["skipped"], json!([{ "reason": NOT_OPENED, "files": 2 }]), "both names of the linked file");
         let grep = root
             .call("grep_search", json!({ "pattern": "needle" }))
             .await
@@ -742,6 +867,12 @@ mod tests {
             grep["matches"],
             json!([{ "path": "src/safe.txt", "line": 1, "text": "needle" }])
         );
+        assert_eq!(grep["skipped"], json!([
+            { "reason": BINARY, "files": 1 },
+            { "reason": "File is not UTF-8 text.", "files": 1, "first": ["invalid.txt"] },
+            { "reason": "Larger than 8 MB.", "files": 1, "first": ["oversized.txt"] },
+            { "reason": NOT_OPENED, "files": 2 },
+        ]));
         let read = root
             .call(
                 "read_many_files",
@@ -852,7 +983,7 @@ mod tests {
         assert_eq!(
             r["files"],
             json!([
-                {"path":"src/a.txt","start_line":2,"end_line":2,"content":"b"},
+                {"path":"src/a.txt","start_line":2,"end_line":2,"total_lines":3,"content":"b"},
                 {"path":"src/b.txt","content":"full\n"},
             ])
         );
@@ -884,6 +1015,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_batch_reads_exact_paths_first_and_names_each_one_it_leaves_out() {
+        let root = Scratch::new("not-read");
+        root.put(".gitignore", "dist.txt\n");
+        for name in ["z.txt", "a.txt", "b.txt", "dist.txt"] { root.put(name, name); }
+        root.put("big.txt", "line\n".repeat(80_000));
+        root.put("photo.txt", b"\0");
+        let read = root.call("read_many_files", json!({
+            "include": ["z.txt", "mispelt.txt", "src", "dist.txt", "big.txt", "photo.txt", ".env", "*.txt"],
+            "files": [{ "path": "b.txt" }, { "path": "big.txt", "start_line": 79_999 }],
+        })).await.unwrap();
+        let paths = |key: &str| read[key].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(paths("files"), ["z.txt", "big.txt", "b.txt", "a.txt"], "as asked, then what the glob adds");
+        assert_eq!(read["files"][1], json!({ "path": "big.txt", "start_line": 79_999, "end_line": 80_000, "total_lines": 80_000, "content": "line\nline" }));
+        assert_eq!(paths("not_read"), [".env", "mispelt.txt", "src", "dist.txt", "photo.txt"]);
+        let reasons = read["not_read"].to_string();
+        for reason in ["Path not allowed", "Not found.", "A folder.", "Left out by a .gitignore", BINARY] {
+            assert!(reasons.contains(reason), "{reason}: {reasons}");
+        }
+        assert_eq!(read["summary"], "4 files read, 5 not read");
+        assert_eq!(read["truncated"], false);
+        let read = root.call("read_many_files", json!({ "include": ["big.txt", "a.txt"] })).await.unwrap();
+        assert_eq!(read["files"], json!([{ "path": "a.txt", "content": "a.txt" }]));
+        assert_eq!(read["not_read"], json!([{ "path": "big.txt", "reason": TOO_LARGE }]));
+    }
+
+    #[tokio::test]
+    async fn brackets_in_a_name_stand_for_themselves_too() {
+        let root = Scratch::new("brackets");
+        fs::create_dir_all(root.0.join("app/[user-id]")).unwrap();
+        fs::create_dir_all(root.0.join("app/a")).unwrap();
+        root.put("app/[user-id]/page.tsx", "route");
+        root.put("app/a/page.tsx", "other");
+        let exact = "app/[user-id]/page.tsx";
+        let read = root.call("read_many_files", json!({ "include": [exact] })).await.unwrap();
+        assert_eq!(read["files"], json!([{ "path": exact, "content": "route" }]));
+        for pattern in [exact, "app/[user-id]/*.tsx", "[user-id]/page.tsx"] {
+            let dir = if pattern.starts_with('[') { "app" } else { "." };
+            let found = root.call("glob", json!({ "pattern": pattern, "dir_path": dir })).await.unwrap();
+            assert_eq!(found["files"], json!([exact]), "{pattern}");
+            let found = root.call("grep_search", json!({ "pattern": "route", "include_pattern": pattern, "dir_path": dir })).await.unwrap();
+            assert_eq!(found["matches"][0]["path"], exact, "{pattern}");
+        }
+        let class = root.call("glob", json!({ "pattern": "app/[ab]/*.tsx" })).await.unwrap();
+        assert_eq!(class["files"], json!(["app/a/page.tsx"]));
+    }
+
+    #[tokio::test]
     async fn batch_caps_output_and_refuses_expired_calls() {
         let root = Scratch::new("limits");
         root.put("escape.txt", "\\".repeat(MAX_OUTPUT / 2 + 1));
@@ -909,6 +1087,7 @@ mod tests {
             .unwrap();
         assert_eq!(r["files"].as_array().unwrap().len(), MAX_BATCH);
         assert_eq!(r["truncated"], true);
+        assert_eq!(r["unread_matches"], 1);
 
         let project = root.0.canonicalize().unwrap();
         let held = FILES.lock().await;

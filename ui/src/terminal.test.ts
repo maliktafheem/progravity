@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { atPrompt, commandRunning, encodeTerminalKey, mentionOutput, parseTerminalOutput, terminalText } from './terminal';
+import { appendOutput, atPrompt, commandRunning, encodeTerminalKey, mentionOutput, parseTerminalOutput, terminalReader, terminalText } from './terminal';
 
 describe('terminal VT parser and key encoder', () => {
   it('parses SGR colors, bold, reset, and strips OSC titles', () => {
@@ -32,6 +32,36 @@ describe('terminal VT parser and key encoder', () => {
     expect(text('a\r\nb\r\nc\x1b[1;1Hz', 2)).toEqual(['a', 'z', 'c']);
     // Styles survive an overwrite in the middle of a line.
     expect(parseTerminalOutput('\x1b[32mok\x1b[0m!\x1b[1G\x1b[31mX')).toEqual([[{ text: 'X', tone: 'bad' }, { text: 'k', tone: 'ok' }, { text: '!' }]]);
+  });
+
+  it('reads output that arrives in pieces as if it came at once, and keeps the lines that did not change', () => {
+    const raw = '\x1b]0;PowerShell\x07PS> \x1b[93mw\x1b[1Dwh\x1b[0m\r\n\x1b(Bone\r\n\x1b[1;32mtwo\x1b[0m\tthree\x1b[5Gx\r\n50%\r100%\x1b[K\r\n\x1b]0;end\x1b\\a\x08b\x1b[2;1Hz';
+    for (let size = 1; size < 9; size++) {
+      const read = terminalReader();
+      for (let end = size; end < raw.length; end += size) read(raw.slice(0, end), 4);
+      expect(read(raw, 4)).toEqual(parseTerminalOutput(raw, 4));
+    }
+    const read = terminalReader();
+    const first = read('one\r\ntwo\r\nthr', 24), next = read('one\r\ntwo\r\nthree\r\n\x1b[3', 24);
+    expect(next.map((l, i) => l === first[i])).toEqual([true, true, false, false]);
+    // A title that is not complete yet is no text.
+    expect(read('one\r\ntwo\r\nthree\r\n\x1b[31mred\x1b]0;tit', 24)[3]).toEqual([{ text: 'red', tone: 'bad' }]);
+    // Cleared, or another height: read anew.
+    expect(read('new', 24)).toEqual([[{ text: 'new' }]]);
+    expect(read('a\r\nb\r\nc\x1b[1;1Hz', 2)).toEqual(parseTerminalOutput('a\r\nb\r\nc\x1b[1;1Hz', 2));
+  });
+
+  it('drops the oldest output a quarter at a time, from the start of a line', () => {
+    const line = `\x1b[31m${'x'.repeat(90)}\x1b[0m\r\n`;
+    let buffer = '', cuts = 0;
+    for (let i = 0; i < 4000; i++) {
+      const next = appendOutput(buffer, line);
+      if (next.length < buffer.length) { cuts++; expect(next.startsWith('\x1b[31m')).toBe(true); }
+      buffer = next;
+      expect(buffer.length).toBeLessThanOrEqual(128 * 1024);
+    }
+    expect(cuts).toBeLessThan(15);
+    expect(buffer.length).toBeGreaterThan(95 * 1024);
   });
 
   it('encodes control, navigation, and printable keys while preserving selection copy', () => {

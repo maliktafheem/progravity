@@ -5,7 +5,7 @@
 //! editable surface is Progravity's agent files (no hooks, MCP or memory), the work is a coding
 //! task in a Git project, the evidence folders follow Progravity's run layout, selection judges
 //! code changes against the repository, and benchmark slots are fixed text. The licence is in
-//! `src-tauri/assets/harness2-LICENSE.txt` and listed in THIRD-PARTY-NOTICES.
+//! `src-tauri/assets/harness2-LICENSE.txt`. Builds that are given out leave this module out.
 
 /// The role an editor session plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

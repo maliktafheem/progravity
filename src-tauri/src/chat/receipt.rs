@@ -5,12 +5,20 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read};
 
+// Words a newer version may have saved (`store::word_or`). An unknown delivery or evidence counts as
+// open, so the load settles it from the evidence it knows: without proof it is uncertain, never delivered.
+fn saved_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Permission, D::Error> { store::word_or(d, Permission::Plan) }
+fn saved_delivery<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Delivery, D::Error> { store::word_or(d, Delivery::Pending) }
+fn saved_evidence<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Evidence, D::Error> { store::word_or(d, Evidence::Pending) }
+fn saved_connector<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Connector, D::Error> { store::word_or(d, Connector::Unchecked) }
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Receipt {
+    #[serde(deserialize_with = "saved_mode")]
     pub mode: Permission,
     pub input_sha256: String,
     pub attempts: Vec<Attempt>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "saved_delivery")]
     pub delivery: Delivery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resend_of: Option<String>,
@@ -142,11 +150,10 @@ fn note_call(chat: &mut store::Chat, reply: &str) -> bool {
 }
 
 pub(crate) fn call_arrived(chat: &str, reply: &str) {
-    let unproven = store::inspect_chats(|chats, _| chats.iter().find(|c| c.id == chat)
-        .and_then(|c| c.messages.iter().find(|m| m.id == reply)).and_then(|m| m.receipt.as_ref())
+    let unproven = store::read_chat(chat, |c| c.messages.iter().find(|m| m.id == reply).and_then(|m| m.receipt.as_ref())
         .and_then(|r| r.attempts.iter().rev().find(|a| a.evidence != Evidence::NotSent))
         .is_some_and(|a| a.evidence.unproven()));
-    if unproven {
+    if unproven == Some(true) {
         if let Err(error) = store::update_chat_atomic(chat, |c| Ok(note_call(c, reply))) {
             crate::log::add(format!("receipt: a tool call's delivery proof was not saved ({error})"));
         }
@@ -185,6 +192,11 @@ pub(super) fn settle_predecessor(chat: &mut store::Chat, reply: &str, delivery: 
             }
         }
     }
+}
+
+/// Whether [`restore_after_restart`] has something to do in this chat.
+pub(crate) fn left_open(chat: &store::Chat) -> bool {
+    unresolved(chat).is_some() || chat.messages.iter().any(|m| m.receipt.as_ref().is_some_and(|r| r.delivery == Delivery::Pending))
 }
 
 pub(crate) fn restore_after_restart(chat: &mut store::Chat) {
@@ -246,15 +258,29 @@ pub(super) fn mark_delivered(chat: &mut store::Chat, reply: &str) -> Result<(), 
     Ok(())
 }
 
+/// Gemini's conversation was deleted with the chat (chat/bin.rs), so a message that may have reached it
+/// can no longer be looked up there. It counts as unanswered: the user can send it again.
+pub(crate) fn conversation_gone(message: &mut store::Message) {
+    let Some(receipt) = &mut message.receipt else { return };
+    for attempt in &mut receipt.attempts { attempt.conversation_path = None; }
+    if matches!(receipt.delivery, Delivery::Uncertain | Delivery::Pending) {
+        receipt.delivery = Delivery::NotSent;
+        message.error = Some("Gemini's answer to this message never came back.".into());
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Attempt {
     pub at_ms: u64,
+    #[serde(deserialize_with = "saved_mode")]
     pub mode: Permission,
     pub model: Option<Model>,
+    #[serde(deserialize_with = "saved_connector")]
     pub connector: Connector,
     pub prompt_sha256: String,
     pub attachment_sha256: Vec<String>,
     pub conversation_path: Option<String>,
+    #[serde(deserialize_with = "saved_evidence")]
     pub evidence: Evidence,
     #[serde(default)]
     pub tools_before: usize,
@@ -414,16 +440,19 @@ impl<'a> Journal<'a> {
         self.attempt.prompt_sha256 = digest(text.as_bytes());
     }
 
-    fn save(&mut self) -> Result<(), String> {
+    /// With `keep`, what was observed stays in memory when the file cannot be written: otherwise a
+    /// whole answer reads as an uncertain delivery because the disk was full when it began.
+    fn save(&mut self, keep: bool) -> Result<(), String> {
         self.dirty = true;
         let attempt = self.attempt.clone();
-        let saved = store::update_chat_atomic(self.chat, |chat| {
+        let (reply, at) = (self.reply, self.index);
+        let record = |chat: &mut store::Chat| {
             let receipt = chat
-                .reply(self.reply)?
+                .reply(reply)?
                 .receipt
                 .as_mut()
                 .ok_or("The turn receipt is missing.")?;
-            let index = self.index.unwrap_or(receipt.attempts.len());
+            let index = at.unwrap_or(receipt.attempts.len());
             if let Some(current) = receipt.attempts.get_mut(index) {
                 *current = attempt;
             } else {
@@ -431,8 +460,11 @@ impl<'a> Journal<'a> {
             }
             receipt.refresh(false);
             Ok(index)
-        })?;
-        self.index = Some(saved);
+        };
+        let (index, written) = if keep { store::update_chat_kept(self.chat, record)? }
+            else { (store::update_chat_atomic(self.chat, record)?, Ok(())) };
+        self.index = Some(index);
+        written?;
         self.dirty = false;
         let _ = self.app.emit(
             "chat-receipt",
@@ -448,7 +480,7 @@ impl<'a> Journal<'a> {
         self.attempt.at_ms = store::now();
         self.attempt.mode = mode;
         self.attempt.evidence = Evidence::Pending;
-        if let Err(error) = self.save() {
+        if let Err(error) = self.save(false) {
             self.attempt.evidence = Evidence::NotSent;
             return Err(format!(
                 "The Send attempt could not be saved. No message was sent. {error}"
@@ -462,7 +494,7 @@ impl<'a> Journal<'a> {
             return;
         }
         self.attempt.evidence = evidence;
-        if let Err(error) = self.save() {
+        if let Err(error) = self.save(true) {
             super::store_failed(self.app, &error);
         }
     }
@@ -472,7 +504,7 @@ impl<'a> Journal<'a> {
 impl Drop for Journal<'_> {
     fn drop(&mut self) {
         if self.dirty {
-            if let Err(error) = self.save() {
+            if let Err(error) = self.save(true) {
                 super::store_failed(self.app, &error);
             }
         }

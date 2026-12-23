@@ -1,5 +1,13 @@
 //! Owns live shell jobs independently of any MCP reply, and keeps a bounded output tail for the UI.
 pub(crate) mod approval;
+pub(crate) mod asks;
+pub(crate) mod programs;
+mod script;
+mod scrub;
+pub(crate) mod tree;
+pub(crate) mod watch;
+#[cfg(any(windows, test))]
+pub(crate) mod user_path;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -13,7 +21,8 @@ mod unix;
 #[cfg(not(windows))]
 use unix as platform;
 
-use crate::{checks, tools};
+use crate::{chat::{interaction::Config, wake::{self, News}}, checks, tools};
+use scrub::{strip_controls, Scrub};
 pub(crate) use approval::command_needs_approval;
 pub(crate) use platform::{capture_process, create_process};
 #[cfg(windows)]
@@ -38,21 +47,26 @@ pub(crate) fn unix_shell_name() -> &'static str {
 #[cfg(target_os = "linux")]
 pub(crate) use unix::die_with_parent;
 
+#[cfg_attr(not(windows), allow(dead_code))] // Windows only
+fn pwsh(shell: &Path) -> bool {
+    shell.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pwsh.exe"))
+}
+
 /// Commands run in PowerShell 7 (a desktop install on PATH), else Windows PowerShell 5.1.
 #[cfg_attr(not(windows), allow(dead_code))] // Windows only
 pub fn is_pwsh() -> bool {
-    platform::shell().is_ok_and(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pwsh.exe")))
+    platform::shell().is_ok_and(pwsh)
 }
 
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::File,
     io::Read,
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicU32, Ordering}, Arc, Mutex, Weak},
+    sync::{atomic::{AtomicBool, AtomicU32, Ordering}, Arc, Mutex, Weak},
     time::Duration,
 };
 use tauri::{Emitter, Webview};
@@ -69,6 +83,8 @@ const PROMPT_DELAY: Duration = Duration::from_millis(1_500);
 const SILENCE: Duration = Duration::from_secs(30);
 const TURN_END_LIMIT: Duration = Duration::from_secs(600);
 const TOTAL_LIMIT: Duration = Duration::from_secs(3_600);
+/// Long enough to catch a background command that fails at once.
+const BACKGROUND_WAIT_MS: u64 = if cfg!(test) { 200 } else { 1_000 };
 const COMMAND_GUIDANCE: &str = "Check the newest output to decide whether to wait (empty write_stdin), send input, or stop (kill: true) without starting a second copy.";
 
 tokio::task_local! {
@@ -145,6 +161,8 @@ struct Finished {
     at: u64,
     exit_code: Option<i32>,
     check: Option<Result<checks::CheckState, String>>,
+    /// The output is saved for `recall`.
+    saved: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -178,6 +196,7 @@ struct State {
     finished: Option<Finished>,
     last_output: Instant,
     expires: Option<Expiry>,
+    watch: Option<watch::Watch>,
 }
 
 #[derive(Clone, Copy)]
@@ -197,15 +216,20 @@ impl Expiry {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct RuntimeOptions {
     pub expected_runtime_ms: Option<u64>,
     pub keep_running: bool,
+    /// The reply need not wait for it: its end sends the chat's next message (chat/wake.rs).
+    pub background: bool,
+    pub watch: Option<watch::Asked>,
 }
 
 #[derive(Default)]
 struct Cursor {
     seen: u64,
+    /// Gemini got less than the whole output so far.
+    cut: bool,
     yielded: bool,
     estimated: bool,
     silence_seen: Option<u64>,
@@ -249,6 +273,12 @@ struct Session {
     started: Instant,
     estimate: Option<Instant>,
     keep_running: bool,
+    /// Its end is news for its chat. A watch can turn this on later.
+    background: AtomicBool,
+    /// The user took back the reply that started it: nobody hears of its end.
+    taken_back: AtomicBool,
+    /// How the reply that started it went, once that reply has ended.
+    asked: Mutex<Option<Config>>,
     state: Mutex<State>,
     done: Notify,
     stdin: tokio::sync::Mutex<Option<tokio::fs::File>>,
@@ -267,9 +297,17 @@ pub struct CommandSummary<'a> {
     output_bytes: u64,
     expires_at: Option<u64>,
     stop_reason: Option<StopReason>,
+    background: bool,
+    watch: Option<WatchSummary>,
 }
 
+/// `until`: when the watch ends by itself.
+#[derive(Serialize)]
+pub struct WatchSummary { text: String, until: u64 }
+
 impl Session {
+    fn background(&self) -> bool { self.background.load(Ordering::Relaxed) }
+
     fn summary(&self) -> CommandSummary<'_> {
         let state = self.state.lock().unwrap();
         CommandSummary {
@@ -278,8 +316,44 @@ impl Session {
             exit_code: state.finished.as_ref().and_then(|s| s.exit_code),
             stopped: state.stop_reason.is_some(), output_bytes: state.output.total,
             expires_at: state.expires.filter(|_| state.job.is_some() && state.stop_reason.is_none()).map(|e| e.wall_ms),
-            stop_reason: state.stop_reason,
+            stop_reason: state.stop_reason, background: self.background(),
+            watch: state.watch.as_ref().map(|w| WatchSummary { text: w.shown().to_owned(), until: w.until }),
         }
+    }
+
+    fn is_watched(&self) -> bool { self.state.lock().unwrap().watch.is_some() }
+
+    fn watch_id(&self) -> String { format!("{}-watch", self.recall_id) }
+
+    /// The chat remembers the command, for the case that the app closes before it has ended.
+    fn keep(&self) {
+        let mut what = summary(&action_scrub(&self.project), &self.command, 160);
+        if let Some(watch) = &self.state.lock().unwrap().watch { what.push_str(&format!(" (watched for {})", watch.shown())); }
+        wake::keep(&self.owner, wake::Kept { id: self.recall_id.clone(), what, since: self.started_at, ended: None, exit: None });
+    }
+
+    /// What the watch found, or that it is over, is news for the chat: with what still waits to be told, one notice.
+    fn tell_watch(self: &Arc<Self>) {
+        let (told, turn, reply) = {
+            let mut state = self.state.lock().unwrap();
+            let Some(watch) = state.watch.as_mut() else { return };
+            let Some(told) = watch.due(Instant::now()) else { return };
+            let of = (watch.turn, watch.reply.clone());
+            if told.is_over() { state.watch = None; }
+            (told, of.0, of.1)
+        };
+        let over = told.is_over();
+        {
+            let mut registry = COMMANDS.lock().unwrap();
+            if !crate::store::chat_exists(&self.owner) { return; }
+            let told = match registry.take_watched(self) { Some(mut waits) => { waits.join(told); waits } None => told };
+            let mut c = Completion { owner: self.owner.clone(), since: self.started_at, project: self.project.clone(), id: self.watch_id(), text: String::new(),
+                session: Arc::downgrade(self), turn, news: None, asked: self.asked.lock().unwrap().iter().cloned().chain(reply).collect(), watched: Some(told) };
+            c.say(self);
+            registry.completions.push(c);
+        }
+        if over { self.keep(); self.event("updated"); }
+        crate::chat::interaction::wake_queue();
     }
 
     fn event(&self, kind: &str) {
@@ -316,16 +390,36 @@ struct Registry {
 
 struct Completion {
     owner: String,
+    /// When its command started.
+    since: u64,
     project: PathBuf,
     id: String,
     text: String,
     session: Weak<Session>,
+    turn: Option<u64>,
+    /// Set for background work: it sends the chat's next message when no reply takes it before.
+    news: Option<News>,
+    asked: Vec<Config>,
+    /// What a watch found, while the command goes on. `text` and `news` say it.
+    watched: Option<watch::Told>,
+}
+
+impl Completion {
+    /// The words for what a watch found.
+    fn say(&mut self, s: &Session) {
+        let what = summary(&action_scrub(&s.project), &s.command, 80);
+        if let Some(told) = &self.watched { (self.text, self.news) = (told.text(s.id, &what), Some(told.news(&what))); }
+    }
+
+    /// No call waits on the command now, whose result would say the same.
+    fn unread(&self) -> bool { self.session.upgrade().is_none_or(|s| s.cursor.try_lock().is_ok()) }
 }
 
 /// A failed Send or canceled tool response leaves its notices available for the next attempt.
 pub(crate) struct Completions {
     items: Vec<Completion>,
     direct: Option<String>,
+    told: bool,
 }
 
 impl Completions {
@@ -337,12 +431,15 @@ impl Completions {
         (!text.is_empty()).then_some(text)
     }
 
-    pub(crate) fn delivered(&mut self) { self.items.clear(); }
+    pub(crate) fn delivered(&mut self) { self.told = true; }
+
+    /// They go out once more, in a conversation that does not have them.
+    pub(crate) fn untold(&mut self) { self.told = false; }
 }
 
 impl Drop for Completions {
     fn drop(&mut self) {
-        if !self.items.is_empty() {
+        if !self.told && !self.items.is_empty() {
             let mut registry = COMMANDS.lock().unwrap();
             self.items.retain(|c| crate::store::chat_exists(&c.owner));
             registry.completions.append(&mut self.items);
@@ -355,13 +452,29 @@ pub(crate) fn completions(owner: &str, project: &Path, direct: Option<&str>) -> 
 }
 
 impl Registry {
+    /// What the command's watch found and still waits to be told.
+    fn take_watched(&mut self, s: &Session) -> Option<watch::Told> {
+        let at = self.watched(s)?;
+        self.completions.remove(at).watched
+    }
+
+    fn watched(&self, s: &Session) -> Option<usize> {
+        self.completions.iter().position(|c| c.id == s.watch_id() && c.watched.is_some() && c.news.is_some())
+    }
+
+    /// Gemini read the command's output up to `seen`: what waits of its watch is less, or nothing.
+    fn read_watched(&mut self, s: &Session, seen: u64) {
+        let Some(at) = self.watched(s) else { return };
+        let c = &mut self.completions[at];
+        if c.watched.as_mut().is_some_and(|told| told.read_to(seen)) { c.say(s); } else { self.completions.remove(at); }
+    }
+
     fn take_completions(&mut self, owner: &str, project: &Path, direct: Option<&str>) -> Completions {
         let items = self.completions.extract_if(.., |item| {
-            item.owner == owner && item.project == project
-                && (direct == Some(&item.id) || item.session.upgrade().is_none_or(|s| s.cursor.try_lock().is_ok()))
+            item.owner == owner && item.project == project && (direct == Some(&item.id) || item.unread())
         }).collect();
         // A direct result replaces its own notice unless the tool response is canceled.
-        Completions { items, direct: direct.map(str::to_owned) }
+        Completions { items, direct: direct.map(str::to_owned), told: false }
     }
 
     fn get(&self, id: u32, owner: &str) -> Option<Arc<Session>> {
@@ -388,6 +501,63 @@ pub fn commands_running() -> bool {
 pub(crate) fn running_for(owner: &str) -> bool {
     COMMANDS.lock().unwrap().running.iter().any(|s| s.owner == owner)
 }
+
+/// What background work has to tell a chat and Gemini has not read, oldest first.
+#[derive(Default)]
+pub(crate) struct Due {
+    pub news: Vec<News>,
+    /// How the replies went that started the work.
+    pub asked: Vec<Config>,
+    /// A command ended. Without that, only a watch has something to say.
+    pub ended: bool,
+}
+
+pub(crate) fn news() -> BTreeMap<String, Due> {
+    let mut all = BTreeMap::<String, Due>::new();
+    let registry = COMMANDS.lock().unwrap();
+    for c in registry.completions.iter().filter(|c| c.unread()) {
+        let Some(news) = &c.news else { continue };
+        let due = all.entry(c.owner.clone()).or_default();
+        due.news.push(news.clone());
+        due.asked.extend(c.asked.iter().cloned());
+        due.ended |= c.watched.is_none();
+    }
+    all
+}
+
+/// The chats a wake can still come for. A server that only stays up does not count, unless it is watched.
+pub(crate) fn background_chats() -> BTreeSet<String> {
+    COMMANDS.lock().unwrap().running.iter().filter(|s| s.background() && !s.keep_running || s.is_watched()).map(|s| s.owner.clone()).collect()
+}
+
+/// The chat's news sends no message any more. It goes with the next one.
+pub(crate) fn hush(owner: &str) {
+    COMMANDS.lock().unwrap().completions.iter_mut().filter(|c| c.owner == owner).for_each(|c| c.news = None);
+}
+
+/// The chat works in another folder now, and hears of its commands there.
+pub(crate) fn moved(owner: &str, project: &Path) {
+    COMMANDS.lock().unwrap().completions.iter_mut().filter(|c| c.owner == owner).for_each(|c| c.project = project.to_path_buf());
+}
+
+/// The chat's commands that run or have a result Gemini has not read.
+pub(crate) fn open_work(owner: &str) -> Vec<String> {
+    let registry = COMMANDS.lock().unwrap();
+    registry.running.iter().filter(|s| s.owner == owner).map(|s| s.recall_id.clone())
+        .chain(registry.completions.iter().filter(|c| c.owner == owner).map(|c| c.id.clone())).collect()
+}
+
+/// For a chat that goes on in a new Gemini conversation, which does not know what still runs.
+pub(crate) fn still_running(owner: &str) -> Option<String> {
+    let registry = COMMANDS.lock().unwrap();
+    let list: Vec<_> = registry.running.iter().filter(|s| s.owner == owner).map(|s| {
+        let mut how = String::from(if s.background() { ", in the background" } else { "" });
+        if let Some(watch) = &s.state.lock().unwrap().watch { how.push_str(&format!(", watched for {}", watch.shown())); }
+        format!("- session_id {}, for {}{how}: {}", s.id, ran(s.started.elapsed()), summary(&action_scrub(&s.project), &s.command, 160))
+    }).collect();
+    (!list.is_empty()).then(|| format!("Commands of this chat that still run. Read or stop them with write_stdin. Do not start a second copy.\n{}\n\n", list.join("\n")))
+}
+
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 const UNKNOWN_COMMAND: &str = "That command is no longer available in this chat.";
 
@@ -402,7 +572,7 @@ pub fn command_list(webview: Webview, chat: String) -> Result<Vec<Value>, String
     Ok(list(&chat))
 }
 
-fn list(chat: &str) -> Vec<Value> {
+pub(crate) fn list(chat: &str) -> Vec<Value> {
     let registry = COMMANDS.lock().unwrap();
     registry.running.iter().rev().chain(&registry.recent)
         .filter(|s| s.owner == chat).map(|s| json!(s.summary())).collect()
@@ -426,9 +596,20 @@ pub fn command_stop(webview: Webview, chat: String, id: u32) -> Result<(), Strin
     stop(&chat, id)
 }
 
-fn stop(chat: &str, id: u32) -> Result<(), String> {
+pub(crate) fn stop(chat: &str, id: u32) -> Result<(), String> {
     let session = COMMANDS.lock().unwrap().get(id, chat).ok_or(UNKNOWN_COMMAND)?;
     session.stop(StopReason::User)
+}
+
+/// Before the user is asked about a call and anything runs: only a chat of its own can be woken later, and a watch
+/// needs a pattern that works.
+pub(crate) fn check_background(tool: &str, args: &Value, helper: bool) -> Result<(), String> {
+    if !matches!(tool, "exec_command" | "write_stdin") { return Ok(()); }
+    let watch = watch::Asked::of(args)?;
+    if helper && (watch.is_some() || tool == "exec_command" && args["background"] == true) {
+        return Err("background and watch are only for the root chat: your reply is your result, so nothing could send you what comes later. Run the command without them and read it with write_stdin.".into());
+    }
+    Ok(())
 }
 
 pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yield_ms: Option<u64>, options: RuntimeOptions) -> Result<Value, String> {
@@ -438,19 +619,21 @@ pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yie
     }
     let admitted = TURN.try_with(|turn| *turn).ok();
     let turn = admitted.or_else(|| crate::chat::running_turn(owner));
+    let watch = options.watch.as_ref().map(watch::Asked::note);
     let start = |harness: bool| {
         let options = RuntimeOptions { keep_running: options.keep_running && !harness, ..options };
+        let stays = options.keep_running || options.background || options.watch.is_some();
         start(cmd, dir, owner, project, turn, None, options, || {
-            if options.keep_running && crate::store::chat_is_archived(owner) {
-                return Err("Unarchive this chat before starting a keep_running command.".into());
+            if stays && crate::store::chat_is_archived(owner) {
+                return Err("Unarchive this chat before starting a command that goes on after the reply.".into());
             }
             if harness {
-                #[cfg(not(windows))]
+                #[cfg(not(harness))]
                 return Err("Harness commands require Windows process containment.".into());
-                #[cfg(windows)]
+                #[cfg(harness)]
                 return sandbox_process(owner, project, dir, |launch| {
                     let shell = &launch.shell;
-                    let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
+                    let script = platform::script(shell, cmd);
                     platform::spawn_program_with_policy(shell, &["-NoLogo", "-NoProfile", "-Command", &script],
                         dir, false, Some(&launch.env), Some(launch.policy))
                 });
@@ -464,11 +647,115 @@ pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yie
         if crate::store::chat_harness(owner).is_some() { return Err("A harness run must admit the command.".into()); }
         start(false)?
     };
+    if turn.is_some() && (session.background() || session.keep_running) { session.keep(); }
     let cursor = session.cursor.clone().lock_owned().await;
-    wait(&session, cursor, yield_ms.unwrap_or(30_000)).await
+    if !session.background() && watch.is_none() { return wait(&session, cursor, yield_ms.unwrap_or(30_000)).await; }
+    let mut result = wait(&session, cursor, BACKGROUND_WAIT_MS).await?;
+    if result["running"] == true { result["background"] = json!(background_note(watch.as_deref())); }
+    Ok(result)
 }
 
-#[cfg(windows)]
+/// What Gemini is told when its command runs in the background, or when it watches one (`watch`: for what).
+fn background_note(watch: Option<&str>) -> String {
+    let (runs, comes, later) = match watch {
+        Some(watch) => (format!("It is watched {watch}"), "the lines that match, and the result when it ends", "the lines that match and its result come"),
+        None => ("It runs in the background".into(), "the result when it ends", "its result comes"),
+    };
+    if crate::api::settings().wake_chats {
+        format!("{runs}. End your reply now, or go on with other work: the app sends you {comes}. Do not wait for it or poll it.")
+    } else {
+        format!("{runs}. The user turned off that you go on by yourself, so {later} with their next message. End your reply and tell them that. Do not wait for it or poll it.")
+    }
+}
+
+/// `watch` on a command that runs: a new watch in place of an earlier one, or none. Returns what to tell Gemini.
+pub(crate) fn set_watch(id: u64, owner: &str, project: &Path, asked: Option<watch::Asked>) -> Result<Option<String>, String> {
+    let registry = COMMANDS.lock().unwrap();
+    let session = u32::try_from(id).ok().and_then(|id| registry.running.iter().find(|s| s.id == id && s.owner == owner && s.project == project));
+    // One that has ended says so itself, in the same result.
+    let Some(session) = session else { return Ok(None) };
+    let note = asked.as_ref().map(|asked| background_note(Some(&asked.note())));
+    // `write_stdin` says the same a moment later, and then nothing may have changed.
+    if session.cursor.try_lock().is_err() { return Err(busy(session.id)); }
+    if asked.is_some() && registry.running.iter().filter(|s| s.owner == owner && s.id != session.id && s.is_watched()).count() >= watch::PER_CHAT {
+        return Err(too_many_watches());
+    }
+    let had = {
+        let mut state = session.state.lock().unwrap();
+        if state.job.is_none() || state.stop_reason.is_some() { return Ok(None); }
+        let had = state.watch.is_some();
+        if asked.is_some() && !session.keep_running && !session.action {
+            // Like one started in the background: its end is news, and the reply's end does not limit it.
+            session.background.store(true, Ordering::Relaxed);
+            if state.expires.is_some_and(|e| e.reason == StopReason::TurnEndLimit) {
+                state.expires = Some(Expiry::new(session.started, session.started_at, TOTAL_LIMIT, StopReason::TotalLimit));
+            }
+        }
+        state.watch = asked.map(|asked| watch::Watch::new(asked, action_scrub(project), TURN.try_with(|t| *t).ok()));
+        had
+    };
+    let session = session.clone();
+    drop(registry);
+    session.keep();
+    session.event("updated");
+    Ok(note.or_else(|| had.then(|| "The watch is over. The command goes on.".into())))
+}
+
+fn busy(id: u32) -> String { format!("Another call is already waiting on session {id}. Use its result, then poll again.") }
+
+fn too_many_watches() -> String {
+    format!("{} commands of this chat are watched already. End a watch with an empty watch on its session_id first.", watch::PER_CHAT)
+}
+
+/// The user ends a watch in the strip, and the command goes on.
+#[tauri::command]
+pub fn command_watch_end(webview: Webview, chat: String, id: u32) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    end_watch(&chat, id);
+    Ok(())
+}
+
+pub(crate) fn end_watch(chat: &str, id: u32) {
+    end_watches(|s, _| s.owner == chat && s.id == id, "the user ended it");
+    crate::chat::interaction::wake_queue();
+}
+
+/// Tests only: end the chat's commands at once. The task that would see their end goes with the test.
+#[cfg(test)]
+pub(crate) fn drop_for_test(owner: &str) {
+    stop_owned(owner);
+    COMMANDS.lock().unwrap().running.retain(|s| s.owner != owner);
+}
+
+/// Tests only: the time of the chat's watches is up.
+#[cfg(test)]
+pub(crate) fn expire_watches_for_test(owner: &str) {
+    for s in COMMANDS.lock().unwrap().running.iter().filter(|s| s.owner == owner) {
+        if let Some(watch) = &mut s.state.lock().unwrap().watch { watch.expire(); }
+    }
+}
+
+/// Gemini hears of it with the next message or result; it is no news to go on with.
+fn end_watches(pick: impl Fn(&Session, &watch::Watch) -> bool, why: &str) {
+    let mut registry = COMMANDS.lock().unwrap();
+    let mut over = Vec::new();
+    for s in &registry.running {
+        let mut state = s.state.lock().unwrap();
+        // A command that is being stopped tells of its end itself.
+        if state.stop_reason.is_none() && state.watch.as_ref().is_some_and(|w| pick(s, w)) {
+            over.extend(state.watch.take().map(|w| (s.clone(), w)));
+        }
+    }
+    for (s, w) in &over {
+        let text = format!("The watch of command {} ({}) for {} ended because {why}. The command goes on.", s.id, summary(&action_scrub(&s.project), &s.command, 80), w.shown());
+        registry.completions.push(Completion { owner: s.owner.clone(), since: s.started_at, project: s.project.clone(), id: s.watch_id(), text,
+            session: Arc::downgrade(s), turn: None, news: None, asked: Vec::new(), watched: None });
+    }
+    drop(registry);
+    for (s, _) in over { s.keep(); s.event("updated"); }
+}
+
+#[cfg(harness)]
 fn sandbox_process(owner: &str, root: &Path, cwd: &Path,
     spawn: impl FnOnce(platform::sandbox::Launch) -> std::io::Result<platform::Process>,
 ) -> Result<platform::Process, String> {
@@ -505,9 +792,9 @@ pub(crate) async fn run_action(
                     return Err("The tool call expired while saving the check.".into());
                 }
                 if admit.harness {
-                    #[cfg(not(windows))]
+                    #[cfg(not(harness))]
                     return Err("Harness commands require Windows process containment.".into());
-                    #[cfg(windows)]
+                    #[cfg(harness)]
                     return sandbox_process(&admit.dest.chat, &admit.project, dir, |launch|
                         platform::spawn_program_with_policy(program, args, dir, false, Some(&launch.env), Some(launch.policy)));
                 }
@@ -560,6 +847,9 @@ fn start(
     if registry.running.len() >= MAX_SESSIONS {
         return Err(format!("{MAX_SESSIONS} commands are still running. Stop one with write_stdin (kill: true) first."));
     }
+    if options.watch.is_some() && registry.running.iter().filter(|s| s.owner == owner && s.is_watched()).count() >= watch::PER_CHAT {
+        return Err(too_many_watches());
+    }
     let platform::Process { job, process, output, input, .. } = spawn()?;
     let started = Instant::now();
     let started_at = crate::store::now();
@@ -577,12 +867,14 @@ fn start(
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed), owner: owner.to_string(), project: project.to_path_buf(),
         recall_id: crate::store::new_id(),
         turn, command: cmd.to_string(), action: action.is_some(), started_at,
-        started, keep_running: options.keep_running,
+        started, keep_running: options.keep_running, asked: Mutex::default(),
+        taken_back: AtomicBool::new(false),
+        background: AtomicBool::new(options.background || options.watch.is_some() && !options.keep_running),
         estimate: action.is_none().then(|| started + Duration::from_millis(options.expected_runtime_ms.unwrap_or(120_000).min(600_000))),
         check_id: action.as_ref().map(|job| job.check.id.clone()),
         folder: if folder.is_empty() { ".".into() } else { folder },
         state: Mutex::new(State { job: Some(job), output: Output::default(), stop_reason: None, finished: None,
-            last_output: started, expires }),
+            last_output: started, expires, watch: options.watch.map(|asked| watch::Watch::new(asked, action_scrub(project), turn)) }),
         done: Notify::new(),
         stdin: tokio::sync::Mutex::new(action.is_none().then(|| { #[cfg(windows)] { tokio::fs::File::from_std(std::os::windows::io::OwnedHandle::from(input).into()) } #[cfg(unix)] { tokio::fs::File::from_std(std::os::unix::io::OwnedFd::from(input).into()) } })),
         cursor: Arc::new(tokio::sync::Mutex::new(Cursor::default())),
@@ -596,6 +888,8 @@ fn start(
             let mut state = reader_session.state.lock().unwrap();
             state.output.push(&chunk[..n]);
             state.last_output = Instant::now();
+            let (total, now) = (state.output.total, state.last_output);
+            if let Some(watch) = &mut state.watch { watch.read(&chunk[..n], total, now); }
         }
     });
     session.event("started");
@@ -611,6 +905,7 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
         tick.tick().await;
         let expired = session.state.lock().unwrap().expires.filter(|e| Instant::now() >= e.at);
         if let Some(expiry) = expired { let _ = session.stop(expiry.reason); }
+        session.tell_watch();
         let (active, output_bytes) = {
             let state = session.state.lock().unwrap();
             (state.job.as_ref().expect("running command has a job").active(), state.output.total)
@@ -633,7 +928,8 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
         action.check
     });
     let at = crate::store::now();
-    let elapsed = session.started.elapsed().as_secs();
+    let took = session.started.elapsed();
+    let elapsed = took.as_secs();
     let drained = matches!(tokio::time::timeout(Duration::from_secs(2), &mut reader).await, Ok(Ok(())));
     let check = if let Some(check) = check {
         let _files = tools::FILES.lock().await;
@@ -666,49 +962,105 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
     } else {
         None
     };
+    let mut saved = false;
+    let mut watched = false;
     let completion = if session.turn.is_some() {
         let scrub = action_scrub(&session.project);
-        let (output, tail, reason) = {
-            let state = session.state.lock().unwrap();
-            (state.output.recall(&scrub), recent_lines(&state.output, Some(&scrub), true), state.stop_reason)
+        let (output, tail, reason, watch) = {
+            let mut state = session.state.lock().unwrap();
+            (state.output.recall(&scrub), recent_lines(&state.output, Some(&scrub), true), state.stop_reason, state.watch.take())
         };
+        watched = watch.is_some();
+        let turn = session.turn.max(watch.as_ref().and_then(|w| w.turn));
+        let asked = watch.as_ref().and_then(|w| w.reply.clone());
+        // What the watch found last and the command's end are one notice.
+        let found = watch.map(|mut watch| {
+            let last = watch.end(session.state.lock().unwrap().output.total);
+            match COMMANDS.lock().unwrap().take_watched(&session) { Some(mut waits) => { waits.join(last); waits } None => last }
+        });
         let id = &session.recall_id;
         let recall = match crate::chat::recall::save_output(&session.owner, id, &output) {
-            Ok(()) if !output.is_empty() => format!("\nUse recall with id command-{id} for more output."),
+            Ok(()) if !output.is_empty() => {
+                saved = true;
+                format!("\nUse recall with id command-{id} for more output.")
+            }
             Ok(()) => String::new(),
             Err(e) => {
                 crate::log::add(format!("recall: command output could not be saved ({e})"));
                 "\nRecall output could not be saved.".to_string()
             }
         };
-        let summary: String = scrub.text(&session.command).split_whitespace().collect::<Vec<_>>()
-            .join(" ").chars().take(160).collect();
+        let what = summary(&scrub, &session.command, 160);
         let status = reason.map(|r| r.message().to_owned())
             .or_else(|| exit_code.map(|code| format!("Exit code {code}.")))
             .unwrap_or_else(|| "Exit status unavailable.".into());
+        let mut news = (session.background() || watched).then(|| ended_news(&summary(&scrub, &session.command, 80), took, exit_code, reason, &tail)).flatten();
         let tail = if tail.is_empty() { tail } else { format!("\nLast output\n{tail}") };
-        let text = format!("Command {} ended [command-{id}] ({elapsed} s): {summary}\n{status}{tail}{recall}", session.id);
-        Some(Completion { owner: session.owner.clone(), project: session.project.clone(),
-            id: session.recall_id.clone(), text, session: Arc::downgrade(&session) })
+        let found = found.map_or_else(String::new, |found| {
+            let lines = found.lines();
+            if let Some(news) = &mut news {
+                news.text.push_str(&format!(" {}", found.sum()));
+                if !lines.is_empty() { news.output = format!("{lines}\n{tail}"); }
+            }
+            format!("\nIt was watched. {}{}{lines}", found.sum(), if lines.is_empty() { "" } else { "\n" })
+        });
+        let text = format!("Command {} ended [command-{id}] ({elapsed} s): {what}\n{status}{found}{tail}{recall}", session.id);
+        Some(Completion { owner: session.owner.clone(), since: session.started_at, project: session.project.clone(), id: session.recall_id.clone(), text,
+            session: Arc::downgrade(&session), turn, news, asked: asked.into_iter().collect(), watched: None })
     } else {
         None
     };
+    let kept = completion.is_some() && (session.background() || session.keep_running || watched);
     {
         let mut registry = COMMANDS.lock().unwrap();
-        registry.completions.extend(completion.filter(|c| crate::store::chat_exists(&c.owner)));
-        session.state.lock().unwrap().finished = Some(Finished { at, exit_code, check });
+        registry.completions.extend(completion.filter(|c| !session.taken_back.load(Ordering::Relaxed) && crate::store::chat_exists(&c.owner))
+            .map(|mut c| { c.asked.splice(0..0, session.asked.lock().unwrap().clone()); c }));
+        session.state.lock().unwrap().finished = Some(Finished { at, exit_code, check, saved });
         registry.finish(&session);
     }
     session.done.notify_waiters();
     session.event("ended");
+    if kept && crate::store::chat_exists(&session.owner) { wake::ended(&session.owner, &session.recall_id, exit_code); }
+    if session.background() || watched { crate::chat::interaction::wake_queue(); }
     drop(session.stdin.lock().await.take());
+}
+
+/// A command on one line for a list or a notice, at most `max` characters.
+fn summary(scrub: &Scrub, command: &str, max: usize) -> String {
+    let line = scrub.text(command).split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max { return line; }
+    line.chars().take(max - 1).chain(['…']).collect()
+}
+
+/// "45 s", "4 min", "1 h 5 min".
+fn ran(time: Duration) -> String {
+    let minutes = time.as_secs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => format!("{} s", time.as_secs()),
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// The line the thread shows for a background command that ended by itself or at its time limit. None when it was
+/// stopped: whoever stopped it knows.
+fn ended_news(what: &str, took: Duration, exit: Option<i32>, stopped: Option<StopReason>, output: &str) -> Option<News> {
+    let text = match (stopped, exit) {
+        (Some(StopReason::TotalLimit), _) => format!("{what} was stopped after {}, its time limit.", ran(took)),
+        (Some(_), _) => return None,
+        (None, Some(code)) => format!("{what} ended after {}, exit code {code}.", ran(took)),
+        (None, None) => format!("{what} ended after {}.", ran(took)),
+    };
+    Some(News { text, output: output.to_owned() })
 }
 
 pub async fn write_stdin(id: u64, owner: &str, project: &Path, chars: &str, kill: bool, yield_ms: Option<u64>) -> Result<Value, String> {
     let missing = || format!("No running command with session_id {id} in this project.");
     let id = u32::try_from(id).map_err(|_| format!("No running command with session_id {id}."))?;
     let session = COMMANDS.lock().unwrap().get(id, owner).filter(|s| s.project == project).ok_or_else(missing)?;
-    let cursor = session.cursor.clone().try_lock_owned().map_err(|_| missing())?;
+    let cursor = session.cursor.clone().try_lock_owned()
+        .map_err(|_| busy(id))?;
     if !cursor.yielded { return Err(missing()); }
     if kill {
         session.stop(StopReason::Tool)?;
@@ -746,12 +1098,37 @@ pub(crate) fn stop_owned(owner: &str) {
 
 pub(crate) fn forget_owned(owner: &str) {
     stop_owned(owner);
+    wake::forget(owner);
     COMMANDS.lock().unwrap().completions.retain(|c| c.owner != owner);
 }
 
 /// End the timed commands started in this turn, including commands with an MCP wait in progress.
 pub async fn kill_turn(turn: u64) {
     kill_where(|s| s.turn == Some(turn) && !s.keep_running, StopReason::Turn);
+}
+
+/// The user stopped a reply of this chat: the background commands and the watches since turn `since` end too.
+pub(crate) fn stop_background(owner: &str, since: u64) {
+    let since = |turn: Option<u64>| turn.is_none_or(|turn| turn >= since);
+    kill_where(|s| s.owner == owner && s.background() && !s.keep_running && since(s.turn), StopReason::User);
+    end_watches(|s, w| s.owner == owner && since(w.turn), "the user stopped your reply");
+}
+
+/// The user took back the chat's replies since `since` (Unix ms). Their background commands end, and nothing that
+/// their commands have to tell reaches the chat any more. What is older says it with the user's next message.
+pub(crate) fn taken_back(owner: &str, since: u64) {
+    let own = |s: &Session| s.owner == owner && s.started_at >= since;
+    {
+        let mut registry = COMMANDS.lock().unwrap();
+        registry.completions.retain(|c| c.owner != owner || c.since < since);
+        for s in registry.running.iter().filter(|s| own(s)) {
+            s.taken_back.store(true, Ordering::Relaxed);
+            s.state.lock().unwrap().watch = None;
+        }
+    }
+    kill_where(|s| own(s) && s.background() && !s.keep_running, StopReason::User);
+    end_watches(|s, _| s.owner == owner, "the user went back in the chat");
+    hush(owner);
 }
 
 fn kill_where(pick: impl Fn(&Session) -> bool, reason: StopReason) {
@@ -761,10 +1138,17 @@ fn kill_where(pick: impl Fn(&Session) -> bool, reason: StopReason) {
     }
 }
 
-pub(crate) fn turn_ended(turn: u64) {
+/// `asked`: how the reply went, for the background work it leaves.
+pub(crate) fn turn_ended(turn: u64, asked: &Config) {
     let end = Expiry::new(Instant::now(), crate::store::now(), TURN_END_LIMIT, StopReason::TurnEndLimit);
-    let registry = COMMANDS.lock().unwrap();
-    for s in registry.running.iter().filter(|s| s.turn == Some(turn) && !s.action && !s.keep_running) {
+    let mut registry = COMMANDS.lock().unwrap();
+    registry.completions.iter_mut().filter(|c| c.turn == Some(turn)).for_each(|c| c.asked.push(asked.clone()));
+    for s in &registry.running {
+        if let Some(watch) = s.state.lock().unwrap().watch.as_mut().filter(|w| w.turn == Some(turn)) { watch.reply = Some(asked.clone()); }
+    }
+    for s in registry.running.iter().filter(|s| s.turn == Some(turn)) {
+        *s.asked.lock().unwrap() = Some(asked.clone());
+        if s.action || s.keep_running || s.background() { continue; }
         let mut state = s.state.lock().unwrap();
         if state.job.is_some() && state.stop_reason.is_none() && state.expires.is_some_and(|e| e.at > end.at) {
             state.expires = Expiry::after_turn(state.expires, end);
@@ -780,7 +1164,7 @@ async fn wait(s: &Session, mut cursor: tokio::sync::OwnedMutexGuard<Cursor>, yie
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let scrub = (s.action || s.turn.is_some()).then(|| action_scrub(&s.project));
     let mut return_now = false;
-    let (state, now, (estimate, silent, prompt)) = loop {
+    let (mut state, now, (estimate, silent, prompt)) = loop {
         let done = s.done.notified();
         let stop = crate::chat::STOP_SIGNAL.notified();
         tokio::pin!(done, stop);
@@ -809,15 +1193,12 @@ async fn wait(s: &Session, mut cursor: tokio::sync::OwnedMutexGuard<Cursor>, yie
             _ = tick.tick(), if !s.action => {}
         }
     };
-    let (snapshot, seen) = if let Some(scrub) = &scrub {
-        model_output(&state.output, cursor.seen, state.finished.is_some(), scrub)
-    } else {
-        (state.output.since(cursor.seen), state.output.total)
-    };
-    cursor.seen = seen;
-    let output = if snapshot.dropped_bytes == 0 { clip(&snapshot.output) } else {
-        format!("[... {} bytes omitted ...]\n{}", snapshot.dropped_bytes, clip(&snapshot.output))
-    };
+    let cut = std::mem::take(&mut cursor.cut);
+    let output = shown(&state.output, &mut cursor, state.finished.is_some(), scrub.as_ref());
+    // A match that Gemini reads here is no news. In a cut output it may be missing.
+    let read = (!cursor.cut).then_some(cursor.seen);
+    cursor.cut |= cut;
+    if let (Some(seen), Some(watch)) = (read, &mut state.watch) { watch.read_to(seen); }
     cursor.yielded = state.finished.is_none();
     let mut result = match &state.finished {
         Some(status) => json!({ "exit_code": status.exit_code, "output": output }),
@@ -841,6 +1222,9 @@ async fn wait(s: &Session, mut cursor: tokio::sync::OwnedMutexGuard<Cursor>, yie
         },
     };
     if s.turn.is_some() { result["recall_output"] = json!(s.recall_id); }
+    if cursor.cut && state.finished.as_ref().is_some_and(|finished| finished.saved) {
+        result["notice"] = json!(format!("Part of the output was left out. Read more of it with recall, id command-{}, before you run the command again.", s.recall_id));
+    }
     if let Some(reason) = state.stop_reason {
         result["stopped"] = json!(true);
         result["stop_reason"] = json!(reason);
@@ -849,7 +1233,10 @@ async fn wait(s: &Session, mut cursor: tokio::sync::OwnedMutexGuard<Cursor>, yie
     if let Some(id) = &s.check_id {
         add_check(&mut result, id, state.finished.as_ref().and_then(|status| status.check.as_ref()));
     }
-    if state.finished.is_some() {
+    let finished = state.finished.is_some();
+    drop(state);
+    if let Some(seen) = read { COMMANDS.lock().unwrap().read_watched(s, seen); }
+    if finished {
         let _ = FINAL_READ.try_with(|held| held.replace(Some(cursor)));
     }
     Ok(result)
@@ -881,9 +1268,10 @@ fn add_check(result: &mut Value, id: &str, state: Option<&Result<checks::CheckSt
 }
 
 fn action_scrub(project: &Path) -> Scrub {
-    let mut private = crate::chat::account_details();
-    private.extend(std::env::var("USERNAME").ok().filter(|name| !name.is_empty()));
-    Scrub::new(project, std::env::var_os("USERPROFILE").map(PathBuf::from).as_deref(), &private)
+    let user = std::env::var("USERNAME").ok();
+    let domains: Vec<_> = ["USERDOMAIN", "COMPUTERNAME"].iter().filter_map(|name| std::env::var(name).ok()).collect();
+    Scrub::new(cfg!(windows), project, std::env::var_os("USERPROFILE").map(PathBuf::from).as_deref(),
+        &crate::chat::account_details(), user.as_deref(), &domains)
 }
 
 pub(crate) fn history_scrubber(project: &Path) -> impl Fn(&str) -> String {
@@ -892,22 +1280,8 @@ pub(crate) fn history_scrubber(project: &Path) -> impl Fn(&str) -> String {
 }
 
 pub(crate) fn private_output(project: &Path) -> impl Fn(&str) -> String {
-    let scrub = history_scrubber(project);
-    move |text| {
-        scrub(text).split_inclusive('\n').map(|line| {
-            let lower = line.to_ascii_lowercase();
-            if ["sapisid", "__secure-", "d2zjae", "snlmoe", "qkiaye", "ylro7b",
-                "pi9wob", "fdrfje", "gsessionid"].iter().any(|key| lower.contains(key)) {
-                hidden_line(line, "[A line with session data was left out]")
-            } else if crate::chat::has_absolute_path(line) || line.split_whitespace().any(|part| {
-                part.trim_start_matches(['\'', '"', '[', '(', '=']).starts_with('/')
-            }) {
-                hidden_line(line, "[A line with an absolute path was left out]")
-            } else {
-                line.to_owned()
-            }
-        }).collect()
-    }
+    let scrub = action_scrub(project);
+    move |text| scrub.private_text(text)
 }
 
 pub(crate) struct ScriptOutput {
@@ -925,7 +1299,7 @@ pub(crate) async fn capture_script(
     if std::time::Instant::now() >= deadline { return Ok(timeout()); }
     let shell = shell_path().map_err(|_| "The local shell is unavailable.")?;
     #[cfg(windows)]
-    let script = format!("[Console]::OutputEncoding=[Text.Encoding]::UTF8; $OutputEncoding=[Text.Encoding]::UTF8; {cmd}");
+    let script = platform::script(shell, cmd);
     #[cfg(windows)]
     let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &script];
     #[cfg(not(windows))]
@@ -1026,108 +1400,6 @@ pub(crate) async fn run_bang(command: &str, root: &Path) -> Result<crate::store:
     })
 }
 
-/// What an action's output must not carry to Google, and what stands in for it. Lines stay whole,
-/// so Gemini still sees where a test failed: the project folder becomes `.`, the user's folder `~`
-/// (both hold the Windows user name) and a known account name or email `[account]`.
-struct Scrub { paths: Vec<(String, &'static str)>, private: Vec<String> }
-
-impl Scrub {
-    fn text(&self, text: &str) -> String {
-        let mut private_key = false;
-        text.split_inclusive('\n').map(|line| self.record_line(line, &mut private_key)).collect()
-    }
-
-    fn record_line(&self, line: &str, private_key: &mut bool) -> String {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("-----begin ") && lower.contains("private key-----") { *private_key = true; }
-        if *private_key {
-            if lower.contains("-----end ") && lower.contains("private key-----") { *private_key = false; }
-            return hidden_line(line, "[A line with credentials was left out]");
-        }
-        // Saved history only: Gemini's live output keeps such lines (`token: string` in a grep is code).
-        static CREDENTIAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)(?:\b(?:authorization|cookie|set-cookie|(?:[a-z0-9_]+_)?(?:api[_-]?key|token|secret|password))\s*['\x22]?\s*[:=]\s*\S|\bbearer\s+[a-z0-9._~+/=-]{8,}|\b(?:gh[pousr]_|github_pat_|AIza|sk-|ya29\.)[a-z0-9_-]{12,}|\beyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+)").unwrap()
-        });
-        if CREDENTIAL.is_match(line) { return hidden_line(line, "[A line with credentials was left out]"); }
-        self.line(line)
-    }
-
-    fn new(project: &Path, home: Option<&Path>, private: &[String]) -> Self {
-        let mut paths = Vec::new();
-        for (path, with) in [(Some(project), "."), (home, "~")] {
-            let Some(path) = path else { continue };
-            let display = crate::browse::display_path(path);
-            let text = display.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-            if text.len() < 4 { continue; } // never a bare drive
-            let verbatim = match text.strip_prefix(r"\\") {
-                Some(unc) => format!(r"\\?\unc\{unc}"),
-                None => format!(r"\\?\{text}"),
-            };
-            paths.push((verbatim.replace('/', "\\"), with));
-            paths.push((verbatim.replace('\\', "/"), with));
-            paths.push((text.replace('/', "\\"), with));
-            paths.push((text.replace('\\', "/"), with));
-        }
-        let home_name = home.and_then(Path::file_name).and_then(|name| name.to_str());
-        Scrub { paths, private: private.iter().map(String::as_str).chain(home_name)
-            .map(str::to_ascii_lowercase).filter(|v| !v.is_empty()).collect() }
-    }
-
-    fn line(&self, line: &str) -> String {
-        let mut line = strip_controls(line);
-        for (path, with) in &self.paths { line = replace_ascii_ci(&line, path, with); }
-        for value in &self.private { line = replace_ascii_ci(&line, value, "[account]"); }
-        static USER_PATH: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r#"(?i)(^|[^a-z0-9])(?:[a-z]:[\\/]+(?:users|documents and settings)[\\/]+|/(?:home|users)/)[^\\/"'\r\n]+"#).unwrap()
-        });
-        if let std::borrow::Cow::Owned(redacted) = USER_PATH.replace_all(&line, "${1}[home]") { line = redacted; }
-        // A name with non-ASCII capitals that ASCII matching missed: leave the line out.
-        if self.private.iter().any(|value| line.to_lowercase().contains(&value.to_lowercase())) {
-            return hidden_line(&line, "[A line with account details was left out]");
-        }
-        // Other absolute paths stay (C:\Program Files\…, URLs): the user name, the one private part a
-        // path can hold, is already replaced above.
-        line
-    }
-}
-
-fn hidden_line(line: &str, message: &str) -> String {
-    format!("{message}{}", if line.ends_with('\n') { "\n" } else { "" })
-}
-
-/// Case-insensitive for ASCII letters, as Windows paths are; byte offsets stay valid because only
-/// ASCII bytes change case.
-fn replace_ascii_ci(hay: &str, needle: &str, with: &str) -> String {
-    let lower = hay.to_ascii_lowercase();
-    let mut out = String::with_capacity(hay.len());
-    let mut at = 0;
-    while let Some(i) = lower[at..].find(needle) {
-        out.push_str(&hay[at..at + i]);
-        out.push_str(with);
-        at += i + needle.len();
-    }
-    out.push_str(&hay[at..]);
-    out
-}
-
-/// Terminal colour and cursor codes and other control characters, removed (tab and line ends stay).
-fn strip_controls(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek() {
-                Some('[') => { chars.next(); for c in chars.by_ref() { if ('\x40'..='\x7e').contains(&c) { break; } } }
-                Some(']') => { chars.next(); while let Some(c) = chars.next() { if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) { break; } } }
-                _ => { chars.next(); }
-            }
-        } else if !c.is_control() || matches!(c, '\t' | '\r' | '\n') {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// A poll never exposes the tail of an unfinished or discarded line.
 fn model_output(output: &Output, seen: u64, finished: bool, scrub: &Scrub) -> (OutputSnapshot, u64) {
     let first = output.total - output.bytes.len() as u64;
@@ -1146,6 +1418,34 @@ fn model_output(output: &Output, seen: u64, finished: bool, scrub: &Scrub) -> (O
     (OutputSnapshot { output: text, dropped_bytes: first.saturating_sub(seen) }, start + len as u64)
 }
 
+/// The output Gemini has not seen yet. When part of it is gone from the buffer, the first lines still
+/// come from the kept start: a build's first error usually explains the rest.
+fn shown(output: &Output, cursor: &mut Cursor, finished: bool, scrub: Option<&Scrub>) -> String {
+    let from = cursor.seen;
+    let (snapshot, seen) = match scrub {
+        Some(scrub) => model_output(output, from, finished, scrub),
+        None => (output.since(from), output.total),
+    };
+    cursor.seen = seen;
+    let clipped = clip(&snapshot.output);
+    cursor.cut |= snapshot.dropped_bytes != 0 || clipped.len() != snapshot.output.len();
+    if snapshot.dropped_bytes == 0 {
+        return clipped;
+    }
+    let start = output.head.get(from as usize..).unwrap_or_default();
+    let start = &start[..start.iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1)];
+    if start.is_empty() {
+        return format!("[... {} bytes omitted ...]\n{clipped}", snapshot.dropped_bytes);
+    }
+    let start = String::from_utf8_lossy(start);
+    let start = scrub.map_or_else(|| start.to_string(), |scrub| start.split_inclusive('\n').map(|line| scrub.line(line)).collect());
+    let head: String = start.chars().take(MAX_OUT * 2 / 5).collect();
+    let length = snapshot.output.chars().count();
+    let tail: String = snapshot.output.chars().skip(length.saturating_sub(MAX_OUT * 3 / 5)).collect();
+    let omitted = (seen - from).saturating_sub((head.len() + tail.len()) as u64);
+    format!("{head}\n[... {omitted} bytes omitted ...]\n{tail}")
+}
+
 /// Keep the start and the end of long output; the end usually holds the error.
 fn clip(s: &str) -> String {
     let n = s.chars().count();
@@ -1155,12 +1455,10 @@ fn clip(s: &str) -> String {
     format!("{head}\n[... {} characters omitted ...]\n{tail}", n - MAX_OUT)
 }
 
-#[cfg(all(test, windows))]
-mod tests {
+/// What needs no process, so it runs on every system.
+#[cfg(test)]
+mod output_tests {
     use super::*;
-
-    use ::windows::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT}, System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject}};
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
     #[test]
     fn possible_prompt_requires_a_short_unfinished_prompt_like_line() {
@@ -1187,7 +1485,7 @@ mod tests {
         let now = Instant::now();
         let estimate = Some(now + Duration::from_secs(2));
         let mut state = State { job: None, output: Output::default(), stop_reason: None,
-            finished: None, last_output: now, expires: None };
+            finished: None, last_output: now, expires: None, watch: None };
         state.output.push(b"Continue?");
         let mut cursor = Cursor::default();
         assert_eq!(cursor.signals(estimate, &state, now), (false, false, None));
@@ -1219,6 +1517,20 @@ mod tests {
     }
 
     #[test]
+    fn only_a_command_that_ended_by_itself_or_at_its_time_limit_is_news() {
+        let news = |exit, stopped| ended_news("npm test", Duration::from_secs(250), exit, stopped, "tail").map(|n| n.text);
+        assert_eq!(news(Some(1), None).unwrap(), "npm test ended after 4 min, exit code 1.");
+        assert_eq!(news(None, None).unwrap(), "npm test ended after 4 min.");
+        assert_eq!(news(Some(1), Some(StopReason::TotalLimit)).unwrap(), "npm test was stopped after 4 min, its time limit.");
+        for stopped in [StopReason::User, StopReason::Tool, StopReason::Turn] { assert_eq!(news(Some(1), Some(stopped)), None); }
+        let times = [0, 59, 60, 3_599, 3_600, 3_900].map(|s| ran(Duration::from_secs(s)));
+        assert_eq!(times, ["0 s", "59 s", "1 min", "59 min", "1 h", "1 h 5 min"]);
+        let scrub = Scrub::new(true, Path::new(r"C:\Users\Alice\project"), Some(Path::new(r"C:\Users\Alice")), &[], None, &[]);
+        assert_eq!(summary(&scrub, "cd C:\\Users\\Alice\\project\n  npm   test", 80), r"cd . npm test");
+        assert_eq!(summary(&scrub, &"é".repeat(90), 80).chars().count(), 80);
+    }
+
+    #[test]
     fn completions_are_delivered_once_in_the_owning_chat_and_project() {
         let _store = crate::store::TEST_STORE.lock().unwrap();
         let fixture = crate::agent_files::tests::Fixture::new();
@@ -1227,8 +1539,8 @@ mod tests {
         let registered = crate::store::add_project(project.display().to_string());
         let chat = crate::store::start_turn(None, &[], None, &registered.id, "Prompt", Default::default(), None).unwrap();
         let other = crate::store::start_turn(None, &[], None, &registered.id, "Other", Default::default(), None).unwrap();
-        let item = |id: &str| Completion { owner: chat.clone(), project: project.clone(),
-            id: id.into(), text: id.into(), session: Weak::new() };
+        let item = |id: &str| Completion { owner: chat.clone(), since: 0, project: project.clone(),
+            id: id.into(), text: id.into(), session: Weak::new(), turn: None, news: None, asked: vec![], watched: None };
         COMMANDS.lock().unwrap().completions.extend([item("final-read"), item("unseen")]);
         assert!(completions(&other, project, None).text().is_none());
         assert!(completions(&chat, &project.join("another-project"), None).text().is_none());
@@ -1255,8 +1567,8 @@ mod tests {
         output.push(b"hello C:\\Users\\Alice\\project\\a.txt\n");
         output.push("discarded logs\n".repeat(8_000).as_bytes());
         output.push(b"last C:\\Users\\Alice\\Downloads\\file alice@example.test\nforeign C:\\Users\\Bob\\file\nAPI_TOKEN=private-value\n-----BEGIN PRIVATE KEY-----\nprivate-key-body\n-----END PRIVATE KEY-----\n");
-        let scrub = Scrub::new(Path::new(r"C:\Users\Alice\project"), Some(Path::new(r"C:\Users\Alice")),
-            &["alice@example.test".into()]);
+        let scrub = Scrub::new(true, Path::new(r"C:\Users\Alice\project"), Some(Path::new(r"C:\Users\Alice")),
+            &["alice@example.test".into()], None, &[]);
         let recorded = crate::chat::recall::clip_output(&output.recall(&scrub));
         assert!(recorded.len() <= MAX_BUF);
         assert!(recorded.starts_with(r"hello .\a.txt"));
@@ -1275,6 +1587,123 @@ mod tests {
         assert!(scrub.text("src/a.ts:3:  token: string;
 ").starts_with("[A line with credentials"));
     }
+
+    #[test]
+    fn cut_output_keeps_its_first_and_last_lines_and_never_repeats_any() {
+        let scrub = Scrub::new(true, Path::new(r"C:\Users\Alice\project"), Some(Path::new(r"C:\Users\Alice")), &[], None, &[]);
+        let log: String = (0..30_000).map(|n| format!("line {n}\n")).collect();
+        let mut output = Output::default();
+        output.push(b"error in C:\\Users\\Alice\\project\\a.rs\n");
+        output.push(log.as_bytes());
+        for scrub in [Some(&scrub), None] {
+            let mut cursor = Cursor::default();
+            let text = shown(&output, &mut cursor, true, scrub);
+            assert!(text.starts_with(if scrub.is_some() { "error in .\\a.rs\nline 0\n" } else { "error in C:" }), "{}", &text[..80]);
+            assert!(text.ends_with("line 29999\n") && cursor.cut);
+            assert!(text.chars().count() < MAX_OUT + 60 && text.matches("bytes omitted").count() == 1);
+            assert_eq!(shown(&output, &mut cursor, true, scrub), "", "nothing new");
+        }
+        // A poll that saw the start gets what came after it, and one past the kept start only the end.
+        let from = |seen| shown(&output, &mut Cursor { seen, ..Default::default() }, true, Some(&scrub));
+        assert!(from(37).starts_with("line 0\nline 1\n"), "{}", &from(37)[..60]);
+        assert!(from(MAX_BUF as u64).starts_with("[... "));
+        // A middle that is only shortened counts as cut too; short output does not.
+        let mut cursor = Cursor::default();
+        let mut output = Output::default();
+        output.push(&log.as_bytes()[..MAX_OUT - 5]);
+        shown(&output, &mut cursor, true, Some(&scrub));
+        assert!(!cursor.cut);
+        output.push(log.as_bytes().get(..MAX_OUT + 500).unwrap());
+        assert!(shown(&output, &mut cursor, true, Some(&scrub)).contains("characters omitted") && cursor.cut);
+    }
+
+    #[test]
+    fn a_long_result_says_how_to_read_the_rest() {
+        let _store = crate::store::TEST_STORE.lock().unwrap();
+        let fixture = crate::agent_files::tests::Fixture::new();
+        let project = fixture.0.canonicalize().unwrap();
+        crate::store::load(project.join("chats.json")).unwrap();
+        let registered = crate::store::add_project(project.display().to_string());
+        let chat = crate::store::start_turn(None, &[], None, &registered.id, "Prompt", Default::default(), None).unwrap();
+        let run = |count: u32| {
+            let command = if cfg!(windows) { format!("1..{count}") } else { format!("seq 1 {count}") };
+            tauri::async_runtime::block_on(async {
+                let session = start(&command, &project, &chat, &project, Some(77), None, RuntimeOptions::default(),
+                    || platform::spawn(&command, &project).map_err(|e| e.to_string())).unwrap();
+                let cursor = session.cursor.clone().try_lock_owned().unwrap();
+                wait(&session, cursor, MAX_YIELD_MS).await.unwrap()
+            })
+        };
+        let result = run(40_000);
+        assert_eq!(result["exit_code"], 0, "{result}");
+        let output = result["output"].as_str().unwrap().replace('\r', "");
+        assert!(output.starts_with("1\n2\n3\n") && output.ends_with("39999\n40000\n"), "{output}");
+        let id = format!("command-{}", result["recall_output"].as_str().unwrap());
+        assert!(result["notice"].as_str().unwrap().contains(&id));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let more = crate::chat::recall::call(&chat, &project, &json!({ "id": id }), deadline).unwrap();
+        assert!(more["text"].as_str().unwrap().starts_with("1\n2\n3\n") || more["text"].as_str().unwrap().starts_with("1\r\n"));
+        assert!(run(10).get("notice").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_poll_hears_that_the_first_still_waits() {
+        let dir = std::env::temp_dir();
+        let (wait, owner) = (if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" }, "busy-poll-test");
+        let started = exec(wait, &dir, owner, &dir, Some(100), RuntimeOptions::default()).await.unwrap();
+        let id = started["session_id"].as_u64().unwrap();
+        let session = COMMANDS.lock().unwrap().get(id as u32, owner).unwrap();
+        let first = session.cursor.clone().lock_owned().await;
+        let busy = write_stdin(id, owner, &dir, "", false, Some(100)).await.unwrap_err();
+        assert!(busy.starts_with(&format!("Another call is already waiting on session {id}.")), "{busy}");
+        assert!(write_stdin(id, "another-chat", &dir, "", false, Some(100)).await.unwrap_err().starts_with("No running command"));
+        drop(first);
+        assert_eq!(write_stdin(id, owner, &dir, "", true, None).await.unwrap()["stop_reason"], "tool");
+    }
+
+    #[test]
+    fn output_keeps_the_tail_and_counts_discarded_bytes() {
+        let mut buffer = Output::default();
+        buffer.push(b"head");
+        buffer.push(&vec![b'x'; MAX_BUF - 2]);
+        buffer.push(b"tail");
+        let all = buffer.since(0);
+        assert_eq!(all.output.len(), MAX_BUF);
+        assert_eq!(all.dropped_bytes, 6);
+        assert!(all.output.ends_with("tail"));
+        let since = buffer.since(buffer.total - 4);
+        assert_eq!(since.output, "tail");
+        assert_eq!(since.dropped_bytes, 0);
+    }
+
+    #[test]
+    fn project_action_output_keeps_lines_and_hides_the_user_name_and_accounts() {
+        let scrub = Scrub::new(true, Path::new(r"\\?\C:\Users\Alice\project"), Some(Path::new(r"C:\Users\Alice")),
+            &["alice@example.com".to_owned()], None, &[]);
+        let mut buffer = Output::default();
+        buffer.push(b"src/main.rs\nat test (C:\\Users\\ali");
+        let (first, cursor) = model_output(&buffer, 0, false, &scrub);
+        assert_eq!(first.output, "src/main.rs\n", "an unfinished line waits");
+        buffer.push(b"ce\\PROJECT\\x.test.js:5:3)\n\x1b[31mFAIL\x1b[0m c:/users/alice/other/y.js\nAccount: Alice@");
+        let (second, cursor) = model_output(&buffer, cursor, false, &scrub);
+        assert_eq!(second.output, "at test (.\\x.test.js:5:3)\nFAIL ~/other/y.js\n");
+        buffer.push(b"Example.com");
+        let (last, _) = model_output(&buffer, cursor, true, &scrub);
+        assert_eq!(last.output, "Account: [account]");
+        assert_eq!(scrub.line(r"\\?\C:\Users\Alice\project\test.rs"), r".\test.rs");
+        assert_eq!(scrub.line("Alice: failed"), "[account]: failed");
+        for kept in [r"D:\cache\file", "  -> Local: http://localhost:5180/", r"C:\Program Files\nodejs\node.exe"] {
+            assert_eq!(scrub.line(kept), kept, "a line without private details stays whole");
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    use ::windows::Win32::{Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT}, System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject}};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
 
     fn nested_shell(script: &str) -> String {
         use base64::Engine;
@@ -1385,41 +1814,6 @@ mod tests {
         drop(job); // The same final-handle close that Windows performs when the app exits.
         for process in [&process, &child, &grandchild] {
             assert_eq!(unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 5_000) }, WAIT_OBJECT_0);
-        }
-    }
-
-    #[test]
-    fn output_keeps_the_tail_and_counts_discarded_bytes() {
-        let mut buffer = Output::default();
-        buffer.push(b"head");
-        buffer.push(&vec![b'x'; MAX_BUF - 2]);
-        buffer.push(b"tail");
-        let all = buffer.since(0);
-        assert_eq!(all.output.len(), MAX_BUF);
-        assert_eq!(all.dropped_bytes, 6);
-        assert!(all.output.ends_with("tail"));
-        let since = buffer.since(buffer.total - 4);
-        assert_eq!(since.output, "tail");
-        assert_eq!(since.dropped_bytes, 0);
-    }
-
-    #[test]
-    fn project_action_output_keeps_lines_and_hides_the_user_name_and_accounts() {
-        let scrub = Scrub::new(Path::new(r"\\?\C:\Users\Alice\project"), Some(Path::new(r"C:\Users\Alice")), &["alice@example.com".to_owned()]);
-        let mut buffer = Output::default();
-        buffer.push(b"src/main.rs\nat test (C:\\Users\\ali");
-        let (first, cursor) = model_output(&buffer, 0, false, &scrub);
-        assert_eq!(first.output, "src/main.rs\n", "an unfinished line waits");
-        buffer.push(b"ce\\PROJECT\\x.test.js:5:3)\n\x1b[31mFAIL\x1b[0m c:/users/alice/other/y.js\nAccount: Alice@");
-        let (second, cursor) = model_output(&buffer, cursor, false, &scrub);
-        assert_eq!(second.output, "at test (.\\x.test.js:5:3)\nFAIL ~/other/y.js\n");
-        buffer.push(b"Example.com");
-        let (last, _) = model_output(&buffer, cursor, true, &scrub);
-        assert_eq!(last.output, "Account: [account]");
-        assert_eq!(scrub.line(r"\\?\C:\Users\Alice\project\test.rs"), r".\test.rs");
-        assert_eq!(scrub.line("Alice: failed"), "[account]: failed");
-        for kept in [r"D:\cache\file", "  -> Local: http://localhost:5180/", r"C:\Program Files\nodejs\node.exe"] {
-            assert_eq!(scrub.line(kept), kept, "a line without private details stays whole");
         }
     }
 

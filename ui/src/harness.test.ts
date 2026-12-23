@@ -91,7 +91,7 @@ describe('starting a run', () => {
     expect(calm.text).toContain('the run shows the usage it saw');
     expect(harnessEstimate(null, 90, 95, 'Neon Medium').text).toContain('4 to 9 Neon Medium prompts');
     expect(calm.text).toContain('Your 5-hour window is at 22% and this week at 40%.');
-    // Defaults (owner, 2026-12-12): 90 % of the window, 95 % of the week.
+    // Defaults: 90 % of the window, 95 % of the week.
     expect(harnessEstimate({ current: { used: 89 } }).waits).toBe(false);
     expect(harnessEstimate({ current: { used: 90 } }).waits).toBe(true);
     expect(harnessEstimate({ current: { used: 10 }, weekly: { used: 95 } }).waits).toBe(true);

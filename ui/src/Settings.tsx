@@ -7,14 +7,15 @@ import { AccountsSettings } from './Accounts';
 import { Instructions } from './AgentFiles';
 import { HarnessLimits, IfDeveloper } from './HarnessViews';
 import { ProjectActions } from './Actions';
+import { Notice } from './Composer';
 import { PermissionRulesSettings } from './PermissionRules';
 import { PrivacySettings } from './Privacy';
 import { SchedulesSettings } from './Schedules';
 import { StorageSettings } from './Storage';
-import type { Perm, Theme } from './tauri';
-import { connView, hasUsage, keyRowsFor, PERM_ICON, PERM_TONE, PERMS, resetText, tokenCount } from './logic';
+import type { Theme } from './tauri';
+import { connView, hasUsage, keyRowsFor, NEW_CHAT_PERMS, PERM_ICON, PERM_TONE, PERMS, resetText, tokenCount } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
+import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
 import { Button, cx, IconButton, Link, Mark, Safe, Segmented, Toggle, type Segment } from './ui';
 import { REPORT_NOTE, ReportProblem } from './Launch';
 
@@ -27,7 +28,7 @@ const SECTIONS: { id: SettingsSection; label: string; subtitle: string; icon: ty
   { id: 'schedules', label: 'Schedules', subtitle: 'Tasks that run again and again in a project, while Progravity is open.', icon: Clock },
   { id: 'connection', label: 'Connection', subtitle: 'How Gemini reaches this app, and how other programs on this computer can use it.', icon: Globe },
   { id: 'usage', label: 'Usage', subtitle: "Your Gemini plan's usage limits and when they reset.", icon: Gauge },
-  { id: 'storage', label: 'Storage', subtitle: 'How much room the app takes on this computer, and what can be removed.', icon: HardDrive },
+  { id: 'storage', label: 'Storage', subtitle: 'Chats you deleted, how much room the app takes on this computer, and what can be removed.', icon: HardDrive },
   { id: 'privacy', label: 'Privacy', subtitle: 'How Progravity handles local files, Google data, and network traffic.', icon: Shield },
   { id: 'about', label: 'About', subtitle: 'Version, updates, diagnostics and keyboard shortcuts.', icon: Info },
 ];
@@ -82,7 +83,7 @@ export function Row({ label, text, children }: { label: string; text?: ReactNode
 function General() {
   const { theme, enterSends, newChatMode, zoom, toTray } = useApp(useShallow(s => ({ theme: s.theme, enterSends: s.enterSends, newChatMode: s.newChatMode, zoom: s.zoom, toTray: s.core?.settings.closeToTray ?? true })));
   const modeItems = [{ value: 'last' as NewChatMode, label: 'Last used' },
-    ...(['plan', 'ask', 'accept_edits'] as const).map(p => { const I = PERM_ICON[p as Perm]; return { value: p as NewChatMode, label: PERMS[p].label, icon: <I size={13} className={PERM_TONE[p]} /> }; })];
+    ...NEW_CHAT_PERMS.map(p => { const I = PERM_ICON[p]; return { value: p as NewChatMode, label: PERMS[p].label, icon: <I size={13} className={PERM_TONE[p]} /> }; })];
   return (
     <>
       <Group title="Appearance">
@@ -109,13 +110,15 @@ function General() {
         <Row label="Enter sends the message" text={enterSends ? 'Shift+Enter starts a new line. Ctrl+Enter also sends.' : 'Ctrl+Enter sends; Enter starts a new line.'}>
           <Toggle label="Enter sends the message" checked={enterSends} onChange={setEnterSends} />
         </Row>
-        <Row label="Mode for new chats" text="Auto is never the default for a new chat; choose it in the message box when you want it.">
+        <Row label="Mode for new chats" text={newChatMode === 'last' ? 'The mode you used last. Auto and Full access do not count: you choose those in each chat.'
+          : 'Every new chat starts in this mode. Each chat keeps the mode you choose in it.'}>
           <Segmented<NewChatMode> label="Mode for new chats" value={newChatMode} onChange={setNewChatMode} items={modeItems} />
         </Row>
       </Group>
       <Notifications />
       <LongChats />
       <GeminiNotebooks />
+      <BackgroundWork />
       <Subagents />
       <Performance />
     </>
@@ -181,6 +184,23 @@ function GeminiNotebooks() {
   );
 }
 
+/** Whether background work that ends may start a reply (chat/wake.rs). */
+function BackgroundWork() {
+  const core = useApp(s => s.core);
+  if (!core) return null;
+  const on = core.settings.wakeChats ?? true;
+  const label = 'Let Gemini go on by itself when background work ends';
+  return (
+    <Group title="Background work">
+      <Row label={label} text={on
+        ? 'When a long build or test that Gemini left running ends, or a log it watches shows a line it looks for, Gemini reads that and goes on, in the mode of the chat. This uses your Gemini limit. After 5 replies in a row it waits for you.'
+        : 'The result waits and goes with your next message.'}>
+        <Toggle label={label} checked={on} onChange={v => void setWakeChats(v)} />
+      </Row>
+    </Group>
+  );
+}
+
 const REPLIES: Segment<NotificationChoices['replies']>[] = [
   { value: 'never', label: 'Never' }, { value: 'background', label: 'In the background' }, { value: 'always', label: 'Always' },
 ];
@@ -240,7 +260,7 @@ export function RelaySteps({ again }: { again?: boolean }) {
     e.preventDefault();
     const t = token.trim();
     if (!t) { useApp.setState({ relayStatus: 'Paste a Cloudflare API token first.' }); return; }
-    setToken(''); // the page forgets it at once; the core keeps it encrypted (ADR 0019)
+    setToken(''); // the page forgets it at once; the core keeps it encrypted
     void setupRelay(t);
   };
   return (
@@ -408,7 +428,7 @@ function Usage() {
   const usage = useApp(s => s.usage);
   return (
     <>
-      <Group title="Gemini limits" note="Read from Gemini's usage endpoint after each reply.">
+      <Group title="Gemini limits" note="Read from Gemini after each reply.">
         {hasUsage(usage) ? (
           <>
             <Meter label="Current" used={usage.current.used} reset={resetText(usage.current.resets)} />
@@ -432,7 +452,11 @@ const KEYS: [string, string][] = [
   ['F6', 'Move between sidebar, chat, message box and panel (Shift for back)'],
   ['Ctrl =', 'Larger text'], ['Ctrl −', 'Smaller text'], ['Ctrl 0', 'Text at 100%'], ['Ctrl ,', 'Settings'], ['Esc', 'Close Settings'],
   ['Ctrl Enter', 'Send (Enter too, unless turned off in General)'], ['Shift Enter', 'New line'],
-  ['Enter', 'Allow, on a focused approval card'], ['Esc', 'Deny, on a focused approval card'], ['Ctrl /', 'This list of shortcuts'],
+  ['Ctrl Enter', 'Allow what Gemini asks for, with an empty message box'], ['Esc', 'Deny what Gemini asks for, with an empty message box'],
+  ['Enter', 'Steer Gemini with a typed message while it works'], ['Tab', 'Queue a typed message while Gemini works'],
+  ['Alt ↑', 'Move a waiting message up'], ['Alt ↓', 'Move a waiting message down'],
+  ['@', 'Mention a file, in the message box'], ['/', 'Commands, at the start of a message'],
+  ['F2', 'Rename a chat, in the sidebar'], ['Ctrl /', 'This list of shortcuts'],
 ];
 
 function KeyRows({ dense, query = '' }: { dense?: boolean; query?: string }) {
@@ -544,6 +568,12 @@ function About() {
   );
 }
 
+/** What went wrong or well on this page, kept in view while the page scrolls. */
+function PageNotice() {
+  const here = useApp(s => s.noticeIn === 'settings' && !!s.notice);
+  return here ? <div className="pointer-events-none sticky bottom-0 z-10 mx-auto max-w-[700px] px-8 pb-5 max-[559px]:px-4"><Notice /></div> : null;
+}
+
 export function SettingsPage() {
   const section = useApp(s => s.section);
   const meta = SECTIONS.find(s => s.id === section)!;
@@ -565,9 +595,10 @@ export function SettingsPage() {
         {section === 'usage' && <Usage />}
         {section === 'storage' && <StorageSettings />}
         {section === 'privacy' && <PrivacySettings />}
-</Safe>
         {section === 'about' && <About />}
+</Safe>
       </div>
+      <PageNotice />
     </div>
   );
 }

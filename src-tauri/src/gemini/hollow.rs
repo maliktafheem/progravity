@@ -7,7 +7,7 @@
 //! MCP tool turns, live looks, usage reads, and parallel subagents multiplex over `processSession`
 //! with `TrySuspend` idle sleep and zero extra pages.
 //!
-//! Security invariant (AGENTS.md §2, ADR 0023):
+//! Security invariant:
 //! - Google cookies, WIZ tokens, `SAPISIDHASH` headers, and WebChannel session IDs
 //!   (`gsessionid`, `SID`) stay strictly inside `hollow.js` and never cross IPC into Rust.
 //! - Raw downlink frames carry the account's approximate location. They reach Rust only through
@@ -98,13 +98,16 @@ pub fn next_stream_id() -> u64 {
     NEXT_STREAM_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// Abort and remove an active in-page stream (bounded to 2 s so Stop can never hang).
-pub async fn close_stream(app: &AppHandle, stream_id: &str) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        run_step(app, "close_stream", json!({ "id": stream_id })),
-    )
-    .await;
+/// The newest streams whose `start_turn` was handed to the page.
+static STARTED: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Abort and remove an in-page stream, or a start still on its way (bounded to 2 s so Stop can
+/// never hang). Returns whether the prompt was posted, or None when nobody can tell (the page went
+/// away with it).
+pub async fn close_stream(app: &AppHandle, stream_id: &str) -> Option<bool> {
+    let closed = tokio::time::timeout(Duration::from_secs(2), run_step(app, "close_stream", json!({ "id": stream_id }))).await;
+    if !STARTED.lock().unwrap().iter().any(|id| id == stream_id) { return Some(false); }
+    closed.ok()?.ok()?["posted"].as_bool()
 }
 
 /// Gemini joins the short lines it writes between tool calls with no space ("Checking the file
@@ -322,7 +325,7 @@ pub struct HollowProgress {
     pub done: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HollowTurnResult {
     pub ok: bool,
@@ -346,7 +349,7 @@ pub struct HollowTurnResult {
     pub linked_connectors: Vec<String>,
     pub tool_calls: Vec<(String, String, i64)>,
     /// Gemini applied one of the account's own skills (Customize › Skills) in this turn: its own
-    /// `expand_skills` call came in some frame (live 2026-12-19, docs/research/gemini-ideas-2026-12-19.md).
+    /// `expand_skills` call came in some frame (live 2026-12-19).
     pub skills: bool,
     pub announced_entries: Vec<usize>,
     pub status_error: Option<String>,
@@ -410,7 +413,7 @@ pub async fn open(app: &AppHandle) -> Result<(), String> {
         Some(id) => builder.profile_identifier(id),
         None => builder,
     };
-    let w = builder.build().map_err(|e| e.to_string())?;
+    let w = builder.build().map_err(host_failed)?;
     if let Some(id) = profile {
         if let Err(e) = super::verify_profile(&w, id).await {
             let _ = super::destroy_window(&w).await;
@@ -420,17 +423,13 @@ pub async fn open(app: &AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
         let crash_app = app.clone();
-        if let Err(e) = super::recovery::watch_process(&w, move |_kind| {
-            HOLLOW_CRASHED.store(true, Ordering::SeqCst);
-            HOLLOW_CRASH_NOTIFY.notify_waiters();
-            crate::log::add("hollow: renderer process failed; closing hollow host for clean recovery".into());
-            let app = crash_app.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = close(&app).await;
-            });
+        if let Err(e) = super::recovery::watch_process(&w, move |kind| match host_failure(kind.0) {
+            HostFailure::Harmless => {}
+            HostFailure::Hang => { tauri::async_runtime::spawn(check_hang(crash_app.clone())); }
+            HostFailure::Gone => host_lost(&crash_app),
         }) {
             let _ = super::destroy_window(&w).await;
-            return Err(format!("Could not watch hollow host process: {e}"));
+            return Err(host_failed(e));
         }
     }
     #[cfg(windows)]
@@ -443,33 +442,106 @@ pub async fn open(app: &AppHandle) -> Result<(), String> {
     {
         if let Err(e) = w.with_webview(install_asset_stripper) {
             let _ = super::destroy_window(&w).await;
-            return Err(e.to_string());
+            return Err(host_failed(e));
         }
     }
     let target: tauri::Url = HOLLOW_HOST_URL.parse().expect("hollow host URL");
     if let Err(e) = w.navigate(target) {
         let _ = super::destroy_window(&w).await;
-        return Err(e.to_string());
+        return Err(host_failed(e));
     }
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let loaded = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if let Ok(v) = run_step(app, "ping", json!({})).await {
-                if v.get("ok").and_then(Value::as_bool) == Some(true)
-                    && v.get("pathname").and_then(Value::as_str) == Some("/app")
-                {
-                    break;
-                }
-            }
+            if let Some(loaded) = run_step(app, "ping", json!({})).await.ok().and_then(|v| page_loaded(&v)) { break loaded; }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .map_err(|_| "Hollow host did not load /app within 30 seconds".to_string())?;
+    .unwrap_or(Err(SLOW_LOAD));
+    if let Err(said) = loaded {
+        append_hollow_log(if said == SLOW_LOAD { "host load_timeout" } else { "host offline" });
+        let _ = super::destroy_window(&w).await;
+        return Err(said.into());
+    }
     HOLLOW_SUSPENDED.store(false, Ordering::SeqCst);
     HOLLOW_PRIMED.store(false, Ordering::SeqCst);
     *ACTIVE_ACCOUNT.lock().unwrap() = Some(account_id);
     touch_activity();
     Ok(())
+}
+
+/// What a "process failed" notice of the hidden page's WebView2 means for it.
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum HostFailure { Harmless, Hang, Gone }
+
+/// By `COREWEBVIEW2_PROCESS_FAILED_KIND`: the browser (0) or the page's own renderer (1) exited, or
+/// the renderer stopped answering (2). WebView2 replaces every other process by itself: a frame's
+/// renderer, the GPU process after a driver reset, a utility process.
+#[cfg(any(windows, test))]
+fn host_failure(kind: i32) -> HostFailure {
+    match kind {
+        0 | 1 => HostFailure::Gone,
+        2 => HostFailure::Hang,
+        _ => HostFailure::Harmless,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_browser_or_page_renderer_exit_ends_the_host() {
+    let of = |kinds: &[i32]| kinds.iter().map(|k| host_failure(*k)).collect::<Vec<_>>();
+    assert_eq!(of(&[0, 1, 2]), [HostFailure::Gone, HostFailure::Gone, HostFailure::Hang]);
+    assert!(of(&[3, 4, 5, 6, 7, 8, 9, 42]).iter().all(|f| *f == HostFailure::Harmless));
+}
+
+/// Ends every step under way and closes the host, so the next one opens a clean page.
+#[cfg(windows)]
+fn host_lost(app: &AppHandle) {
+    HOLLOW_CRASHED.store(true, Ordering::SeqCst);
+    HOLLOW_CRASH_NOTIFY.notify_waiters();
+    crate::log::add("hollow: page process failed; closing hollow host for clean recovery".into());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = close(&app).await;
+    });
+}
+
+/// A renderer that stopped answering gets the same 30 s as Gemini's own page (recovery.rs) to come
+/// back. A page that closes meanwhile answers with an error, which is not a hang.
+#[cfg(windows)]
+async fn check_hang(app: AppHandle) {
+    static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if CHECKING.swap(true, Ordering::SeqCst) { return; }
+    let answer = super::cdp_in(&app, HOLLOW_LABEL, "Runtime.evaluate".into(), json!({ "expression": "1" }));
+    let hung = tokio::time::timeout(Duration::from_secs(30), answer).await.is_err();
+    CHECKING.store(false, Ordering::SeqCst);
+    crate::log::add(format!("hollow: page stopped answering, {}", if hung { "still silent after 30 s" } else { "answered again" }));
+    if hung { host_lost(&app); }
+}
+
+const OFFLINE: &str = "There is no connection to Gemini. Check your internet connection, then press Try again.";
+const SLOW_LOAD: &str = "Gemini did not load within 30 seconds. Check your internet connection, then press Try again.";
+
+/// What `ping` says about the page being opened: loaded, the browser's own error page in its place
+/// (no connection, so waiting longer is no use), or still loading.
+fn page_loaded(ping: &Value) -> Option<Result<(), &'static str>> {
+    if ping["offline"] == true { return Some(Err(OFFLINE)); }
+    (ping["ok"] == true && ping["pathname"] == "/app").then_some(Ok(()))
+}
+
+/// Windows or WebView2 could not make the hidden page.
+fn host_failed(e: impl std::fmt::Display) -> String {
+    crate::log::add(format!("engine: hidden page: {e}"));
+    "Gemini's page could not start. Try again. If it stays, restart Progravity.".into()
+}
+
+#[cfg(test)]
+#[test]
+fn the_browsers_error_page_ends_the_wait_for_gemini() {
+    assert_eq!(page_loaded(&json!({ "ok": true, "pathname": "blank", "offline": false })), None);
+    assert_eq!(page_loaded(&json!({ "ok": true, "pathname": "/", "offline": true })), Some(Err(OFFLINE)));
+    assert_eq!(page_loaded(&json!({ "ok": true, "pathname": "/app", "offline": false })), Some(Ok(())));
 }
 
 /// Suspend the hidden hollow host (`SetIsVisible(false)` + `TrySuspend`) when idle for
@@ -536,7 +608,7 @@ async fn wake_if_suspended(app: &AppHandle) -> Result<(), String> {
     if !HOLLOW_SUSPENDED.load(Ordering::SeqCst) { return Ok(()); }
     #[cfg(windows)]
     {
-        let failed = "Gemini’s hollow host could not resume.";
+        let failed = "Gemini's page could not wake up. Try again. If it stays, restart Progravity.";
         let w = app.get_webview_window(HOLLOW_LABEL).ok_or(failed)?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         w.with_webview(move |wv| {
@@ -601,21 +673,55 @@ pub fn is_setup_needed(error: &str) -> bool {
     error == SETUP_NEEDED
 }
 
-/// The first problem a fresh bootstrap shows for signed-in work (`what` names that work).
-fn bootstrap_problem(boot: &Value, what: &str) -> Option<String> {
+/// The first problem a fresh bootstrap shows for signed-in work.
+fn bootstrap_problem(boot: &Value) -> Option<String> {
     if boot.get("redirectedToSignIn").and_then(Value::as_bool) == Some(true) {
-        return Some(format!("Google sign-in is required before {what}."));
+        return Some("Google sign-in is needed. Show the Gemini window from Settings and sign in there, then try again.".into());
     }
     if setup_needed(boot) {
         return Some(SETUP_NEEDED.into());
     }
     if boot.get("hasApiKey").and_then(Value::as_bool) != Some(true) {
-        return Some(format!("hollow bootstrap missing API key: {boot}"));
+        return Some(step_failed("bootstrap no_api_key", boot, NOT_READY));
     }
     if boot.get("hasServerToken").and_then(Value::as_bool) != Some(true) {
-        return Some(format!("hollow bootstrap missing X-Server-Token (PI9WOb): {boot}"));
+        return Some(step_failed("bootstrap no_server_token", boot, NOT_READY));
     }
     None
+}
+
+const NOT_READY: &str = "Gemini's page did not load completely.";
+
+/// What a person reads when a page step failed: what could not be done, and what to do. The
+/// step's result itself never goes into a message: it could hold whatever Google sent. Its stage
+/// and numbers go to hollow.log.
+pub(crate) fn step_failed(step: &str, res: &Value, could_not: &str) -> String {
+    let stage = res["stage"].as_str()
+        .filter(|s| s.len() <= 48 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')).unwrap_or("-");
+    let status = res["status"].as_u64().unwrap_or(0);
+    append_hollow_log(&format!("step {step} failed stage={stage} status={status} error={}", res["error"].as_i64().unwrap_or(0)));
+    let next = match status {
+        400 | 401 | 403 => "Try again. If it stays, show the Gemini window from Settings and sign in there.",
+        429 => "Google is getting too many requests right now. Wait a minute, then try again.",
+        500..=599 => "Google's server had a problem. Try again in a moment.",
+        _ => "Try again in a moment.",
+    };
+    format!("{could_not} {next}")
+}
+
+#[cfg(test)]
+#[test]
+fn a_failed_step_never_quotes_what_google_sent() {
+    for (res, next) in [
+        (json!({ "ok": false, "status": 400, "body": "xsrf SAPISID=secret", "stage": "SAPISID=secret" }), "sign in"),
+        (json!({ "ok": false, "status": 503, "stage": "upload_part", "error": "SAPISID=secret" }), "server had a problem"),
+        (json!({ "ok": false, "status": 429 }), "Wait a minute"),
+        (json!("SAPISID=secret"), "in a moment"),
+    ] {
+        let said = step_failed("models", &res, "Gemini's models could not be read.");
+        assert!(said.starts_with("Gemini's models could not be read. ") && said.contains(next) && said.ends_with('.'), "{said}");
+        assert!(!said.contains(['{', '_', '=']), "{said}");
+    }
 }
 
 /// Whether Gemini can serve this signed-in account now: `Ok(false)` while its first-use steps
@@ -628,18 +734,18 @@ pub async fn gemini_ready(app: &AppHandle) -> Result<bool, String> {
 #[test]
 fn a_bootstrap_with_gemini_setup_pending_maps_to_the_setup_error() {
     let ready = json!({ "hasApiKey": true, "hasServerToken": true, "setupNeeded": false });
-    assert_eq!(bootstrap_problem(&ready, "x"), None);
+    assert_eq!(bootstrap_problem(&ready), None);
     let pending = json!({ "hasSapisid": true, "hasApiKey": true, "hasServerToken": false, "setupNeeded": true });
-    let problem = bootstrap_problem(&pending, "x").unwrap();
+    let problem = bootstrap_problem(&pending).unwrap();
     assert!(is_setup_needed(&problem), "{problem}");
     // Older host scripts send no flag: not a setup problem.
     assert!(!setup_needed(&json!({ "hasApiKey": true, "hasServerToken": true })));
     // Sent to sign-in wins: that is a sign-in problem, whatever the other flags say.
     let signed_out = json!({ "redirectedToSignIn": true, "setupNeeded": true });
-    let problem = bootstrap_problem(&signed_out, "starting a hollow turn").unwrap();
+    let problem = bootstrap_problem(&signed_out).unwrap();
     assert!(!is_setup_needed(&problem));
     assert!(problem.contains("sign-in"), "{problem}");
-    assert!(!is_setup_needed("hollow bootstrap missing API key: {}"));
+    assert!(!is_setup_needed(&bootstrap_problem(&json!({})).unwrap()));
 }
 
 /// Check whether the active Google account is signed in via the hollow host without opening
@@ -674,10 +780,9 @@ pub async fn sleep_if_idle(app: &AppHandle, idle_secs: u64) -> Result<bool, Stri
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
-    if let Ok(ping) = run_step(app, "ping", json!({})).await {
-        if ping.get("streams").and_then(Value::as_u64).unwrap_or(0) > 0 {
-            return Ok(false);
-        }
+    let ping = run_step(app, "ping", json!({})).await?;
+    if ping.get("streams").and_then(Value::as_u64) != Some(0) {
+        return Ok(false);
     }
     // Re-check activity & in-flight steps inside OPEN_LOCK so a concurrent step cannot hit a closed window.
     let _guard = OPEN_LOCK.lock().await;
@@ -738,6 +843,9 @@ pub async fn look(
     })
 }
 
+/// The page went away while a step ran, or just before it.
+const HOST_LOST: &str = "Gemini's page stopped working and was restarted. Press Try again.";
+
 /// Evaluate a step in `hollow.js` inside the hollow host window.
 pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value, String> {
     // Tests only: the offline Gemini simulator answers every step (gemini/sim.rs).
@@ -759,11 +867,11 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
     };
     let crash_wait = HOLLOW_CRASH_NOTIFY.notified();
     if HOLLOW_CRASHED.load(Ordering::SeqCst) {
-        return Err("Gemini's hollow host crashed and was reset; retry when ready.".into());
+        return Err(HOST_LOST.into());
     }
     let v = tokio::select! {
         biased;
-        _ = crash_wait => return Err("Gemini's hollow host crashed and was reset; retry when ready.".into()),
+        _ = crash_wait => return Err(HOST_LOST.into()),
         res = super::cdp_in(
             app,
             HOLLOW_LABEL,
@@ -773,10 +881,16 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
                 "awaitPromise": true,
                 "returnByValue": true,
             }),
-        ) => res?,
+        ) => res.map_err(|e| {
+            if e == super::NO_ANSWER { return e; }
+            if step != "ping" { append_hollow_log(&format!("step {step} lost {}", e.chars().take(120).collect::<String>())); }
+            HOST_LOST.into()
+        })?,
     };
     if let Some(ex) = v.get("exceptionDetails") {
-        return Err(StepThrew::from_exception(step, ex).to_string());
+        let threw = StepThrew::from_exception(step, ex);
+        append_hollow_log(&format!("step {} threw {}", threw.step, threw.kind));
+        return Err(threw.to_string());
     }
     let mut value = v.pointer("/result/value").cloned().unwrap_or(Value::Null);
     integral_numbers(&mut value);
@@ -821,7 +935,7 @@ impl std::fmt::Display for StepThrew {
         if self.kind == "NetworkError" {
             return f.write_str(&page_error_text("fetch_failed"));
         }
-        write!(f, "hollow.js {} threw ({})", self.step, self.kind)
+        f.write_str(&page_error_text("unexpected"))
     }
 }
 
@@ -854,16 +968,18 @@ fn a_thrown_step_keeps_its_name_and_class_and_drops_the_page_text() {
             "description": "SyntaxError: Unexpected token 'S', \"SAPISID=secret; __Secure-3PSID=x\" is not valid JSON\n    at https://push.clients6.google.com/upload/?upload_id=abc",
         },
     });
-    let e = StepThrew::from_exception("drain_stream", &details).to_string();
-    assert_eq!(e, "hollow.js drain_stream threw (SyntaxError)");
+    let threw = StepThrew::from_exception("drain_stream", &details);
+    assert_eq!((threw.step.as_str(), threw.kind), ("drain_stream", "SyntaxError"));
+    let e = threw.to_string();
+    assert_eq!(e, page_error_text("unexpected"), "the step and class go to hollow.log only");
     for secret in ["SAPISID", "secret", "__Secure", "upload_id", "push.clients6"] {
         assert!(!e.contains(secret), "{secret} leaked into {e}");
     }
     // An unknown or page-chosen class and a missing exception both read as `exception`.
     let odd = json!({ "exception": { "className": "SAPISID=secret" }, "text": "SAPISID=secret" });
-    assert_eq!(StepThrew::from_exception("start_turn", &odd).to_string(), "hollow.js start_turn threw (exception)");
-    assert_eq!(StepThrew::from_exception("bootstrap", &json!({ "text": "x" })).to_string(), "hollow.js bootstrap threw (exception)");
-    assert_eq!(StepThrew::new("a b\nSAPISID", "TypeError").to_string(), "hollow.js step threw (TypeError)");
+    assert_eq!(StepThrew::from_exception("start_turn", &odd).kind, "exception");
+    assert_eq!(StepThrew::from_exception("bootstrap", &json!({ "text": "x" })).kind, "exception");
+    assert_eq!(StepThrew::new("a b\nSAPISID", "TypeError").step, "step");
     // A fetch that got no answer reads as a dropped connection, in plain words.
     assert_eq!(StepThrew::new("start_turn", "NetworkError").to_string(), page_error_text("fetch_failed"));
 }
@@ -917,8 +1033,19 @@ async fn prime_host_once(app: &AppHandle) -> Result<(), String> {
 /// Fetch `GET /app` as plain text inside the hollow origin and store `WIZ_global_data`
 /// tokens strictly in-page. Returns ONLY non-secret booleans and `buildLabel` to Rust.
 pub async fn bootstrap(app: &AppHandle) -> Result<Value, String> {
+    bootstrap_from(app, false).await
+}
+
+/// True for a result that says Google refused the page's tokens, or that it has none.
+fn needs_fresh_tokens(res: &Value) -> bool {
+    res["ok"] != true && (res["stage"] == "bootstrap_required" || matches!(res["status"].as_u64(), Some(400 | 401 | 403)))
+}
+
+/// `fresh`: Google refused the tokens in use, so they are read from a new `/app`, never from the
+/// document they came from.
+async fn bootstrap_from(app: &AppHandle, fresh: bool) -> Result<Value, String> {
     open(app).await?;
-    let res = run_step(app, "bootstrap", json!({})).await?;
+    let res = run_step(app, "bootstrap", json!({ "fresh": fresh })).await?;
     if res.get("bgReady").and_then(Value::as_bool) == Some(true) {
         prime_host_once(app).await?;
     }
@@ -942,17 +1069,16 @@ pub async fn batchexecute(
         let boot = bootstrap(app).await?;
         if setup_needed(&boot) { return Err(SETUP_NEEDED.into()); }
     }
-    run_step(
-        app,
-        "batchexecute",
-        json!({
-            "rpcId": rpc_id,
-            "payload": payload,
-            "sourcePath": source_path.unwrap_or("/app"),
-            "locale": locale.unwrap_or("en-GB"),
-        }),
-    )
-    .await
+    let args = json!({
+        "rpcId": rpc_id,
+        "payload": payload,
+        "sourcePath": source_path.unwrap_or("/app"),
+        "locale": locale.unwrap_or("en-GB"),
+    });
+    let res = run_step(app, "batchexecute", args.clone()).await?;
+    if !needs_fresh_tokens(&res) { return Ok(res); }
+    if setup_needed(&bootstrap_from(app, true).await?) { return Err(SETUP_NEEDED.into()); }
+    run_step(app, "batchexecute", args).await
 }
 
 /// The signed-in account's models and thinking levels via `otAQ7b`, with Google's own
@@ -962,10 +1088,11 @@ pub async fn batchexecute(
 async fn fetch_catalog(app: &AppHandle, account: &str) -> Result<Vec<ModelOption>, String> {
     let res = batchexecute(app, "otAQ7b", json!([]), None, None).await?;
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("otAQ7b failed: {res}"));
+        return Err(step_failed("models", &res, "Gemini's models could not be read."));
     }
     let body = res.get("body").and_then(Value::as_str).unwrap_or("");
-    let parsed = parse_ot_aq7b_models(body);
+    let parsed = parse_ot_aq7b_models(body)
+        .map_err(|why| step_failed(&format!("models unreadable {why}"), &Value::Null, "Gemini's models could not be read."))?;
     *MODELS_CACHE.lock().unwrap() = Some((account.to_string(), Instant::now(), parsed.clone()));
     Ok(parsed)
 }
@@ -996,10 +1123,11 @@ pub async fn connectors(app: &AppHandle, locale: Option<&str>) -> Result<Vec<Con
     let loc = locale.unwrap_or("en-GB");
     let res = batchexecute(app, "cYRIkd", json!([loc]), None, Some(loc)).await?;
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("cYRIkd failed: {res}"));
+        return Err(step_failed("connectors", &res, "Gemini's list of connected apps could not be read."));
     }
     let body = res.get("body").and_then(Value::as_str).unwrap_or("");
-    let parsed = parse_cyrikd_connectors(body);
+    let parsed = parse_cyrikd_connectors(body)
+        .map_err(|why| step_failed(&format!("connectors unreadable {why}"), &Value::Null, "Gemini's list of connected apps could not be read."))?;
     let account = crate::accounts::active_id(app);
     *CONNECTORS_CACHE.lock().unwrap() = Some((account, Instant::now(), parsed.clone()));
     Ok(parsed)
@@ -1020,12 +1148,30 @@ pub async fn resolve_connector(app: &AppHandle, title: &str) -> Result<[String; 
     let found = apps
         .into_iter()
         .find(|a| a.title == title)
-        .ok_or_else(|| format!("Connected Gemini app '{title}' was not found in cYRIkd."))?;
+        .ok_or_else(|| link_again(app, title))?;
     Ok([found.connector_id, found.title])
 }
 
-/// Delete every chat in the active Gemini account (owner 2026-12-15: "delete all the chats in the
-/// gemini account from here"). Developer mode only (`api::gemini_chats_delete_all`). Lists ids in
+/// Gemini's list was read and our app is not in it: it was removed or disconnected in Gemini, and
+/// a removed app never calls, so no refused token can start the repair. Starts the same repair a
+/// refused token does, and says so.
+fn link_again(app: &AppHandle, title: &str) -> String {
+    let state = app.state::<crate::server::Shared>();
+    let g = state.lock().unwrap();
+    // An entry still being linked for the first time needs no repair on top.
+    let linked = |i: &usize| {
+        let entry = g.saved.entry(*i);
+        entry.title(*i) == title && entry.relay.as_ref().is_none_or(|r| r.linked.is_some())
+    };
+    if let Some(i) = (0..crate::server::ENTRIES).find(linked) {
+        append_hollow_log(&format!("link e{} missing_in_gemini", i + 1));
+        g.live[i].repair.send_if_modified(|pending| !std::mem::replace(pending, true));
+    }
+    "Gemini no longer lists Progravity's app, so Progravity is linking it again. That takes about a minute. Then press Try again.".into()
+}
+
+/// Delete every chat in the active Gemini account, to empty a test account from here. Developer
+/// mode only (`api::gemini_chats_delete_all`). Lists ids in
 /// pages of up to 100 (pinned and not) and deletes them one by one; returns how many went.
 pub async fn delete_all_chats(app: &AppHandle) -> Result<usize, String> {
     ensure_bootstrapped(app).await?;
@@ -1034,7 +1180,7 @@ pub async fn delete_all_chats(app: &AppHandle) -> Result<usize, String> {
     for _ in 0..50 {
         let res = run_step(app, "list_chat_ids", json!({})).await?;
         if res["ok"].as_bool() != Some(true) {
-            return Err(format!("Gemini's chat list could not be read ({}).", res["stage"].as_str().unwrap_or("unknown")));
+            return Err(step_failed("list_chats", &res, "Gemini's chat list could not be read."));
         }
         let ids: Vec<String> = res["ids"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect();
         if ids.is_empty() { return Ok(deleted); }
@@ -1047,7 +1193,7 @@ pub async fn delete_all_chats(app: &AppHandle) -> Result<usize, String> {
     Ok(deleted)
 }
 
-/// Delete a failed attempt Progravity made (owner-approved 2026-12-06), a video's own chat, or every
+/// Delete a failed attempt Progravity made, a video's own chat, or every
 /// chat in developer mode (`delete_all_chats`). See [`delete_conversation`].
 pub async fn delete_failed_attempt(app: &AppHandle, path: &str) -> Result<(), String> {
     delete_conversation(app, path).await?;
@@ -1056,7 +1202,7 @@ pub async fn delete_failed_attempt(app: &AppHandle, path: &str) -> Result<(), St
 }
 
 /// Delete one conversation in the active account (`GzXR5e` with `["c_<hex>"]`): one of the callers
-/// above, or a chat the user deleted in Progravity (owner, 2026-12-20, notebooks.rs). Never call on
+/// above, or a chat the user deleted in Progravity (notebooks.rs). Never call on
 /// another of the user's chats. A conversation the account does not have answers the same as a
 /// deleted one.
 pub async fn delete_conversation(app: &AppHandle, path: &str) -> Result<(), String> {
@@ -1068,18 +1214,18 @@ pub async fn delete_conversation(app: &AppHandle, path: &str) -> Result<(), Stri
     let cid = format!("c_{hex}");
     let res = run_step(app, "delete_failed_chat", json!({ "conversationId": cid })).await?;
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("GzXR5e failed: {res}"));
+        return Err(step_failed("delete_chat", &res, "Gemini did not delete the chat."));
     }
     Ok(())
 }
 
 /// Delete one of the active account's notebooks, with the chats in it (`Nwkn9`), when its project is
-/// removed in Progravity (owner, 2026-12-20: "Delete with its chats").
+/// removed in Progravity.
 pub async fn delete_notebook(app: &AppHandle, notebook: &str) -> Result<bool, String> {
     ensure_bootstrapped(app).await?;
     let res = run_step(app, "delete_notebook", json!({ "notebookId": notebook })).await?;
     if res["ok"].as_bool() != Some(true) {
-        return Err(format!("Gemini did not delete the notebook ({}, HTTP {}, error {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"], res["error"]));
+        return Err(step_failed("delete_notebook", &res, "Gemini did not delete the notebook."));
     }
     Ok(res["occupied"] != true)
 }
@@ -1098,13 +1244,13 @@ pub async fn notebook_matches(app: &AppHandle, name: &str, before: Option<&[Stri
     serde_json::from_value(res["ids"].clone()).map_err(|_| "Gemini's matching notebooks could not be read.".into())
 }
 
-/// Make a notebook named `name` in the active account (`oMH3Zd`, owner-approved 2026-12-19); its id.
+/// Make a notebook named `name` in the active account (`oMH3Zd`); its id.
 pub async fn create_notebook(app: &AppHandle, name: &str) -> Result<String, String> {
     ensure_bootstrapped(app).await?;
     let res = run_step(app, "create_notebook", json!({ "name": name })).await?;
     match res["id"].as_str() {
         Some(id) if res["ok"].as_bool() == Some(true) => Ok(id.to_string()),
-        _ => Err(format!("Gemini did not make the notebook ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"])),
+        _ => Err(step_failed("create_notebook", &res, "Gemini did not make the notebook.")),
     }
 }
 
@@ -1118,7 +1264,7 @@ pub async fn move_to_notebook(app: &AppHandle, path: &str, notebook: &str) -> Re
     match (res["ok"].as_bool(), res["stage"].as_str()) {
         (Some(true), _) => Ok(true),
         (_, Some("conversation_gone")) => Ok(false),
-        (_, stage) => Err(format!("Gemini did not move the chat ({}, HTTP {}, error {}).", stage.unwrap_or("unknown"), res["status"], res["error"])),
+        _ => Err(step_failed("move_to_notebook", &res, "Gemini did not move the chat to its notebook.")),
     }
 }
 
@@ -1136,7 +1282,7 @@ pub async fn usage(app: &AppHandle) -> Result<Value, String> {
     open(app).await?;
     let res = run_step(app, "fetch_usage", json!({})).await?;
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("hollow usage query failed: {res}"));
+        return Err(step_failed("usage", &res, "Gemini's usage could not be read."));
     }
     Ok(json!({
         "current": res["current"],
@@ -1150,7 +1296,7 @@ async fn ensure_bootstrapped(app: &AppHandle) -> Result<(), String> {
     let ping = run_step(app, "ping", json!({})).await?;
     if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
         let boot = bootstrap(app).await?;
-        if let Some(problem) = bootstrap_problem(&boot, "using the hollow host") { return Err(problem); }
+        if let Some(problem) = bootstrap_problem(&boot) { return Err(problem); }
     }
     Ok(())
 }
@@ -1181,8 +1327,13 @@ const UPLOAD_GC_EVERY: u64 = 4;
 /// Why an upload stopped before its last part: `should_stop` said so.
 pub(crate) const UPLOAD_STOPPED: &str = "The upload was stopped.";
 
-/// Sends the file to Google part by part through the page, from the start of `src`. A part the
-/// page refuses, a stop, or any error on the way drops the page's record of the upload.
+/// How often one part is sent again after a dropped connection, a busy server or a step that ran out
+/// of time: with 1, 2, 4, 8 and 8 s between them, about as long as a reply waits for the network.
+const UPLOAD_RETRIES: u32 = 5;
+
+/// Sends the file to Google part by part through the page, from the start of `src`. A part that got
+/// no clear answer goes on from where Google has it. A part the page refuses, a stop, or any other
+/// error on the way drops the page's record of the upload.
 async fn upload_once<R: std::io::Read + std::io::Seek>(
     app: &AppHandle,
     filename: &str,
@@ -1213,9 +1364,21 @@ async fn upload_once<R: std::io::Read + std::io::Seek>(
             if index == 0 {
                 args["filename"] = json!(filename);
             }
+            let send = async {
+                let mut tries = 0;
+                loop {
+                    let res = run_step(app, "upload_part", args.clone()).await;
+                    let again = match &res { Ok(v) => v["retry"] == true, Err(e) => e == super::NO_ANSWER };
+                    if !again || tries == UPLOAD_RETRIES { return res; }
+                    append_hollow_log(&format!("upload part {index} of {total} again, status={}", res.map_or(0, |v| v["status"].as_u64().unwrap_or(0))));
+                    tokio::time::sleep(Duration::from_secs(1 << tries.min(3))).await;
+                    tries += 1;
+                    args["resume"] = json!(true);
+                }
+            };
             // Stop also interrupts a stalled handshake or part. The cleanup below aborts its fetch.
             let res = tokio::select! {
-                result = run_step(app, "upload_part", args) => result?,
+                result = send => result?,
                 _ = async {
                     while !should_stop() { tokio::time::sleep(Duration::from_millis(100)).await; }
                 } => return Err(UPLOAD_STOPPED.into()),
@@ -1278,10 +1441,10 @@ pub async fn upload_from<R: std::io::Read + std::io::Seek>(
     should_stop: impl Fn() -> bool,
 ) -> Result<HollowAttachment, String> {
     if size == 0 {
-        return Err("Cannot upload an empty file.".into());
+        return Err("An empty file cannot be sent to Gemini. Remove it, then send again.".into());
     }
     if upload_part_count(size) > UPLOAD_MAX_PARTS {
-        return Err("The file is too large to upload.".into());
+        return Err("The file is too large for Gemini. Remove it, then send again.".into());
     }
     let filename = filename.replace(['\r', '\n'], "_");
     ensure_bootstrapped(app).await?;
@@ -1290,18 +1453,18 @@ pub async fn upload_from<R: std::io::Read + std::io::Seek>(
     let needs_reboot = res.get("stage").and_then(Value::as_str) == Some("bootstrap_required")
         || matches!(upload_status, 401 | 403);
     if res.get("ok").and_then(Value::as_bool) != Some(true) && needs_reboot {
-        bootstrap(app).await?;
+        bootstrap_from(app, true).await?;
         // The page dropped the upload when the first try ended, so it starts again under a new ID.
         res = upload_once(app, &filename, size, src, &mut on_progress, &should_stop).await?;
     }
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(format!("hollow upload failed: {res}"));
+        return Err(step_failed("upload", &res, "The file could not be uploaded to Gemini."));
     }
     let file_ref = res
         .get("fileRef")
         .and_then(Value::as_str)
         .filter(|r| r.starts_with("/contrib_service/"))
-        .ok_or_else(|| format!("hollow upload returned invalid fileRef: {res}"))?
+        .ok_or_else(|| step_failed("upload no_reference", &res, "The file could not be uploaded to Gemini."))?
         .to_string();
     Ok(HollowAttachment { file_ref, mime: mime.to_string(), filename, uuid: None })
 }
@@ -1313,14 +1476,14 @@ const UPLOAD_MAX_PARTS: u64 = 1024;
 /// strictly inside `hollow.js` so Google cookies never leave the page.
 pub async fn fetch_media(app: &AppHandle, url: &str) -> Result<HollowMedia, String> {
     if !ALLOWED_MEDIA_PREFIXES.iter().any(|p| url.starts_with(p)) {
-        return Err("Only Gemini-generated image URLs (gg-dl / gg) may be fetched via the hollow host.".into());
+        return Err("That address is not an image Gemini made.".into());
     }
     open(app).await?;
     let res = run_step(app, "fetch_media", json!({ "url": url })).await?;
     let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let status = res.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
     if !ok {
-        return Err(format!("hollow fetch_media failed: {res}"));
+        return Err(step_failed("fetch_media", &res, "The generated image could not be downloaded."));
     }
     Ok(HollowMedia {
         ok,
@@ -1337,6 +1500,8 @@ pub enum VideoState {
     /// The chat has no turn for the video (yet).
     Missing,
     Ready(Vec<u8>),
+    /// It is made, but the page cannot fetch it (over 100 MB, or at an unknown address).
+    Unfetchable,
     /// Gemini's reason, such as "You're out of videos for now".
     Stopped(String),
 }
@@ -1345,14 +1510,23 @@ pub enum VideoState {
 /// inside `hollow.js` (its signed link never leaves the page).
 pub async fn fetch_video(app: &AppHandle, conversation_id: &str, reply_id: Option<&str>, skip_reply_id: Option<&str>) -> Result<VideoState, String> {
     use base64::Engine as _;
-    open(app).await?;
-    let res = run_step(app, "fetch_video", json!({ "conversationId": conversation_id, "replyId": reply_id.unwrap_or(""), "skipReplyId": skip_reply_id.unwrap_or("") })).await?;
+    ensure_bootstrapped(app).await?;
+    let args = json!({ "conversationId": conversation_id, "replyId": reply_id.unwrap_or(""), "skipReplyId": skip_reply_id.unwrap_or("") });
+    let mut res = run_step(app, "fetch_video", args.clone()).await?;
+    if res["stage"] != "download_failed" && needs_fresh_tokens(&res) {
+        bootstrap_from(app, true).await?;
+        res = run_step(app, "fetch_video", args).await?;
+    }
+    if matches!(res["stage"].as_str(), Some("too_large" | "url_not_allowed")) {
+        step_failed("fetch_video", &res, "");
+        return Ok(VideoState::Unfetchable);
+    }
     let state = res["state"].as_str().unwrap_or("");
     // Counts and flags only (`hollow.js`): how the read looked, for the log.
     append_hollow_log(&format!("video: read {} {} {}", if state.is_empty() { res["stage"].as_str().unwrap_or("?") } else { state },
         res["status"], res["shape"]));
     if res["ok"].as_bool() != Some(true) {
-        return Err(format!("Gemini's generated media could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
+        return Err(step_failed("fetch_video", &res, "What Gemini made could not be read."));
     }
     Ok(match state {
         "ready" => VideoState::Ready(base64::engine::general_purpose::STANDARD.decode(res["base64"].as_str().unwrap_or("").as_bytes())
@@ -1395,7 +1569,7 @@ pub async fn fetch_research(app: &AppHandle, conversation_id: &str, reply_id: &s
     append_hollow_log(&format!("research: read {} {} {} {}", if state.is_empty() { res["stage"].as_str().unwrap_or("?") } else { state },
         res["status"], res["shape"], res["sites"]));
     if res["ok"].as_bool() != Some(true) {
-        return Err(format!("Gemini's research could not be read ({}, HTTP {}).", res["stage"].as_str().unwrap_or("unknown"), res["status"]));
+        return Err(step_failed("fetch_research", &res, "Gemini's research could not be read."));
     }
     let text = |k: &str| res[k].as_str().unwrap_or("").to_string();
     Ok(match state {
@@ -1467,7 +1641,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     let ping = run_step(app, "ping", json!({})).await?;
     if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
         let boot = bootstrap(app).await?;
-        if let Some(problem) = bootstrap_problem(&boot, "starting a hollow turn") { return Err(problem); }
+        if let Some(problem) = bootstrap_problem(&boot) { return Err(problem); }
     }
     let state = app.state::<crate::server::Shared>();
     let (titles, before, transport) = {
@@ -1502,13 +1676,15 @@ pub(crate) async fn run_turn_streaming_with_id(
         "preRequest": req.pre_request.unwrap_or_else(|| EXPERIMENT_PRE_REQUEST.load(Ordering::Relaxed)),
         "batchOfs01": req.batch_ofs01.unwrap_or_else(|| EXPERIMENT_BATCH_OFS01.load(Ordering::Relaxed)),
     });
+    {
+        let mut started = STARTED.lock().unwrap();
+        started.push_back(stream_id.to_owned());
+        if started.len() > 64 { started.pop_front(); }
+    }
     let mut start_res = run_step(app, "start_turn", start_args.clone()).await;
     if let Ok(ref v) = start_res {
-        let st = v.get("status").and_then(Value::as_u64).unwrap_or(0);
-        let needs_reboot = v.get("stage").and_then(Value::as_str) == Some("bootstrap_required")
-            || matches!(st, 401 | 403);
-        if v.get("ok").and_then(Value::as_bool) != Some(true) && needs_reboot {
-            let _ = bootstrap(app).await;
+        if needs_fresh_tokens(v) {
+            let _ = bootstrap_from(app, true).await;
             start_res = run_step(app, "start_turn", start_args).await;
         }
     }
@@ -1553,41 +1729,23 @@ pub(crate) async fn run_turn_streaming_with_id(
     if !matches!(&start_res, Ok(v) if v["ok"] == true) { end_line.write("start_failed"); }
     match start_res {
         Ok(v) if v.get("ok").and_then(Value::as_bool) == Some(true) => {}
+        // The prompt was posted and got no clear answer (a dropped connection or a server error):
+        // `uplink_sent` makes receipt.rs record Delivery::Uncertain rather than NotSent.
         Ok(v)
             if v.get("ofs1Attempted").and_then(Value::as_bool) == Some(true)
                 && !matches!(v.get("ofs1Status").and_then(Value::as_u64), Some(400..=499)) =>
         {
-            // ofs=1 was attempted (network drop or non-200): return uplink_sent = true so
-            // receipt.rs records Delivery::Uncertain rather than NotSent.
-            return Ok(HollowTurnResult {
-                ok: false,
-                stopped: false,
-                done: false,
-                uplink_sent: true,
-                text: String::new(),
-                thoughts: String::new(),
-                generated_images: Vec::new(),
-                web: Default::default(),
-                conversation_id: None,
-                reply_id: None,
-                continuation_token: None,
-                consent_card: None,
-                model_name: None,
-                chat_title: None,
-                linked_connectors: Vec::new(),
-                tool_calls: Vec::new(),
-                skills: false,
-                announced_entries: Vec::new(),
-                status_error: Some(UNCERTAIN_SEND.into()),
-                usage_limit: None,
-                elapsed_ms: started.elapsed().as_millis() as u64,
-            });
+            return Ok(uncertain_send(started));
         }
-        Ok(v) => return Err(format!(
-            "Gemini did not take the message ({}). Press Try again.",
-            v.get("stage").and_then(Value::as_str).filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')).unwrap_or("unknown")
-        )),
-        Err(e) => return Err(e),
+        Ok(v) => return Err(step_failed("start_turn", &v, "Gemini did not take the message.")),
+        // The step gave no answer. Closing the stream stops a prompt that has not gone out yet and
+        // says whether it had. A page that is gone or was replaced cannot say, so then the send stays
+        // uncertain.
+        Err(e) => {
+            let posted = close_stream(app, stream_id).await.unwrap_or(true);
+            append_hollow_log(&format!("start {stream_id} no_answer posted={posted}"));
+            return if posted { Ok(uncertain_send(started)) } else { Err(e) };
+        }
     }
 
     let mut parser = WebChannelParser::new();
@@ -1609,6 +1767,8 @@ pub(crate) async fn run_turn_streaming_with_id(
     // The page's own error code (`hollow.js` `errCode`, `http_<status>`), kept for hollow.log; the
     // person reads `page_error_text` instead.
     let mut page_error: Option<String> = None;
+    // Gemini's own status as it sent it, which may be a usage limit.
+    let mut status: Option<String> = None;
     let mut finished_sent = false;
     let mut done_at: Option<tokio::time::Instant> = None;
     let finish_grace = Duration::from_secs(5);
@@ -1658,7 +1818,7 @@ pub(crate) async fn run_turn_streaming_with_id(
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(content_deadline) => Err(if saw_content {
-                    format!("Gemini sent no further reply content for {} s. The reply is incomplete. Check the steps before continuing.", idle_limit.as_secs())
+                    format!("Gemini wrote nothing more for {} minutes, so this reply is incomplete. Check its steps, then press Continue.", idle_limit.as_secs().div_ceil(60))
                 } else { no_content_reason(idle_limit) }),
                 result = drain => result,
             }
@@ -1691,7 +1851,9 @@ pub(crate) async fn run_turn_streaming_with_id(
                         ended = true;
                     }
                     WebChannelEvent::StatusError { code, message } => {
-                        status_error = Some(format!("{code}: {message}"));
+                        status = Some(format!("{code}: {message}"));
+                        status_error = Some(gemini_error_text(code));
+                        page_error = Some(format!("status_{code}"));
                         ended = true;
                     }
                     WebChannelEvent::Content(frame) => {
@@ -1701,8 +1863,12 @@ pub(crate) async fn run_turn_streaming_with_id(
                         }
                         // A reconnected poll can replay the last cumulative answer. Only
                         // changed payloads count, even if the frame counter advances.
+                        // A late thinking update alone must not buy another four minutes
+                        // before the first chat action. Keep the normal idle budget once
+                        // work has started, on consent hops and for non-chat streams.
+                        let thinking_counts = saw_content || capture.is_none() || req.parent_response_id.is_some();
                         let fresh = frame.text.as_ref().is_some_and(|s| !s.trim().is_empty() && s != &raw_text)
-                            || frame.thoughts.as_ref().is_some_and(|s| !s.trim().is_empty() && s != &thoughts)
+                            || (thinking_counts && frame.thoughts.as_ref().is_some_and(|s| !s.trim().is_empty() && s != &thoughts))
                             || (!frame.generated_images.is_empty() && frame.generated_images != generated_images)
                             || (!frame.tool_calls.is_empty() && frame.tool_calls != tool_calls)
                             || (frame.consent_card.is_some() && frame.consent_card != consent_card)
@@ -1820,7 +1986,9 @@ pub(crate) async fn run_turn_streaming_with_id(
                         }
                     }
                 }) {
-                    status_error = Some(e);
+                    let code = if e.contains("2 MiB") { "frame_too_large" } else { "bad_frame" };
+                    status_error = Some(page_error_text(code));
+                    page_error = Some(code.into());
                     ended = true;
                 }
             }
@@ -1868,14 +2036,19 @@ pub(crate) async fn run_turn_streaming_with_id(
         ) {
             status_error = Some(reason.to_string());
         }
+        // A media tool's reply is only its start; whether that worked, its chat says.
+        if status_error.is_none() && done_at.is_none() && consent_card.is_none() && req.media_tool == 0 && !text.trim().is_empty() {
+            status_error = Some(super::protocol::ENDED_EARLY_REASON.into());
+        }
     }
     let why = unrecognised_why.iter().map(|(c, n)| format!("{c}:{n}")).collect::<Vec<_>>().join(",");
     let err = match status_error.as_deref() {
         None => "none",
-        Some(e) if e.starts_with("Gemini sent no reply content within ") => "no_content",
-        Some(e) if e.starts_with("Gemini sent no further reply content") => "stalled",
+        Some(e) if e.starts_with(NO_CONTENT) => "no_content",
+        Some(e) if e.starts_with("Gemini wrote nothing more for ") => "stalled",
         Some(super::protocol::CHANGED_SHAPE_REASON) => "changed_shape",
         Some(super::protocol::CUT_FRAME_REASON) => "cut_frame",
+        Some(super::protocol::ENDED_EARLY_REASON) => "ended_early",
         Some(_) if page_error.is_some() => "page",
         Some(_) => "stream",
     };
@@ -1885,7 +2058,11 @@ pub(crate) async fn run_turn_streaming_with_id(
     );
     end_line.write(&summary);
     crate::log::add(format!("hollow: end {stream_id} {summary}"));
-    let usage_limit = super::protocol::detect_usage_limit(status_error.as_deref(), &text);
+    let usage_limit = super::protocol::detect_usage_limit(status.as_deref(), &text);
+    // A reply with text or steps offers Continue, an empty one Try again.
+    if !text.trim().is_empty() || !tool_calls.is_empty() || !announced_entries.is_empty() {
+        status_error = status_error.map(|said| said.replace("ress Try again", "ress Continue"));
+    }
 
     Ok(HollowTurnResult {
         ok: !stopped && status_error.is_none() && usage_limit.is_none() && (done_at.is_some() || !text.is_empty()),
@@ -1912,8 +2089,27 @@ pub(crate) async fn run_turn_streaming_with_id(
     })
 }
 
+/// A start whose prompt may or may not have reached Gemini.
+fn uncertain_send(started: Instant) -> HollowTurnResult {
+    HollowTurnResult {
+        uplink_sent: true,
+        status_error: Some(UNCERTAIN_SEND.into()),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        ..Default::default()
+    }
+}
+
+/// How `no_content_reason` starts, for the log and for a better reason that replaces it.
+const NO_CONTENT: &str = "Gemini did not answer within ";
+
 fn no_content_reason(limit: Duration) -> String {
-    format!("Gemini sent no reply content within {} s.", limit.as_secs())
+    format!("{NO_CONTENT}{} minutes. Press Try again.", limit.as_secs().div_ceil(60))
+}
+
+pub(crate) fn reply_timed_out(reason: &str) -> bool {
+    reason.starts_with(NO_CONTENT) || reason.starts_with("Gemini wrote nothing more for ")
+        || reason.starts_with("Gemini sent no reply content within ")
+        || reason.starts_with("Gemini sent no further reply content for ")
 }
 
 /// What a turn that ended on one of the page's error codes tells the person. The code itself
@@ -1922,6 +2118,7 @@ pub(crate) fn page_error_text(code: &str) -> String {
     match code {
         "fetch_failed" => "The connection to Gemini dropped. Check your internet connection, then press Try again.".into(),
         "timeout" | "aborted" => "Gemini stopped answering partway. Press Try again.".into(),
+        "bad_frame" => "Part of Gemini's reply could not be read. Press Try again.".into(),
         "frame_too_large" => "Gemini sent a reply part too large to read (over 2 MiB). Press Try again.".into(),
         _ => match code.strip_prefix("http_").and_then(|n| n.parse::<u16>().ok()) {
             Some(429) => "Gemini is getting too many requests right now. Wait a minute, then press Try again.".into(),
@@ -1929,6 +2126,17 @@ pub(crate) fn page_error_text(code: &str) -> String {
             Some(n) => format!("Gemini refused the reply (error {n}). Press Try again."),
             None => "Gemini's page hit an unexpected error. Press Try again.".into(),
         },
+    }
+}
+
+/// What a turn that Gemini ended with a status of its own tells the person. The code tells
+/// support more than Google's text ("Internal error encountered.") tells anyone.
+fn gemini_error_text(code: i64) -> String {
+    match code {
+        7 | 16 | 401 | 403 => "Google no longer accepts this sign-in. Show the Gemini window from Settings and sign in there, then press Try again.".into(),
+        8 | 429 => "Gemini is getting too many requests right now. Wait a minute, then press Try again.".into(),
+        1 | 2 | 4 | 10 | 13..=15 | 500..=599 => format!("Gemini had a problem on its side (error {code}). Press Try again in a moment."),
+        _ => format!("Gemini refused the message (error {code}). Press Try again."),
     }
 }
 
@@ -1946,9 +2154,27 @@ fn page_error_codes_read_as_plain_words() {
     assert!(page_error_text("http_403").contains("error 403"));
     assert_eq!(page_error_text("timeout"), page_error_text("aborted"));
     assert!(page_error_text("frame_too_large").contains("too large"));
-    for code in ["fetch_failed", "http_500", "timeout", "unexpected", "something_new", "frame_too_large"] {
-        let text = page_error_text(code);
-        assert!(!text.contains('_') && text.ends_with('.'), "{code}: {text}");
+    let codes = ["fetch_failed", "http_500", "http_404", "timeout", "unexpected", "something_new", "frame_too_large", "bad_frame"];
+    let said = codes.map(page_error_text).into_iter().chain([2, 3, 7, 8, 13, 404].map(gemini_error_text));
+    for text in said.chain([HOST_LOST, OFFLINE, SLOW_LOAD, UNCERTAIN_SEND, NOT_READY, super::NO_ANSWER].map(String::from)) {
+        assert!(text.ends_with('.') && !text.contains(['_', '{']), "{text}");
+    }
+}
+
+/// Every sentence this file can hand to a person: no name of our own machinery, no code.
+#[cfg(test)]
+#[test]
+fn engine_failures_name_nothing_of_the_engine() {
+    let source = include_str!("hollow.rs");
+    let sentences: Vec<&str> = source.lines().filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| l.split('"').skip(1).step_by(2))
+        .filter(|s| s.starts_with(|c: char| c.is_ascii_uppercase()) && s.ends_with(['.', ':']) && s.contains(' ')).collect();
+    assert!(sentences.len() > 40, "{}", sentences.len());
+    for s in sentences {
+        let low = s.to_lowercase();
+        for word in ["hollow", "webview", "rpc", "otaq7b", "cyrikd", "http ", "_"] {
+            assert!(!low.contains(word), "{word}: {s}");
+        }
     }
 }
 
@@ -1962,7 +2188,7 @@ fn changed_shape_reason(
     unrecognised: u32,
     cut_mid_frame: bool,
 ) -> Option<&'static str> {
-    let replaceable = current.is_none_or(|e| e.starts_with("Gemini sent no reply content within "));
+    let replaceable = current.is_none_or(|e| e.starts_with(NO_CONTENT));
     if !replaceable {
         return None;
     }
@@ -2096,3 +2322,6 @@ fn install_asset_stripper(wv: tauri::webview::PlatformWebview) {
         crate::log::add(format!("engine: hollow asset stripper: {e}"));
     }
 }
+
+#[cfg(test)]
+mod tests;

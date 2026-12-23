@@ -1,5 +1,5 @@
 // node scripts/capture-uplinks.mjs <out.json> <stopFile> (debug app with DevTools port 9333): record the real Gemini page's uplinks and uploads over DevTools until <stopFile> exists.
-// Keeps only what agent2 needs and never writes a credential: query values outside an allowlist, header values
+// Keeps only what the protocol study needs and never writes a credential: query values outside an allowlist, header values
 // outside an allowlist, the anti-bot token and API keys are replaced; downlinks (they carry location) are skipped.
 // The file is written only when the leak scan is clean (capture-guard.mjs).
 import fs from 'node:fs';

@@ -90,7 +90,7 @@ pub(crate) async fn harness_run_result(
     run: String,
 ) -> Result<ResultView, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     review(&run)
 }
 
@@ -183,7 +183,7 @@ pub(crate) async fn harness_attempt_part(
     part: usize,
 ) -> Result<String, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     let (_, result) = finished(&run)?;
     let diff = fs::read(result.join("attempt.diff"))
         .map_err(|e| format!("Could not read the chosen attempt's changes: {e}"))?;
@@ -201,7 +201,7 @@ pub(crate) async fn harness_apply_attempt(
     run: String,
 ) -> Result<Vec<String>, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     apply(&app, &run).await
 }
 
@@ -226,7 +226,7 @@ pub(crate) async fn harness_discard_attempt(
     run: String,
 ) -> Result<Run, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     discard(&app, &run).await
 }
 
@@ -276,7 +276,7 @@ pub(crate) async fn harness_adopt_file(
     path: String,
 ) -> Result<Run, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     let _guard = CONTROL.lock().await;
     let (mut run, result) = finished(&run)?;
     let (base, chosen, changes) = offered(&result, &run.record)?;
@@ -312,7 +312,7 @@ pub(crate) fn proposal_dir(run: &str) -> Result<PathBuf, String> {
 }
 
 /// An adopted edit of Progravity's own prompt never touches the project or the running app: it
-/// becomes a proposal for a release (research/harness2-2026-12-10.md, section 8.3). The folder
+/// becomes a proposal for a release. The folder
 /// holds the template, this build's `prompt.rs` rewritten with it and VERSION bumped, the diff,
 /// and why the run offered it. Refused when the app's prompt is no longer the one the run edited.
 fn propose_prompt(run: &Run, base: Option<&[u8]>, template: &[u8]) -> Result<PathBuf, String> {
@@ -336,7 +336,7 @@ fn propose_prompt(run: &Run, base: Option<&[u8]>, template: &[u8]) -> Result<Pat
         .map(|e| e.notes.trim().to_owned())
         .unwrap_or_default();
     let readme = format!(
-        "# Proposed Progravity prompt from Harness² run {}\n\n- project: {}\n- task: {}\n- prompt version now: {}; this proposal makes it {}\n- chosen output: `{}`; harness offered: `{}`\n\nApply `prompt.diff` in the Progravity repository (or copy `prompt.rs` over `src-tauri/src/prompt.rs` if nothing else changed there), then review, test and ship it in a release. An edit ships only after it was tuned or re-run on two different projects (research/harness2-2026-12-10.md, section 8).\n\n## Why its output was chosen\n\n{}\n\n## The composer's notes\n\n{}\n",
+        "# Proposed Progravity prompt from Harness² run {}\n\n- project: {}\n- task: {}\n- prompt version now: {}; this proposal makes it {}\n- chosen output: `{}`; harness offered: `{}`\n\nApply `prompt.diff` in the Progravity repository (or copy `prompt.rs` over `src-tauri/src/prompt.rs` if nothing else changed there), then review, test and ship it in a release. An edit ships only after it was tuned or re-run on two different projects.\n\n## Why its output was chosen\n\n{}\n\n## The composer's notes\n\n{}\n",
         run.id,
         run.project,
         run.task.trim().lines().next().unwrap_or("").chars().take(200).collect::<String>(),
@@ -489,7 +489,7 @@ pub(crate) async fn harness_library_get(
     project: String,
 ) -> Result<Library, String> {
     crate::attach::main_only(&webview)?;
-    crate::api::developer_only()?;
+    crate::api::harness_only()?;
     let (experience, index) = jobs::library(&project)?;
     Ok(Library { experience, index })
 }

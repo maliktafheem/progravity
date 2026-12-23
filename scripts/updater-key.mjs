@@ -1,5 +1,5 @@
 // Proves a copy of the updater's private key still matches the public key built into the app,
-// and makes the offline backup (ADR 0020). The key's contents are never printed or logged:
+// and makes the offline backup. The key's contents are never printed or logged:
 // the check signs a throwaway file with the Tauri CLI and verifies it with the public key.
 import { execFileSync } from 'node:child_process';
 import { copyFile, constants, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';

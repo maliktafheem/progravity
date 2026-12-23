@@ -1,9 +1,11 @@
-// Settings -> Permissions: persistent Global and Project Allow/Deny rules (permissions.rs).
-import { useEffect, useState, type FormEvent } from 'react';
+// Settings -> Permissions: persistent Global and Project Allow/Deny rules (permissions.rs), and the programs
+// Auto remembers for the project (shell/programs.rs).
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
 import type { FileScope, PermissionRule, RuleEffect, RuleKind } from './tauri';
-import { addPermissionRule, loadPermissionRules, removePermissionRule, useApp } from './store';
+import { addPermissionRule, forgetProgram, loadPermissionRules, removePermissionRule, useApp } from './store';
+import { showUnseen } from './logic';
 import { Group } from './Settings';
 import { Button, cx, IconButton, Segmented } from './ui';
 
@@ -71,6 +73,36 @@ function RuleList({ scope, project, rules, empty }: {
   );
 }
 
+const NO_PROGRAMS: string[] = [];
+
+/** What Auto asked about once in this project and the user allowed. */
+function KnownPrograms({ project, programs }: { project: string; programs: string[] }) {
+  const [error, setError] = useState('');
+  const list = useRef<HTMLDivElement>(null);
+  const forget = async (program: string, at: number) => {
+    setError('');
+    const err = await forgetProgram(project, program);
+    if (err) { setError(err); return; }
+    // The row goes with its button: focus moves to the next one, or to the line that says none is left.
+    requestAnimationFrame(() => {
+      const left = list.current?.querySelectorAll<HTMLElement>('button, [tabindex]');
+      left?.[Math.min(at, left.length - 1)]?.focus();
+    });
+  };
+  return (
+    <div ref={list} className="divide-y divide-line">
+      {[...programs].sort((a, b) => a.localeCompare(b)).map((program, i) => (
+        <div key={program} className="flex items-center gap-3 px-4 py-2">
+          <code className="min-w-0 flex-1 font-mono text-xs break-all text-text">{showUnseen(program)}</code>
+          <IconButton label={`Forget ${showUnseen(program)}`} onClick={() => void forget(program, i)}><Trash2 size={13} /></IconButton>
+        </div>
+      ))}
+      {!programs.length && <p tabIndex={-1} className="px-4 py-3.5 text-xs text-muted outline-none">None yet.</p>}
+      {error && <p role="alert" className="px-4 py-2 text-xs text-bad">{error}</p>}
+    </div>
+  );
+}
+
 export function PermissionRulesSettings() {
   const { projectId, projects, rules } = useApp(useShallow(s => ({
     projectId: s.project,
@@ -116,6 +148,12 @@ export function PermissionRulesSettings() {
             rules={rules?.project ?? []}
             empty="No project rules yet."
           />
+        </Group>
+      )}
+
+      {project && (
+        <Group title={`Programs Auto knows in ${project.name}`} note="Auto asks once before a program that is new to a project, and remembers your Allow. Forget one, and Auto asks about it again. Everyday developer tools never ask.">
+          <KnownPrograms project={project.id} programs={rules?.programs ?? NO_PROGRAMS} />
         </Group>
       )}
 

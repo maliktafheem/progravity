@@ -249,6 +249,20 @@ mod tests {
         assert_eq!(answer("plain", &blocks), "plain", "a plain reply keeps its text");
     }
 
+    /// The structured replies as the app saves them: through the Markdown parser and back.
+    #[test]
+    fn tagged_replies_survive_the_markdown_parser() {
+        let through = |md: &str| answer("", &crate::gemini::blocks::markdown_to_blocks(md));
+        let full = "Here it is.\n\n<edits>\ncomponent: AGENTS.md\ncandidates: A, B\n\ncomponent: skills/x_y.md\nverdict: helped\n</edits>\n\n<experience>\ncue: renames\nlesson: read `<file>` first\nevidence: row 1\nconfidence: low, one run\n</experience>";
+        let r = crate::harness::reply::reflection(&through(full)).unwrap();
+        assert!(r.edits.starts_with("component: AGENTS.md\ncandidates: A, B"), "{}", r.edits);
+        assert!(r.edits.ends_with("component: skills/x_y.md\nverdict: helped"), "{}", r.edits);
+        assert_eq!(r.experience.unwrap().lesson, "read `<file>` first");
+        assert_eq!(crate::harness::reply::notes(&through("<notes>\n- Changed `a.md`.\n\n- And <b.md>.\n</notes>")), "- Changed `a.md`.\n\n- And <b.md>.");
+        let choice = crate::harness::reply::choice(&through("<why>\nB is complete.\n</why>\n\n```choice\nB\n```"), &['A', 'B']).unwrap();
+        assert_eq!((choice.id, choice.why.as_str()), ('B', "B is complete."));
+    }
+
     #[test]
     fn rollout_keeps_order_outcomes_and_scrubs_private_paths() {
         let messages = vec![

@@ -1,8 +1,8 @@
 // Hollow-origin same-origin transport bridge running inside the zero-Angular
-// `https://gemini.google.com/app` host (ADR 0023: real `/app` HTML/CSS/fonts +
+// `https://gemini.google.com/app` host (real `/app` HTML/CSS/fonts +
 // 66 KB `www.google.com/js/bg/*.js` BotGuard VM only; all 79 Angular/Wiz JS bundles stripped).
 //
-// Security invariant (AGENTS.md §1): Google cookies, WIZ tokens (d2zJAe, SNlM0e,
+// Security invariant: Google cookies, WIZ tokens (d2zJAe, SNlM0e,
 // qKIAYe, Ylro7b, PI9WOb, FdrFJe), SAPISIDHASH headers, and WebChannel session IDs
 // (gsessionid, SID) NEVER leave this page. Rust passes only non-secret parameters
 // (stream ID, model/mode/think IDs, prompt/toolMentions/conversationId) and receives
@@ -54,10 +54,30 @@ async (step, a) => {
   };
   const state = (window.__pgHollow ||= { tokens: {}, streams: new Map(), reqId: 100000 });
   const { tokens, streams } = state;
+  // The newest starts by stream ID: whether Rust closed one (Stop, a timeout), so its prompt must no
+  // longer go out, and whether its prompt was posted.
+  const starts = (state.starts ||= new Map());
+  const noteStart = (id, start) => {
+    starts.delete(id);
+    starts.set(id, start);
+    if (starts.size > 64) starts.delete(starts.keys().next().value);
+    return start;
+  };
+  // An open stream is read ten times a second. One left unread this long from ping to ping has no
+  // reader any more (measured between pings, so a sleeping computer does not count).
+  const STREAM_LEFT_MS = 3 * 60 * 1000;
+  const dropStream = id => {
+    const entry = streams.get(id);
+    if (!entry) return;
+    entry.closed = true;
+    try { entry.controller.abort(); } catch {}
+    streams.delete(id);
+  };
   // The host reads this narrow result ten times a second. Install it once per document.
   if (!state.drain) Object.defineProperty(state, 'drain', { value: id => {
     const entry = streams.get(String(id));
     if (!entry) return { missing: true };
+    entry.unread = 0;
     const data = entry.chunks.join('');
     entry.chunks.length = 0;
     const out = { data, done: entry.done, error: entry.error, status: entry.status,
@@ -481,7 +501,8 @@ async (step, a) => {
     return lines.join('\r\n') + '\r\n';
   };
 
-  const postUplink = async (entry, ofs, payload) => {
+  // `signal` takes back a prompt that closing the stream overtakes. Other uplinks go out either way.
+  const postUplink = async (entry, ofs, payload, signal) => {
     const rid = entry.rid++;
     const sess = `gsessionid=${encodeURIComponent(entry.gsid)}&SID=${encodeURIComponent(entry.sid)}`;
     const url = `${ENDPOINT}?VER=8&${sess}&RID=${rid}&AID=${entry.aid}&zx=${zx()}&t=1`;
@@ -491,11 +512,12 @@ async (step, a) => {
       credentials: 'include',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
+      signal,
     });
     return { status: res.status };
   };
 
-  const postUplinkBatch = async (entry, ofs, payloads) => {
+  const postUplinkBatch = async (entry, ofs, payloads, signal) => {
     const rid = entry.rid++;
     const sess = `gsessionid=${encodeURIComponent(entry.gsid)}&SID=${encodeURIComponent(entry.sid)}`;
     const url = `${ENDPOINT}?VER=8&${sess}&RID=${rid}&AID=${entry.aid}&zx=${zx()}&t=1`;
@@ -508,6 +530,7 @@ async (step, a) => {
       credentials: 'include',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: parts.join('&'),
+      signal,
     });
     return { status: res.status };
   };
@@ -560,15 +583,13 @@ async (step, a) => {
     }
   };
 
+  // Statuses that say "later", not "no".
+  const busy = status => status === 408 || status === 429 || status >= 500;
+
   const openStreamInternal = async opts => {
     if (!tokens.d2zJAe) return { ok: false, stage: 'bootstrap_required', status: 0 };
     const id = String(opts.id);
-    if (streams.has(id)) {
-      const prev = streams.get(id);
-      prev.closed = true;
-      try { prev.controller.abort(); } catch {}
-      streams.delete(id);
-    }
+    dropStream(id);
     let rid = 10000 + Math.floor(Math.random() * 70000);
     const turnUuid = opts.turnUuid || crypto.randomUUID().toUpperCase();
     const headers = await buildHandshakeHeaders(
@@ -579,13 +600,18 @@ async (step, a) => {
       opts.locale || 'en-GB',
       turnUuid
     );
-    const hsUrl = `${ENDPOINT}?VER=8&RID=${rid++}&CVER=22&X-HTTP-Session-Id=gsessionid&$httpHeaders=${encodeURIComponent(headers)}&zx=${zx()}&t=1`;
-    const hsRes = await fetch(hsUrl, {
+    const handshake = () => fetch(`${ENDPOINT}?VER=8&RID=${rid++}&CVER=22&X-HTTP-Session-Id=gsessionid&$httpHeaders=${encodeURIComponent(headers)}&zx=${zx()}&t=1`, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: 'count=0',
     });
+    // Nothing of the message is out yet, so a dropped connection or a busy server gets one more try.
+    let hsRes = await handshake().catch(e => { if (errCode(e, true) !== 'fetch_failed') throw e; return null; });
+    if (!hsRes || busy(hsRes.status)) {
+      await sleep(1500);
+      hsRes = await handshake();
+    }
     const gsid = hsRes.headers.get('X-HTTP-Session-Id') || '';
     const hsBody = await hsRes.text();
     if (hsRes.status !== 200 || !gsid) {
@@ -619,9 +645,12 @@ async (step, a) => {
     const sess = `gsessionid=${encodeURIComponent(gsid)}&SID=${encodeURIComponent(sid)}`;
     (async () => {
       let consecutiveErrors = 0;
+      let emptyPolls = 0;
       try {
-        while (!entry.closed && !entry.terminal && !entry.error && !controller.signal.aborted && entry.polls < 40) {
+        // The core ends a reply that stays silent, so a long one is read for as long as it takes.
+        while (!entry.closed && !entry.terminal && !entry.error && !controller.signal.aborted) {
           entry.polls++;
+          emptyPolls++;
           try {
             const dlUrl = `${ENDPOINT}?${sess}&VER=8&RID=rpc&AID=${entry.aid}&CI=0&TYPE=xmlhttp&zx=${zx()}&t=1`;
             const res = await fetch(dlUrl, {
@@ -631,7 +660,9 @@ async (step, a) => {
             });
             entry.status = res.status;
             if (!res.ok || !res.body) {
-              entry.error = `http_${Number(res.status) || 0}`;
+              const code = `http_${Number(res.status) || 0}`;
+              if (busy(res.status)) throw Object.assign(new Error('busy'), { retry: code });
+              entry.error = code;
               break;
             }
             // A new poll replays from the last complete frame, including after a clean EOF.
@@ -643,6 +674,7 @@ async (step, a) => {
               if (done) break;
               if (value && value.byteLength) {
                 consecutiveErrors = 0;
+                emptyPolls = 0;
                 entry.reconnecting = false;
                 const txt = dec.decode(value, { stream: true });
                 observeChunk(entry, txt);
@@ -655,7 +687,8 @@ async (step, a) => {
               observeChunk(entry, tail);
             }
             if (entry.closed || entry.terminal || entry.error || controller.signal.aborted) break;
-            await sleep(100);
+            // Polls that end at once with nothing in them must not hammer Google.
+            await sleep(100 * 2 ** Math.min(6, Math.max(0, emptyPolls - 1)));
           } catch (err) {
             if (controller.signal.aborted || entry.closed || entry.terminal) break;
             entry.pollErrors++;
@@ -663,8 +696,8 @@ async (step, a) => {
             // Only retry the reader. Resume the same session at the last complete
             // frame, never resend the prompt or an approval. Allow a brief outage
             // (1 + 2 + 4 + 8 + 8 + 8 + 8 seconds) within the core's idle limit.
-            const code = errCode(err, true);
-            if (code !== 'fetch_failed' || consecutiveErrors >= 8) {
+            const code = err.retry || errCode(err, true);
+            if ((code !== 'fetch_failed' && !err.retry) || consecutiveErrors >= 8) {
               entry.error = code;
               break;
             }
@@ -866,10 +899,16 @@ async (step, a) => {
 
   switch (step) {
     case 'ping':
+      for (const [id, entry] of [...streams]) {
+        entry.unread ||= Date.now();
+        if (Date.now() - entry.unread > STREAM_LEFT_MS) dropStream(id);
+      }
       return {
         ok: true,
         origin: location.origin,
         pathname: location.pathname,
+        // The browser's own error page in place of Gemini's: there is no connection.
+        offline: location.protocol === 'chrome-error:',
         streams: streams.size,
         // A signed-out page has the API key but no SNlM0e, which every signed-in RPC needs.
         bootstrapped: !!(tokens.d2zJAe && tokens.d2zJAe.startsWith('AIza') && tokens.SNlM0e),
@@ -884,7 +923,9 @@ async (step, a) => {
       let htmlLen = 0;
       // The document's own data is stale when it loaded signed out (no SNlM0e) and the user has
       // signed in since: fetch a fresh /app then (fresh-user test 2026-12-13).
-      const wiz = window.WIZ_global_data;
+      // `fresh` (Google refused the tokens in use) always fetches: the document still holds those.
+      const fresh = !!(a && a.fresh);
+      const wiz = fresh || state.refetched ? null : window.WIZ_global_data;
       if (wiz && typeof wiz === 'object' && typeof wiz.d2zJAe === 'string' && wiz.d2zJAe.startsWith('AIza')
           && typeof wiz.SNlM0e === 'string' && wiz.SNlM0e) {
         for (const k of ['d2zJAe', 'SNlM0e', 'qKIAYe', 'Ylro7b', 'PI9WOb', 'cfb2h', 'FdrFJe']) {
@@ -898,9 +939,13 @@ async (step, a) => {
         redirectedToSignIn = finalUrl.includes('accounts.google.com') || finalUrl.includes('/sorry');
         const html = await res.text();
         htmlLen = html.length;
-        for (const k of ['d2zJAe', 'SNlM0e', 'qKIAYe', 'Ylro7b', 'PI9WOb', 'cfb2h', 'FdrFJe']) {
-          const v = extractWizKey(html, k);
-          if (v) tokens[k] = v; else delete tokens[k];
+        // A server error page has no tokens and says nothing about the ones in use.
+        if (!fresh || status < 500) {
+          state.refetched ||= fresh;
+          for (const k of ['d2zJAe', 'SNlM0e', 'qKIAYe', 'Ylro7b', 'PI9WOb', 'cfb2h', 'FdrFJe']) {
+            const v = extractWizKey(html, k);
+            if (v) tokens[k] = v; else delete tokens[k];
+          }
         }
       }
       const hasSapisid = !!(getCookie('SAPISID') || getCookie('__Secure-3PAPISID'));
@@ -931,17 +976,16 @@ async (step, a) => {
       };
     }
 
-    case 'open_stream': {
-      const opened = await openStreamInternal(a || {});
-      return opened.ok ? { ok: true, id: opened.id } : opened;
-    }
-
     case 'start_turn': {
       const opts = a || {};
       if (!tokens.PI9WOb) {
         return { ok: false, stage: 'server_token_missing', status: 0, ofs1Attempted: false };
       }
       const prompt = String(opts.prompt || '');
+      const id = String(opts.id);
+      const cancelled = { ok: false, stage: 'cancelled', status: 0, ofs1Attempted: false };
+      if (starts.get(id)?.closed) return cancelled;
+      const start = noteStart(id, { closed: false, posted: false });
       // Experiment switch #1: empty-query ofs=0 pre-request in its own session with its own BotGuard token.
       if (opts.preRequest) {
         const preSalt = hexNonce();
@@ -980,16 +1024,19 @@ async (step, a) => {
           bgStage: bgRes.stage,
         };
       }
+      if (start.closed) return cancelled;
       const turnUuid = crypto.randomUUID().toUpperCase();
       const opened = await openStreamInternal(Object.assign({}, opts, { turnUuid }));
       if (!opened.ok) return opened;
       const entry = opened.entry;
       let started = false;
+      const { signal } = entry.controller;
       try {
+        if (start.closed) return cancelled;
         const ofs0 = buildOfs0Payload(opts, prompt, bgRes.token, salt, turnUuid);
         const ofs1 = [null, [1, null, null, null, null, null, null, null, [prompt]]];
         if (!opts.batchOfs01) {
-          const r0 = await postUplink(entry, 0, ofs0);
+          const r0 = await postUplink(entry, 0, ofs0, signal);
           if (r0.status !== 200) {
             return { ok: false, stage: 'ofs0', status: r0.status, ofs1Attempted: false };
           }
@@ -997,11 +1044,13 @@ async (step, a) => {
           while (!entry.acked && !entry.done && Date.now() < deadline) {
             await sleep(25);
           }
+          if (start.closed) return cancelled;
         }
+        start.posted = true;
         try {
           const res = opts.batchOfs01
-            ? await postUplinkBatch(entry, 0, [ofs0, ofs1])
-            : await postUplink(entry, 1, ofs1);
+            ? await postUplinkBatch(entry, 0, [ofs0, ofs1], signal)
+            : await postUplink(entry, 1, ofs1, signal);
           started = res.status === 200;
           return {
             ok: started,
@@ -1038,24 +1087,18 @@ async (step, a) => {
       return { ok: res.status === 200, status: res.status };
     }
 
-    case 'send_uplink': {
-      const entry = streams.get(String(a.id));
-      if (!entry) return { ok: false, missing: true };
-      const res = await postUplink(entry, a.ofs, a.payload);
-      return { ok: res.status === 200, status: res.status };
-    }
-
     case 'drain_stream': return state.drain(a.id);
 
     case 'close_stream': {
+      // Also closes a start still on its way to Google, seen or not: its prompt must not follow.
       const id = String(a.id);
-      const entry = streams.get(id);
-      if (entry) {
-        entry.closed = true;
-        try { entry.controller.abort(); } catch {}
-        streams.delete(id);
-      }
-      return { ok: true };
+      // `posted` is null for a start this document never saw.
+      const start = starts.get(id) || { posted: null };
+      start.closed = true;
+      noteStart(id, start);
+      const posted = streams.has(id) || start.posted;
+      dropStream(id);
+      return { ok: true, posted };
     }
 
     case 'batchexecute': {
@@ -1085,8 +1128,9 @@ async (step, a) => {
         headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
         body,
       });
-      const text = await res.text();
-      return { ok: res.ok, status: res.status, body: text };
+      // A refusal's page can carry a fresh token or anything else Google writes: only its status goes back.
+      if (!res.ok) return { ok: false, status: res.status };
+      return { ok: true, status: res.status, body: await res.text() };
     }
 
     case 'upload_part': {
@@ -1113,7 +1157,15 @@ async (step, a) => {
         if (now - up.touched > UPLOAD_IDLE_MS) uploads.delete(key);
       }
       let up = uploads.get(id);
-      if (index === 0 ? up : (!up || up.total !== total || up.size !== size || up.next !== index)) {
+      if (a && a.resume && up && up.next === -1) {
+        // The start itself ran out of time: begin again.
+        up.controller.abort();
+        uploads.delete(id);
+        up = undefined;
+      }
+      // `resume`: the last try of this part got no clear answer, so go on from where Google has it.
+      const resume = !!(a && a.resume) && !!up && up.next === index;
+      if (index === 0 ? up && !resume : (!up || up.total !== total || up.size !== size || up.next !== index)) {
         uploads.delete(id);
         return { ok: false, stage: index === 0 ? 'bad_part' : 'part_out_of_order' };
       }
@@ -1132,7 +1184,12 @@ async (step, a) => {
         'X-Tenant-Id': UPLOAD_TENANT_ID,
         'X-Client-Pctx': tokens.Ylro7b,
       };
-      if (index === 0) {
+      // No answer at all counts as a busy server: both are tried again (hollow.rs `upload_once`).
+      const request = (url, opts) => fetch(url, opts).catch(e => {
+        if (errCode(e, true) !== 'fetch_failed') throw e;
+        return { ok: false, status: 408, headers: { get: () => null } };
+      });
+      if (index === 0 && !resume) {
         const filename = String((a && a.filename) || 'file').replace(/[\r\n]/g, '_');
         while (uploads.size >= UPLOAD_MAX_PENDING) {
           const oldest = uploads.keys().next().value;
@@ -1141,7 +1198,7 @@ async (step, a) => {
         }
         up = { total, size, controller: new AbortController(), next: -1, touched: now };
         uploads.set(id, up);
-        const startRes = await fetch(UPLOAD_ENDPOINT, {
+        const startRes = await request(UPLOAD_ENDPOINT, {
           signal: up.controller.signal,
           method: 'POST',
           credentials: 'include',
@@ -1154,6 +1211,10 @@ async (step, a) => {
           },
           body: `File name: ${filename}`,
         });
+        if (!startRes.ok && busy(startRes.status)) {
+          uploads.delete(id);
+          return { ok: false, stage: 'upload_start', status: startRes.status, retry: true };
+        }
         const url = startRes.headers.get('x-goog-upload-url') || '';
         if (!startRes.ok || !url.startsWith(UPLOAD_ENDPOINT)) {
           uploads.delete(id);
@@ -1168,18 +1229,42 @@ async (step, a) => {
         up.url = url;
         up.next = 0;
       }
-      const res = await fetch(up.url, {
-        signal: up.controller.signal,
+      const start = index * UPLOAD_PART_BYTES;
+      let have = start;
+      if (resume) {
+        // The try before this one may still be going.
+        up.controller.abort();
+        up.controller = new AbortController();
+        up.touched = now;
+        const asked = await request(up.url, {
+          signal: up.controller.signal,
+          method: 'POST',
+          credentials: 'include',
+          headers: { ...uploadHeaders, 'X-Goog-Upload-Command': 'query' },
+        });
+        if (!asked.ok && busy(asked.status)) return { ok: false, stage: 'upload_query', status: asked.status, retry: true };
+        have = asked.headers.get('x-goog-upload-status') === 'active' ? parseInt(asked.headers.get('x-goog-upload-size-received'), 10) : -1;
+        if (!asked.ok || !(have >= start && have <= start + bytes.byteLength)) {
+          uploads.delete(id);
+          return { ok: false, stage: 'upload_query', status: asked.status };
+        }
+      }
+      const { controller } = up;
+      const rest = bytes.subarray(have - start);
+      const res = !rest.byteLength && !last ? { ok: true, status: 200 } : await request(up.url, {
+        signal: controller.signal,
         method: 'POST',
         credentials: 'include',
         headers: {
           ...uploadHeaders,
-          'X-Goog-Upload-Command': last ? 'upload, finalize' : 'upload',
-          'X-Goog-Upload-Offset': String(index * UPLOAD_PART_BYTES),
+          'X-Goog-Upload-Command': !last ? 'upload' : rest.byteLength ? 'upload, finalize' : 'finalize',
+          'X-Goog-Upload-Offset': String(have),
           'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
         },
-        body: bytes,
+        ...(rest.byteLength ? { body: rest } : {}),
       });
+      if (up.controller !== controller) return { ok: false, stage: 'superseded', status: 0 };
+      if (!res.ok && busy(res.status)) return { ok: false, stage: 'upload_part', status: res.status, retry: true };
       if (!last) {
         if (!res.ok) {
           uploads.delete(id);
@@ -1247,6 +1332,29 @@ async (step, a) => {
         };
       }
       return { ok: false, stage: 'too_many_hops', status: 0 };
+    }
+
+    case 'saved_answer': {
+      // A silent stream can still have a saved answer. Never guess by position,
+      // use another candidate, or return a permission card or signed media URL.
+      const cid = a?.conversationId, rid = a?.replyId;
+      if (!tokens.SNlM0e || !/^c_[0-9a-f]{8,64}$/i.test(cid)) return { state: 'unknown' };
+      const read = await readTurns(cid);
+      if (!read.turns) return { state: 'unavailable' };
+      // The first metadata can lack a reply ID. A root prompt includes its
+      // unique card key. Never match a repeated consent answer by text.
+      const byId = /^r_[0-9a-f]{8,64}$/i.test(rid);
+      const matches = read.turns.filter(t => t?.[0]?.[0] === cid && (byId
+        ? t[0][1] === rid
+        : typeof a.turnPrompt === 'string' && a.turnPrompt.length > 0 && t?.[2]?.[0]?.[0] === a.turnPrompt));
+      const turn = matches.length === 1 ? matches[0] : null;
+      const cand = turn?.[3]?.[0]?.[0];
+      if (!cand) return { state: 'missing' };
+      const text = cand[1]?.[0];
+      if (cand[8]?.[0] !== 2 || typeof text !== 'string' || !text.trim()) return { state: 'unfinished' };
+      if (/^https?:\/\/googleusercontent\.com\/action_card_content\/\S+$/.test(text.trim())) return { state: 'card' };
+      if (text.length > 120000 || cand[12]?.[34]?.length || /googleusercontent\.com|upload_id=|x-goog-signature=/i.test(text)) return { state: 'unsupported' };
+      return { state: 'answered', text };
     }
 
     case 'fetch_video': {
@@ -1447,7 +1555,7 @@ async (step, a) => {
 
     case 'list_chat_ids': {
       // Read-only (MaZiqc, as Gemini web lists its chats, pinned and not): the active account's chat
-      // ids only, never their titles. For the developer-only "delete every chat" (owner 2026-12-15).
+      // ids only, never their titles. For the developer-only "delete every chat".
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
       const ids = new Set();
       for (const pinned of [1, 0]) {
@@ -1524,7 +1632,7 @@ async (step, a) => {
 
     case 'create_notebook': {
       // Dedicated write (oMH3Zd, as Gemini web's New notebook with "Organise your ideas"): one
-      // notebook named `name`, no instructions; returns only its id (owner-approved 2026-12-19).
+      // notebook named `name`, no instructions; returns only its id.
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
       const name = String((a && a.name) || '');
       if (!name || name.length > 100 || /[\u0000-\u001f\u007f]/.test(name)) return { ok: false, stage: 'invalid_name', status: 0 };
@@ -1554,7 +1662,7 @@ async (step, a) => {
 
     case 'delete_notebook': {
       // Dedicated write (Nwkn9, as Gemini web's "Delete notebook everywhere"): deletes one notebook
-      // with its chats, when its project is removed in Progravity (owner, 2026-12-20). Gemini
+      // with its chats, when its project is removed in Progravity. Gemini
       // answers [] when deleted; a notebook already gone gets the same error as an outage (13, 1160).
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
       const nb = notebookId(String((a && a.notebookId) || ''));
@@ -1571,9 +1679,8 @@ async (step, a) => {
 
     case 'delete_failed_chat': {
       // Dedicated narrow allowlist for GzXR5e: deletes one conversation ID (c_<hex>) in the active
-      // account: a failed attempt Progravity made (owner-approved 2026-12-06), a video's own chat,
-      // a chat the user deleted in Progravity (owner 2026-12-20), or, in developer mode only, every
-      // chat (owner 2026-12-15).
+      // account: a failed attempt Progravity made, a video's own chat,
+      // a chat the user deleted in Progravity, or, in developer mode only, every chat.
       if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
       const cid = String((a && a.conversationId) || '');
       if (!/^c_[0-9a-f]{8,64}$/i.test(cid)) {

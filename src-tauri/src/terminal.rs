@@ -338,6 +338,7 @@ mod pty {
                 .into_iter()
                 .filter_map(|(key, value)| Some((key.into(), value?.into()))),
         );
+        crate::shell::user_path::refresh(&mut vars);
         vars.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
         let mut block = Vec::new();
         for (key, value) in vars {
@@ -508,8 +509,28 @@ enum Slot {
     Active(Arc<Session>),
 }
 
+/// A terminal belongs to one folder: the project's (no chat), or that of a chat with a folder of its
+/// own (a worktree, or a chat without a project). Another chat's terminal goes on in the background.
 #[cfg(windows)]
-static SESSIONS: LazyLock<Mutex<HashMap<String, Slot>>> = LazyLock::new(Mutex::default);
+type Workspace = (String, Option<String>);
+
+#[cfg(windows)]
+static SESSIONS: LazyLock<Mutex<HashMap<Workspace, Slot>>> = LazyLock::new(Mutex::default);
+
+/// The session `id` of `project`, whichever of its folders it runs in.
+#[cfg(windows)]
+fn workspace_of(map: &HashMap<Workspace, Slot>, project: &str, id: u32) -> Option<Workspace> {
+    map.iter()
+        .find(|((of, _), slot)| of == project && matches!(slot, Slot::Active(s) if s.id == id))
+        .map(|(workspace, _)| workspace.clone())
+}
+
+/// At the limit the oldest terminal with nothing running makes room. One that runs a command, or
+/// whose state cannot be read, is never closed for another. `open` holds (id, a command runs).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn makes_room(open: impl Iterator<Item = (u32, Option<bool>)>) -> Option<u32> {
+    open.filter(|(_, busy)| *busy == Some(false)).map(|(id, _)| id).min()
+}
 
 #[cfg(windows)]
 fn spawn_session(
@@ -728,8 +749,8 @@ fn command_running(active_processes: u32) -> bool {
 #[cfg(windows)]
 fn get_session(project: &str, id: u32) -> Result<Arc<Session>, String> {
     let map = SESSIONS.lock().unwrap();
-    match map.get(project) {
-        Some(Slot::Active(s)) if s.id == id => Ok(Arc::clone(s)),
+    match workspace_of(&map, project, id).and_then(|workspace| map.get(&workspace)) {
+        Some(Slot::Active(s)) => Ok(Arc::clone(s)),
         _ => Err("That terminal session is no longer open.".into()),
     }
 }
@@ -772,29 +793,39 @@ fn open_session(
     project: String, chat: Option<String>, root: &Path, (cols, rows): (i16, i16),
     restart: bool, app: Option<AppHandle>,
 ) -> Result<TerminalSnapshot, String> {
+    let workspace = (project.clone(), chat.clone());
     // Atomic slot admission under SESSIONS lock so concurrent opens cannot exceed MAX_TERMINALS.
     let existing = {
         let mut map = SESSIONS.lock().unwrap();
-        match map.get(&project) {
+        match map.get(&workspace) {
             Some(Slot::Opening) => unreachable!("Terminal opens hold the Git mutation guard"),
             Some(Slot::Active(cur)) => {
                 let alive = cur.scrollback.lock().unwrap().running;
-                if alive && !restart && cur.cwd == root && cur.chat == chat {
+                if alive && !restart && cur.cwd == root {
                     return Ok(cur.snapshot());
                 }
-                match map.insert(project.clone(), Slot::Opening) {
+                match map.insert(workspace.clone(), Slot::Opening) {
                     Some(Slot::Active(s)) => Some(s),
                     _ => None,
                 }
             }
             None => {
+                let mut closing = None;
                 if map.len() >= MAX_TERMINALS {
-                    return Err(format!(
-                        "At most {MAX_TERMINALS} project terminals can stay open at once. Close another terminal first."
-                    ));
+                    let idle = makes_room(map.values().filter_map(|slot| match slot {
+                        Slot::Active(s) => Some((s.id, s.job.active_processes().ok().map(command_running))),
+                        Slot::Opening => None,
+                    }));
+                    let idle = idle.and_then(|id| map.extract_if(|_, slot| matches!(slot, Slot::Active(s) if s.id == id)).next());
+                    let Some((_, Slot::Active(session))) = idle else {
+                        return Err(format!(
+                            "At most {MAX_TERMINALS} terminals can stay open at once, and each still runs a command. Close another terminal first."
+                        ));
+                    };
+                    closing = Some(session);
                 }
-                map.insert(project.clone(), Slot::Opening);
-                None
+                map.insert(workspace.clone(), Slot::Opening);
+                closing
             }
         }
     };
@@ -803,13 +834,13 @@ fn open_session(
         old.shutdown();
     }
 
-    match spawn_session(project.clone(), chat, root, cols, rows, app) {
+    match spawn_session(project, chat, root, cols, rows, app) {
         Ok(session) => {
             let snap = session.snapshot();
             {
                 let mut map = SESSIONS.lock().unwrap();
-                if matches!(map.get(&project), Some(Slot::Opening)) {
-                    map.insert(project, Slot::Active(session));
+                if matches!(map.get(&workspace), Some(Slot::Opening)) {
+                    map.insert(workspace, Slot::Active(session));
                     return Ok(snap);
                 }
             }
@@ -818,8 +849,8 @@ fn open_session(
         }
         Err(e) => {
             let mut map = SESSIONS.lock().unwrap();
-            if matches!(map.get(&project), Some(Slot::Opening)) {
-                map.remove(&project);
+            if matches!(map.get(&workspace), Some(Slot::Opening)) {
+                map.remove(&workspace);
             }
             Err(e)
         }
@@ -892,13 +923,9 @@ pub fn terminal_close(webview: Webview, project: String, id: u32) -> Result<(), 
     attach::main_only(&webview)?;
     let removed = {
         let mut map = SESSIONS.lock().unwrap();
-        if matches!(map.get(&project), Some(Slot::Active(s)) if s.id == id) {
-            match map.remove(&project) {
-                Some(Slot::Active(s)) => Some(s),
-                _ => None,
-            }
-        } else {
-            None
+        match workspace_of(&map, &project, id).and_then(|workspace| map.remove(&workspace)) {
+            Some(Slot::Active(s)) => Some(s),
+            _ => None,
         }
     };
     if let Some(session) = removed {
@@ -925,35 +952,35 @@ pub fn close_all() {
 
 #[cfg(windows)]
 pub(crate) fn close_workspace(project: &str, root: &Path) {
-    let removed = {
-        let mut map = SESSIONS.lock().unwrap();
-        if matches!(map.get(project), Some(Slot::Active(s)) if s.cwd.starts_with(root)) {
-            map.remove(project)
-        } else {
-            None
-        }
-    };
-    if let Some(Slot::Active(session)) = removed { session.shutdown(); }
+    let removed: Vec<_> = SESSIONS.lock().unwrap()
+        .extract_if(|(of, _), slot| of == project && matches!(slot, Slot::Active(s) if s.cwd.starts_with(root)))
+        .collect();
+    for (_, slot) in removed {
+        if let Slot::Active(session) = slot { session.shutdown(); }
+    }
 }
 
 #[cfg(not(windows))]
 pub(crate) fn close_workspace(_project: &str, _root: &Path) {}
 
-/// Before a project is removed: an idle terminal closes with it, and one running a command (or
+/// Before a project (or, with `chat`, that chat) is removed: an idle terminal closes with it, and one running a command (or
 /// whose state cannot be read) stops the removal, so no hidden shell keeps a slot and no work is
 /// killed by surprise (review row 35, decided 2026-12-13).
 #[cfg(windows)]
 pub(crate) fn close_for_removal(project: &str, chat: Option<&str>) -> Result<(), String> {
     let mut map = SESSIONS.lock().unwrap();
-    let Some(Slot::Active(session)) = map.get(project) else { return Ok(()) };
-    if chat.is_some() && session.chat.as_deref() != chat { return Ok(()); }
-    if session.job.active_processes().ok().map(command_running) != Some(false) {
+    let concerned = |(of, owner): &Workspace| of == project && (chat.is_none() || owner.as_deref() == chat);
+    if map.iter().any(|(workspace, slot)| concerned(workspace)
+        && matches!(slot, Slot::Active(s) if s.job.active_processes().ok().map(command_running) != Some(false))) {
         if chat.is_some() { return Err("A command is still running in this chat's terminal. Stop it or close the terminal first.".into()); }
         return Err("A command is still running in this project's terminal. Stop it or close the terminal, then remove the project.".into());
     }
-    if let Some(Slot::Active(session)) = map.remove(project) {
-        drop(map);
-        session.shutdown();
+    let removed: Vec<_> = map
+        .extract_if(|workspace, slot| concerned(workspace) && matches!(slot, Slot::Active(_)))
+        .collect();
+    drop(map);
+    for (_, slot) in removed {
+        if let Slot::Active(session) = slot { session.shutdown(); }
     }
     Ok(())
 }
@@ -1087,7 +1114,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // Current-thread test runtime serializes global TEST_STORE across test threads.
-    async fn overlapping_opens_switch_to_the_effective_worktree_and_keep_session_identity() {
+    async fn each_folder_keeps_its_own_terminal_while_another_chat_is_open() {
         let _git_tests = crate::git::TEST_MUTATION.lock().await;
         let _store = store::TEST_STORE.lock().unwrap();
         let data = crate::test_dir::test_dir();
@@ -1113,13 +1140,28 @@ mod tests {
         assert_eq!(original.chat, None);
         assert_eq!(switched.chat.as_deref(), Some(chat.as_str()));
         assert_ne!(switched.id, original.id);
-        assert!(get_session(&project, original.id).is_err());
+        // The project's own terminal went on, and going back finds it again.
+        assert!(get_session(&project, original.id).is_ok());
+        assert_eq!(open(None).await.unwrap().id, original.id);
         assert!(open(Some("missing".into())).await.is_err());
-        assert_eq!(open(Some(chat)).await.unwrap().id, switched.id);
+        assert_eq!(open(Some(chat.clone())).await.unwrap().id, switched.id);
         close_for_removal(&project, Some("another")).unwrap();
         assert!(get_session(&project, switched.id).is_ok());
         close_workspace(&project, &root);
         assert!(get_session(&project, switched.id).is_err());
+        assert!(get_session(&project, original.id).is_ok());
+
+        // Removing the project closes every terminal it has.
+        let again = open(Some(chat)).await.unwrap();
+        close_for_removal(&project, None).unwrap();
+        assert!(get_session(&project, again.id).is_err());
+        assert!(get_session(&project, original.id).is_err());
+    }
+
+    #[test]
+    fn at_the_limit_only_an_idle_terminal_makes_room() {
+        assert_eq!(makes_room([(7, Some(false)), (3, Some(true)), (5, Some(false)), (2, None)].into_iter()), Some(5));
+        assert_eq!(makes_room([(1, Some(true)), (2, None)].into_iter()), None);
     }
 
     #[cfg(windows)]
@@ -1145,12 +1187,13 @@ mod tests {
         send(b"ping -n 6 127.0.0.1 > $null\r\n");
         wait_for(true, "ping running");
         // Project removal refuses while the command runs and closes the idle terminal after.
-        SESSIONS.lock().unwrap().insert("test-busy".into(), Slot::Active(session.clone()));
+        let workspace = || ("test-busy".to_owned(), None);
+        SESSIONS.lock().unwrap().insert(workspace(), Slot::Active(session.clone()));
         assert!(close_for_removal("test-busy", None).unwrap_err().contains("still running"));
-        assert!(SESSIONS.lock().unwrap().contains_key("test-busy"), "the busy terminal stays");
+        assert!(SESSIONS.lock().unwrap().contains_key(&workspace()), "the busy terminal stays");
         wait_for(false, "back at the prompt");
         close_for_removal("test-busy", None).unwrap();
-        assert!(!SESSIONS.lock().unwrap().contains_key("test-busy"), "the idle terminal closed");
+        assert!(!SESSIONS.lock().unwrap().contains_key(&workspace()), "the idle terminal closed");
         assert!(close_for_removal("test-busy", None).is_ok(), "no terminal, nothing to stop");
         session.shutdown();
     }

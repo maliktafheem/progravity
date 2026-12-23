@@ -207,6 +207,8 @@ impl Source {
 pub struct Text {
     pub text: String,
     pub truncated: bool,
+    /// What an instruction file asked for with `@` and did not get.
+    issues: Vec<String>,
 }
 
 fn io_error(e: io::Error) -> String {
@@ -231,7 +233,7 @@ fn read_text(path: &Path, limit: usize, truncate: bool) -> Result<Text, String> 
         return Err(format!("File exceeds {} KiB.", limit / 1024));
     }
     bytes.truncate(limit);
-    let text = match String::from_utf8(bytes) {
+    let mut text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) if truncated && e.utf8_error().error_len().is_none() => {
             let valid = e.utf8_error().valid_up_to();
@@ -241,7 +243,23 @@ fn read_text(path: &Path, limit: usize, truncate: bool) -> Result<Text, String> 
         }
         Err(_) => return Err("File must be UTF-8 text.".into()),
     };
-    Ok(Text { text, truncated })
+    // Some editors and PowerShell 5.1 write one. Left in, it would be part of the first line: an
+    // ignore pattern that protects nothing, or a skill without a header.
+    if text.starts_with('\u{feff}') { text.drain(..'\u{feff}'.len_utf8()); }
+    Ok(Text { text, truncated, issues: Vec::new() })
+}
+
+/// The user's global AGENTS.md, for an export (portable.rs).
+pub(crate) fn instructions(home: &Source) -> Result<Option<String>, String> {
+    Ok(home.read(Path::new(GLOBAL), LIMIT, false)?.map(|t| t.text).filter(|t| !t.trim().is_empty()))
+}
+
+/// Take the ones out of an export, unless there are others here: then false, and nothing is changed.
+pub(crate) fn add_instructions(home: &Source, text: &str) -> Result<bool, String> {
+    let _guard = WRITES.lock().unwrap();
+    if let Some(own) = instructions(home)? { return Ok(own.trim() == text.trim()); }
+    if !text.trim().is_empty() { atomic(&home.target(Path::new(GLOBAL))?, text, LIMIT)?; }
+    Ok(true)
 }
 
 fn utf8_prefix(text: &str, limit: usize) -> &str {
@@ -418,30 +436,42 @@ fn delete(path: &Path) -> Result<(), String> {
 pub struct Editable {
     text: String,
     path: PathBuf,
+    version: String,
+}
+
+impl Editable {
+    /// A missing file is an empty one.
+    fn new(path: PathBuf, file: Option<Text>) -> Self {
+        let text = file.map_or_else(String::new, |t| t.text);
+        Self { version: config_digest(&text), text, path }
+    }
+}
+
+/// Saves an editor's text and gives its new version. `opened` is the version the editor started from:
+/// when the file `now` holds another one (a note Gemini added, an edit elsewhere), nothing is saved.
+/// The caller holds WRITES.
+fn save(path: &Path, text: &str, limit: usize, opened: Option<&str>, now: Option<Text>) -> Result<String, String> {
+    if opened.is_some_and(|opened| opened != config_digest(now.as_ref().map_or("", |t| &t.text))) {
+        return Err("This file changed after it was opened.".into());
+    }
+    if text.is_empty() { delete(path)?; } else { atomic(path, text, limit)?; }
+    Ok(config_digest(text))
 }
 
 #[tauri::command]
 pub fn instructions_get_global(webview: Webview) -> Result<Editable, String> {
     attach::main_only(&webview)?;
     let home = Source::global()?;
-    Ok(Editable {
-        path: home.target(Path::new(GLOBAL))?,
-        text: home
-            .read(Path::new(GLOBAL), LIMIT, false)?
-            .map_or_else(String::new, |t| t.text),
-    })
+    Ok(Editable::new(home.target(Path::new(GLOBAL))?, home.read(Path::new(GLOBAL), LIMIT, false)?))
 }
 
 #[tauri::command]
-pub fn instructions_set_global(webview: Webview, text: String) -> Result<(), String> {
+pub fn instructions_set_global(webview: Webview, text: String, version: Option<String>) -> Result<String, String> {
     attach::main_only(&webview)?;
     let _guard = WRITES.lock().unwrap();
-    let path = Source::global()?.target(Path::new(GLOBAL))?;
-    if text.is_empty() {
-        delete(&path)
-    } else {
-        atomic(&path, &text, LIMIT)
-    }
+    let home = Source::global()?;
+    let now = version.as_ref().map_or(Ok(None), |_| home.read(Path::new(GLOBAL), LIMIT, false))?;
+    save(&home.target(Path::new(GLOBAL))?, &text, LIMIT, version.as_deref(), now)
 }
 
 #[tauri::command]
@@ -469,10 +499,7 @@ pub fn agent_files_set_project_enabled(
 pub fn instructions_get_local(webview: Webview, project: String) -> Result<Editable, String> {
     attach::main_only(&webview)?;
     let (_, root) = self::project(&project)?;
-    Ok(Editable {
-        path: tools::resolve_at(&root, Path::new(LOCAL), true)?,
-        text: read_at(&root, Path::new(LOCAL), LIMIT, false)?.map_or_else(String::new, |t| t.text),
-    })
+    Ok(Editable::new(tools::resolve_at(&root, Path::new(LOCAL), true)?, read_at(&root, Path::new(LOCAL), LIMIT, false)?))
 }
 
 #[tauri::command]
@@ -480,21 +507,23 @@ pub fn instructions_set_local(
     webview: Webview,
     project: String,
     text: String,
-) -> Result<(), String> {
+    version: Option<String>,
+) -> Result<String, String> {
     attach::main_only(&webview)?;
-    let (_, root) = self::project(&project)?;
+    save_local(&self::project(&project)?.1, &text, version.as_deref())
+}
+
+fn save_local(root: &Path, text: &str, version: Option<&str>) -> Result<String, String> {
     let _guard = WRITES.lock().unwrap();
-    let path = tools::resolve_at(&root, Path::new(LOCAL), true)?;
-    if text.is_empty() {
-        return delete(&path);
-    }
+    let path = tools::resolve_at(root, Path::new(LOCAL), true)?;
+    let now = version.map_or(Ok(None), |_| read_at(root, Path::new(LOCAL), LIMIT, false))?;
     if text.len() > LIMIT {
         return Err("Text must be 32 KiB or smaller.".into());
     }
-    if !path.exists() {
-        exclude_local(&root)?;
+    if !text.is_empty() && !path.exists() {
+        exclude_local(root)?;
     }
-    atomic(&path, &text, LIMIT)
+    save(&path, text, LIMIT, version, now)
 }
 
 fn exclude_local(root: &Path) -> Result<(), String> {
@@ -596,7 +625,7 @@ impl InstructionFiles<'_> {
             let name = path.strip_prefix(self.root).map_err(|_| "Import leaves the data folder.")?
                 .components().next().ok_or("Choose an instruction file.")?
                 .as_os_str().to_string_lossy().to_ascii_lowercase();
-            if matches!(name.as_str(), "ebwebview" | "startup-ui" | "attachments" | "check-results" | "checkpoints" | "recall")
+            if matches!(name.as_str(), "ebwebview" | "startup-ui" | "attachments" | "check-results" | "checkpoints" | "recall" | "bin" | "history" | "history.moving")
                 || ["connection", "chats", "settings", "agents", "project-actions", "hooks", "mcp", "schedules"].iter().any(|stem| {
                     name.strip_prefix(stem).is_some_and(|suffix| {
                         suffix == ".tmp" || suffix == ".json" || suffix.starts_with(".json.")
@@ -618,34 +647,60 @@ impl InstructionFiles<'_> {
         if !seen.insert(key.clone()) {
             return Err("Instruction imports contain a cycle.".into());
         }
-        let raw = read_text(&path, LIMIT, true)?;
+        let raw = match read_text(&path, LIMIT, true) {
+            Ok(raw) => raw,
+            Err(e) => {
+                seen.remove(&key);
+                return Err(e);
+            }
+        };
         let mut result = Text {
             text: String::new(),
             truncated: raw.truncated,
+            issues: Vec::new(),
         };
-        for line in raw.text.split_inclusive('\n') {
+        let mut fence = None;
+        for (i, line) in raw.text.split_inclusive('\n').enumerate() {
+            let mark = ["```", "~~~"].into_iter().find(|mark| line.trim_start().starts_with(mark));
+            if mark.is_some() && (fence.is_none() || fence == mark) {
+                fence = if fence.is_none() { mark } else { None };
+            }
             let candidate = line
                 .trim_end_matches(['\r', '\n'])
                 .strip_prefix('@')
-                .filter(|s| !s.is_empty() && !s.starts_with(char::is_whitespace))
+                .filter(|s| fence.is_none() && !s.is_empty() && !s.starts_with(char::is_whitespace))
                 .filter(|_| !raw.truncated || line.ends_with('\n'));
+            let mut keep = true;
             if let Some(path) = candidate {
-                if depth >= 3 {
-                    return Err("Instruction imports exceed three nested levels.".into());
+                let content = if depth >= 3 {
+                    Err("Instruction imports exceed three nested levels.".into())
+                } else if tools::check_rel(Path::new(path), false).is_err() {
+                    // A decorator, a CSS import or a package name is a line like any other.
+                    Ok(None)
+                } else {
+                    let next = rel.parent().unwrap_or(Path::new("")).join(path);
+                    self.imported(&next, depth + 1, true, seen, remaining)
+                };
+                match content {
+                    Ok(Some(content)) => {
+                        keep = false;
+                        result.text.push_str(&content.text);
+                        result.truncated |= content.truncated;
+                        result.issues.extend(content.issues);
+                        if line.ends_with('\n') && !result.text.ends_with('\n') {
+                            result.text.push('\n');
+                        }
+                    }
+                    Ok(None) => result.issues.push(format!("Line {} starts with @ but names no file here, so it stays as text.", i + 1)),
+                    // The rest of the file still counts.
+                    Err(e) => {
+                        keep = false;
+                        result.issues.push(format!("The import on line {} was left out: {e}", i + 1));
+                    }
                 }
-                tools::check_rel(Path::new(path), false)?;
-                let next = rel.parent().unwrap_or(Path::new("")).join(path);
-                let content = self
-                    .imported(&next, depth + 1, true, seen, remaining)?
-                    .ok_or("An instruction import is missing.")?;
-                result.text.push_str(&content.text);
-                result.truncated |= content.truncated;
-                if line.ends_with('\n') && !result.text.ends_with('\n') {
-                    result.text.push('\n');
-                }
-            } else {
-                result.text.push_str(line);
+                result.issues.truncate(20);
             }
+            if keep { result.text.push_str(line); }
             if result.text.len() > LIMIT {
                 result.text.truncate(result.text.floor_char_boundary(LIMIT));
                 result.truncated = true;
@@ -709,24 +764,37 @@ pub(crate) mod tests {
         fixture.write("nested/notes.md", "@part.md");
         fixture.write("nested/part.md", "middle");
         assert_eq!(load().unwrap().unwrap().text, "before\nmiddle\nafter");
+        // A refused import is left out with its reason; the lines around it stay.
+        let refused = |reason: &str| {
+            let file = load().unwrap().unwrap();
+            assert_eq!(file.text, "before\nafter", "{reason}");
+            assert!(file.issues.iter().any(|issue| issue.contains(reason)), "{reason}: {:?}", file.issues);
+        };
         fixture.write(".agents/ignore", "nested/part.md");
-        assert!(load().err().unwrap().contains("ignored"));
+        refused("ignored");
         fs::remove_file(fixture.0.join(".agents/ignore")).unwrap();
         fixture.write("nested/part.md", "@notes.md");
-        assert!(load().err().unwrap().contains("cycle"));
-        fixture.write("nested/part.md", "@../outside.md");
-        assert!(load().err().unwrap().contains("not allowed"));
+        refused("cycle");
         fixture.write("nested/part.md", "@third.md");
         fixture.write("nested/third.md", "@fourth.md");
         fixture.write("nested/fourth.md", "too deep");
-        assert!(load().err().unwrap().contains("three"));
+        refused("three");
         fs::remove_file(fixture.0.join("nested/notes.md")).unwrap();
         fs::hard_link(
             fixture.0.join("nested/part.md"),
             fixture.0.join("nested/notes.md"),
         )
         .unwrap();
-        assert!(load().err().unwrap().contains("linked"));
+        let linked = load().unwrap().unwrap();
+        assert_eq!(linked.text, "before\nafter");
+        assert!(linked.issues[0].contains("linked"), "{:?}", linked.issues);
+        // A line that names no file is text, and a code block is never read for imports.
+        fixture.write("nested/ok.md", "imported");
+        fixture.write(GLOBAL, "@app.get(\"/items\")\n@pytest.fixture\n@../outside.md\n```py\n@nested/ok.md\n```\n@nested/ok.md\n");
+        let file = load().unwrap().unwrap();
+        assert_eq!(file.text, "@app.get(\"/items\")\n@pytest.fixture\n@../outside.md\n```py\n@nested/ok.md\n```\nimported\n");
+        assert_eq!(file.issues.len(), 3, "{:?}", file.issues);
+        assert!(file.issues[1].starts_with("Line 2 "));
         let boundary = "x".repeat(LIMIT - 1) + "é";
         fixture.write(GLOBAL, &boundary);
         let file = load().unwrap().unwrap();
@@ -745,10 +813,12 @@ pub(crate) mod tests {
         for name in ["connection.json", "connection.tmp", "connection.json.bad-1", "ChAtS.json",
             "EBWebView/profile.txt", "attachments/draft.txt", "agents.json", "settings.tmp",
             "Check-Results/check.json", "check-results/check.tmp", "connection.json.last-good",
-            "connection.json.last-good.tmp", "checkpoints/record.json", "project-actions.json", "recall/chat/command.txt"] {
+            "connection.json.last-good.tmp", "checkpoints/record.json", "project-actions.json", "recall/chat/command.txt",
+            "History/chats/chat.json", "history/index.json", "history.moving/chats/chat.json", "bin/chat.jsonl"] {
             fixture.write(name, "private");
             fixture.write(GLOBAL, &format!("@{name}"));
-            assert!(files.read(Path::new(GLOBAL)).err().unwrap().contains("runtime data"), "{name}");
+            let file = files.read(Path::new(GLOBAL)).unwrap().unwrap();
+            assert!(file.text.is_empty() && file.issues[0].contains("runtime data"), "{name}: {:?}", file.issues);
         }
     }
 

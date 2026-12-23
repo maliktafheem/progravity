@@ -1,0 +1,122 @@
+# The offline test suites. Nothing here signs, publishes or reaches Gemini, and no secret is used.
+#   linux    every push and pull request that touches code
+#   windows  the system the app ships on, and the only one that builds and tests its Windows-only
+#            code: pull requests that are ready for review, a run started by hand, and a push whose
+#            last commit message contains [windows]. Not every push, because in a private
+#            repository a Windows minute counts twice.
+# Actions are pinned to a commit, since a tag can be moved.
+name: Tests
+
+on:
+  push:
+    branches: ['**']
+    paths-ignore: ['docs/**', '**/*.md', '.claude/**']
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore: ['docs/**', '**/*.md', '.claude/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  linux:
+    # A branch of this repository was already tested by its push.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Per job, so that a push without the Windows job does not end one that still runs.
+    concurrency:
+      group: tests-linux-${{ github.ref }}
+      cancel-in-progress: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libgtk-3-dev xvfb
+      - name: Rust, as rust-toolchain.toml pins it
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          # A failing test is fixed faster when the next run need not build everything again.
+          cache-on-failure: true
+      - name: UI types and build, then the notices the Rust build needs
+        run: |
+          npm ci
+          npm --prefix ui ci
+          npm --prefix ui run build
+          node scripts/third-party-notices.mjs
+      - name: Script and relay tests
+        run: node --test scripts/node.test.mjs src-tauri/relay/worker.test.mjs
+      - name: UI tests
+        run: npm --prefix ui test
+      - name: Rust tests
+        working-directory: src-tauri
+        # USERPROFILE is where the app keeps its data folder.
+        run: |
+          mkdir -p "$RUNNER_TEMP/home"
+          USERPROFILE="$RUNNER_TEMP/home" xvfb-run -a cargo test --locked
+
+  windows:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && !github.event.pull_request.draft) ||
+      (github.event_name == 'push' && contains(github.event.head_commit.message, '[windows]'))
+    runs-on: windows-2025
+    timeout-minutes: 75
+    concurrency:
+      group: tests-windows-${{ github.ref }}
+      cancel-in-progress: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+      - name: Rust, as rust-toolchain.toml pins it
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          # A failing test is fixed faster when the next run need not build everything again.
+          cache-on-failure: true
+      - name: UI, cloudflared and notices
+        run: |
+          npm ci
+          npm --prefix ui ci
+          npm --prefix ui run build
+          node scripts/fetch-cloudflared.mjs
+          node scripts/third-party-notices.mjs
+      - name: Script and relay tests
+        run: node --test scripts/node.test.mjs src-tauri/relay/worker.test.mjs
+      - name: UI tests
+        if: success() || failure()
+        run: npm --prefix ui test
+      - name: Clippy, as developed (debug) and as released
+        if: success() || failure()
+        working-directory: src-tauri
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --release --no-default-features -- -D warnings
+      - name: Rust tests
+        if: success() || failure()
+        working-directory: src-tauri
+        run: cargo test --locked
+      - name: Rust tests without the team's own tools, as released
+        if: success() || failure()
+        working-directory: src-tauri
+        run: cargo test --locked --no-default-features

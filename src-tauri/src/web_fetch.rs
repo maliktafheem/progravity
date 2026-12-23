@@ -15,6 +15,8 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_CHARS: usize = 24_000;
 const MAX_REDIRECTS: usize = 5;
 const MAX_WAIT: Duration = Duration::from_secs(30);
+/// How long one of a site's addresses may take to answer before the next one is tried.
+const CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// A PDF is handed to Gemini whole (`question`), so it may be larger than a text page.
 const MAX_PDF: usize = 20 * 1024 * 1024;
 /// A page read once is reused this long, as Claude Code's WebFetch does: paging through a long
@@ -181,26 +183,43 @@ fn target(raw: &str, base: Option<&Url>) -> Result<Url, String> {
     Ok(url)
 }
 
-async fn address(url: &Url) -> Result<SocketAddr, String> {
+/// Every address of the site, each checked: one that is not public refuses them all.
+async fn addresses(url: &Url) -> Result<Vec<SocketAddr>, String> {
     let port = url.port_or_known_default().unwrap();
     let host = match url.host().unwrap() {
-        Host::Ipv4(ip) => return Ok((ip, port).into()),
-        Host::Ipv6(ip) => return Ok((IpAddr::V6(ip).to_canonical(), port).into()),
+        Host::Ipv4(ip) => return Ok(vec![(ip, port).into()]),
+        Host::Ipv6(ip) => return Ok(vec![(IpAddr::V6(ip).to_canonical(), port).into()]),
         Host::Domain(name) => name,
     };
     // A fully qualified DNS name avoids trying this name with a local DNS search suffix.
     let name = format!("{}.", host.trim_end_matches('.'));
-    let mut addresses = tokio::net::lookup_host((name.as_str(), port))
+    let found = tokio::net::lookup_host((name.as_str(), port))
         .await
         .map_err(|_| "Could not resolve the web address.")?;
-    let first = addresses
-        .next()
-        .ok_or("The web address has no IP addresses.")?;
-    check_address(first)?;
-    for addr in addresses {
+    checked(found)
+}
+
+fn checked(found: impl Iterator<Item = SocketAddr>) -> Result<Vec<SocketAddr>, String> {
+    let mut addresses = Vec::new();
+    for addr in found {
         check_address(addr)?;
+        let addr = (addr.ip().to_canonical(), addr.port()).into();
+        if !addresses.contains(&addr) { addresses.push(addr); }
     }
-    Ok((first.ip().to_canonical(), port).into())
+    if addresses.is_empty() { return Err("The web address has no IP addresses.".into()); }
+    Ok(addresses)
+}
+
+/// The first of the checked addresses that takes a connection, since one of a site's addresses can be
+/// dead on some networks. The page is then read from exactly this one (`HttpPage` pins and verifies it).
+async fn reachable(addresses: &[SocketAddr], wait: Duration) -> SocketAddr {
+    let (last, others) = addresses.split_last().expect("a site has an address");
+    for addr in others {
+        if matches!(tokio::time::timeout(wait, tokio::net::TcpStream::connect(addr)).await, Ok(Ok(_))) {
+            return *addr;
+        }
+    }
+    *last // Its own error is the one to report.
 }
 
 fn check_address(addr: SocketAddr) -> Result<(), String> {
@@ -276,7 +295,7 @@ enum Fetched {
 async fn download(start: &Url) -> Result<Fetched, String> {
     let mut url = start.clone();
     for hop in 0..=MAX_REDIRECTS {
-        let addr = address(&url).await?;
+        let addr = reachable(&addresses(&url).await?, CONNECT_WAIT).await;
         let mut page = HttpPage::open(
             url.host_str().unwrap(),
             &url[Position::BeforePath..],
@@ -619,6 +638,29 @@ mod tests {
         assert!(page.text.contains("more <https://example.com/ref/p>"));
         let icons = format!("<svg>{}</svg><p>visible", "<path/>".repeat(300));
         assert_eq!(render(&icons).unwrap().text, "visible");
+    }
+
+    #[tokio::test]
+    async fn a_dead_address_gives_way_to_the_site_s_next_one() {
+        let open = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = open.local_addr().map(|addr| (open, addr)).unwrap();
+        let closed = {
+            let gone = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            gone.local_addr().unwrap()
+        };
+        let wait = Duration::from_secs(5);
+        assert_eq!(reachable(&[closed, open.1], wait).await, open.1);
+        assert_eq!(reachable(&[open.1, closed], wait).await, open.1);
+        assert_eq!(reachable(&[closed], wait).await, closed, "a single address is not tried twice");
+
+        let public: SocketAddr = "93.184.215.14:443".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:93.184.215.14]:443".parse().unwrap();
+        assert_eq!(checked([public, mapped].into_iter()).unwrap(), [public]);
+        // One private answer refuses the site, wherever it stands in the list.
+        for list in [[public, open.1], [open.1, public]] {
+            assert!(checked(list.into_iter()).unwrap_err().contains("non-public"));
+        }
+        assert!(checked(std::iter::empty()).is_err());
     }
 
     #[tokio::test]

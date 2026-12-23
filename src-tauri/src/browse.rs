@@ -226,7 +226,7 @@ fn new_folder_name(name: &str) -> Result<&str, &'static str> {
 }
 
 /// Makes `name` inside `parent` (both from the picker) and returns the new folder's path.
-/// A user-chosen write, not app data (docs/data-folder.md).
+/// A user-chosen write, not app data.
 fn create_dir(parent: &Path, name: &str) -> Result<String, String> {
     let name = new_folder_name(name)?;
     if !parent.is_absolute() {

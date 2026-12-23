@@ -1,4 +1,4 @@
-//! Synthetic MCP payloads for the manual visibility check in docs/research/system-prompt-channels.md.
+//! Synthetic MCP payloads for the manual check of which result fields Gemini can see.
 use serde_json::{json, Value};
 
 const TOOL: &str = "prompt_channel_probe";

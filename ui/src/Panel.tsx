@@ -6,19 +6,21 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowLeft, AtSign, Bot, Check, ChevronRight, CircleAlert, CircleSlash, Clock, FileSearch2, FileText, Files, Folder, FolderOpen, FolderPlus, FolderTree, GitBranch,
-  GitCommitHorizontal, ListOrdered, ListTodo, MessageSquareText, Minus, Pause, Play, Plus, RefreshCw, Square, Trash2, Upload, X,
+  GitCommitHorizontal, ListOrdered, ListTodo, MessageSquareText, Minus, Pause, Plus, RefreshCw, Square, Trash2, Upload, X,
 } from 'lucide-react';
-import type { AgentInfo, AgentStatus, CheckResult, CheckState, CheckSummary, CommandSummary, ContextFolder, DirEntry, GitDiffScope, GitFile, GitScope, GitStatus, Message } from './tauri';
-import { ago, chatRoot, COLUMNS, mediaLabel, PLAIN, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
+import type { AgentInfo, AgentStatus, CheckResult, CheckState, CheckSummary, CommandSummary, ContextFolder, DirEntry, GitDiffScope, GitFile, GitScope, GitStatus, Message, ToolEvent } from './tauri';
+import { ago, chatRoot, findChat, gitTrouble, COLUMNS, mediaLabel, PLAIN, slashes, STOPPED_BY_USER, heldText, changedFiles, checkView, cleanOutput, commandLine, commandFolder, commandLimit, commandState, diffLines, elapsed, extractHunkPatch, fileCount, filesText, outputParts, type CheckTone, type DiffComment, type DiffLine, fileSize, gitBranchLine, planState, forYou, ownComment } from './logic';
 import { diffChecks } from './review';
+import { waitText } from './beside';
+import { PauseAction, usePause } from './QueuePause';
 import {
-  addComment, addContextFolder, editQueued, gitCommit, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand, openContextFolder, openDiff, openFile, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, removeContextFolder, resumeQueue,
+  addComment, addContextFolder, editQueued, gitCommit, gitCommitStop, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand, openContextFolder, openDiff, openFile, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, removeContextFolder,
   removeComment, restoreRemoved, reviewChanges, selectChat, selectProject, showNotice, stopAgents, stopCommand, useApp,
   activeWorktreeChat,
 } from './store';
 import { GeminiTurn, PlanList, WrapToggle } from './Thread';
 import { MoveButtons, useQueueMove } from './Input';
-import { Button, IconButton, cx, onTabKeys, Safe, Tip } from './ui';
+import { Button, IconButton, cx, onTabKeys, Safe, Tip, useKept } from './ui';
 import { HarnessSection, HarnessView, IfDeveloper } from './HarnessViews';
 
 const ACTIVE: AgentStatus[] = ['queued', 'running', 'stopping'];
@@ -100,28 +102,27 @@ function Agents() {
 
 /** Messages waiting across all chats, in the order they go out; a click opens the chat. Hidden when empty. */
 function UpNext() {
-  const { queue, chat, projects } = useApp(useShallow(s => ({ queue: s.queue, chat: s.chat, projects: s.projects })));
+  const { queue, chat, projects, waits } = useApp(useShallow(s => ({ queue: s.queue, chat: s.chat, projects: s.projects, waits: s.running ? null : waitText(s.queue, null) })));
   const here = useApp(s => s.project);
   const mover = useQueueMove(false);
+  const paused = usePause();
   // Only this chat's messages wait: the list above the message box already shows them (and why the
   // queue is paused or held), so the panel stays quiet (2026-12-14).
   if (!queue?.items.length || queue.items.every(q => q.chat === chat)) return null;
   const n = queue.items.length;
   return (
     <Section icon={ListOrdered} title="Up next" count={`${n} ${n === 1 ? 'message' : 'messages'}`}>
-      {queue.held_until && !queue.paused && (
+      {(queue.held_until || waits) && !queue.paused && (
         <div data-held className="mb-1.5 flex items-start gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-2 text-[13px]">
           <Clock size={13} className="mt-0.5 shrink-0 text-auto" aria-hidden="true" />
-          <span className="min-w-0 flex-1 text-text-2">{heldText(queue.held_until)}.</span>
+          <span className="min-w-0 flex-1 text-text-2">{queue.held_until ? heldText(queue.held_until) : waits}.</span>
         </div>
       )}
-      {queue.paused && (
+      {paused && (
         <div className="mb-1.5 flex items-start gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-2 text-[13px]">
           <Pause size={13} className="mt-0.5 shrink-0 text-auto" />
-          <span className="min-w-0 flex-1 text-text-2">Paused. {queue.paused}</span>
-          <button type="button" onClick={() => void resumeQueue()} className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-text hover:bg-fill">
-            <Play size={12} />Resume
-          </button>
+          <span className="min-w-0 flex-1 text-text-2">Paused. {paused.why}</span>
+          <PauseAction pause={paused} />
         </div>
       )}
       <ol className="-mx-2 flex flex-col">
@@ -179,26 +180,33 @@ function commandTime(c: CommandSummary, now: number): string {
 
 const CHECK_TONE: Record<CheckTone, string> = { ok: 'text-ok bg-ok/10', bad: 'text-bad bg-bad/10', muted: 'text-muted bg-fill', stale: 'text-auto bg-auto/12' };
 
+/** The steps of the reply the open chat runs, null when it runs none. Not the text it writes, which
+ *  changes many times a second: what lists its steps must not be drawn again for that. */
+const useLiveTools = () => useApp(s => (s.running === s.chat && s.live ? s.live.tools : null));
+const NO_TOOLS: ToolEvent[] = [];
+
 function Plan() {
-  const { messages, live, mine } = useApp(useShallow(s => ({ messages: s.messages, live: s.live, mine: s.running === s.chat })));
-  const state = planState(messages, mine && live ? live.tools : [], mine && !!live);
+  const messages = useApp(s => s.messages);
+  const live = useLiveTools();
+  const state = planState(messages, live ?? NO_TOOLS, !!live);
   const plan = state?.plan ?? null;
   const done = plan?.filter(p => p.status === 'completed').length ?? 0;
   return (
     <Section icon={ListTodo} title="Plan" count={plan ? `${done} of ${plan.length}` : undefined} empty={!plan && 'For a longer task Gemini writes its plan here and ticks off each step.'}>
       {state?.earlier && <p className="mb-1.5 text-xs text-muted">From an earlier reply</p>}
-      {/* The reply that wrote this plan has finished: nothing is running, so say where it stopped. */}
+      {/* The reply that wrote this plan has ended, well or not: nothing is running, so say where it stopped. */}
       {state?.ended && plan && <p className="mb-1.5 text-xs text-muted">{done === plan.length ? 'Done'
         : messages.findLast(m => m.role === 'gemini')?.error === STOPPED_BY_USER ? 'You stopped the reply before every step was done'
-        : 'The reply finished before Gemini ticked off every step'}</p>}
-      {plan && <div className={cx(state?.earlier && 'opacity-70')}><PlanList plan={plan} live={mine && !!live && !state?.earlier} /></div>}
+        : 'The reply ended before Gemini ticked off every step'}</p>}
+      {plan && <div className={cx(state?.earlier && 'opacity-70')}><PlanList plan={plan} live={!!live && !state?.earlier} /></div>}
     </Section>
   );
 }
 
 function Changed() {
-  const { messages, live, mine, removed, busy } = useApp(useShallow(s => ({ messages: s.messages, live: s.live, mine: s.running === s.chat, removed: s.removed, busy: !!s.running || s.sending })));
-  const files = changedFiles(messages, mine && live ? live.tools : []);
+  const { messages, removed, busy } = useApp(useShallow(s => ({ messages: s.messages, removed: s.removed, busy: !!s.running || s.sending })));
+  const live = useLiveTools() ?? NO_TOOLS;
+  const files = useMemo(() => changedFiles(messages, live), [messages, live]);
   const [restoring, setRestoring] = useState<string | null>(null);
   const putBack = async (id: string) => { setRestoring(id); try { await restoreRemoved(id); } finally { setRestoring(null); } };
   return (
@@ -239,7 +247,7 @@ function Changed() {
 
 function ProjectHead() {
   const { p, git, chatId, wt, running } = useApp(useShallow(s => {
-    const c = s.chat ? (s.chats.find(x => x.id === s.chat) ?? s.archived?.find(x => x.id === s.chat)) : undefined;
+    const c = findChat(s, s.chat);
     const wt = c && c.project === s.project ? (c.worktree ?? null) : null;
     const p = s.projects.find(x => x.id === s.project);
     return {
@@ -333,7 +341,16 @@ function GitFiles({ files, scope, busy, onToggleStage }: {
   return (
     <ul className="-mx-2 flex max-h-44 flex-col overflow-y-auto">
       {files.map(f => (
-        <li key={f.path} className="group flex items-center">
+        // Many new files under one folder are one line: there is no single file to open or stage.
+        f.files != null ? (
+          <li key={f.path}>
+            <Tip label={`New folder, not tracked yet: ${f.path}`}><div tabIndex={0} className="flex h-7 items-center gap-2 rounded-md px-2 text-sm">
+              <span className={cx('w-3 shrink-0 text-center font-mono text-[11px] font-semibold', STATUS_TONE['?'])}>U</span>
+              <span className="min-w-0 flex-1 truncate text-left font-mono text-[12.5px]" dir="rtl"><bdi>{f.path}</bdi></span>
+              <span className="shrink-0 text-xs text-muted tabular-nums">{filesText(f.files)}</span>
+            </div></Tip>
+          </li>
+        ) : <li key={f.path} className="group flex items-center">
           <Tip label={`${STATUS_WORD[f.status] ?? f.status}: ${f.path}`}><button type="button" onClick={() => void openDiff(f.path, scope)}
             className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-raised">
             <span className={cx('w-3 shrink-0 text-center font-mono text-[11px] font-semibold', STATUS_TONE[f.status] ?? 'text-muted')}>{f.status === '?' ? 'U' : f.status}</span>
@@ -345,7 +362,7 @@ function GitFiles({ files, scope, busy, onToggleStage }: {
             <Tip label={isStaged ? 'Unstage file' : 'Stage file'} side="left">
               <button type="button" disabled={busy} aria-label={`${isStaged ? 'Unstage' : 'Stage'} ${f.path}`}
                 onClick={() => onToggleStage(f.path)}
-                className="mr-1 flex size-6 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-fill hover:text-text focus-visible:opacity-100 disabled:opacity-40">
+                className="mr-1 flex size-6 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100 hover:bg-fill hover:text-text focus-visible:opacity-100 disabled:pointer-events-none">
                 {isStaged ? <Minus size={12} /> : <Plus size={12} />}
               </button>
             </Tip>
@@ -356,10 +373,22 @@ function GitFiles({ files, scope, busy, onToggleStage }: {
   );
 }
 
+const SLOW = 'Still committing. Hooks or signing can take a while.';
+
 const sum = (files: GitFile[]) => files.reduce((a, f) => ({ add: a.add + f.added, del: a.del + f.removed }), { add: 0, del: 0 });
 
 const EMPTY_CHECKS: CheckSummary[] = [];
 const EMPTY_BASELINE: Record<string, CheckState> = {};
+
+// How the lists stood in each workspace, for this run: a look at a file or at Settings takes them off the
+// screen, and coming back finds the same tab, open folders and place.
+const workspaceKey = (project: string, chat?: string) => `${project}:${chat ?? ''}`;
+const gitTab = new Map<string, GitScope>();
+const scrolled = new Map<string, number>();
+/** The open folders by path ('' is the whole list), each with what was last read in it. */
+type OpenFolders = Map<string, { entries: DirEntry[]; truncated: boolean } | null>;
+const openFolders = new Map<string, OpenFolders>();
+const foldersOf = (place: string) => { let m = openFolders.get(place); if (!m) openFolders.set(place, m = new Map()); return m; };
 
 /** Git at the bottom of the panel: staged/unstaged changes (or the branch against main), a message,
  *  Commit and Commit and push. Pushing always asks first, naming where it goes. */
@@ -368,9 +397,18 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
     busy: s.gitBusy, suggest: s.gitSuggest, reviewBusy: s.reviewBusy, conn: s.conn,
     checks: s.checks ?? EMPTY_CHECKS, baseline: (s.project ? s.checkBaselines[s.project] : undefined) ?? EMPTY_BASELINE,
   })));
-  const [scope, setScope] = useState<GitScope>('uncommitted');
-  const [message, setMessage] = useState('');
+  const place = workspaceKey(workspace.project, workspace.chat);
+  const [scope, showScope] = useState<GitScope>(() => gitTab.get(place) ?? 'uncommitted');
+  const setScope = (s: GitScope) => { gitTab.set(place, s); showScope(s); };
+  const [message, setMessage] = useKept(`commit:${place}`, '');
   const [confirm, setConfirm] = useState<null | 'commit-push' | 'push'>(null);
+  // A commit that is not done at once runs hooks (tests, a formatter) or waits to be signed: it can be stopped.
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    if (busy !== 'commit') return setSlow(false);
+    const id = setTimeout(() => setSlow(true), 1000);
+    return () => clearTimeout(id);
+  }, [busy]);
   const files = scope === 'base' && git.vs_base ? git.vs_base.files : git.uncommitted;
   const staged = git.staged ?? EMPTY_FILES;
   const unstaged = git.unstaged ?? EMPTY_FILES;
@@ -383,7 +421,7 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
   const unpushed = !!git.branch && (git.upstream ? git.ahead > 0 : !!git.base && git.branch !== git.base);
   const run = async (push: boolean) => {
     const ok = changes ? await gitCommit(message, push, stagedOnly, workspace) : await gitPush(workspace);
-    if (ok) { setMessage(''); setConfirm(null); }
+    if (ok) { setMessage(now => (now === message ? '' : now)); setConfirm(null); }
   };
   const tab = (s: GitScope, label: string) => (
     <button type="button" role="tab" aria-selected={scope === s} tabIndex={scope === s ? 0 : -1} onClick={() => setScope(s)}
@@ -398,7 +436,7 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
             onKeyDown={e => onTabKeys(e, scope === 'base' ? 1 : 0, 2, i => setScope(i ? 'base' : 'uncommitted'))}>{tab('uncommitted', 'Uncommitted')}{tab('base', `vs ${git.base}`)}</span>
         ) : 'Uncommitted'}
         <span className="ml-auto flex items-center gap-1.5 text-xs font-normal tabular-nums">
-          {files.length > 0 && <Tip label={`${files.length} ${files.length === 1 ? 'file' : 'files'}`}><span><span className="text-ok">+{totals.add}</span> <span className="text-bad">−{totals.del}</span></span></Tip>}
+          {files.length > 0 && <Tip label={filesText(fileCount(files))}><span><span className="text-ok">+{totals.add}</span> <span className="text-bad">−{totals.del}</span></span></Tip>}
           <IconButton label="Read Git again" tipSide="left" className="size-6" onClick={() => void loadGit()}><RefreshCw size={12} /></IconButton>
         </span>
       </div>
@@ -420,7 +458,7 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
             <div className="flex flex-col gap-0.5">
               <div className="flex items-center gap-1.5 text-xs font-medium text-muted">
                 <span>Unstaged</span>
-                <span className="tabular-nums">{unstaged.length}</span>
+                <span className="tabular-nums">{fileCount(unstaged).toLocaleString('en-US')}</span>
               </div>
               <GitFiles files={unstaged} scope="unstaged" busy={!!busy} onToggleStage={p => void gitStageFile(p, workspace)} />
             </div>
@@ -428,6 +466,11 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
         </div>
       ) : (
         <p className="text-[13px] text-muted">Nothing to commit.</p>
+      )}
+      {!!git.filters_off?.length && (
+        <p className="text-[11.5px] leading-snug text-muted [overflow-wrap:anywhere]">
+          {git.filters_off.length === 1 ? "This repository's own Git filter does" : "This repository's own Git filters do"} not run here ({git.filters_off.slice(0, 3).join(', ')}{git.filters_off.length > 3 ? ` and ${git.filters_off.length - 3} more` : ''}), so files that use {git.filters_off.length === 1 ? 'it' : 'them'} may show as changed.
+        </p>
       )}
       {files.length > 0 && (
         <div className="flex flex-col gap-1">
@@ -447,13 +490,15 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
             {confirm === 'commit-push'
               ? (stagedOnly
                 ? `Commit ${staged.length} staged ${staged.length === 1 ? 'file' : 'files'} and push`
-                : `Commit all ${git.uncommitted.length} changed ${git.uncommitted.length === 1 ? 'file' : 'files'} and push`)
+                : fileCount(git.uncommitted) === 1 ? 'Commit the changed file and push' : `Commit all ${filesText(fileCount(git.uncommitted))} and push`)
               : 'Push'}
             {' '}<span className="font-mono text-text">{git.branch}</span> to <span className="font-mono text-text">{target}</span>?
           </p>
+          {slow && <p role="status" className="text-xs text-muted">{SLOW}</p>}
           <div className="flex gap-2">
             <Button variant="primary" className="h-7 flex-1" disabled={!!busy} onClick={() => void run(true)}>{busy === 'push' ? 'Pushing…' : busy === 'commit' ? 'Committing…' : 'Push'}</Button>
-            <Button className="h-7 flex-1" disabled={!!busy} onClick={() => setConfirm(null)}>Cancel</Button>
+            {slow ? <Button className="h-7 flex-1" onClick={() => void gitCommitStop()}><Square size={11} aria-hidden="true" />Stop</Button>
+              : <Button className="h-7 flex-1" disabled={!!busy} onClick={() => setConfirm(null)}>Cancel</Button>}
           </div>
         </div>
       ) : changes ? (
@@ -467,12 +512,14 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
             <Button variant="primary" className="h-8 min-w-0 flex-1 px-2 text-[13px]" disabled={!!busy || !(message.trim() || suggest)} onClick={() => void run(false)}>
               <GitCommitHorizontal size={13} className="shrink-0" />{busy === 'commit' ? 'Committing…' : stagedOnly ? `Commit (${staged.length})` : 'Commit'}
             </Button>
-            <Button variant="ghost" className="h-8 shrink-0 px-2.5 text-[13px]" disabled={!!busy || !(message.trim() || suggest) || !git.branch} onClick={() => setConfirm('commit-push')}>
-              <Upload size={13} className="shrink-0" />Commit &amp; push
-            </Button>
+            {slow ? <Button className="h-8 shrink-0 px-2.5 text-[13px]" onClick={() => void gitCommitStop()}><Square size={11} aria-hidden="true" />Stop</Button> : (
+              <Button variant="ghost" className="h-8 shrink-0 px-2.5 text-[13px]" disabled={!!busy || !(message.trim() || suggest) || !git.branch} onClick={() => setConfirm('commit-push')}>
+                <Upload size={13} className="shrink-0" />Commit &amp; push
+              </Button>
+            )}
           </div>
-          <p className="text-[11.5px] leading-snug text-muted">
-            {stagedOnly ? 'Only staged changes will be committed.' : 'Nothing staged yet, so Commit includes every changed file, new ones too.'}
+          <p role={slow ? 'status' : undefined} className="text-[11.5px] leading-snug text-muted">
+            {slow ? SLOW : stagedOnly ? 'Only staged changes will be committed.' : `Nothing staged yet, so Commit includes ${fileCount(unstaged) > 1 ? `all ${filesText(fileCount(unstaged))}` : 'every changed file'}, new ones too.`}
           </p>
         </>
       ) : unpushed ? (
@@ -482,38 +529,39 @@ function GitFoot({ git, workspace }: { git: Extract<GitStatus, { repo: true }>; 
   );
 }
 
-/** One folder level, read only when it is opened. */
-function Dir({ path, depth }: { path: string; depth: number }) {
-  const [entries, setEntries] = useState<DirEntry[] | null>(null);
-  const [truncated, setTruncated] = useState(false);
+/** One folder level, read each time it is opened (what was read last shows meanwhile). */
+function Dir({ path, depth, folders }: { path: string; depth: number; folders: OpenFolders }) {
+  const [entries, setEntries] = useState<DirEntry[] | null>(() => folders.get(path)?.entries ?? null);
+  const [truncated, setTruncated] = useState(() => folders.get(path)?.truncated ?? false);
   useEffect(() => {
     let stale = false;
-    listDir(path).then(r => { if (!stale) { setEntries(r.entries); setTruncated(r.truncated); } }, e => { if (!stale) { setEntries([]); showNotice(String(e)); } });
+    listDir(path).then(r => { if (!stale) { folders.set(path, r); setEntries(r.entries); setTruncated(r.truncated); } }, e => { if (!stale) { setEntries([]); showNotice(String(e)); } });
     return () => { stale = true; };
-  }, [path]);
+  }, [path, folders]);
   if (!entries) return <p className="py-1 text-xs text-muted" style={{ paddingLeft: depth * 14 + 8 }}>Reading</p>;
   return (
     <ul>
-      {entries.map(e => <Entry key={e.name} e={e} path={path ? `${path}/${e.name}` : e.name} depth={depth} />)}
+      {entries.map(e => <Entry key={e.name} e={e} path={path ? `${path}/${e.name}` : e.name} depth={depth} folders={folders} />)}
       {truncated && <li className="py-1 text-xs text-muted" style={{ paddingLeft: depth * 14 + 8 }}>More files are not listed</li>}
       {!entries.length && <li className="py-1 text-xs text-muted" style={{ paddingLeft: depth * 14 + 8 }}>Empty</li>}
     </ul>
   );
 }
 
-function Entry({ e, path, depth }: { e: DirEntry; path: string; depth: number }) {
-  const [open, setOpen] = useState(false);
+function Entry({ e, path, depth, folders }: { e: DirEntry; path: string; depth: number; folders: OpenFolders }) {
+  const [open, setOpen] = useState(() => folders.has(path));
+  const toggle = () => { if (open) folders.delete(path); else folders.set(path, null); setOpen(!open); };
   const row = cx('flex h-7 w-full items-center gap-1.5 rounded-md pr-2 text-left text-[13px] hover:bg-raised', e.dimmed && 'opacity-55');
   const pad = { paddingLeft: depth * 14 + 4 };
   if (e.dir) {
     return (
       <li>
-        <Tip label={e.dimmed ? `${path} (ignored by Git)` : path}><button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={row} style={pad}>
+        <Tip label={e.dimmed ? `${path} (ignored by Git)` : path}><button type="button" aria-expanded={open} onClick={toggle} className={row} style={pad}>
           <ChevronRight size={12} className={cx('shrink-0 text-muted transition-transform', open && 'rotate-90')} />
           <Folder size={14} className="shrink-0 text-muted" />
           <span className="min-w-0 truncate">{e.name}</span>
         </button></Tip>
-        {open && <Dir path={path} depth={depth + 1} />}
+        {open && <Dir path={path} depth={depth + 1} folders={folders} />}
       </li>
     );
   }
@@ -522,34 +570,46 @@ function Entry({ e, path, depth }: { e: DirEntry; path: string; depth: number })
       <Tip label={e.dimmed ? `${path} (ignored by Git)` : path}><button type="button" onClick={() => void openFile(path)} className={row} style={{ paddingLeft: depth * 14 + 22 }}>
         <FileText size={14} className="shrink-0 text-muted" />
         <span className="min-w-0 truncate">{e.name}</span>
-        <span className="ml-auto shrink-0 pl-2 text-[11px] text-muted tabular-nums group-hover:hidden">{fileSize(e.size)}</span>
+        <span className="ml-auto shrink-0 pl-2 text-[11px] text-muted tabular-nums group-focus-within:hidden group-hover:hidden">{fileSize(e.size)}</span>
       </button></Tip>
       <Tip label={"Mention in the message (Gemini gets the path)"}><button type="button" aria-label={`Mention ${path}`} onClick={() => mentionInDraft(path)}
-        className="-ml-7 hidden size-6 shrink-0 items-center justify-center rounded text-muted group-hover:flex hover:bg-fill hover:text-text"><AtSign size={12} /></button></Tip>
+        className="-ml-7 hidden size-6 shrink-0 items-center justify-center rounded text-muted group-focus-within:flex group-hover:flex hover:bg-fill hover:text-text"><AtSign size={12} /></button></Tip>
     </li>
   );
 }
 
 /** The project's (or active worktree's) files, read one folder at a time and only when opened. */
 function FilesSection() {
-  const [open, setOpen] = useState(false);
-  const workspaceKey = useApp(s => {
-    const c = s.chat ? (s.chats.find(x => x.id === s.chat) ?? s.archived?.find(x => x.id === s.chat)) : undefined;
-    const wt = c && c.project === s.project ? c.worktree?.path : undefined;
-    return `${s.project ?? ''}:${wt ?? ''}:${s.project === PLAIN ? (c?.id ?? '') : ''}`;
-  });
+  const place = useApp(s => workspaceKey(s.project ?? '', activeWorktreeChat(s)));
+  const folders = foldersOf(place);
+  const [open, setOpen] = useState(() => folders.has(''));
+  const toggle = () => { if (open) folders.delete(''); else folders.set('', null); setOpen(!open); };
   // A new chat without a project has no folder until its first message.
   const none = useApp(s => s.project === PLAIN && !s.chat);
   if (none) return null;
   return (
     <section className="border-t border-line px-4 pt-3 pb-3.5">
       <h2 className="flex items-center gap-2 text-sm font-semibold">
-        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="-ml-1 flex flex-1 items-center gap-2 rounded px-1 text-left hover:text-text">
+        <button type="button" aria-expanded={open} onClick={toggle} className="-ml-1 flex flex-1 items-center gap-2 rounded px-1 text-left hover:text-text">
           <FolderTree size={14} className="text-muted" />Files
           <ChevronRight size={13} className={cx('ml-auto text-muted transition-transform', open && 'rotate-90')} />
         </button>
       </h2>
-      {open && <div className="-mx-2 mt-1.5"><Dir key={workspaceKey} path="" depth={0} /></div>}
+      {open && <div className="-mx-2 mt-1.5"><Dir key={place} path="" depth={0} folders={folders} /></div>}
+    </section>
+  );
+}
+
+/** Git at the foot of the panel when it could not be read: why, and another try. Without this line the
+ *  project would look as if it had no Git. */
+function GitTrouble() {
+  const error = useApp(s => (s.project === PLAIN ? '' : s.gitError));
+  if (!error) return null;
+  return (
+    <section aria-label="Git" className="flex items-start gap-2 border-t border-line bg-fill/25 px-4 py-3 text-[13px] text-text-2">
+      <GitCommitHorizontal size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />
+      <p role="status" className="line-clamp-4 min-w-0 flex-1 [overflow-wrap:anywhere]">{gitTrouble(error)}</p>
+      <Button variant="ghost" className="-my-1 h-7 shrink-0 px-2 text-xs" onClick={() => void loadGit()}>Try again</Button>
     </section>
   );
 }
@@ -811,13 +871,14 @@ function DiffView({ d }: { d: NonNullable<ReturnType<typeof useApp.getState>['pa
     : d.scope === 'unstaged' ? 'Unstaged'
     : 'Not committed';
   const hunkAction = useMemo<HunkAction | undefined>(() => {
-    if (!stageable || d.truncated) return undefined;
+    // A patch made from a text that is not exactly the file's would not fit it.
+    if (!stageable || d.truncated || d.lossy) return undefined;
     return {
       label: d.scope === 'staged' ? 'Unstage hunk' : 'Stage hunk',
       disabled: busy,
       onApply: patch => void (d.scope === 'staged' ? gitUnstageHunk(d.path, patch, d.workspace) : gitStageHunk(d.path, patch, d.workspace)),
     };
-  }, [stageable, d.truncated, d.scope, d.path, d.workspace, busy]);
+  }, [stageable, d.truncated, d.lossy, d.scope, d.path, d.workspace, busy]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
@@ -833,6 +894,7 @@ function DiffView({ d }: { d: NonNullable<ReturnType<typeof useApp.getState>['pa
         <WrapToggle className="size-7" />
       </div>
       <div className="min-h-0 flex-1 overflow-auto px-3 py-3">
+        {d.lossy && d.text && <p className="mb-2 px-1 text-xs text-muted">This file is not UTF-8 text, so some characters may look wrong here{stageable ? `, and it can only be ${d.scope === 'staged' ? 'unstaged' : 'staged'} whole` : ''}.</p>}
         {d.text ? <CommentableDiff path={d.path} text={d.text} hunkAction={hunkAction} />
           : <p className="px-1 text-[13px] text-muted">{d.truncated ? 'This diff is too large to show.' : d.scope === 'reply' ? 'This reply saved no diff for this file.' : 'Reading the diff'}</p>}
         {d.truncated && d.text && <p className="mt-2 px-1 text-xs text-muted">Only the first 512 KB of this diff is shown.</p>}
@@ -843,7 +905,7 @@ function DiffView({ d }: { d: NonNullable<ReturnType<typeof useApp.getState>['pa
 
 /** One command in the widened panel: what ran where, how it stands, and the output the app kept. */
 function CommandView({ c }: { c: CommandSummary }) {
-  const { output, project } = useApp(useShallow(s => ({ output: s.panelCommand?.output ?? null, project: chatRoot(s.projects.find(p => p.id === s.project), s.chats.find(x => x.id === s.chat)) ?? undefined })));
+  const { output, project } = useApp(useShallow(s => ({ output: s.panelCommand?.output ?? null, project: chatRoot(s.projects.find(p => p.id === s.project), findChat(s, s.chat)) ?? undefined })));
   const now = useNow(c.ended_at == null);
   const st = commandState(c);
   const folder = commandFolder(c.folder, project);
@@ -896,7 +958,7 @@ function CheckView({ c, result }: { c: CheckSummary; result: CheckResult | null 
   const ms = c.ended_at != null ? c.ended_at - c.started_at : null;
   const text = result ? cleanOutput(result.output_tail) : '';
   const lines = useMemo(() => text.split('\n'), [text]);
-  const root = useApp(s => chatRoot(s.projects.find(p => p.id === s.project), s.chats.find(x => x.id === s.chat)) ?? undefined);
+  const root = useApp(s => chatRoot(s.projects.find(p => p.id === s.project), findChat(s, s.chat)) ?? undefined);
   const where = commandFolder(c.folder, root);
   // Relative output paths start in the action's folder (a folder outside the project links none);
   // absolute ones link when they are inside the project.
@@ -971,7 +1033,7 @@ function AgentView({ a }: { a: AgentInfo }) {
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-6">
         <p className="mb-5 rounded-xl bg-raised px-3.5 py-2.5 text-[13px] leading-relaxed whitespace-pre-wrap text-text-2">{brief}</p>
         {a.status === 'queued' && <Quiet>{agentLine(a)}</Quiet>}
-        {turns.map((t, i) => <GeminiTurn key={`${agentChat?.id}:${i}`} m={t.m} live={t.live} />)}
+        {turns.map((t, i) => <GeminiTurn key={`${agentChat?.id}:${i}`} m={t.m} live={t.live} subagent />)}
         {!turns.length && a.result && <p className="text-sm whitespace-pre-wrap">{a.result}</p>}
         {a.error && !ACTIVE.includes(a.status) && <p className="mt-2 rounded-xl border border-bad/30 bg-bad/8 px-3.5 py-2.5 text-sm text-bad">{forYou(a.error)}</p>}
       </div>
@@ -1030,6 +1092,9 @@ export function Panel() {
   const hasChat = useApp(s => !!s.chat);
   const widths = useApp(s => s.widths);
   const wide = !!(agent || diff || file || command || check || harness);
+  const place = workspaceKey(project ?? '', worktreeChat);
+  const lists = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { if (!wide && lists.current) lists.current.scrollTop = scrolled.get(place) ?? 0; }, [wide]); // eslint-disable-line react-hooks/exhaustive-deps -- only on coming back
   if (!project) return null;
   return (
     <aside ref={aside} data-region="panel" data-wide={wide || undefined} tabIndex={-1} aria-label="Activity" style={{ width: widths[wide ? 'view' : 'panel'], minWidth: COLUMNS[wide ? 'view' : 'panel'].min }}
@@ -1041,7 +1106,7 @@ export function Panel() {
       ) : (
         <>
           <Safe what="project header"><ProjectHead /></Safe>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+          <div ref={lists} data-panel-lists onScroll={e => scrolled.set(place, e.currentTarget.scrollTop)} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
             <Safe what="queue"><UpNext /></Safe>
             <IfDeveloper><Safe what="harness run"><HarnessSection /></Safe></IfDeveloper>
             {/* A new chat has no plan and no changes yet: those sections come with the chat. */}
@@ -1051,7 +1116,7 @@ export function Panel() {
             <Safe what="file list"><FilesSection /></Safe>
             <Safe what="context folders"><ContextFoldersSection /></Safe>
           </div>
-          {git?.repo && <Safe key={`${project}:${worktreeChat ?? ''}`} what="Git section"><GitFoot git={git} workspace={{ project, chat: worktreeChat }} /></Safe>}
+          <Safe key={place} what="Git section">{git?.repo ? <GitFoot git={git} workspace={{ project, chat: worktreeChat }} /> : <GitTrouble />}</Safe>
         </>
       )}
     </aside>
