@@ -86,6 +86,10 @@ pub fn update_status(updater: tauri::State<'_, Updater>) -> Status {
     updater.0.lock().unwrap().status.clone()
 }
 
+/// Release notes are Markdown, shown as replies are.
+#[tauri::command]
+pub fn update_notes(text: String) -> serde_json::Value { crate::gemini::blocks::markdown_to_blocks(&text) }
+
 #[tauri::command]
 pub async fn update_check(app: AppHandle) -> Result<Status, &'static str> {
     run_check(&app).await.map(|(status, _)| status)

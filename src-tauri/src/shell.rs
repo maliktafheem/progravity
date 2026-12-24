@@ -1112,7 +1112,7 @@ fn ended_news(what: &str, took: Duration, exit: Option<i32>, stopped: Option<Sto
         (None, Some(code)) => format!("{what} ended after {}, exit code {code}.", ran(took)),
         (None, None) => format!("{what} ended after {}.", ran(took)),
     };
-    Some(News { text, output: output.to_owned(), ask: String::new(), limit: false })
+    Some(News { text, output: output.to_owned(), ask: String::new(), limit: false, plan: false })
 }
 
 pub async fn write_stdin(id: u64, owner: &str, project: &Path, chars: &str, kill: bool, yield_ms: Option<u64>) -> Result<Value, String> {

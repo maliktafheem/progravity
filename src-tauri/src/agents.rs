@@ -148,9 +148,18 @@ pub struct Job {
     /// The user lets it go on after an interruption.
     #[serde(skip)]
     again: bool,
-    /// How often it went on by itself after the usage limit since the app started.
+    /// The usage limit cut it off, and it goes on after the reset.
     #[serde(skip)]
-    limits: u32,
+    limited: bool,
+    /// Replies in a row that got it no further (`finished`).
+    #[serde(skip)]
+    idle: u32,
+    /// After an error it does not go on before this time.
+    #[serde(skip)]
+    rest: Option<Instant>,
+    /// The files its recorded steps created or changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
     /// Its chat is paused.
     #[serde(skip)]
     held: bool,
@@ -196,7 +205,7 @@ impl Job {
         Self { id: store::new_id(), handle, parent: parent.into(), project: project.into(), key: None, name: None, brief, definition: None, permission,
             mode: None, level: None, seen: None, status: Status::Queued, chat: None, result: None, error: None, steps: 0, recent: vec![],
             created: store::now(), started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false,
-            restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limits: 0, held: false }
+            restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], held: false }
     }
 }
 
@@ -266,7 +275,7 @@ pub fn definitions() -> Value {
         {
             "name": "wait_agent",
             "title": "Wait for subagents",
-            "description": "Wait for subagents of this chat (handles; default: all running or unread) up to timeout_ms (default 30000, maximum 50000). Returns the moment one finishes, with its answer in result; others show status and recent steps. Wait again only if this reply needs another result. Pass the returned cursor to see only newer steps.",
+            "description": "Wait for subagents of this chat (handles; default: all running or unread) up to timeout_ms (default 30000, maximum 50000). Returns the moment one finishes, with its answer in result and what the app itself knows of its work in recorded; others show status and recent steps. Wait again only if this reply needs another result. Pass the returned cursor to see only newer steps.",
             "inputSchema": { "type": "object", "properties": {
                 "handles": { "type": "array", "items": { "type": "string" } }, "timeout_ms": { "type": "integer" }, "cursor": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } } } },
             "annotations": looks
@@ -694,6 +703,7 @@ fn wait_result(parent: &str, handles: &[String], cursor: Option<&serde_json::Map
             bytes_left -= bytes;
             v["result"] = json!(result);
         }
+        if matches!(j.status, Status::Done | Status::Failed) { v["recorded"] = json!(recorded(j)); }
         if !j.status.active() && !j.told { j.told = true; changed = true; }
         if j.told { crate::shell::untell(parent, &news_id(&j.id)); }
         let since = cursor.and_then(|c| c.get(&j.handle)).and_then(Value::as_u64).unwrap_or(0);
@@ -844,12 +854,25 @@ fn one_line(text: &str, most: usize) -> String {
     if line.chars().count() <= most { line } else { line.chars().take(most - 1).chain(['…']).collect() }
 }
 
+/// What the app itself knows of a subagent's work, for the chat that asked for it.
+fn recorded(j: &Job) -> String {
+    const SHOWN: usize = 40;
+    let files = if j.files.is_empty() { "no file was created or changed with the file tools".into() } else {
+        let more = j.files.len().saturating_sub(SHOWN);
+        format!("files created or changed with the file tools: {}{}", j.files.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", "),
+            if more > 0 { format!(" and {more} more") } else { String::new() })
+    };
+    format!("Recorded by the app: {} tool steps; {files}. Where its answer says something else, this record is right.", j.steps)
+}
+
 /// The name of a job's news in the chat's list of what Gemini has not read (shell.rs `tell`).
 const NEWS: &str = "subagent-";
 fn news_id(job: &str) -> String { format!("{NEWS}{job}") }
 
 /// Tell the parent chat that `j` finished: a reply that runs there hears of it with its next step, and otherwise
 /// it starts the chat's next message (chat/wake.rs). One that somebody stopped has no news.
+///
+/// Its answer comes with what the app recorded: a subagent can report wrongly what it did.
 fn report(j: &mut Job, root: Option<&std::path::Path>, others_work: bool) {
     let (Some(root), Status::Done | Status::Failed) = (root, j.status) else { return };
     let name = j.name.clone().unwrap_or_else(|| one_line(&title(&j.brief), MAX_NAME));
@@ -858,7 +881,7 @@ fn report(j: &mut Job, root: Option<&std::path::Path>, others_work: bool) {
     let long = result.chars().count() > MAX_NEWS;
     let (line, ended) = if j.status == Status::Done { (format!("{name} is done after {took}."), "finished".into()) }
         else { (format!("{name} failed after {took}."), format!("failed: {}", j.error.as_deref().unwrap_or("unknown reason"))) };
-    let mut text = format!("Subagent {} ({name}) {ended}", j.handle);
+    let mut text = format!("Subagent {} ({name}) {ended}\n{}", j.handle, recorded(j));
     if !result.is_empty() {
         text.push_str(&format!("\nIts answer:\n{}", result.chars().take(MAX_NEWS).collect::<String>()));
         if long { text.push_str(&format!("\n[Cut here. wait_agent with {} has the whole answer.]", j.handle)); }
@@ -892,6 +915,7 @@ fn again(j: &mut Job, now: Option<Permission>) {
     j.permission = [Some(j.permission), now].into_iter().flatten().min_by_key(|p| p.rank()).unwrap_or(Permission::Ask);
     (j.status, j.error, j.result, j.finished, j.told, j.noted) = (Status::Queued, None, None, None, false, false);
     (j.turn, j.cancel, j.restartable, j.again, j.paused, j.held, j.looked) = (0, false, false, true, false, false, false);
+    (j.idle, j.rest, j.started) = (0, None, None);
     // One from before the app kept how its chat was asked.
     if j.asked.is_none() { j.asked = Some(chat::interaction::Config::of(j.mode.clone(), j.level.clone(), now)); }
 }
@@ -919,9 +943,9 @@ fn go_on(parent: &str, handle: &str) -> Result<(), String> {
 /// The user switched off going on after the usage limit: those that wait for the reset end now, as they would have
 /// with the switch off.
 pub(crate) fn limit_off() {
-    let waiting: Vec<String> = JOBS.lock().unwrap().list.iter().filter(|j| j.status == Status::Queued && j.again && j.limits > 0).map(|j| j.id.clone()).collect();
+    let waiting: Vec<String> = JOBS.lock().unwrap().list.iter().filter(|j| j.status == Status::Queued && j.limited).map(|j| j.id.clone()).collect();
     for id in waiting {
-        finished(&id, Outcome { blocks: Value::Null, error: Some(format!("{}it cut this subagent off.", chat::USAGE_LIMIT)), stopped: false, sent: true, seen: None });
+        finished(&id, Outcome { blocks: Value::Null, error: Some(format!("{}it cut this subagent off.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: true, seen: None });
     }
 }
 
@@ -931,13 +955,39 @@ pub fn agents_go_on(webview: tauri::Webview, chat: String, handle: String) -> Re
     go_on(&chat, &handle)
 }
 
+/// Replies in a row that may bring nothing new before a subagent ends unfinished.
+const IDLE: u32 = 3;
+/// How long it waits after an error, so that a passing one never becomes a burst of requests.
+const REST: Duration = if cfg!(test) { Duration::ZERO } else { Duration::from_secs(60) };
+
+/// What to do with a subagent whose reply ended by itself or with an error.
+#[derive(Debug, PartialEq)]
+enum Next { Done, GoesOn(u32), Unfinished }
+
+/// Whether its task is finished, by its own record and never by its words. Gemini ends a reply after about ten
+/// steps without any sign of it, and what it then writes can say anything. A subagent out of
+/// steps cannot complete its plan, so an open plan, or none, means that it has to go on in a new reply, which has new
+/// steps. Only replies that bring nothing new end that.
+fn next(work: &chat::Work, failed: bool, idle: u32) -> Next {
+    if !failed && work.open == Some(0) { return Next::Done; }
+    // Asked for its plan and given new steps, it used none of them: its answer is all there is.
+    if !failed && work.open.is_none() && !work.new && idle > 0 { return Next::Done; }
+    let idle = if work.new && work.open.is_some_and(|open| open > 0) { 0 } else { idle + 1 };
+    if idle < IDLE { Next::GoesOn(idle) } else { Next::Unfinished }
+}
+
 /// A subagent's turn ended: save its result before anyone can read that it finished.
 pub fn finished(job: &str, o: Outcome) {
     let mut deleted_chat = None;
     let place = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).map(|j| (j.project.clone(), j.parent.clone()));
     let own = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).and_then(|j| j.chat.clone());
-    let goes_on = o.error.as_deref().is_some_and(|e| e.starts_with(chat::USAGE_LIMIT)) && crate::api::settings().go_on_after_limit
-        && own.and_then(|c| store::chat(&c)).is_some_and(|c| chat::can_go_on(&c));
+    let own = own.and_then(|c| store::chat(&c));
+    let can = own.as_ref().is_some_and(chat::can_go_on);
+    let work = own.as_ref().map(|c| chat::work(&c.messages)).unwrap_or_default();
+    let answers = own.iter().flat_map(|c| c.messages.split_last().map_or(&[][..], |(_, earlier)| earlier)).filter(|m| m.role == "gemini" && m.error.is_none())
+        .map(|m| blocks_text(&m.blocks)).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+    let limit = o.error.as_deref().is_some_and(|e| e.starts_with(chat::USAGE_LIMIT));
+    let goes_on = limit && can && crate::api::settings().go_on_after_limit;
     // A step of it may still wait for the user, whose answer is news of the same chat.
     let asks = place.as_ref().is_some_and(|(_, parent)| chat::late::chats().contains(parent));
     let root = place.and_then(|(project, parent)| crate::files::workspace_root(&project, Some(&parent)).ok());
@@ -947,6 +997,10 @@ pub fn finished(job: &str, o: Outcome) {
         let j = &mut g.list[i];
         if o.seen.is_some() { j.seen = o.seen; }
         j.sent |= o.sent;
+        // One that may use no tool at all has no steps to run out of.
+        let toolless = j.definition.as_ref().is_some_and(|d| d.tools.as_ref().is_some_and(Vec::is_empty));
+        let next = if toolless && o.error.is_none() { Next::Done } else { next(&work, o.error.is_some(), j.idle) };
+        j.files = work.files;
         let text = blocks_text(&o.blocks);
         let held = g.held.contains(&g.list[i].parent);
         let j = &mut g.list[i];
@@ -961,20 +1015,27 @@ pub fn finished(job: &str, o: Outcome) {
                 j.waiting = Some(AT_LIMIT.into());
                 deleted_chat = j.chat.take();
             }
-            // The limit cut it off at work: it goes on after the reset in its own chat, as a chat's own reply does
-            // (wake::after_limit). Only where Gemini has all it did and no message of it is unclear.
-            Some(e) if !j.cancel && !o.stopped && goes_on && j.limits < chat::wake::AFTER_LIMIT && e.starts_with(chat::USAGE_LIMIT) => {
+            // The limit cut it off at work: it goes on in its own chat after the reset, or when the user takes another
+            // account, however often that happens. Only where no message of it is unclear.
+            Some(_) if !j.cancel && !o.stopped && goes_on => {
                 let model = j.mode.clone().unwrap_or_default();
                 log::add(format!("agents: {} goes on after {model}'s usage limit", j.handle));
                 PAUSED.lock().unwrap().insert(model, Instant::now() + QUOTA_PAUSE);
-                (j.status, j.again, j.waiting, j.limits) = (Status::Queued, true, Some(AT_LIMIT.into()), j.limits + 1);
+                (j.status, j.again, j.waiting, j.limited, j.started) = (Status::Queued, true, Some(AT_LIMIT.into()), true, None);
             }
             // The user paused it, and it stopped before its next step.
             _ if o.stopped && !j.cancel && held => {
                 (j.status, j.paused, j.error) = (Status::Interrupted, true, Some(order::PAUSED_BY_USER.into()));
                 j.result = (!text.is_empty()).then(|| cut(text));
             }
-            error if o.stopped || j.cancel => {
+            // It has more to do, or an error came in between: it goes on in its own chat, with new steps.
+            error if !j.cancel && !o.stopped && can && !limit && matches!(next, Next::GoesOn(_)) => {
+                if let Next::GoesOn(idle) = next { j.idle = idle; }
+                j.rest = error.as_ref().map(|_| Instant::now() + REST);
+                log::add(format!("agents: {} goes on, {:?} plan steps open{}", j.handle, work.open, error.map(|e| format!(", after: {e}")).unwrap_or_default()));
+                (j.status, j.again) = (Status::Queued, true);
+            }
+            error if o.stopped || o.crashed || j.cancel => {
                 // Nobody continues a stopped subagent's chat: end the commands it left running.
                 if let Some(c) = j.chat.clone() { tauri::async_runtime::spawn(async move { crate::shell::kill_owned(&c) }); }
                 j.status = if j.cancel { Status::Cancelled } else { Status::Interrupted };
@@ -986,8 +1047,18 @@ pub fn finished(job: &str, o: Outcome) {
                 j.error = Some(e);
                 j.result = (!text.is_empty()).then(|| cut(text));
             }
+            None if next == Next::Unfinished && can => {
+                j.status = Status::Failed;
+                j.error = Some(match work.open {
+                    Some(open) => format!("It stopped with {open} of {} plan steps open and got no further.", work.total),
+                    None => "It never recorded that its task is finished.".into(),
+                });
+                j.result = Some(cut(text));
+            }
             None => {
                 j.status = Status::Done;
+                // Without a plan the last reply can be a word about the ones before it, which have the answer.
+                let text = if work.open.is_none() && !answers.is_empty() { answers + "\n\n" + &text } else { text };
                 j.result = Some(cut(text));
             }
         }
@@ -1110,9 +1181,15 @@ Work on it with the project tools attached to this message, then reply with what
 You cannot start subagents or reach the user yourself: ask_user, step_for_you and exit_plan_mode work only in that chat. \
 Run commands in the foreground and poll session_id with write_stdin. Leave background, watch, deep_research and media attachment to the parent. \
 Settle ordinary choices from context and return a decision that is not yours to make as an open question. \
+The app knows only by update_plan whether your task is finished. Call it first with the steps of the task and keep it current. \
+When everything is done and checked, make update_plan with every step completed your last tool call, then reply. Never complete a step that is not done. \
+One reply has only about ten rounds of tool calls, so send independent calls together in one round. \
+If they run out, leave the open steps open and stop there: the app lets you go on with new ones. \
 End with the files you changed, the checks you ran with their results, and what is unfinished.)";
 
-const GO_ON: &str = "Go on with your task from where it stopped. Check first what is already done.";
+const GO_ON: &str = "Go on with your task from where it stopped. The app has no record that it is finished, and this reply has new tool calls. \
+First call update_plan with all steps of the task and where each stands. Do not repeat steps that ran. \
+When everything is done and checked, make update_plan with every step completed your last tool call, then answer for the whole task, not only for this reply.";
 /// For a subagent that starts over in a new chat.
 const TRIED: &str = "\n(An earlier try of this task was interrupted, and its chat cannot go on. Check which steps it already did before you repeat one.)";
 
@@ -1120,7 +1197,7 @@ fn worker_instructions(definition: Option<&SelectedAgent>) -> String {
     let mut note = PREAMBLE.to_owned();
     if let Some(d) = definition {
         if let Some(tools) = &d.tools {
-            let allowed = if tools.is_empty() { "none".into() } else { tools.join(", ") };
+            let allowed = if tools.is_empty() { "none".into() } else { tools.join(", ") + if tools.iter().any(|t| t == "update_plan") { "" } else { ", update_plan" } };
             note.push_str(&format!("\nThis subagent can use only these project tools, subject to the current mode: {allowed}."));
         }
         note.push_str(&format!("\n\nSubagent instructions ({}):\n{}", d.name, d.body));
@@ -1131,7 +1208,7 @@ fn worker_instructions(definition: Option<&SelectedAgent>) -> String {
 #[test]
 fn worker_prompt_names_only_the_configured_tools() {
     let mut d = SelectedAgent { name: "reader".into(), body: "Inspect the change.".into(), tools: Some(vec!["read_file".into()]) };
-    assert!(worker_instructions(Some(&d)).contains("current mode: read_file."));
+    assert!(worker_instructions(Some(&d)).contains("current mode: read_file, update_plan."));
     d.tools = Some(vec![]);
     assert!(worker_instructions(Some(&d)).contains("current mode: none."));
     d.tools = None;
@@ -1174,6 +1251,8 @@ fn dispatch(app: &AppHandle) {
         };
         let why = if paused || chat::interaction::holding() {
             Some(AT_LIMIT.into())
+        } else if job.rest.is_some_and(|until| Instant::now() < until) {
+            Some("Going on in a minute, after an error.".into())
         } else if crate::connect::current() != "connected" {
             Some("Waiting for Gemini to connect.".into())
         } else {
@@ -1203,7 +1282,7 @@ fn dispatch(app: &AppHandle) {
             Err(Refused::Wait(why)) => set_waiting(&job.id, why),
             // Its parent chat hears of it as of any that failed.
             Err(Refused::Fail(e)) => if JOBS.lock().unwrap().list.iter().any(|j| j.id == job.id && j.status == Status::Queued) {
-                finished(&job.id, Outcome { blocks: Value::Null, error: Some(e), stopped: false, sent: false, seen: None });
+                finished(&job.id, Outcome { blocks: Value::Null, error: Some(e), stopped: false, sent: false, crashed: false, seen: None });
             },
         }
     }
@@ -1233,8 +1312,8 @@ pub fn claim<T>(id: &str, create: impl FnOnce() -> Result<(String, T), String>) 
     let (chat, files) = create()?;
     let before = g.list[i].chat.replace(chat.clone());
     g.list[i].status = Status::Running;
-    g.list[i].started = Some(store::now());
-    g.list[i].waiting = None;
+    g.list[i].started.get_or_insert(store::now());
+    (g.list[i].waiting, g.list[i].limited) = (None, false);
     if let Err(e) = save(&g) {
         g.list[i].status = Status::Queued;
         let new = before.as_ref() != Some(&chat);
@@ -1279,7 +1358,7 @@ pub(crate) fn test_start(app: &AppHandle, parent: &str, project: &str, brief: &s
         g.list.push(Job { id: id.clone(), handle: "agent-1".into(), parent: parent.into(), project: project.into(), key: None, name: None,
             brief: brief.into(), definition: None, permission, mode: Some(mode.into()), level: None, seen: None,
             status: Status::Queued, chat: None, result: None, error: None, steps: 0, recent: vec![], created: store::now(),
-            started: None, finished: None, after: vec![], paused: false, looked: false, asked: Some(chat::interaction::Config::of(Some(mode.into()), None, Some(permission))), sent: false, restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limits: 0, held: false });
+            started: None, finished: None, after: vec![], paused: false, looked: false, asked: Some(chat::interaction::Config::of(Some(mode.into()), None, Some(permission))), sent: false, restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], held: false });
     }
     dispatch(app);
     id
@@ -1425,7 +1504,7 @@ mod tests {
     fn job(parent: &str, handle: &str, status: Status) -> Job {
         Job { id: format!("{parent}/{handle}"), handle: handle.into(), parent: parent.into(), project: "p".into(), key: None, name: None, brief: "b".into(), definition: None,
               permission: Permission::Ask, mode: None, level: None, seen: None, status, chat: None, result: None, error: None, steps: 0,
-              recent: vec![], created: 0, started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false, restartable: false, told: false, noted: false, turn: 1, cancel: false, waiting: None, again: false, limits: 0, held: false }
+              recent: vec![], created: 0, started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false, restartable: false, told: false, noted: false, turn: 1, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], held: false }
     }
 
     #[test]
@@ -1436,6 +1515,25 @@ mod tests {
         // One from before Pause has none.
         let old: Saved = serde_json::from_value(json!({ "jobs": [], "next": {} })).unwrap();
         assert!(old.held.is_empty());
+    }
+
+    /// Its record decides, and no word of its answer goes in.
+    #[test]
+    fn a_subagent_is_done_when_its_plan_is_and_ends_unfinished_without_progress() {
+        let work = |open: Option<usize>, new: bool| chat::Work { open, total: 3, new, files: vec![] };
+        for (open, new, failed, idle, then) in [
+            (Some(0), true, false, 0, Next::Done), (Some(0), false, false, 2, Next::Done),
+            // Out of steps: it goes on as long as every reply brings something new.
+            (Some(2), true, false, 0, Next::GoesOn(0)), (Some(2), true, false, 2, Next::GoesOn(0)),
+            (Some(2), false, false, 0, Next::GoesOn(1)), (Some(2), false, false, 1, Next::GoesOn(2)), (Some(2), false, false, 2, Next::Unfinished),
+            // Without a plan it is asked for one, and it is done once it uses none of its new steps.
+            (None, true, false, 0, Next::GoesOn(1)), (None, false, false, 0, Next::GoesOn(1)), (None, false, false, 1, Next::Done),
+            (None, true, false, 1, Next::GoesOn(2)), (None, true, false, 2, Next::Unfinished),
+            // An error leaves its answer out, also when the plan is complete.
+            (Some(0), true, true, 0, Next::GoesOn(1)), (Some(1), true, true, 2, Next::GoesOn(0)), (None, false, true, 2, Next::Unfinished),
+        ] {
+            assert_eq!(next(&work(open, new), failed, idle), then, "{open:?} {new} {failed} {idle}");
+        }
     }
 
     // Serialize the tests that use the process-wide job queue.
@@ -1510,7 +1608,7 @@ mod tests {
         g.list[1].cancel = true;
         let other = g.list[1].id.clone();
         drop(g);
-        finished(&other, Outcome { blocks: json!([]), error: None, stopped: false, sent: true, seen: None });
+        finished(&other, Outcome { blocks: json!([]), error: None, stopped: false, crashed: false, sent: true, seen: None });
         assert_eq!(JOBS.lock().unwrap().list[1].status, Status::Cancelled);
         // Handles count up per chat and are not reused when a job leaves the history.
         assert_eq!((handle.as_str(), first["agent"]["handle"].as_str().unwrap()), ("agent-1", "agent-2"));
@@ -1573,12 +1671,12 @@ mod tests {
         let j = JOBS.lock().unwrap().list[0].clone();
         assert_eq!((j.steps, j.recent.len(), j.recent[4].as_str()), (7, RECENT, "read_file f6: 3 lines"));
         // A usage limit before any step requeues and pauses the model; one after a step does not.
-        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, sent: false, seen: None });
+        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: false, seen: None });
         assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Queued);
         assert!(PAUSED.lock().unwrap().contains_key(""));
         PAUSED.lock().unwrap().clear();
         JOBS.lock().unwrap().list[0].status = Status::Running;
-        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, sent: true, seen: None });
+        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: true, seen: None });
         assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Failed, "work that already ran is not started again");
         // Notes name a finished job once; queued ones every time.
         let (n, ids) = note_for("t1", false);
@@ -1599,7 +1697,7 @@ mod tests {
         // A stopped run ends as cancelled only when it was cancelled.
         JOBS.lock().unwrap().list[0] = job("t1", "agent-1", Status::Running);
         JOBS.lock().unwrap().list[0].cancel = true;
-        finished("t1/agent-1", Outcome { blocks: json!([{ "t": "p", "c": [{ "s": "partial" }] }]), error: Some("Stopped.".into()), stopped: true, sent: true, seen: None });
+        finished("t1/agent-1", Outcome { blocks: json!([{ "t": "p", "c": [{ "s": "partial" }] }]), error: Some("Stopped.".into()), stopped: true, crashed: false, sent: true, seen: None });
         let j = JOBS.lock().unwrap().list[0].clone();
         assert_eq!((j.status, j.result.as_deref()), (Status::Cancelled, Some("partial")));
         forget(|j| j.parent == "t1");

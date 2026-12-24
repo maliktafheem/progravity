@@ -178,7 +178,7 @@ fn main() {
         local_bridge::local_bridge_set,
         notifications::take_open_chat,
         api::app_restart,
-        update::update_status, update::update_check, update::update_install,
+        update::update_status, update::update_notes, update::update_check, update::update_install,
         chat::chat_send,
         chat::chat_bang_run, chat::chat_bang_toggle,
         schedules::schedules_list, schedules::schedule_upsert, schedules::schedule_delete,
@@ -1197,7 +1197,7 @@ async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, u
                     // One retry from a fresh page clears half-finished dialogs.
                     gemini::hollow::append_hollow_log(&format!("link e{} retry={reason:?}", i + 1));
                     if i == 0 { startup::work(app, Step::Tools, "Retrying Gemini’s custom app setup", 60); }
-                    gemini::eval_on(app, page, "location.href = 'https://gemini.google.com/app'".into(), None).await.ok();
+                    gemini::eval_on(app, page, format!("location.href = '{}'", connect::CHAT_URL), None).await.ok();
                     tokio::time::sleep(Duration::from_secs(3)).await;
                     connect::prepare(engine, app, i).await?;
                     connect::add(engine, app, i, url, id, secret).await?

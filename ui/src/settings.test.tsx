@@ -30,6 +30,21 @@ it('explains a timed-out update check and clears it after a successful retry', a
   expect(page().textContent).not.toContain('GitHub took too long');
 });
 
+it('shows release notes as text with headings, lists and links, not as raw Markdown', async () => {
+  const { core } = await open('?s=chat&update=available');
+  const asked: unknown[] = [];
+  const blocks = [{ t: 'h', l: 3, c: [{ s: 'Fixed' }] }, { t: 'ul', items: [[{ s: 'Long tasks', b: true }, { s: ' go on by themselves.' }]] }];
+  core('update_notes', a => { asked.push(a); return blocks; });
+  const { store } = await import('./store').then(m => ({ store: m }));
+  await act(async () => { store.openSettings('about'); });
+  await settle();
+  const notes = page().querySelector('[data-release-notes]')!;
+  expect(asked.length).toBeGreaterThan(0);
+  expect(notes.querySelector('li')?.textContent).toBe('Long tasks go on by themselves.');
+  expect(notes.querySelector('h1,h2,h3,h4')?.textContent).toBe('Fixed');
+  expect(notes.textContent).not.toMatch(/\*\*|###/);
+});
+
 describe('notices in Settings', () => {
   it('show on the page they belong to, good news and problems apart, and are gone in the chat', async () => {
     const { store, core } = await open('?s=chat', 'storage');

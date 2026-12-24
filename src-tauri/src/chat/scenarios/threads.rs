@@ -22,7 +22,7 @@ async fn subagents_that_end_close_together_report_in_one_message() {
     let both = news(&chat, 2);
     assert!(both.len() == 2 && both[0].starts_with("First task is done after") && both[1].starts_with("Second task is done after"), "{both:?}");
     let prompt = d.sim.sends().last().unwrap().prompt.clone();
-    for told in ["Subagent agent-1 (First task) finished\nIts answer:\nOne.", "Subagent agent-2 (Second task) finished\nIts answer:\nTwo.",
+    for told in ["Subagent agent-1 (First task) finished\nRecorded by the app: ", "\nIts answer:\nOne.", "Subagent agent-2 (Second task) finished\nRecorded by the app: ", "\nIts answer:\nTwo.",
         "Tell the user in a line or two what the subagents found or changed."] { assert_eq!(prompt.matches(told).count(), 1, "{prompt}"); }
     assert!(agents_note(&prompt).is_empty() && prompt.contains("(From the app, not from the user"), "{prompt}");
     // It is said once.
@@ -96,7 +96,8 @@ async fn gemini_names_a_subagent_and_need_not_wait_for_it() {
     until("the chat was told", || store::chat(&id).is_some_and(|c| c.messages.len() == 4 && c.messages[3].done.is_some()) && idle()).await;
     let chat = store::chat(&id).unwrap();
     assert!(chat.messages[2].wake[0].text.starts_with("Fix checkout is done after"), "{:?}", chat.messages[2].wake);
-    assert!(sim.sends()[2].prompt.contains("Subagent agent-1 (Fix checkout) finished\nIts answer:\nThe cart asked"));
+    let told = sim.sends()[2].prompt.clone();
+    assert!(told.contains("Subagent agent-1 (Fix checkout) finished\nRecorded by the app: ") && told.contains("\nIts answer:\nThe cart asked"), "{told}");
     assert_eq!(chat.messages[3].receipt.as_ref().unwrap().mode, Permission::Auto);
     let shown = agents::agents_list(id.clone());
     assert_eq!((&shown[0]["name"], &shown[0]["status"]), (&json!("Fix checkout"), &json!("done")));
@@ -154,19 +155,19 @@ async fn an_interrupted_subagent_goes_on_in_its_own_chat() {
     d.end().await;
 }
 
-/// Its first message never reached Gemini. Continue sends the task again, not only "go on".
+/// Its first message never reached Gemini. It tries again by itself, with the task and not only "go on".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subagent_that_never_reached_gemini_goes_on_with_its_task() {
     let d = Delegated::with(Permission::Auto, false, |_| vec![gated(ONE, REPLY, "one", "One.")]).await;
     d.sim.push(Reply::Refuse(json!({ "ok": false, "stage": "uplink", "ofs0Status": 400 })));
     let second = agents::test_add(&d.jobs[0], "agent-2", "Second task");
     agents::wake();
-    until("it failed", || agents::test_job(&second).unwrap().status == Status::Failed).await;
+    until("its message was refused", || d.sim.sends().len() == 3 && agents::test_job(&second).unwrap().status == Status::Queued).await;
     // Its own page rests after the failure, so it goes on on the other one.
     d.sim.open("one");
     until("the first one ended", || d.status(0) == Status::Done).await;
     d.sim.push(answer(TWO, "Two."));
-    agents::test_go_on(&d.chat, "agent-2").unwrap();
+    agents::wake();
     until("it is done", || agents::test_job(&second).unwrap().status == Status::Done).await;
     let sent = d.sim.sends().last().unwrap().clone();
     assert!(sent.conversation.is_none() && sent.prompt.contains("Second task") && sent.prompt.contains("Go on with your task"), "{}", sent.prompt);
@@ -378,7 +379,7 @@ async fn a_proposed_list_can_be_turned_down() {
 }
 
 /// The usage limit cuts a subagent off at work: it goes on after the reset in its own chat, and its chat hears only
-/// of the end. Three times at most, and not with the switch off.
+/// of the end. Not with the switch off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subagent_the_limit_cut_off_goes_on_after_the_reset() {
     let work = |scene: &Scene| {
@@ -408,6 +409,24 @@ async fn a_subagent_the_limit_cut_off_goes_on_after_the_reset() {
     let child = store::chat(&own).unwrap();
     assert!(child.messages.len() == 4 && child.messages[2].time.unwrap() >= reset + 200, "in its own chat, not before the reset");
     d.end().await;
+
+    // The user takes another account instead of waiting: it goes on there at once, with what it had.
+    let d = Delegated::new(Permission::Auto, work).await;
+    let accounts = crate::accounts::test_second_account(&d.scene.app);
+    d.sim.set_usage(sim::usage(100, Some(store::now() + 60_000)));
+    d.sim.open("one");
+    until("it waits for the reset", || d.status(0) == Status::Queued && idle()).await;
+    d.sim.push(answer("5c0ffeea", "The notes say first line."));
+    d.sim.push(answer("5c0ffeeb", "It is done."));
+    d.sim.set_usage(sim::usage(3, None));
+    crate::accounts::test_take_second(&accounts);
+    let _relay = crate::server::test_relay(d.scene.app.state::<crate::server::Shared>().inner(), 1); // it has its own
+    agents::wake();
+    until("it is done", || d.status(0) == Status::Done).await;
+    let go_on = &d.sim.sends()[2];
+    assert!(go_on.conversation.is_none() && go_on.prompt.contains("End of context handoff.") && go_on.prompt.contains("Go on with your task from where it stopped."), "{}", go_on.prompt);
+    d.end().await;
+    drop(accounts);
 
     let d = Delegated::new(Permission::Auto, work).await;
     let _off = crate::api::test_settings(|s| s.go_on_after_limit = false);

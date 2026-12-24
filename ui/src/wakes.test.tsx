@@ -146,14 +146,14 @@ it('the setting is on by default and is saved', async () => {
   const { store, core } = await open('?s=settings');
   const saved: { settings: { wakeChats?: boolean } }[] = [];
   core('settings_set', a => { saved.push(a as never); });
-  const toggle = document.querySelector('[aria-label="Continue when background work ends"]')!;
+  const toggle = document.querySelector('[aria-label="Continue by itself"]')!;
   expect(toggle.getAttribute('aria-checked')).toBe('true');
-  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('After 5 replies in a row it waits for you.');
+  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('After 5 such replies in a row it waits for you.');
   await click(toggle);
   await settle();
   expect(saved.at(-1)!.settings.wakeChats).toBe(false);
   expect(store.useApp.getState().core!.settings.wakeChats).toBe(false);
-  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('The result waits and goes with your next message.');
+  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('A result waits and goes with your next message');
 });
 
 describe('a reply that the usage limit cut off', () => {

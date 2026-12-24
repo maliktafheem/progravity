@@ -823,6 +823,7 @@ export interface Commands {
   relay_forget_token: [{}, void];
   update_status: [{}, UpdateStatus];
   update_check: [{}, UpdateStatus];
+  update_notes: [{ text: string }, Block[]];
   /** Ends in a restart on success; rejects with a short reason (busy, offline, signature, ...). */
   update_install: [{}, void];
   settings_get: [{}, { settings: CoreSettings; gpuNow: boolean; subagentsAvailable?: boolean }];

@@ -1041,7 +1041,11 @@ pub(crate) fn is_plain_workspace(root: &Path) -> bool {
 }
 
 fn with<R>(f: impl FnOnce(&mut Data) -> R) -> R {
-    f(&mut DATA.lock().unwrap().as_mut().expect("store not loaded").1)
+    let mut g = DATA.lock().unwrap();
+    // A test need not load an empty store itself, or it passes only after one that did.
+    #[cfg(test)]
+    g.get_or_insert_with(|| (PathBuf::from(crate::test_dir::home()).join("no-store").join("chats.json"), Data::default()));
+    f(&mut g.as_mut().expect("store not loaded").1)
 }
 
 /// chats.json, with everything in it.
@@ -3844,7 +3848,7 @@ mod tests {
         // However many chats there are, a new one takes none of them away.
         super::edit_for_test(|_, chats| {
             chats[0].updated = 0;
-            for i in 1..320 { chats.push(super::Chat { id: format!("idle{i}"), updated: 1, ..chats[0].clone() }); }
+            for i in 1..320 { chats.push(super::Chat { id: format!("idle{i}"), updated: 1, messages: vec![], ..chats[0].clone() }); }
         });
         super::start_turn(None, std::slice::from_ref(&id), None, &p.id, "second", [reply("u"), reply("second")], None).unwrap();
         assert!(super::chat(&id).is_some());

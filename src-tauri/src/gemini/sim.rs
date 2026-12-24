@@ -47,6 +47,8 @@ pub(crate) enum Ev {
     /// Nothing more arrives until the scenario calls [`Sim::open`] with this name, so it can act
     /// at an exact point of the reply (steer, crash the page).
     Gate(&'static str),
+    /// The subagent on this entry completes its plan, as its instructions ask (see [`Sim::forgets_plans`]).
+    Plan(usize),
 }
 
 /// The downlink of one `start_turn`, or a refused start.
@@ -123,6 +125,8 @@ struct State {
     /// or `upload_abort`.
     parts: HashMap<String, (String, Vec<u8>)>,
     open: Vec<&'static str>,
+    /// Subagents end their replies without completing a plan, as one that ran out of steps does.
+    planless: bool,
     /// While set, uplink POSTs fail as this cut says, and `finish_turn` (`ofs=2`) throws.
     cut: Option<Cut>,
 }
@@ -141,6 +145,10 @@ impl Sim {
         Sim
     }
     /// Queue more Gemini replies (for example the next user turn).
+    /// Usually a subagent's scripted reply that says nothing of a plan completes one before its last chunk. From now on
+    /// it ends as it is written.
+    pub(crate) fn forgets_plans(&self) { with(|s| s.planless = true); }
+
     pub(crate) fn push(&self, reply: Reply) {
         with(|s| s.replies.push_back(reply));
     }
@@ -285,7 +293,13 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
                     return Ok(json!({ "ok": false, "stage": "ofs1_network", "status": 0, "error": "fetch_failed", "ofs1Attempted": true }));
                 }
                 match s.replies.pop_front() {
-                    Some(Reply::Stream(events)) => {
+                    Some(Reply::Stream(mut events)) => {
+                        let mentions = args["toolMentions"].to_string();
+                        let entry = (0..crate::server::ENTRIES).find(|&e| mentions.contains(&connector_id(e)));
+                        if let Some(entry) = entry.filter(|_| !s.planless && args["prompt"].as_str().is_some_and(|p| p.contains("you are a subagent"))
+                            && matches!(events.last(), Some(Ev::Chunk(_))) && !events.iter().any(|e| matches!(e, Ev::Call { tool, .. } if tool == "update_plan"))) {
+                            events.insert(events.len() - 1, Ev::Plan(entry));
+                        }
                         s.posted.insert(id.clone());
                         s.streams.insert(id, events.into());
                         Ok(json!({ "ok": true, "stage": "ok", "ofs0Status": 200, "ofs1Status": 200 }))
@@ -417,6 +431,7 @@ async fn drain(app: &AppHandle, id: &str) -> Result<Value, String> {
                 let result = call(app, entry, &tool, args.clone()).await;
                 with(|s| s.calls.push((tool, result)));
             }
+            Some(Some(Ev::Plan(entry))) => crate::chat::test_complete_plan(entry),
             Some(Some(Ev::Wait(time))) => {
                 tokio::time::sleep(time).await;
                 return Ok(json!({ "data": "" }));

@@ -1670,20 +1670,23 @@ test('custom app availability needs a rendered catalog, and a Google refusal nee
   let create = null;
   let card = null;
   let refusal = [];
+  // A chat in Gemini's sidebar has such a button too, and proves nothing about the connectors.
+  const chat = { innerText: '', getAttribute: k => (k === 'aria-label' ? 'More options for Progravity' : null) };
   let clock = 0;
   const context = vm.createContext({
     location: new URL('https://gemini.google.com/customize/connectors'),
     document: {
       querySelector: selector => selector === '[aria-label="Create custom app"]' ? create
-        : selector.startsWith('customize-card .title-text') ? card : null,
-      querySelectorAll: selector => selector.includes('mat-snack-bar-container') ? refusal : [],
+        : null,
+      querySelectorAll: selector => selector.includes('mat-snack-bar-container') ? refusal : selector === 'customize-card' ? [card].filter(Boolean)
+        : selector === 'button[aria-label]' ? [chat] : [],
     },
     Date: { now: () => { clock += 5_000; return clock; } },
     setTimeout: resolve => resolve(),
   });
   const connect = vm.runInContext(source('../src-tauri/src/connect.js'), context);
   await assert.rejects(connect('open_connectors', {}), /timed out waiting for connectors page/);
-  card = {};
+  card = { querySelector: s => (s === '.title-text' ? { textContent: 'Gmail' } : {}) };
   assert.equal((await connect('open_connectors', {})).problem, 'custom_apps_unavailable');
   create = {};
   assert.equal((await connect('open_connectors', {})).problem, undefined);
@@ -1696,7 +1699,7 @@ test('custom app availability needs a rendered catalog, and a Google refusal nee
 test('the custom app form is filled whether its credential fields have names (old) or only placeholders (2026-12-19)', async () => {
   for (const shape of ['old', 'new']) {
     let focused = null;
-    let expanded = false;
+    let expanded = false, clicks = 0, now = 10_000;
     const rect = { x: 10, y: 20, width: 30, height: 40 };
     const input = (name, placeholder, collapsed) => ({
       value: '', getAttribute: k => (k === 'placeholder' ? placeholder : null),
@@ -1724,18 +1727,20 @@ test('the custom app form is filled whether its credential fields have names (ol
     url.closest = () => dialog;
     const context = vm.createContext({
       document: {
-        querySelector: s => s === '[aria-label="Create custom app"]' ? { click() {} } : s === 'input[name=url]' ? url : null,
+        // The first click is lost: Gemini shows the button before it works.
+        querySelector: s => s === '[aria-label="Create custom app"]' ? { getAttribute: () => null, click() { clicks++; } } : s === 'input[name=url]' && clicks > 1 ? url : null,
         querySelectorAll: () => [],
         execCommand: (_, __, v) => { focused.value = v; return true; },
       },
       location: new URL('https://gemini.google.com/customize/connectors'),
-      Date, setTimeout: resolve => resolve(),
+      Date: { now: () => now }, setTimeout: (resolve, ms) => { now += ms; resolve(); },
     });
     const connect = vm.runInContext(source('../src-tauri/src/connect.js'), context);
     const result = await connect('fill_form', { url: 'https://relay/mcp', clientId: 'id-1', clientSecret: 'secret-1' });
     assert.equal(JSON.stringify(result), '{"click":[25,40]}', shape); // another realm's objects: compare as JSON
     assert.deepEqual([url.value, id.value, secret.value], ['https://relay/mcp', 'id-1', 'secret-1'], shape);
     assert.ok(expanded, `${shape}: the folded fields were opened`);
+    assert.equal(clicks, 2, `${shape}: clicked again, and not once it was open`);
   }
 });
 
@@ -1748,12 +1753,16 @@ test('an old entry is removed from the rebuilt connectors page, whose labels car
     closest() { return this; }, scrollIntoView() {}, click() { menu.shown = true; },
   };
   const other = { getAttribute: k => (k === 'aria-label' ? 'More options for Progravity 3' : null) };
+  const titles = ['add_2 Custom', 'Progravity 2', 'Progravity 3'].map(innerText => ({ innerText }));
+  // A chat in Gemini's sidebar named like an entry that has no card. Its menu deletes the chat.
+  const chat = { getAttribute: k => (k === 'aria-label' ? 'More options for Progravity' : null), scrollIntoView() { throw new Error('the chat was touched'); } };
   present.add(more);
   const context = vm.createContext({
     document: {
       querySelector: () => null,
       querySelectorAll: s => s === 'customize-card' ? []
-        : s === 'button[aria-label]' ? [...present, other]
+        : s === 'h3' ? titles
+        : s === 'button[aria-label]' ? [chat, ...present, other]
         : s === '[role=menuitem]' ? (menu.shown ? [menu] : [])
         : s === '[role=dialog],[role=alertdialog]' ? (dialog.open ? [dialog] : []) : [],
       contains: e => e === dialog ? dialog.open : present.has(e),
@@ -1765,6 +1774,7 @@ test('an old entry is removed from the rebuilt connectors page, whose labels car
   assert.equal((await connect('remove_old', { name: 'Progravity 2' })).removed, 1);
   assert.ok(!present.has(more));
   assert.equal((await connect('remove_old', { name: 'Progravity 2' })).removed, 0, 'Progravity 3 is never touched');
+  assert.equal((await connect('remove_old', { name: 'Progravity' })).removed, 0, 'a chat of that name is no entry');
 });
 
 test('debug captures are written only when the leak scan is clean', async t => {

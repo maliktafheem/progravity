@@ -229,7 +229,7 @@ async fn hand_over(id: u64, chat: &str, repo: &str, number: u64, sha: &str, chec
 fn news(number: u64, names: &[&str], output: String) -> News {
     // Job names are contributor text. They belong in the marked report only.
     News {
-        limit: false,
+        limit: false, plan: false,
         text: format!("{} failed on pull request #{number}.", if names.len() == 1 { "A check" } else { "Checks" }),
         ask: format!("The user switched on in the app that you fix checks that fail on pull request #{number}. Find the cause, change the project, and run the same check here if you can. \
             Do not commit, push or post: the user reads the change and pushes it in the Git panel. If the cause is not in this project, or the check only needs to run again, say so and change nothing."),

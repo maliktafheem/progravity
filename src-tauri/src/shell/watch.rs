@@ -157,7 +157,7 @@ impl Told {
             Some(Over::Time) => format!("The watch of {what} ended after {} min. {}", self.minutes, self.sum()),
             Some(Over::Flood) => format!("The watch of {what} ended because more than {FLOOD} lines matched {} within a minute.", self.shown),
         };
-        News { text, output: self.found.text(), ask: String::new(), limit: false }
+        News { text, output: self.found.text(), ask: String::new(), limit: false, plan: false }
     }
 }
 
@@ -300,7 +300,7 @@ mod tests {
         let mut w = watch("error");
         let told = told(&mut w, &["ok\n\x1b[31mERR", "OR\x1b[0m one\r\n10% error\r100% done\n", "C:\\Users\\Alice\\project\\a.ts: error two\nerror, not fini"]).unwrap();
         assert_eq!(told.lines(), "ERROR one\n.\\a.ts: error two");
-        assert_eq!(told.news("npm run dev"), News { text: "npm run dev: 2 lines matched \"error\".".into(), output: told.lines(), ask: String::new(), limit: false });
+        assert_eq!(told.news("npm run dev"), News { text: "npm run dev: 2 lines matched \"error\".".into(), output: told.lines(), ask: String::new(), limit: false, plan: false });
         let text = told.text(7, "npm run dev");
         assert!(text.starts_with("Command 7 (npm run dev) printed 2 lines that match \"error\":\nERROR one\n") && text.contains("stays watched"), "{text}");
         assert!(w.due(Instant::now() + BATCH).is_none(), "told once");

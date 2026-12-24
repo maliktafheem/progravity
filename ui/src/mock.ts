@@ -787,9 +787,14 @@ const handlers: Record<string, (args: never) => unknown> = {
     tray_waiting: () => chats.filter(chat => chat.waiting).map(chat => ({ chat: chat.id, title: chat.title })),
   // ?update: a newer version waits; ?update=failed: the last check failed; ?update=busy: Restart is refused.
   update_status: () => params.get('update') === 'failed' ? { state: 'failed', reason: 'offline' }
-    : params.has('update') ? { state: 'available', version: '1.2.0', notes: 'Commands that outlive their turn now stop by themselves.\nNarrow windows keep the Send button in view.', date: '2026-12-12T09:00:00Z' }
+    : params.has('update') ? { state: 'available', version: '1.2.0', notes: 'A small version about long tasks.\n\n### Better\n\n- **Commands** that outlive their turn now stop by themselves.', date: '2026-12-12T09:00:00Z' }
     : { state: 'current' },
   update_check: () => ({ state: 'current' }),
+  update_notes: () => [
+    { t: 'p', c: [{ s: 'A small version about long tasks.' }] },
+    { t: 'h', l: 3, c: [{ s: 'Better' }] },
+    { t: 'ul', items: [[{ s: 'Commands', b: true }, { s: ' that outlive their turn now stop by themselves.' }], [{ s: 'Narrow windows keep the Send button in view.' }], [{ s: 'Everything that changed is in the ' }, { s: 'changelog', href: 'https://github.com/maliktafheem/progravity/blob/main/CHANGELOG.md' }, { s: '.' }]] },
+  ],
   update_install: () => {
     if (params.get('update') === 'busy') throw 'busy';
     let percent = 0;

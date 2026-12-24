@@ -465,7 +465,8 @@ pub async fn authorize_in(page: Page, dest: &mut Option<Dest>, denial_reason: &m
                 return Err(agents::order::PAUSED_CALL.into());
             }
             if r.worker.as_ref().and_then(|worker| worker.tools.as_ref())
-                .is_some_and(|allowed| !allowed.iter().any(|name| name == tool)) {
+                // Its plan is how the app knows that it has finished.
+                .is_some_and(|allowed| !allowed.iter().any(|name| name == tool) && (allowed.is_empty() || tool != "update_plan")) {
                 return Err(format!("This subagent's tool allowlist blocked {tool}."));
             }
             let (mut admit, policy) = prepare_admission(r, dest, tool, args, arrived)?;
@@ -1521,7 +1522,10 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     let handoff = match (existing.as_ref(), t.resend.as_deref()) {
         // A subagent that goes on after a pause, an error or the limit has no finished reply to continue from. Sent to
         // its old address, Gemini would answer in a new conversation, whose calls are refused as another chat's.
-        (Some(chat), _) if chat.parent.is_some() => (!harness && chat.hollow_token.is_none()).then(|| handoff::recovery(chat, &root)),
+        // Another account does not have its conversation, and one that went on often is too long for more.
+        (Some(chat), _) if chat.parent.is_some() => (!harness && (chat.hollow_token.is_none() || chat.account_id != account
+            || crate::api::settings().compact_at.is_some_and(|n| crate::tokens::conversation(chat.context_share().0) >= u64::from(n))))
+            .then(|| handoff::recovery(chat, &root)),
         (Some(chat), Some(reply)) => handoff::prepare_resend(chat, reply).map_err(Fail)?,
         (Some(chat), None) if !harness => {
             handoff::prepare(chat, crate::api::settings().compact_at, chat.input.is_user_message(queued), &account, &root)
@@ -1977,11 +1981,62 @@ pub struct Outcome {
     pub error: Option<String>,
     /// Stopped by the user or by cancel_agent.
     pub stopped: bool,
+    /// Its Gemini page failed.
+    pub crashed: bool,
     /// A prompt of this turn was given to Gemini (it may have reached Gemini).
     pub sent: bool,
     /// The model and thinking level Gemini showed.
     pub seen: Option<(String, String)>,
 }
+
+/// What the app recorded of a task, in the replies since it was given.
+#[derive(Default)]
+pub(crate) struct Work {
+    /// The steps of its newest plan that are not completed. None: it has no plan.
+    pub open: Option<usize>,
+    pub total: usize,
+    /// The last reply ran a step that brought something new.
+    pub new: bool,
+    /// Created or changed with the file tools, in order.
+    pub files: Vec<String>,
+}
+
+pub(crate) fn work(messages: &[store::Message]) -> Work {
+    let last = messages.last().map_or(0, |m| m.tools.len());
+    let steps: Vec<&Value> = messages.iter().flat_map(|m| &m.tools).collect();
+    let ran = |t: &&&Value| t["ok"] == true;
+    let plan = steps.iter().rev().filter(ran).filter(|t| t["name"] == "update_plan")
+        .find_map(|t| t["args"]["plan"].as_array().filter(|p| !p.is_empty()));
+    let (earlier, own) = steps.split_at(steps.len() - last);
+    let mut files: Vec<String> = vec![];
+    for path in steps.iter().filter(ran).filter(|t| matches!(t["name"].as_str(), Some("edit_file" | "write_file" | "save_image")))
+        .filter_map(|t| t["args"]["path"].as_str()) {
+        if !files.iter().any(|f| f == path) { files.push(path.into()); }
+    }
+    Work {
+        open: plan.map(|p| p.iter().filter(|s| s["status"] != "completed").count()),
+        total: plan.map_or(0, Vec::len),
+        // An edit is saved without its text, and a look at a running command always reads the same.
+        new: own.iter().filter(ran).any(|t| match t["name"].as_str() {
+            Some("update_plan") | None => false,
+            Some("edit_file" | "write_file" | "write_stdin") => true,
+            Some(_) => !earlier.iter().any(|e| e["name"] == t["name"] && e["args"] == t["args"]),
+        }),
+        files,
+    }
+}
+
+/// Tests only: the reply on page `entry` completed its plan (gemini/sim.rs).
+#[cfg(test)]
+pub(crate) fn test_complete_plan(entry: usize) {
+    let step = json!({ "name": "update_plan", "ok": true, "args": { "plan": [{ "step": "The task", "status": "completed" }] } });
+    let Some((chat, msg)) = RUN.lock().unwrap()[entry].as_mut().map(|r| { r.tools.push(step.clone()); (r.chat.clone(), r.msg.clone()) }) else { return };
+    store::add_tool(&chat, &msg, step, 0).unwrap();
+}
+
+/// So many steps in one reply can have used up what Gemini gives a reply. Measured 2026-12-24: 11 rounds of calls in
+/// every subagent, whatever the model and level, and 10 or more in a chat's own replies.
+pub(crate) const FULL_REPLY: usize = 10;
 
 /// Run a started turn to its end: send, follow, recover, save the reply and free the page.
 /// `note` goes in front of the prompt Gemini gets (the chat keeps the user's own text).
@@ -2135,10 +2190,12 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     for attempt in 1..=3 {
         if page.failed() { break; }
         let Ok((blocks, gemini_url)) = &result else { break };
-        let (used, blocked) = RUN.lock().unwrap()[slot].as_ref()
-            .map_or((false, false), |r| (!r.tools.is_empty(), r.blocked));
+        let (used, blocked, planned) = RUN.lock().unwrap()[slot].as_ref().map_or((false, false, false), |r| (!r.tools.is_empty(), r.blocked,
+            r.worker.is_some() || plan_decides(&r.tools)));
         // After the mode refused a tool, "I could not change that" is the expected answer.
         let gave_up = gemini_failed(blocks);
+        // Whether there is more to do is on record (agents::finished, wake::after_reply), so the words do not count.
+        if planned && !gave_up { break; }
         if harness || recovered {
             error_only = recovered && gave_up && !used && !blocked;
             if gave_up { note = Some(GEMINI_GAVE_UP.into()); }
@@ -2245,9 +2302,9 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     let reply_tokens = count_reply(&blocks).await;
     let crashed = page.failed() || RUN.lock().unwrap()[slot].as_ref().is_some_and(|r| r.page_failed);
     if crashed { error = Some(gemini::PAGE_FAILED.into()); }
-    let (trace, recorded, worker_reply, main_told) = RUN.lock().unwrap()[slot].as_mut().map_or_else(
-        || (reply_trace::Trace::default(), vec![], false, None),
-        |r| (std::mem::take(&mut r.trace), r.tools.clone(), r.worker.is_some(), r.main_told.clone()),
+    let (trace, recorded, main_told) = RUN.lock().unwrap()[slot].as_mut().map_or_else(
+        || (reply_trace::Trace::default(), vec![], None),
+        |r| (std::mem::take(&mut r.trace), r.tools.clone(), r.main_told.clone()),
     );
     // A known error paragraph is not partial work. Keep the error and receipt, but offer
     // the original request again instead of asking Gemini to continue an empty answer.
@@ -2255,9 +2312,6 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     if retry_prompt {
         blocks = json!([]);
         error = Some("Gemini couldn't answer after a retry. No project tools ran. Wait a moment before trying again.".into());
-    }
-    if worker_reply && error.is_none() && recorded.is_empty() && invalid_connector_call(&blocks) {
-        error = Some("Gemini reported an invalid subagent tool call. No local tool ran.".into());
     }
     // Read only when the user is looking at this chat as the reply ends: a reply that finishes after
     // they moved to another chat, or away from the app, is unread until they come back to it.
@@ -2318,7 +2372,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     if error.as_deref() == Some(STOPPED) {
         log::add(format!("hollow: drive_turn finishing stopped turn {turn_id}"));
     }
-    if limited { wake::after_limit(&chat_id); }
+    if limited { wake::after_limit(&chat_id); } else if error.is_none() && saved.is_ok() { wake::after_reply(&chat_id); }
     let ended = finish_run(page, error.is_some() || saved.is_err()).await;
     if !harness { made::look(&app, &chat_id, &msg, heard); }
     if error.as_deref() == Some(STOPPED) {
@@ -2344,7 +2398,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     }
     // A subagent's result is saved before anyone is told it finished.
     if let Some(FinishedRun { worker: Some(w), stopped, sent, seen, .. }) = ended {
-        agents::finished(&w.job, Outcome { blocks, error, stopped: stopped || crashed, sent, seen });
+        agents::finished(&w.job, Outcome { blocks, error, stopped, crashed, sent, seen });
         let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": true }));
     }
     // The turn used some of the limits; reading them also leaves the engine on a new chat,
@@ -3160,13 +3214,10 @@ fn denies_access(blocks: &Value, used_tools: bool) -> bool {
     })
 }
 
-// Gemini can reject a custom-app function before it reaches the local server.
-// Preserve this worker's reply for its parent without automatically replaying a command.
-fn invalid_connector_call(blocks: &Value) -> bool {
-    let Some(first) = blocks.as_array().and_then(|items| items.first()).filter(|b| b["t"] == "p") else { return false };
-    let text: String = first["c"].as_array().into_iter().flatten().filter_map(|s| s["s"].as_str()).collect();
-    text.contains("custom_mcp__") && text.contains("INVALID_ARGUMENT")
-        && text.contains("does not exist") && text.contains("function call")
+/// The plan of a chat's own reply says whether there is more to do: it is complete, or the reply was as long as one can be.
+fn plan_decides(tools: &[Value]) -> bool {
+    let work = work(&[store::Message { tools: tools.to_vec(), ..Default::default() }]);
+    work.open.is_some_and(|open| open == 0 || tools.len() >= FULL_REPLY)
 }
 
 fn short_plain_reply(blocks: &Value) -> Option<String> {
@@ -4168,13 +4219,25 @@ pub mod tests {
     }
 
     #[test]
-    fn rejected_worker_call_is_distinct_from_discussing_an_error() {
-        use super::{agents, invalid_connector_call, json};
-        let report = json!([{"t":"p","c":[{"s":"The function call ("},{"code":true,"s":"custom_mcp__example:exec_command"},
-            {"s":") is invalid and does not exist ("},{"code":true,"s":"INVALID_ARGUMENT"},{"s":")."}]}]);
-        assert!(invalid_connector_call(&report));
-        assert!(!invalid_connector_call(&json!([{"t":"p","c":[{"s":"The function call does not exist (INVALID_ARGUMENT)."}]}])));
-        assert!(!invalid_connector_call(&json!([{"t":"code","s":agents::blocks_text(&report)}])));
+    fn the_record_says_what_is_left_and_what_was_new() {
+        let reply = |tools: Value| store::Message { role: "gemini".into(), tools: tools.as_array().unwrap().clone(), ..Default::default() };
+        let plan = |a: &str, b: &str| json!({ "name": "update_plan", "ok": true, "args": { "plan": [{ "step": "One", "status": a }, { "step": "Two", "status": b }] } });
+        let read = |path: &str, ok: bool| json!({ "name": "read_file", "ok": ok, "args": { "path": path } });
+        let edit = json!({ "name": "edit_file", "ok": true, "args": { "path": "a.txt" } });
+        assert!(work(&[]).open.is_none() && !work(&[]).new);
+        // A refused plan and an empty one say nothing.
+        let refused = json!({ "name": "update_plan", "ok": false, "args": {} });
+        let empty = json!({ "name": "update_plan", "ok": true, "args": { "plan": [] } });
+        let first = reply(json!([plan("completed", "pending"), read("a.txt", true), edit, refused, empty]));
+        let w = work(std::slice::from_ref(&first));
+        assert_eq!((w.open, w.total, w.new, w.files), (Some(1), 2, true, vec!["a.txt".to_owned()]));
+        // The same read again, one that failed and the plan itself bring nothing new. Another edit of the same file does.
+        for (tools, new) in [(json!([read("a.txt", true), read("b.txt", false), plan("completed", "completed")]), false),
+            (json!([read("b.txt", true)]), true), (json!([edit]), true), (json!([]), false)] {
+            assert_eq!(work(&[first.clone(), store::Message::default(), reply(tools.clone())]).new, new, "{tools}");
+        }
+        assert_eq!(work(&[first.clone(), reply(json!([plan("completed", "completed")]))]).open, Some(0));
+        assert!(plan_decides(&[plan("completed", "completed")]) && !plan_decides(&first.tools), "a short reply with an open plan is not cut off");
     }
 
     #[test]

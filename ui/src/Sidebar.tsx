@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Toolbar } from '@base-ui/react/toolbar';
-import { Archive, ArchiveRestore, Bell, ChevronRight, Clock, Ellipsis, ExternalLink, FlaskConical, Folder, FolderInput, FolderOpen, FolderPlus, GitBranch, GitFork, History, House, MessageSquare, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react';
+import { Archive, ArchiveRestore, Bell, ChevronRight, Clock, Ellipsis, ExternalLink, FlaskConical, Folder, FolderInput, FolderOpen, FolderPlus, GitBranch, GitFork, History, House, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash, X } from 'lucide-react';
 import type { ChatSummary, Project } from './tauri';
 import { Bar, Brand, SidebarToggle } from './Chrome';
 import { age, bulkPlan, chatMark, COLUMNS, CONN_MARK, connView, otherChats, PERM_ICON, PERMS, pickRange, PLAIN, togglePick, waitingChats } from './logic';
@@ -191,7 +191,7 @@ function LooseMode({ c }: { c: ChatSummary }) {
   );
 }
 
-function ChatRow({ c, now, withProject, main }: { c: ChatSummary; now: number; withProject?: boolean; /** The main chat of its project. */ main?: boolean }) {
+function ChatRow({ c, now, withProject, main, inside }: { c: ChatSummary; now: number; withProject?: boolean; /** The main chat of its project. */ main?: boolean; /** Under its project's name. */ inside?: boolean }) {
   // Pinned and archived chats sit outside their project, so they name it.
   const project = useApp(s => withProject ? s.projects.find(p => p.id === c.project)?.name : undefined);
   const { active, isRunning, status, says, picked } = useApp(useShallow(s => {
@@ -234,7 +234,7 @@ function ChatRow({ c, now, withProject, main }: { c: ChatSummary; now: number; w
         }}
         aria-current={active ? 'page' : undefined}
         data-picked={picked ? '' : undefined}
-        className={cx('flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-left text-sm transition-colors duration-100',
+        className={cx('flex h-8 w-full items-center gap-2 rounded-[7px] pr-2 text-left text-sm transition-colors duration-100', inside ? INDENT : 'pl-2',
           picked ? 'bg-accent/12 text-text shadow-[inset_0_0_0_1px_var(--accent)]' : active ? 'bg-nav text-text' : 'text-text-2 hover:bg-fill hover:text-text')}
       >
         {picked && <span className="sr-only">Selected: </span>}
@@ -256,22 +256,25 @@ function ChatRow({ c, now, withProject, main }: { c: ChatSummary; now: number; w
   );
 }
 
+/** A project's chats stand under its name, not under its icon, so that the names stand out to their left. */
+const INDENT = 'pl-[30px]';
+
 /** So many chats of a list are drawn at first, and with each Show more. A row costs time with every change of the
  *  list, and a history has no upper limit. */
 const ROWS = 50;
 
 /** The newest chats of a list, the open one wherever it stands, and the rest on request. */
-function ChatRows({ chats, now, withProject }: { chats: ChatSummary[]; now: number; withProject?: boolean }) {
+function ChatRows({ chats, now, withProject, inside }: { chats: ChatSummary[]; now: number; withProject?: boolean; inside?: boolean }) {
   const [limit, setLimit] = useState(ROWS);
   const at = useApp(s => (chats.length > limit ? chats.findIndex((c, i) => i >= limit && c.id === s.chat) : -1));
   const left = chats.length - limit;
   return (
     <>
-      {chats.slice(0, limit).map(c => <ChatRow key={c.id} c={c} now={now} withProject={withProject} />)}
-      {at >= 0 && <ChatRow key={chats[at].id} c={chats[at]} now={now} withProject={withProject} />}
+      {chats.slice(0, limit).map(c => <ChatRow key={c.id} c={c} now={now} withProject={withProject} inside={inside} />)}
+      {at >= 0 && <ChatRow key={chats[at].id} c={chats[at]} now={now} withProject={withProject} inside={inside} />}
       {left > 0 && (
         <li>
-          <button type="button" data-more-chats onClick={() => setLimit(limit + ROWS)} className="flex h-7 w-full items-center rounded-lg px-2 text-left text-xs text-muted hover:bg-fill hover:text-text">
+          <button type="button" data-more-chats onClick={() => setLimit(limit + ROWS)} className={cx('flex h-7 w-full items-center rounded-[7px] pr-2 text-left text-xs text-muted hover:bg-fill hover:text-text', inside ? INDENT : 'pl-2')}>
             {left > ROWS ? `Show ${ROWS} more (${left} left)` : `Show ${left} more`}
           </button>
         </li>
@@ -280,13 +283,15 @@ function ChatRows({ chats, now, withProject }: { chats: ChatSummary[]; now: numb
   );
 }
 
-const HEAD = 'group flex h-[30px] items-center gap-0.5 rounded-[7px] pr-0.5 text-xs font-semibold text-muted';
+/** The parts of the list: each starts under a hairline, and its name is the strongest line in it. */
+const PART = 'mt-3 border-t border-line pt-2 first:mt-0';
+const HEAD = 'group flex h-[30px] items-center gap-0.5 rounded-[7px] pr-0.5 text-sm font-semibold text-text';
 const HOVER = 'invisible size-[26px] group-focus-within:visible group-hover:visible data-popup-open:visible';
 
-/** The arrow of a list's heading: it folds the list, and only shows itself on the row the user is at. `icon` stands there otherwise. */
+/** The arrow of a project: it folds its chats, and only shows itself on the row the user is at. `icon` stands there otherwise. */
 function Fold({ open, toggle, label, icon }: { open: boolean; toggle: () => void; label: string; icon: ReactElement }) {
   return (
-    <button type="button" onClick={toggle} aria-expanded={open} aria-label={label} className="flex h-full w-7 shrink-0 items-center justify-center rounded-[7px] hover:text-text">
+    <button type="button" onClick={toggle} aria-expanded={open} aria-label={label} className="flex h-full w-[30px] shrink-0 items-center justify-center rounded-[7px] text-muted hover:text-text">
       <span className="group-focus-within:hidden group-hover:hidden" aria-hidden="true">{icon}</span>
       <ChevronRight size={14} className={cx('hidden transition-transform group-focus-within:block group-hover:block', open && 'rotate-90')} aria-hidden="true" />
     </button>
@@ -300,14 +305,23 @@ function Inside({ chats, className }: { chats: ChatSummary[]; className?: string
   return status ? <Tip label={INSIDE[status]}><span className={cx('mr-1 flex', className)}><StatusMark status={status} label={INSIDE[status]} /></span></Tip> : null;
 }
 
-/** A heading with its chats: Pinned at the top, Archived (folded) at the end. */
-function ChatSection({ label, chats, now, open, toggle, icon }: { label: string; chats: ChatSummary[]; now: number; open: boolean; toggle: () => void; icon: ReactElement }) {
+/** The name of a part of the list. It folds the part; its arrow shows on the row the user is at, and while it is folded. */
+function PartName({ label, name, count, open, toggle }: { label: string; name?: string; count?: number; open: boolean; toggle: () => void }) {
+  return (
+    <button type="button" onClick={toggle} aria-expanded={open} aria-label={name} className="flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-[7px] px-2 text-left hover:text-text">
+      {label}{!!count && <span className="text-xs font-normal text-muted tabular-nums">{count}</span>}
+      <ChevronRight size={12} className={cx('shrink-0 transition-transform', open ? 'invisible rotate-90 group-focus-within:visible group-hover:visible' : '')} aria-hidden="true" />
+    </button>
+  );
+}
+
+/** A part with chats of any project: Pinned at the top, Archived (folded) at the end. */
+function ChatSection({ label, chats, now, open, toggle }: { label: string; chats: ChatSummary[]; now: number; open: boolean; toggle: () => void }) {
   if (!chats.length) return null;
   return (
-    <section className="mt-2.5 first:mt-0">
+    <section className={PART}>
       <div className={HEAD}>
-        <Fold open={open} toggle={toggle} label={label} icon={icon} />
-        <button type="button" tabIndex={-1} onClick={toggle} className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left">{label}<span className="font-normal tabular-nums">{chats.length}</span></button>
+        <PartName label={label} count={chats.length} open={open} toggle={toggle} />
         {!open && <Inside chats={chats} />}
       </div>
       {open && <ul className="flex flex-col gap-px"><ChatRows chats={chats} now={now} withProject /></ul>}
@@ -324,7 +338,7 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
   const head = useRef<HTMLButtonElement>(null);
   if (confirm) {
     return (
-      <section className="mt-2.5">
+      <section className="mt-1.5">
         <Confirm action="Remove" onDo={() => void removeProject(p.id)}
           text={`Remove ${p.name}${all ? ` and delete its ${all === 1 ? 'chat' : `${all} chats`} here and in Gemini` : ''}?`}
           note={`${all ? `You can bring ${all === 1 ? 'the chat' : 'the chats'} back here for 30 days. ` : ''}Its schedules, named actions and permission rules go for good. Your files stay where they are.`}
@@ -333,11 +347,11 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
     );
   }
   return (
-    <section className="mt-2.5 first:mt-0">
-      <div className={HEAD}>
+    <section className="mt-1.5 first:mt-0">
+      <div className="group flex h-8 items-center rounded-[7px] pr-0.5 text-sm font-medium text-text">
         <Fold open={open} toggle={toggle} label={`Chats of ${p.name}`} icon={open ? <FolderOpen size={14} /> : <Folder size={14} />} />
         <Tip label={p.path}><button ref={head} type="button" onClick={() => { if (!open) toggle(); clearPicked(); void openMain(p.id); }}
-          className="h-full min-w-0 flex-1 truncate text-left hover:text-text">{p.name}</button></Tip>
+          className="h-full min-w-0 flex-1 truncate text-left">{p.name}</button></Tip>
         {!open && <Inside chats={chats} className="group-focus-within:hidden group-hover:hidden" />}
         <Menu.Root>
           <Menu.Trigger aria-label={`More for ${p.name}`} className={cx('icon-btn', HOVER)}><Ellipsis size={14} /></Menu.Trigger>
@@ -370,7 +384,7 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
       {open && (
         <ul className="flex flex-col gap-px">
           {main ? <ChatRow c={main} now={now} main /> : <StartMain p={p} />}
-          <ChatRows chats={main ? chats.filter(c => c !== main) : chats} now={now} />
+          <ChatRows chats={main ? chats.filter(c => c !== main) : chats} now={now} inside />
         </ul>
       )}
     </section>
@@ -381,10 +395,9 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
 function PlainChats({ chats, now, open, toggle }: { chats: ChatSummary[]; now: number; open: boolean; toggle: () => void }) {
   const total = useApp(s => s.chats.filter(c => c.project === PLAIN).length);
   return (
-    <section className="mt-2.5">
+    <section className={PART}>
       <div className={HEAD}>
-        <Fold open={open} toggle={toggle} label="Chats without a project" icon={<MessageSquare size={14} />} />
-        <Tip label="Each keeps its files in a folder of its own"><button type="button" tabIndex={-1} onClick={toggle} className="h-full min-w-0 flex-1 truncate text-left hover:text-text">Without a project</button></Tip>
+        <Tip label="Chats without a project. Each keeps its files in a folder of its own"><PartName label="Chats" name="Chats without a project" open={open} toggle={toggle} /></Tip>
         {!open && <Inside chats={chats} />}
         <IconButton label="New chat without a project" onClick={() => void newChat(PLAIN)} tipSide="right" className="size-[26px]"><SquarePen size={14} /></IconButton>
       </div>
@@ -472,15 +485,23 @@ export function Sidebar() {
       </div>
       <PickedBar />
       <nav className="quiet-scroll min-h-24 flex-1 overflow-y-auto px-2 pt-1 pb-3" aria-label="Projects">
-        <ChatSection label="Pinned" chats={pinned} now={now} open={isOpen('pinned')} toggle={() => toggle('pinned')} icon={<Pin size={14} />} />
-        {projects.map(p => (
-          <ProjectItem key={p.id} p={p} chats={chats.filter(c => c.project === p.id && (!c.pinned || mains.has(c.id)))} now={now} open={isOpen(p.id)} toggle={() => toggle(p.id)} />
-        ))}
-        <button type="button" onClick={() => void addProject()} className="mt-2 flex h-[30px] w-full items-center gap-2 rounded-[7px] px-[7px] text-left text-xs font-semibold text-muted hover:bg-fill hover:text-text">
-          <FolderPlus size={14} aria-hidden="true" />Add a project folder
-        </button>
+        <ChatSection label="Pinned" chats={pinned} now={now} open={isOpen('pinned')} toggle={() => toggle('pinned')} />
+        <section className={PART}>
+          <div className={HEAD}>
+            <h2 className="min-w-0 flex-1 px-2">Projects</h2>
+            {projects.length > 0 && <IconButton label="Add a project folder" onClick={() => void addProject()} tipSide="right" className="size-[26px]"><FolderPlus size={14} /></IconButton>}
+          </div>
+          {projects.map(p => (
+            <ProjectItem key={p.id} p={p} chats={chats.filter(c => c.project === p.id && (!c.pinned || mains.has(c.id)))} now={now} open={isOpen(p.id)} toggle={() => toggle(p.id)} />
+          ))}
+          {!projects.length && (
+            <button type="button" onClick={() => void addProject()} className="flex h-8 w-full items-center gap-2 rounded-[7px] px-2 text-left text-sm text-text-2 hover:bg-fill hover:text-text">
+              <FolderPlus size={14} aria-hidden="true" />Add a project folder
+            </button>
+          )}
+        </section>
         <PlainChats chats={chats.filter(c => c.project === PLAIN && !c.pinned)} now={now} open={isOpen(PLAIN)} toggle={() => toggle(PLAIN)} />
-        <ChatSection label="Archived" chats={archived} now={now} open={showArchived} toggle={() => setShowArchived(!showArchived)} icon={<Archive size={14} />} />
+        <ChatSection label="Archived" chats={archived} now={now} open={showArchived} toggle={() => setShowArchived(!showArchived)} />
       </nav>
       <div className="flex shrink-0 flex-col border-t border-line px-2 py-2">
         {cv.state !== 'ok' && (

@@ -11,7 +11,8 @@ import { PermissionRulesSettings } from './PermissionRules';
 import { PrivacyFacts } from './Privacy';
 import { SchedulesSettings } from './Schedules';
 import { StorageSettings } from './Storage';
-import type { Theme } from './tauri';
+import { Blocks } from './Thread';
+import type { Block, Theme } from './tauri';
 import { connView, hasUsage, keyRowsFor, NEW_CHAT_PERMS, PERM_ICON, permTone, PERMS, resetText, settingsFor, tokenCount, type SettingEntry } from './logic';
 import { bridge } from './tauri';
 import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
@@ -36,7 +37,7 @@ export const SETTINGS: SettingEntry<SettingsSection>[] = [
   ['general', 'Theme', 'appearance dark light colour color system'], ['general', 'Text size', 'zoom larger smaller font'],
   ['general', 'Enter sends the message', 'ctrl enter new line keyboard'], ['general', 'Mode for new chats', 'permission default plan ask first accept edits'],
   ['general', 'When a reply ends', 'notifications finished done windows'], ['general', 'When Gemini asks for permission', 'notifications approval'], ['general', 'When Gemini has a question', 'notifications plan step'],
-  ['general', 'Continue when background work ends', 'by itself wake build test watch'], ['general', 'Keep the computer awake', 'sleep power'], ['general', 'Subagents at once', 'parallel how many'],
+  ['general', 'Continue by itself', 'by itself wake build test watch'], ['general', 'Keep the computer awake', 'sleep power'], ['general', 'Subagents at once', 'parallel how many'],
   ['general', 'Shorten a chat at', 'chat memory compact tokens context long fresh conversation'], ['general', 'Let Gemini write notes first', 'chat memory compact snapshot summary'],
   ['general', 'Keep chats in Gemini notebooks', 'history google notebook'], ['general', 'Keep running when the window is closed', 'tray close quit background'], ['general', 'Hardware acceleration', 'performance graphics card gpu memory smooth'],
   ['accounts', 'Google accounts', 'add switch remove sign in profile'], ['accounts', 'Usage', 'limit quota weekly current percent reset'], ['accounts', 'Switch accounts by itself', 'limit automatic'], ['accounts', 'Continue by itself after the reset', 'usage limit continue'],
@@ -201,8 +202,8 @@ function OnItsOwn() {
   const wakes = core.settings.wakeChats ?? true;
   return (
     <Group title="While Gemini works">
-      <Switch label="Continue when background work ends" on={wakes} set={v => void setWakeChats(v)}
-        text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 5 replies in a row it waits for you.' : 'The result waits and goes with your next message.'} />
+      <Switch label="Continue by itself" on={wakes} set={v => void setWakeChats(v)}
+        text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 5 such replies in a row it waits for you. It also goes on when a reply ran out of steps before its plan was done.' : 'A result waits and goes with your next message, and a long task waits for you when a reply runs out of steps.'} />
       <Switch label="Keep the computer awake" text="Windows does not go to sleep during a reply. The screen can still turn off." on={core.settings.keepAwake ?? true} set={v => void setKeepAwake(v)} />
       {core.subagentsAvailable && (
         <Row label="Subagents at once" text="More at once is faster and uses your Gemini limit faster too.">
@@ -510,18 +511,29 @@ function Updates() {
     <>
       <Group title="Updates" note={state === 'idle' || state === 'current' ? note || undefined : undefined}>
         <Row label={label} text={text}>{action}</Row>
-        {notes && <div className="px-4 py-3.5 text-sm"><p className="font-medium">What's new in {update?.state === 'available' && update.version}</p><p className="mt-0.5 whitespace-pre-wrap text-text-2">{notes}</p></div>}
+        {notes && <div className="px-4 py-3.5 text-sm"><p className="font-medium">What's new in {update?.state === 'available' && update.version}</p><ReleaseNotes text={notes} /></div>}
         <Row label="Check for updates automatically" text="Progravity asks GitHub whether a newer version exists. GitHub sees your IP address, as it does for any website.">
           <Toggle label="Check for updates automatically" checked={auto} onChange={v => void setUpdateCheck(v)} />
         </Row>
       </Group>
       {whatsNew?.notes && (
         <Group title={`What's new in ${whatsNew.version}`}>
-          <p className="px-4 py-3.5 text-sm whitespace-pre-wrap text-text-2">{whatsNew.notes}</p>
+          <div className="px-4 py-3.5"><ReleaseNotes text={whatsNew.notes} /></div>
         </Group>
       )}
     </>
   );
+}
+
+/** Release notes are Markdown, so they are shown as replies are. */
+function ReleaseNotes({ text }: { text: string }) {
+  const [blocks, setBlocks] = useState<Block[]>([]);
+  useEffect(() => {
+    let current = true;
+    bridge.invoke('update_notes', { text }).then(b => { if (current) setBlocks(b); }, () => {});
+    return () => { current = false; };
+  }, [text]);
+  return <div data-release-notes className="mt-1 max-w-[68ch] text-text-2"><Blocks blocks={blocks} /></div>;
 }
 
 function About() {

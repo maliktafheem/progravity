@@ -90,18 +90,28 @@ fn connector_problem(result: &Value) -> Option<Reason> {
 async fn step(engine: &Arc<Engine>, app: &AppHandle, name: &str, args: &Value, ctx: Option<i64>) -> Result<Value, Reason> {
     let expr = format!("({STEPS})({}, {args})", json!(name));
     let handle = app.clone();
-    let page = engine.page();
+    let (page, started) = (engine.page(), std::time::Instant::now());
     let result = finish_step(engine, async move { gemini::eval_on(&handle, page, expr, ctx).await })
         .await.map_err(|error| {
             // Only connect.js's own wait messages are kept: any other error text could quote the page.
-            let wait = own_wait(&error.to_string()).map(|w| format!(" ({w})")).unwrap_or_default();
-            log::add(format!("connect: Gemini could not complete {name}{wait}"));
+            failed_step(page, name, own_wait(&error).unwrap_or("no reason of our own"), started);
             if page.failed() { Reason::EngineWakeFailed } else { Reason::CustomAppLinkFailed }
         })?;
     match connector_problem(&result) {
         Some(reason) => Err(reason),
         None => Ok(result),
     }
+}
+
+/// A step of the link that did not work, in the log that release builds keep too: `why` is always our own words.
+fn failed_step(page: Page, name: &str, why: &str, started: std::time::Instant) {
+    gemini::hollow::append_hollow_log(&format!("link e{} step={name} failed after_ms={} ({why})", page.entry() + 1, started.elapsed().as_millis()));
+}
+
+/// The same for what goes wrong between the steps.
+fn link_failed(page: Page, why: &str) -> Reason {
+    gemini::hollow::append_hollow_log(&format!("link e{} failed: {why}", page.entry() + 1));
+    Reason::CustomAppLinkFailed
 }
 
 /// The part of an error that is one of connect.js's own messages ("timed out waiting for
@@ -131,7 +141,7 @@ async fn click(engine: &Arc<Engine>, app: &AppHandle, v: &Value, (dx, dy): (f64,
     let handle = app.clone();
     let page = engine.page();
     finish_step(engine, async move { gemini::click_at_on(&handle, page, x + dx, y + dy).await })
-        .await.map_err(|_| Reason::CustomAppLinkFailed)?;
+        .await.map_err(|_| link_failed(page, "a click did not go out"))?;
     tokio::time::sleep(Duration::from_millis(500)).await;
     Ok(())
 }
@@ -321,7 +331,7 @@ pub async fn add(engine: &Arc<Engine>, app: &AppHandle, entry: usize, mcp_url: &
     // A new attempt: codes Google asks for from now on belong to it.
     let attempt = crate::server::begin_link(
         app.state::<crate::server::Shared>().inner(), entry, mcp_url, client_id, client_secret,
-    ).map_err(|_| Reason::CustomAppLinkFailed)?;
+    ).map_err(|_| link_failed(engine.page(), "the attempt could not start"))?;
     let a = json!({ "name": name, "url": mcp_url, "clientId": client_id, "clientSecret": client_secret });
     let v = step(engine, app, "fill_form", &a, None).await?;
     click(engine, app, &v, (0.0, 0.0)).await?;
@@ -329,7 +339,7 @@ pub async fn add(engine: &Arc<Engine>, app: &AppHandle, entry: usize, mcp_url: &
     for i in 0.. {
         let v = step(engine, app, "next", &a, None).await?;
         if v["done"] == true { break; }
-        if i == 3 { return Err(Reason::CustomAppLinkFailed); }
+        if i == 3 { return Err(link_failed(engine.page(), "Next did nothing four times")); }
         click(engine, app, &v, (0.0, 0.0)).await?;
     }
     for s in ["accept_risks", "risk_connect"] {
@@ -344,7 +354,7 @@ pub async fn add(engine: &Arc<Engine>, app: &AppHandle, entry: usize, mcp_url: &
             break; // no consent page (any more): on to saving
         }
         if attempt > 1 { log::add(format!("connect: Agree did not take, clicking again ({attempt}/3)")); }
-        let ctx = gemini::frame_context_on(app, engine.page(), "/accountlinking/").await.map_err(|_| Reason::CustomAppLinkFailed)?;
+        let ctx = gemini::frame_context_on(app, engine.page(), "/accountlinking/").await.map_err(|_| link_failed(engine.page(), "Google's consent page did not load"))?;
         let v = step(engine, app, "agree", &a, Some(ctx)).await?;
         // The button can take seconds to settle; measure the frame again right before the click.
         let f = step(engine, app, "link_or_save", &a, None).await?;
@@ -370,7 +380,7 @@ pub async fn add(engine: &Arc<Engine>, app: &AppHandle, entry: usize, mcp_url: &
             if v["entries"].as_u64() > Some(1) { log::add(format!("connect: Gemini lists {} entries named {name}", v["entries"])); }
             break;
         }
-        if i == 2 { return Err(Reason::CustomAppLinkFailed); }
+        if i == 2 { return Err(link_failed(engine.page(), "the save dialog ignored Connect three times")); }
         log::add("connect: Connect did not take, clicking again".into());
         click(engine, app, &v, (0.0, 0.0)).await?;
     }
@@ -381,7 +391,7 @@ pub async fn add(engine: &Arc<Engine>, app: &AppHandle, entry: usize, mcp_url: &
         if app.state::<crate::server::Shared>().lock().unwrap().live[entry].listed == Some(attempt.id) { return Ok(attempt.id); }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    Err(Reason::CustomAppLinkFailed)
+    Err(link_failed(engine.page(), "Google never asked for the tool list"))
 }
 
 /// Gemini loads its connected apps with the document: after an entry was added or removed, a page

@@ -261,7 +261,7 @@ impl Waiting {
             self.who(), self.tool, brief(&self.args));
         let how = if told.failed { "It did not work" } else { "You allowed it" };
         let output = told.detail.as_str().map_or_else(|| told.shown.clone(), str::to_owned);
-        self.tell(text, wake::News { text: format!("{how}: {}", self.what(80)), output, ask: String::new(), limit: false }, true);
+        self.tell(text, wake::News { text: format!("{how}: {}", self.what(80)), output, ask: String::new(), limit: false, plan: false }, true);
     }
 }
 
@@ -298,7 +298,7 @@ pub(super) fn answer(id: u64, allow: bool, reason: Option<&str>, remember: bool)
     if allow { tauri::async_runtime::spawn(async move { step.go().await }); return Some(Ok(changed)); }
     let text = format!("The user answered the call{} that waited for them, and it did not run: {} {}\n{}", step.who(), step.tool, brief(&step.args), denial_message(reason));
     // A plain no costs no message. One that says why is meant to be heard.
-    let news = wake::News { text: format!("You said no: {}", step.what(80)), output: reason.unwrap_or_default().into(), ask: "The user said no to a call and gave the reason. Go on as they say.".into(), limit: false };
+    let news = wake::News { text: format!("You said no: {}", step.what(80)), output: reason.unwrap_or_default().into(), ask: "The user said no to a call and gave the reason. Go on as they say.".into(), limit: false, plan: false };
     step.tell(text, news, reason.is_some());
     let reason = reason.map(str::to_owned);
     tauri::async_runtime::spawn(async move {

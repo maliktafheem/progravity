@@ -15,14 +15,26 @@ async (step, a) => {
     if (e && e.scrollHeight > e.clientHeight + 10) e.scrollTop = e.scrollHeight;
   });
   const type = (input, v) => { input.focus(); input.select(); document.execCommand('insertText', false, v); return input.value === v; };
-  // Our entries, as each card's menu button: the old cards (`customize-card`, until 2026-12) and the
-  // rebuilt page's (an h3 title and "More options for <name>", 2026-12-19).
-  const ours = () => [
-    ...[...document.querySelectorAll('customize-card')]
-      .filter(c => c.querySelector('.title-text')?.textContent.trim() === a.name)
-      .map(c => c.querySelector('button[aria-label="More options"]')),
-    ...[...document.querySelectorAll('button[aria-label]')].filter(b => b.getAttribute('aria-label') === `More options for ${a.name}`),
-  ].filter(Boolean);
+  // Every card on the connectors page, as its title and menu button: the old cards (`customize-card`, until 2026-12)
+  // and the rebuilt page's (an h3 title and "More options for <name>", 2026-12-19). The chats in Gemini's sidebar have
+  // such a button too but no h3, and one of them can have the name of our entry.
+  const cards = () => {
+    const titles = new Set([...document.querySelectorAll('h3')].map(h => label(h)));
+    return [
+      ...[...document.querySelectorAll('customize-card')].map(c => [c.querySelector('.title-text')?.textContent.trim(), c.querySelector('button[aria-label="More options"]')]),
+      ...[...document.querySelectorAll('button[aria-label]')].map(b => [/^More options for ([\s\S]+)$/.exec(b.getAttribute('aria-label'))?.[1].trim(), b]).filter(([name]) => titles.has(name)),
+    ].filter(([name, button]) => name && button);
+  };
+  const ours = () => cards().filter(([name]) => name === a.name).map(([, button]) => button);
+  // Gemini shows its buttons before they work, and then a click is lost without a sign. So click until it shows.
+  const press = async (what, button, shows) => {
+    let clicked = 0;
+    return until(what, () => {
+      const done = shows();
+      if (done) return done;
+      if (Date.now() - clicked >= 3000 && live(button())) { clicked = Date.now(); button().click(); }
+    }, 30000);
+  };
   const riskDialog = () => [...document.querySelectorAll('[role=dialog]')].reverse()
     .find(d => d.querySelector('input[type=checkbox]') && btn(d, 'Connect'));
   // The review before saving: its own element until 2026-12, a plain dialog headed "Save your
@@ -71,22 +83,28 @@ async (step, a) => {
     }
     case 'open_connectors': {
       if (!location.pathname.startsWith('/customize/connectors')) {
-        // One click once the button exists opened the menu on 8 of 8 fresh page loads (2026-12-01).
-        (await until('Settings button', () => document.querySelector('button[aria-label=Settings], button[aria-label="Settings and help"]'))).click();
-        (await until('settings menu', () => document.querySelector('a[href="/personalization-settings"]'))).click();
-        (await until('connectors link', () => document.querySelector('a[href="/customize/connectors"]'))).click();
+        // The page is replaced, and this step runs again on the new one (gemini.rs `cdp_request`). Until 1.2.0 it went
+        // through Gemini's Settings menu, whose first click was often lost.
+        location.href = 'https://gemini.google.com/customize/connectors?hl=en';
+        await until('connectors address', () => false);
       }
       const create = await until('connectors page', () => document.querySelector('[aria-label="Create custom app"]'))
         .catch(error => {
           const create = document.querySelector('[aria-label="Create custom app"]');
           if (create) return create;
           // Existing cards prove the catalog rendered; an empty or broken document proves nothing.
-          if (location.origin === 'https://gemini.google.com' && location.pathname === '/customize/connectors'
-              && document.querySelector('customize-card .title-text, button[aria-label^="More options for "]')) return null;
+          if (location.origin === 'https://gemini.google.com' && location.pathname === '/customize/connectors' && cards().length) return null;
           throw error;
         });
       if (!create) return { problem: 'custom_apps_unavailable' };
-      await sleep(1500); // custom-app cards render after the catalog
+      // The cards come after the button, custom apps last. An old one that is missed keeps its address, and Gemini
+      // refuses to add that again.
+      let count = 0, since = 0;
+      await until('connectors list', () => {
+        const n = cards().length;
+        if (n !== count) { count = n; since = Date.now(); }
+        return n && Date.now() - since >= 1500;
+      }).catch(() => {}); // an account without a single connector
       return {};
     }
     case 'remove_old': {
@@ -95,8 +113,8 @@ async (step, a) => {
         if (n >= 5) throw new Error('old entries keep coming back');
         more.scrollIntoView({ block: 'center' });
         await sleep(300);
-        if (more.closest('[aria-expanded]')?.getAttribute('aria-expanded') !== 'true') more.click();
-        (await until('Delete item', () => [...document.querySelectorAll('[role=menuitem]')].find(e => label(e) === 'Delete'))).click();
+        const open = () => more.closest('[aria-expanded]')?.getAttribute('aria-expanded') === 'true';
+        (await press('Delete item', () => open() ? null : more, () => [...document.querySelectorAll('[role=menuitem]')].find(e => label(e) === 'Delete'))).click();
         const confirm = x => btn(x, 'Remove') || btn(x, 'Delete');
         const d = await until('remove dialog', () => [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].find(confirm));
         confirm(d).click();
@@ -106,8 +124,8 @@ async (step, a) => {
       return { removed: n };
     }
     case 'fill_form': {
-      document.querySelector('[aria-label="Create custom app"]').click();
-      const d = await until('custom app form', () => document.querySelector('input[name=url]')?.closest('[role=dialog]'));
+      const d = await press('custom app form', () => [...document.querySelectorAll('[role=dialog]')].some(d => d.getClientRects().length) ? null : document.querySelector('[aria-label="Create custom app"]'),
+        () => document.querySelector('input[name=url]')?.closest('[role=dialog]'));
       // Each credential field by its name (until 2026-12), its placeholder or its label's `for`
       // (2026-12-19: no names, "OAuth client ID" and "OAuth client secret", under "Additional settings").
       const field = (name, placeholder, label) => d.querySelector(`input[name=${name}]`)
@@ -187,7 +205,8 @@ async (step, a) => {
         || (connectorRefused() && 'refused'), 30000);
       if (d === 'refused') return { problem: 'custom_app_refused' };
       if (d === 'saved') return { saved: true };
-      return { click: center(await until('save button', () => live(btn(d, 'Connect')))) };
+      // Gemini reads our tools before it enables the button: 10 to 16 s (2026-12-24).
+      return { click: center(await until('save button', () => live(btn(d, 'Connect')), 60000)) };
     }
     case 'finish': { // -> { again, click } when the review dialog ignored Connect
       // Seen 2026-11-30: the dialog once stayed open after the Connect click.

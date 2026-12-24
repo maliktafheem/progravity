@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { checkBuilt, checkSnapshotFiles, recordBuild } from './release-source.mjs';
 import { bridgeRepository, bridgeVersion, repository, writeManifest } from './release-manifest.mjs';
 import { bridgeEndpoint, bridgeReleases, checkBundle, checkManifest, checkRemote, describe, installerName, readConfig, report, runChecks, updaterChecks } from './updater-check.mjs';
+import { rustTests } from './rust-tests.mjs';
 import { checkKey, tauriSign } from './updater-key.mjs';
 
 const usage = 'Usage: node scripts/release.mjs <release-notes-file> [--publish | --publish-built <sha256> | --dry-run] [--require-signing]';
@@ -242,9 +243,9 @@ export function parseArgs([notes, ...flags]) {
   };
 }
 
-function buildInstaller(root, tauriDir, signing, keyFile) {
+async function buildInstaller(root, tauriDir, signing, keyFile) {
   // Releases leave out the default features, the team's own tools: tested as developed and as shipped.
-  for (const features of [[], ['--no-default-features']]) execFileSync('cargo', ['test', ...features], { cwd: tauriDir, stdio: 'inherit' });
+  for (const features of [[], ['--no-default-features']]) await rustTests(tauriDir, features);
   execSync('npm test', { cwd: join(root, 'ui'), stdio: 'inherit' });
   execFileSync(process.execPath, ['--test', 'scripts/node.test.mjs', 'src-tauri/relay/worker.test.mjs'],
     { cwd: root, stdio: 'inherit' });
@@ -295,7 +296,7 @@ async function release(args) {
     console.log('This is the tested installer, built from this source.');
   } else {
     const commit = git('rev-parse', 'HEAD').trim();
-    buildInstaller(root, tauriDir, signing, keyFile);
+    await buildInstaller(root, tauriDir, signing, keyFile);
     checkClean(git);
     if (git('rev-parse', 'HEAD').trim() !== commit) throw new Error('HEAD changed during the build. Build the release again.');
     await recordBuild(join(root, directory), installerName(version), commit);

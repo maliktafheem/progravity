@@ -497,6 +497,16 @@ pub(crate) fn test_second_account(app: &AppHandle) -> TestAccounts {
     TestAccounts { app: app.clone(), second: id, task }
 }
 
+/// What a switch to the second account changes besides the pages.
+#[cfg(test)]
+pub(crate) fn test_take_second(accounts: &TestAccounts) {
+    let app = &accounts.app;
+    app.state::<server::Shared>().lock().unwrap().activate(Some(&accounts.second), None).unwrap();
+    startup::reset(app);
+    for step in [startup::Step::Connection, startup::Step::Engine, startup::Step::Signin, startup::Step::Tools, startup::Step::Models] { startup::set(app, step, startup::Progress::Done); }
+    chat::clear_account_cache(app);
+}
+
 #[cfg(test)]
 impl Drop for TestAccounts {
     fn drop(&mut self) {

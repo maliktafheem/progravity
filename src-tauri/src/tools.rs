@@ -1152,7 +1152,7 @@ pub fn list() -> Value {
         {
             "name": "update_plan",
             "title": "Update plan",
-            "description": "Show the user your plan for this task and its progress. Each step has a status: pending, in_progress or completed. Send the whole plan each time, and once more with your last tool call so finished steps show completed.",
+            "description": "Show the user your plan for this task and its progress. Each step has a status: pending, in_progress or completed. Send the whole plan each time, and once more with your last tool call. The app reads from it whether the task is finished, so complete a step only when it is done and leave the others open.",
             "inputSchema": { "type": "object", "required": ["plan"], "properties": {
                 "explanation": { "type": "string" },
                 "plan": { "type": "array", "items": { "type": "object", "required": ["step", "status"], "properties": {

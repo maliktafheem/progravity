@@ -10,6 +10,7 @@ use crate::gemini::sim::{self, Card, Downlink, Ev, Frame, Reply, Sim};
 
 mod journeys;
 mod limit;
+mod steps;
 mod threads;
 mod waiting;
 mod wakes;
@@ -874,9 +875,11 @@ async fn a_subagent_runs_on_its_own_worker_page() {
         ]),
         answer("5c0ffee9", "notes.txt says first line."),
     ]);
+    sim.forgets_plans();
     let parent = scene.send(None, "Read notes.txt with a subagent", Permission::Auto).await;
     crate::connect::status(&scene.app, "connected");
     let job = agents::test_start(&scene.app, &parent.id, &scene.project, "Read notes.txt", Permission::Auto, sim::MODEL);
+    let dispatcher = tokio::spawn(agents::run(scene.app.clone()));
     let deadline = Instant::now() + Duration::from_secs(20);
     let done = loop {
         let j = agents::test_job(&job).unwrap();
@@ -884,12 +887,14 @@ async fn a_subagent_runs_on_its_own_worker_page() {
         assert!(Instant::now() < deadline, "the subagent never finished: {:?} {:?}", j.status, agents::test_waiting(&job));
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    dispatcher.abort();
     agents::test_clear();
 
     let sends = sim.sends();
-    assert_eq!(sends.len(), 3, "the worker recovers in its own conversation");
-    assert!(sends[2].prompt.contains("first line"));
-    assert_eq!(sim.calls().len(), 1, "recovery reuses the read result");
+    assert_eq!(sends.len(), 3, "the worker goes on in its own conversation");
+    assert_eq!(sends[2].conversation.as_deref(), Some("c_5c0ffee9"));
+    assert!(sends[2].prompt.contains("Go on with your task from where it stopped."), "{}", sends[2].prompt);
+    assert_eq!(sim.calls().len(), 1, "nothing ran twice");
     assert!(sends[1].prompt.contains("you are a subagent") && sends[1].prompt.contains("Read notes.txt"), "{}", sends[1].prompt);
     assert_eq!(sends[1].tool_mentions, 1, "the subagent's page names its own connector");
     assert!(sim.calls()[0].1.to_string().contains("first line"), "{}", sim.calls()[0].1);
@@ -2910,7 +2915,7 @@ async fn a_message_goes_out_beside_the_chats_own_subagents() {
         until("the reply ended", || idle() && d.sim.unused() == 0).await;
         let prompt = d.sim.sends().last().unwrap().prompt.clone();
         assert!(prompt.ends_with(text) && agents_note(&prompt).is_empty(), "{prompt}");
-        assert_eq!(prompt.matches("Subagent agent-2 (Second task) finished\nIts answer:\nTwo.").count(), told, "each result is told once: {prompt}");
+        assert_eq!(prompt.matches("Subagent agent-2 (Second task) finished\nRecorded by the app: ").count(), told, "each result is told once: {prompt}");
     }
     d.end().await;
 }

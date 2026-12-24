@@ -2,6 +2,13 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.2.1
+
+- **Long tasks finish.** Gemini ends a reply after about eleven rounds of tool use, even in the middle of a task. Subagents now go on by themselves until every step of their plan is done, and so does a chat whose reply ran out with its plan open. At the usage limit a subagent waits and goes on after the reset, or as soon as you take another account.
+- **Honest results.** A subagent's report now comes with what Progravity recorded: how many steps ran and which files changed. One that gets no further says how much of its plan is open.
+- **Linking to Gemini** no longer hangs on a click that Gemini's page ignored, which showed after an update as a wait and a second try.
+- **Easier to read.** The sidebar has clear parts for Projects and Chats. What's new in **Settings › About** shows headings, lists and links.
+
 ## 1.2.0
 
 - **A new interface.** The whole window is redesigned to be calm and easy to read, in light and dark. Blue marks what needs you, orange marks Gemini at work, green marks what was checked. The panel opens when it has something to show. **Search** (Ctrl+K) finds chats, messages, settings and actions in one place.
