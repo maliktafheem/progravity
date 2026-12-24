@@ -11,9 +11,9 @@ import { Button, cx, IconButton } from './ui';
 const TONE_CLASS: Record<TermTone, string> = {
   bad: 'text-bad',
   ok: 'text-ok',
-  auto: 'text-auto',
+  auto: 'text-work',
   accent: 'text-accent',
-  plan: 'text-plan',
+  plan: 'text-text-2',
   muted: 'text-muted',
   text: 'text-text',
 };
@@ -72,8 +72,8 @@ export function TerminalPane() {
   const measure = () => {
     const el = viewRef.current;
     if (!el) return { cols: 100, rows: 16 };
-    const cols = Math.max(20, Math.min(300, Math.floor((el.clientWidth - 24) / 7.5)));
-    const rows = Math.max(5, Math.min(120, Math.floor((el.clientHeight - 16) / 19)));
+    const cols = Math.max(20, Math.min(300, Math.floor((el.clientWidth - 32) / 7.5)));
+    const rows = Math.max(5, Math.min(120, Math.floor((el.clientHeight - 20) / 19)));
     return { cols, rows };
   };
 
@@ -164,57 +164,54 @@ export function TerminalPane() {
   return (
     <section
       aria-label={`Terminal for ${projectName || 'project'}`}
-      className={cx('flex shrink-0 flex-col border-t border-line bg-code', tall ? 'h-[380px]' : 'h-[220px]')}
+      className={cx('flex shrink-0 flex-col border-t border-line bg-code', tall ? 'h-[60%]' : 'h-[240px]')}
     >
-      <div className="flex h-8 shrink-0 items-center gap-2 border-b border-line bg-surface px-3 text-xs">
-        <SquareTerminal size={13} className="shrink-0 text-muted" aria-hidden="true" />
-        <span className="font-medium text-text">Terminal</span>
-        {projectName && <span className="truncate text-muted">{projectName}</span>}
+      <div className="flex h-10 shrink-0 items-center gap-2.5 border-b border-line bg-panel pr-2 pl-4 text-sm">
+        <SquareTerminal size={15} className="shrink-0 text-muted" aria-hidden="true" />
+        <span className="font-semibold text-text">Terminal</span>
+        {projectName && <span className="truncate text-text-2">{projectName}</span>}
         {worktreeBranch && (
-          <span className="inline-flex max-w-[180px] items-center gap-1 rounded-full bg-accent/10 px-1.5 py-px font-mono text-[11px] text-accent">
-            <GitBranch size={10} className="shrink-0" aria-hidden="true" />
+          <span className="flex max-w-[180px] items-center gap-1.5 text-text-2">
+            <GitBranch size={13} className="shrink-0" aria-hidden="true" />
             <span className="truncate">{worktreeBranch}</span>
           </span>
         )}
         {workspaceMatched && (
-          <span className={cx('rounded-full px-1.5 py-px text-[11px] font-medium',
-            session.running ? 'bg-ok/10 text-ok' : 'bg-fill text-muted')}>
-            {session.running ? 'Running' : `Exited${session.exit_code != null ? ` (${session.exit_code})` : ''}`}
-          </span>
+          <span className="shrink-0 text-xs text-muted">{session.running ? 'Open' : `Closed${session.exit_code ? ` with code ${session.exit_code}` : ''}`}</span>
         )}
         {asking && workspaceMatched && session.running ? (
           <span role="group" aria-label="Stop the shell and close the terminal?" className="ml-auto flex min-w-0 items-center gap-1"
             onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setAsking(false); viewRef.current?.focus(); } }}>
-            <span className="min-w-0 truncate text-bad">A command may still be running. Stop it and close?</span>
-            <button type="button" autoFocus className="rounded-md px-2 py-0.5 font-medium text-bad hover:bg-bad/15" onClick={stopAndClose}>Stop and close</button>
-            <button type="button" className="rounded-md px-2 py-0.5 text-text-2 hover:bg-raised" onClick={() => { setAsking(false); viewRef.current?.focus(); }}>Cancel</button>
+            <span className="mr-1 min-w-0 truncate">A command may still be running. Stop it and close?</span>
+            <Button autoFocus className="btn-sm text-bad" onClick={stopAndClose}>Stop and close</Button>
+            <Button variant="ghost" className="btn-sm" onClick={() => { setAsking(false); viewRef.current?.focus(); }}>Cancel</Button>
           </span>
         ) : (
         <span className="ml-auto flex items-center gap-0.5">
           {workspaceMatched && (
-            <IconButton label="Mention output in your next message" className="size-6" onClick={mention}>
-              <AtSign size={12} aria-hidden="true" />
+            <IconButton label="Put the output in your message" className="size-7" onClick={mention}>
+              <AtSign size={14} aria-hidden="true" />
             </IconButton>
           )}
           {workspaceMatched && (
-            <IconButton label="Clear terminal" className="size-6" onClick={() => void clearTerminal(project, session.id)}>
-              <Trash2 size={12} aria-hidden="true" />
+            <IconButton label="Clear the terminal" className="size-7" onClick={() => void clearTerminal(project, session.id)}>
+              <Trash2 size={14} aria-hidden="true" />
             </IconButton>
           )}
-          <IconButton label="Restart terminal" className="size-6" onClick={restart}>
-            <RotateCw size={12} aria-hidden="true" />
+          <IconButton label="Start the terminal again" className="size-7" onClick={restart}>
+            <RotateCw size={14} aria-hidden="true" />
           </IconButton>
-          <IconButton label={tall ? 'Compact terminal height' : 'Expand terminal height'} className="size-6" onClick={() => setTall(t => !t)}>
-            {tall ? <Minimize2 size={12} aria-hidden="true" /> : <Maximize2 size={12} aria-hidden="true" />}
+          <IconButton label={tall ? 'Make the terminal smaller' : 'Make the terminal taller'} className="size-7" onClick={() => setTall(t => !t)}>
+            {tall ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
           </IconButton>
           {workspaceMatched && session.running && (
-            <IconButton label="Stop and close terminal" className="size-6 hover:text-bad" onClick={() => void askClose()}>
-              <X size={13} aria-hidden="true" />
+            <IconButton label="Stop the shell and close the terminal" className="size-7" onClick={() => void askClose()}>
+              <X size={15} aria-hidden="true" />
             </IconButton>
           )}
           {(!workspaceMatched || !session.running) && (
-            <IconButton label="Hide terminal (Ctrl+`)" className="size-6" onClick={toggleTerminal}>
-              <X size={13} aria-hidden="true" />
+            <IconButton label="Hide the terminal (Ctrl+`)" className="size-7" onClick={toggleTerminal}>
+              <X size={15} aria-hidden="true" />
             </IconButton>
           )}
         </span>
@@ -231,23 +228,23 @@ export function TerminalPane() {
           const el = e.currentTarget;
           followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }}
-        className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-[12.5px] leading-[19px] text-text outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-inset"
+        className="min-h-0 flex-1 overflow-auto px-4 py-2.5 font-mono text-[12.5px] leading-[19px] text-text outline-none focus-visible:ring-1 focus-visible:ring-control focus-visible:ring-inset"
       >
         {noFolder ? (
           <p className="text-muted">The terminal opens in this chat's own folder after its first message.</p>
         ) : session?.error ? (
           <p role="alert" className="text-bad">{session.error}</p>
         ) : !workspaceMatched ? (
-          <p className="text-muted">Starting terminal...</p>
+          <p className="text-muted">Starting the terminal</p>
         ) : (
           <pre className="m-0 whitespace-pre-wrap break-words font-mono">
             {lines.map((row, i) => <Line key={i} row={row} />)}
           </pre>
         )}
         {workspaceMatched && !session.running && (
-          <p className="mt-2 flex items-center gap-2 font-sans text-xs text-muted">
-            The shell exited{session.exit_code != null ? ` with code ${session.exit_code}` : ''}. Its output stays here.
-            <Button className="h-6 px-2 text-xs" onClick={restart}><RotateCw size={12} aria-hidden="true" />Restart</Button>
+          <p className="mt-3 flex items-center gap-3 font-sans text-sm text-text-2">
+            The shell has closed{session.exit_code != null ? ` with code ${session.exit_code}` : ''}. Its output stays here.
+            <Button className="btn-sm" onClick={restart}><RotateCw size={13} aria-hidden="true" />Start it again</Button>
           </p>
         )}
       </div>

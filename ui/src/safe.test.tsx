@@ -16,7 +16,7 @@ it('a dialog that fails to draw leaves the rest of the window and can be closed'
   const { store } = await open('?s=chat');
   store.setPalette(true);
   await settle();
-  expect(alerts().join()).toContain("Couldn't show this command palette.");
+  expect(alerts().join()).toContain("Could not show this search.");
   expect(document.getElementById('prompt')).not.toBeNull();
   expect(button('Close')).not.toBeNull();
   broken = false;
@@ -32,7 +32,7 @@ it('an error in one chat is gone in the next one', async () => {
     return { ...real, Thread: () => { if (useApp(s => s.chat) === 'c1') throw new Error('bad message'); return <p>Another chat</p>; } };
   });
   const { store } = await open('?s=chat');
-  expect(alerts().join()).toContain("Couldn't show this chat.");
+  expect(alerts().join()).toContain("Could not show this chat.");
   await act(async () => { await store.selectChat('c2'); });
   await settle();
   expect(alerts()).toEqual([]);

@@ -38,7 +38,7 @@ export type RuleKind = 'command' | 'web_fetch' | 'tool' | 'mcp';
 export interface PermissionRule { id: string; effect: RuleEffect; kind: RuleKind; pattern: string }
 /** `programs`: what Auto asked about once in this project and the user allowed. */
 export interface PermissionRulesSnapshot { global: PermissionRule[]; project: PermissionRule[]; programs: string[] }
-export interface SuggestedRule { kind: RuleKind; pattern: string; label: string }
+export interface SuggestedRule { kind: RuleKind; pattern: string }
 export type RewindMode = 'code_only' | 'conversation_only' | 'both' | 'fork';
 export interface RewindTurn {
   index: number;
@@ -89,6 +89,8 @@ export interface BangEntry {
   duration_ms: number;
   time: number;
   included: boolean;
+  /** Text taken over from this page, in place of a command's output. */
+  page?: string;
 }
 export interface BangRunResult { chat: string; entry: BangEntry }
 export interface BangBlock {
@@ -97,6 +99,7 @@ export interface BangBlock {
   output: string;
   truncated: boolean;
   duration_ms: number;
+  page?: string | null;
 }
 export interface McpServerInfo {
   name: string;
@@ -148,7 +151,9 @@ export interface LocalBridgeStatus {
 }
 /** `plain`: the built-in home of chats without a project (store.rs PLAIN); each of its chats works
  *  in a folder of its own, `<path>\<chat id>`. The sidebar lists its chats as Chats. */
-export interface Project { id: string; name: string; path: string; instructions_enabled?: boolean; context_folders?: ContextFolder[]; permission_rules?: PermissionRule[]; plain?: boolean }
+export interface Project { id: string; name: string; path: string; instructions_enabled?: boolean; context_folders?: ContextFolder[]; permission_rules?: PermissionRule[]; plain?: boolean;
+  /** The chat where the user opens the project, and what they want to reach in it (main_chat.rs). It may be archived or deleted. */
+  main_chat?: string; goal?: string }
 export interface ChatWorktree { root: string; path: string; branch: string; base: string }
 export interface WorktreeHandoff { mode: 'apply' | 'merge'; branch: string; removed: boolean; summary: string }
 /** `waiting`: a question, plan or step in it waits for the user. */
@@ -224,15 +229,41 @@ export type Block =
   | { t: 'table'; rows: string[][]; cells?: Inline[][][]; align?: ('left' | 'center' | 'right' | null)[] }
   | { t: 'code'; lang?: string; s: string; tok?: Token[] }
   | { t: 'img'; id: string; alt?: string };
+/** One sheet of a table: its cells as they read in Excel (files/office.rs). */
+export interface SheetShown { name: string; rows: string[][]; more: boolean; formulas: boolean; drawings: boolean }
+/** A project file for the panel (files/show.rs). `text`, `rich` from Markdown and `table` from a separated file have `text`. */
+export interface FileShown {
+  text: string;
+  truncated: boolean;
+  size: number;
+  kind: 'text' | 'rich' | 'table' | 'image' | 'pdf' | 'other';
+  /** It can open in its own program. */
+  opens: boolean;
+  blocks?: Block[];
+  sheets?: SheetShown[];
+  pages?: number;
+  note?: string;
+}
 export interface PlanStep { step: string; status: 'pending' | 'in_progress' | 'completed' }
 export interface ToolEvent {
   name: string;
   args?: Record<string, unknown> & { plan?: PlanStep[] };
   ok: boolean;
   denialReason?: string;
+  /** It waits for the user after Gemini's call ended: the approval with the same `waits` answers it. Without one,
+   *  the app closed or the reply was stopped before an answer, and it never ran. */
+  waits?: string;
+  /** The question it answered, or the list of subagents it proposed. */
+  requestId?: string;
   summary?: string;
   detail?: string;
   ms?: number;
+  /** When it ended, and how long it took is `ms`. Older chats have none. */
+  time?: number;
+  /** A command's name in the chat's outputs: a later write_stdin with the same one read how it ended. */
+  recall_output?: string;
+  /** run_action: its saved result. */
+  check?: string;
   /** A look's previews ("<chat>/<id>"): what Gemini saw, for the trace (look_image). */
   images?: string[] | null;
   /** Messages the user typed while Gemini worked, delivered with this step's result (chat/interaction.rs). */
@@ -268,10 +299,11 @@ export interface Attachment { id: string; name: string; size: number; image: boo
 export interface FileRecord { name: string; size: number; image?: boolean }
 export interface Added { files: Attachment[]; refused: string[] }
 /** What background work told (chat/wake.rs): the line for the thread, and the output behind it. */
-export interface WakeNews { text: string; output?: string }
+export interface WakeNews { text: string; output?: string; /** The usage limit cut the reply off that this goes on with. */ limit?: boolean }
 /** `pending`: Gemini still goes on by itself in this chat. `held`: why its news waits for the user: `row` wakes
- *  went out in a row, little of the usage limit is left, the last reply failed, or another account is active. */
-export interface Wakes { chat: string; pending: boolean; held: 'row' | 'usage' | 'failed' | 'account' | 'paused' | null; row: number }
+ *  went out in a row, little of the usage limit is left, the last reply failed, or another account is active.
+ *  `limit`: it goes on with a reply that the usage limit cut off, once that has reset. */
+export interface Wakes { chat: string; pending: boolean; held: 'row' | 'usage' | 'failed' | 'account' | 'paused' | null; row: number; limit?: boolean }
 export type DragDrop = { type: 'enter' | 'drop'; paths: string[] } | { type: 'over' } | { type: 'leave' };
 export interface Message {
   id?: string;
@@ -284,6 +316,10 @@ export interface Message {
   mentions?: string[];
   instructions?: { name: string; bytes: number }[];
   blocks?: Block[] | BangBlock;
+  /** On a reply: documents that appeared or changed while it worked and that no step names. */
+  made?: string[];
+  /** On a reply: its file edits that Undo took back, each path with the reply whose Undo did it. */
+  undone?: Record<string, string>;
   tools?: ToolEvent[];
   error?: string;
   /** The app closed while Gemini wrote this reply: `blocks` is its text up to then, not the whole answer. */
@@ -355,7 +391,9 @@ export interface Question { header: string; question: string; options: QuestionC
 export interface ManualStep { command: string; workdir: string; expected_files: string[] }
 type RequestInfo = { id: string; reply: string; config: RunConfig; staged?: unknown | null };
 /** Gemini's question or plan, held at its card until the user decides (no time limit). `staged`: decided, not delivered yet. */
-export type InputRequest = RequestInfo & ({ kind: 'question'; questions: Question[] } | { kind: 'plan'; plan: string });
+export type InputRequest = RequestInfo & ({ kind: 'question'; questions: Question[] } | { kind: 'plan'; plan: string } | { kind: 'agents'; agents: PlannedAgent[] });
+/** One subagent Gemini proposes. `after`: the places in the list of those that are done before it (agents/proposal.rs). */
+export interface PlannedAgent { name: string; brief: string; after?: number[]; agent?: string; model?: string; level?: string }
 export type StepRequest = RequestInfo & { kind: 'step'; step: ManualStep; folder: string };
 export interface Input {
   queue: Queued[]; steering: Queued[]; paused: string | null; request: InputRequest | null;
@@ -370,6 +408,10 @@ export interface Ask {
   tool: string;
   args: (Record<string, unknown> & Partial<ActionApproval>) | null;
   left_ms?: number;
+  /** Gemini gives up on the call soon, but the question stays and its answer still counts (chat/late.rs). */
+  stays?: boolean;
+  /** Gemini's call is over: the app runs the step itself once it is allowed. The name of the step it belongs to. */
+  waits?: string;
   title?: string;
   /** A subagent's question, shown in its parent's reply: the subagent's handle ("agent-2"). */
   worker?: string;
@@ -482,7 +524,11 @@ export type AgentStatus = 'queued' | 'running' | 'stopping' | 'done' | 'failed' 
 export interface AgentInfo {
   handle: string;
   status: AgentStatus;
+  /** What the user knows it by, a few words from Gemini; `task` is the first line of its brief. */
+  name?: string;
   task: string;
+  /** How long its work took, once it ended. */
+  ms?: number;
   steps: number;
   model?: string;
   recent_steps?: string[];
@@ -491,6 +537,10 @@ export interface AgentInfo {
   result?: string;
   /** Its own chat, once it started. */
   chat?: string | null;
+  /** The user paused it: a running one stops after the step it is in. */
+  paused?: boolean;
+  /** The user has opened its answer. */
+  looked?: boolean;
 }
 export interface UsagePart { used: number; resets?: string | null }
 export interface Usage { current?: UsagePart; weekly?: UsagePart; stale?: boolean }
@@ -519,6 +569,8 @@ export type GitStatus = { repo: false } | {
   /** null when HEAD is detached; then `head` is its short commit. */
   branch: string | null;
   head?: string;
+  /** The whole id of the commit that is checked out. */
+  commit?: string;
   upstream?: string;
   ahead: number;
   behind: number;
@@ -530,6 +582,60 @@ export type GitStatus = { repo: false } | {
   vs_base?: { files: GitFile[]; added: number; removed: number };
   /** Filters from the repository's own Git settings: they do not run for the app's reads. */
   filters_off?: string[];
+};
+export type PrCheckState = 'running' | 'passed' | 'failed' | 'cancelled' | 'skipped';
+export interface PrCheck { name: string; state: PrCheckState; url: string | null }
+export interface PrComment {
+  id: number;
+  /** On a line of a file, a review's own words, or under the pull request. */
+  kind: 'line' | 'review' | 'talk';
+  author: string;
+  /** The author works on the repository. */
+  member: boolean;
+  mine: boolean;
+  text: string;
+  cut: boolean;
+  path: string | null;
+  line: number | null;
+  at: string;
+  /** The comment it answers. */
+  answers: number | null;
+  /** Its conversation is settled; null when GitHub did not say. */
+  resolved: boolean | null;
+}
+/** "Fix failing checks": `looking` while checks run, `told` once Gemini has what failed; the rest is over. */
+export interface PrWatch { /** The chat that fixes them. */ chat: string; on: boolean; phase: 'looking' | 'told' | 'passed' | 'closed' | 'late'; trouble: string | null }
+export interface PullRequest {
+  number: number;
+  title: string;
+  url: string;
+  state: 'open' | 'draft' | 'merged' | 'closed';
+  base: string;
+  /** null while GitHub works it out. */
+  conflicts: boolean | null;
+  /** This computer's branch against the pull request's newest commit. */
+  here: 'same' | 'ahead' | 'other';
+  checks: PrCheck[];
+  comments: PrComment[];
+  more_comments: boolean;
+  approved: string[];
+  changes_asked: string[];
+  watch: PrWatch | null;
+}
+/** `commits`: null when this computer does not have the branch it goes into. */
+export interface PrOffer { title: string; body: string; commits: number | null }
+/** The open branch's pull request, through GitHub's own `gh` (git/prs.rs). */
+export type Pulls = { state: 'none' } | { state: 'no_tool' } | { state: 'signed_out' } | { state: 'off'; repo: string } | { state: 'no_access'; repo: string } | {
+  state: 'ready';
+  repo: string;
+  public: boolean;
+  /** Where a pull request goes: the repository this one was copied from, if it was. */
+  into: string;
+  base: string;
+  branch: string | null;
+  head: string | null;
+  pr: PullRequest | null;
+  offer: PrOffer | null;
 };
 /** One level of a project folder: folders first; `dimmed` when Git ignores it. */
 export interface DirEntry { name: string; dir: boolean; size: number; dimmed: boolean }
@@ -627,7 +733,8 @@ export interface Commands {
   chat_earlier: [{ chat: string; before?: number; after?: number }, { messages: Message[]; from: number; at?: number[] }];
   chat_seen: [{ chat: string | null }, void];
   chat_checkpoints: [{ chat: string }, string[]];
-  chat_undo_edits: [{ chat: string; reply: string; force?: boolean }, UndoFile[]];
+  /** `replace`: only these files, also when they changed since. */
+  chat_undo_edits: [{ chat: string; reply: string; replace?: string[] }, UndoFile[]];
   chat_removed_list: [{ chat: string }, RemovedFile[]];
   chat_restore_removed: [{ chat: string; id: string }, string];
   checkpoints_clear: [{}, number];
@@ -679,6 +786,9 @@ export interface Commands {
   terminal_close: [{ project: string; id: number }, void];
   /** A folder chosen in the app's own picker (Browse.tsx). */
   project_add: [{ path: string }, Project | null];
+  project_main: [{ project: string }, ChatSummary];
+  project_main_set: [{ project: string; chat: string | null }, Project];
+  project_goal: [{ project: string; goal: string }, Project];
   project_context_folder_add: [{ project: string; path: string }, Project];
   project_context_folder_remove: [{ project: string; id: string }, Project];
   project_context_folder_open: [{ project: string; id: string }, void];
@@ -698,6 +808,10 @@ export interface Commands {
   attach_remove: [{ id: string }, void];
   chat_stop: [{ turn: number }, void];
   agents_list: [{ chat: string }, AgentInfo[]];
+  /** Let an interrupted or failed subagent go on, in its own chat. */
+  agents_go_on: [{ chat: string; handle: string }, void];
+  agents_pause: [{ chat: string; paused: boolean }, void];
+  agents_looked: [{ chat: string; handle: string }, void];
   agents_cancel: [{ chat: string; handle: string | null }, void];
   project_open: [{ id: string; chat?: string }, void];
   data_folder_open: [{}, void];
@@ -719,6 +833,7 @@ export interface Commands {
   /** delivery: "card" (Gemini gets it in this turn) or "queued" (sent as the next message). */
   chat_answer: [{ chat: string; requestId: string; answers: QuestionAnswer[] }, { delivery: string }];
   chat_plan_decide: [{ chat: string; requestId: string; permission: TurnPermission | null; feedback: string | null }, { delivery: string }];
+  chat_agents_decide: [{ chat: string; requestId: string; keep: number[] | null }, void];
   chat_step_decide: [{ chat: string; requestId: string; decision: 'done' | 'skip' }, { delivery: 'card' | 'queued' }];
   chat_request_dismiss: [{ chat: string; requestId: string }, void];
   chat_queue: [{ turn: number; text: string }, string];
@@ -732,7 +847,12 @@ export interface Commands {
   /** "Add to my message": a media item's files move to the composer. */
   chat_media_take: [{ chat: string; id: string }, Added];
   files_list: [{ project: string; chat?: string; dir?: string }, { entries: DirEntry[]; truncated: boolean }];
-  files_read: [{ project: string; chat?: string; path: string }, { text: string; truncated: boolean; size: number }];
+  files_read: [{ project: string; chat?: string; path: string }, FileShown];
+  /** A picture's bytes; one page of a PDF (from 0) as a JPEG. */
+  files_image: [{ project: string; chat?: string; path: string }, ArrayBuffer];
+  files_page: [{ project: string; chat?: string; path: string; page: number }, ArrayBuffer];
+  /** Open a file in its own program, or show it in its folder. */
+  files_open: [{ project: string; chat?: string; path: string; folder: boolean }, void];
   files_find: [{ project: string; chat?: string; query: string; limit?: number }, { paths: string[]; truncated: boolean }];
   prompts_list: [{ project?: string }, PromptInfo[]];
   prompts_save: [{ scope: FileScope; project?: string; name: string; text: string; description?: string }, null];
@@ -761,7 +881,16 @@ export interface Commands {
   /** Ends the commit that runs now, with its hooks; nothing without one. */
   git_commit_stop: [{}, void];
   git_suggest_message: [{ project: string; chat?: string }, string];
-  git_push: [{ project: string; chat?: string }, { output: string }];
+  /** `shown`: what the user saw when they said yes. Anything else by now is not pushed. */
+  git_push: [{ project: string; chat?: string; shown: { branch: string | null; commit?: string; upstream?: string } }, { output: string }];
+  git_branch_create: [{ project: string; chat?: string; name: string }, void];
+  /** `chat`: the worktree's chat, as for Git. Without `look`, GitHub is not asked. */
+  pr_status: [{ project: string; chat?: string; look: boolean }, Pulls];
+  pr_open: [{ project: string; chat?: string; title: string; body: string; base: string; draft: boolean; approved: { repo: string; into: string; public: boolean; branch: string; head: string } }, { number: number; url: string }];
+  pr_comment: [{ project: string; chat?: string; repo: string; number: number; text: string; answers?: number }, void];
+  /** Puts failed checks with their logs, or those comments, before the next message of the open chat (`seenIn`). */
+  pr_collect: [{ project: string; chat?: string; seenIn?: string; repo: string; number: number; comments: number[] }, BangRunResult];
+  pr_watch: [{ project: string; chat: string; repo: string; number: number; on: boolean; mode?: string | null; level?: string | null; permission?: Perm }, void];
   git_worktree_create: [{ project: string; branch?: string; title?: string }, ChatSummary];
   git_worktree_handoff: [{ chat: string; mode: 'apply' | 'merge'; remove?: boolean }, WorktreeHandoff];
   git_worktree_remove: [{ chat: string; force?: boolean }, void];
@@ -865,6 +994,8 @@ export interface CoreSettings {
   notebooks?: boolean;
   /** Background work that ends lets Gemini go on by itself (chat/wake.rs). Defaults to on. */
   wakeChats?: boolean;
+  /** A reply that the usage limit cut off goes on by itself after the reset (chat/wake.rs). Defaults to on. */
+  goOnAfterLimit?: boolean;
   /** A harness run pauses at or above this share of the weekly limit (percent, default 95). */
   harnessWeekly?: number;
   /** The Gemini model and thinking level every harness run chat uses, by name (default Helium High). */
@@ -891,7 +1022,11 @@ export interface Events {
   'chat-approval': { chat: string; turn: number; ask: Ask | null; detached?: boolean };
   'chat-tool': { chat: string; turn: number; tool: ToolEvent; segments?: Message['segments'] };
   /** A saved step changed after its turn (deep_research's progress and report). */
-  'chat-tool-updated': { chat: string; reply: string; tool: ToolEvent };
+  /** Undo, Put back or going back changed which edits of the chat's replies count: every reply that has some undone. */
+  'chat-undone': { chat: string; replies: Record<string, Record<string, string>> };
+  /** The documents a reply left that no step names (chat/made.rs), some time after its end. */
+  'chat-made': { chat: string; reply: string; files: string[] };
+  'chat-tool-updated': { chat: string; reply: string; tool: ToolEvent; waited?: string };
   'chat-receipt': { chat: string; reply: string };
   'chat-delivery': { chat: string; reply: string; delivery: Delivery };
   usage: Usage;
@@ -907,6 +1042,8 @@ export interface Events {
   'command-update': { chat: string; id: number; kind: 'started' | 'output' | 'updated' | 'ended';
     expires_at: number | null; stop_reason: CommandStopReason | null };
   'chat-wake': Wakes;
+  /** What a pull request's checks say to the chat that fixes them has changed (git/prs/watch.rs). */
+  'pr-changed': string;
   'terminal-output': { project: string; id: number; data: string };
   'terminal-exit': { project: string; id: number; exit_code: number | null };
   'check-result': { project: string };

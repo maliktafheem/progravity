@@ -4,6 +4,8 @@ import { Tooltip } from '@base-ui/react/tooltip';
 import { RadioGroup } from '@base-ui/react/radio-group';
 import { Radio } from '@base-ui/react/radio';
 import { Switch } from '@base-ui/react/switch';
+import { Dialog } from '@base-ui/react/dialog';
+import { ShieldCheck, X } from 'lucide-react';
 import { keep, kept, openLink, useApp } from './store';
 import { tabKey } from './logic';
 
@@ -62,7 +64,53 @@ export function Mark({ size = 18, className }: { size?: number; className?: stri
   );
 }
 
-type Variant = 'primary' | 'secondary' | 'ghost';
+/** What something is doing: Gemini works, it waits for you, done, failed or cut off, paused or at a limit,
+ *  not started, finished but not read yet. */
+export type Status = 'work' | 'you' | 'ok' | 'bad' | 'hold' | 'todo' | 'new';
+const STATUS_TONE: Record<Status, string> = { work: 'text-work', you: 'text-accent', ok: 'text-ok', bad: 'text-bad', hold: 'text-text-2', todo: 'text-muted', new: 'text-text' };
+const ring = { cx: 8, cy: 8, r: 6.25, fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 };
+const stroke = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
+
+/** The one status mark of the app: a planet, its orbit and its moon. Every state has its own shape, so it
+ *  reads without colour and in Windows contrast themes. Only the working one moves. The words beside it
+ *  say the state; where there are none, pass `label`. */
+export function StatusMark({ status, size = 16, className, label }: { status: Status; size?: number; className?: string; label?: string }) {
+  return (
+    <svg data-status={status} width={size} height={size} viewBox="0 0 16 16" {...(label ? { role: 'img', 'aria-label': label } : { 'aria-hidden': true })}
+      className={cx('shrink-0', `mark-${status}`, STATUS_TONE[status], className)}>
+      {status === 'work' && <><circle {...ring} opacity={0.4} /><circle cx="8" cy="8" r="2.6" fill="currentColor" /><g className="moon"><circle cx="8" cy="1.75" r="1.75" fill="currentColor" /></g></>}
+      {status === 'you' && <><circle cx="8" cy="8" r="8" fill="var(--you)" /><path d="M8 4.2v4.6" stroke="#fff" strokeWidth="1.9" strokeLinecap="round" /><circle cx="8" cy="11.6" r="1.1" fill="#fff" /></>}
+      {status === 'ok' && <><circle {...ring} /><path d="m5.3 8.2 1.9 1.9 3.6-4" {...stroke} /></>}
+      {status === 'bad' && <><path d="M8 1.75A6.25 6.25 0 1 0 14.25 8" {...stroke} /><path d="m6 6 4 4m0-4-4 4" {...stroke} /></>}
+      {status === 'hold' && <><circle {...ring} /><path d="M6.4 5.8v4.4M9.6 5.8v4.4" {...stroke} /></>}
+      {status === 'todo' && <circle {...ring} strokeDasharray="1.6 3.3" strokeLinecap="round" />}
+      {status === 'new' && <circle cx="8" cy="8" r="3.4" fill="currentColor" />}
+    </svg>
+  );
+}
+
+/** One line of the bar on the message box (Composer.tsx): a mark, what is so, and what can be done about it.
+ *  `more` stands under the line. */
+export function BarRow({ mark, actions, more, children, className, ...p }: { mark: ReactNode; actions?: ReactNode; more?: ReactNode } & ComponentProps<'section'>) {
+  return (
+    <section {...p} className={cx('border-t border-line text-sm text-text-2 first:border-t-0', className)}>
+      <div className="flex min-h-10 flex-wrap items-center gap-x-2.5 py-[5px] pr-1.5 pl-3.5">
+        <span className="flex min-w-0 flex-[1_1_16rem] items-start gap-2.5 py-1">
+          <span className="flex h-[18px] w-4 shrink-0 items-center justify-center text-muted">{mark}</span>
+          <span className="min-w-0 flex-1">{children}</span>
+        </span>
+        {actions && <span className="ml-auto flex max-w-full items-center gap-0.5">{actions}</span>}
+      </div>
+      {more}
+    </section>
+  );
+}
+
+/** A text field on a page or in a dialog. */
+export const FIELD = 'h-8 rounded-lg border border-line-2 bg-surface px-2.5 text-sm text-text outline-none placeholder:text-muted focus:border-accent';
+
+/** `you` answers Gemini, so there is one such button at a time; `primary` is a dialog's or a page's main one. */
+type Variant = 'primary' | 'you' | 'secondary' | 'ghost';
 
 /** A web link. It opens only in the system browser (the core accepts http and https); a middle
  *  click or Shift+click must never open it in a new window of this app's browser engine. */
@@ -118,13 +166,13 @@ export interface Segment<T extends string> { value: T; label: string; icon?: Rea
 /** A row of mutually exclusive choices (arrow keys move between them). */
 export function Segmented<T extends string>({ value, onChange, items, label }: { value: T; onChange: (v: T) => void; items: Segment<T>[]; label: string }) {
   return (
-    <RadioGroup data-segmented value={value} onValueChange={v => onChange(v as T)} aria-label={label} className="inline-flex max-w-full flex-wrap rounded-lg border border-line bg-fill/90 p-0.5">
+    <RadioGroup data-segmented value={value} onValueChange={v => onChange(v as T)} aria-label={label} className="inline-flex max-w-full flex-wrap rounded-[9px] bg-nav p-0.5">
       {items.map(it => (
         <Radio.Root
           key={it.value}
           value={it.value}
           data-segment
-          className="inline-flex h-7 items-center gap-1.5 rounded-[6px] px-2.5 text-[13px] font-medium text-text-2 transition-[background-color,color,box-shadow] duration-120 hover:text-text data-checked:bg-select data-checked:text-text data-checked:shadow-[var(--card-shadow)] data-checked:ring-1 data-checked:ring-line-2/80"
+          className="inline-flex h-7 items-center gap-1.5 rounded-[7px] px-3 text-sm font-medium text-text-2 transition-colors hover:text-text data-checked:bg-select data-checked:text-text"
         >
           {it.icon}
           {it.label}
@@ -141,11 +189,28 @@ export function Toggle({ checked, onChange, label }: { checked: boolean; onChang
       checked={checked}
       onCheckedChange={on => onChange(on)}
       aria-label={label}
-      // Track and thumb keep 3:1 against the page and each other in both themes (WCAG 1.4.11).
-      className="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full bg-muted p-0.5 transition-colors data-checked:bg-accent"
+      // Edge and thumb keep 3:1 against the page in both themes (WCAG 1.4.11); on, the track is filled and the thumb is across.
+      className="group relative inline-flex h-5 w-9 shrink-0 before:absolute before:-inset-2 items-center rounded-full border border-control bg-fill px-[3px] transition-colors data-checked:border-you data-checked:bg-you"
     >
-      <Switch.Thumb data-switch-thumb className="size-4 rounded-full bg-panel shadow-sm transition-transform data-checked:translate-x-4" />
+      <Switch.Thumb data-switch-thumb className="size-3 rounded-full bg-control transition-transform data-checked:translate-x-4 data-checked:bg-white" />
     </Switch.Root>
+  );
+}
+
+/** Something went wrong or waits: what happened, what is safe, what you can do. `you` is the one that needs an answer. */
+export function Trouble({ status, title, children, safe, actions, label, className, ...p }: Omit<ComponentProps<'section'>, 'title'> & {
+  status: Status; title: ReactNode; safe?: ReactNode; actions?: ReactNode; label?: string;
+}) {
+  return (
+    <section aria-label={label} {...p} className={cx('mt-4 grid grid-cols-[16px_minmax(0,1fr)] gap-x-3 rounded-xl border px-4 py-3.5 text-sm', status === 'you' ? 'ask' : 'border-line-2', className)}>
+      <StatusMark status={status} className="mt-[3px]" />
+      <div className="flex min-w-0 flex-col gap-1.5 text-text-2">
+        <h3 className="text-base font-semibold break-words text-text">{title}</h3>
+        {children}
+        {safe && <p className="flex items-start gap-2"><ShieldCheck size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" /><span className="min-w-0">{safe}</span></p>}
+        {actions && <div className="mt-1.5 flex flex-wrap items-center gap-2">{actions}</div>}
+      </div>
+    </section>
   );
 }
 
@@ -159,11 +224,11 @@ export class Safe extends Component<{ what: string; onClose?: () => void; childr
   render() {
     const { error, copied } = this.state, { onClose } = this.props;
     if (error == null) return this.props.children;
-    const small = 'rounded-md px-1.5 py-0.5 font-medium text-text-2 hover:bg-fill hover:text-text';
+    const small = 'btn btn-ghost btn-sm';
     return (
-      <div role="alert" className={cx('flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-line px-3 py-2 text-xs text-muted',
-        onClose ? 'fixed bottom-6 left-1/2 z-50 -translate-x-1/2 bg-surface shadow-[var(--pop-shadow)]' : 'my-2 bg-fill/60')}>
-        <span>Couldn't show this {this.props.what}.</span>
+      <div role="alert" className={cx('flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-line px-3 py-2 text-sm text-text-2',
+        onClose ? 'pop fixed bottom-6 left-1/2 z-50 -translate-x-1/2' : 'my-2')}>
+        <span className="mr-auto">Could not show this {this.props.what}.</span>
         <button type="button" className={small} onClick={() => this.setState({ error: null })}>Try again</button>
         <button type="button" className={small} onClick={() => void navigator.clipboard.writeText(error).then(() => this.setState({ copied: true }))}>
           {copied ? 'Copied' : 'Copy details'}
@@ -174,30 +239,43 @@ export class Safe extends Component<{ what: string; onClose?: () => void; childr
   }
 }
 
-const SETUP_STEPS = ['Privacy', 'Connection', 'Gemini'] as const;
-
-/** Where the first run is: the privacy notice, the stable address (or Skip), then Gemini's sign-in and
- *  setup. The workspace opens after the last. */
-export function SetupSteps({ at }: { at: 0 | 1 | 2 }) {
+/** The frame of every dialog: its name, what it is about, the content, and its buttons at the foot. While
+ *  `busy` nothing closes it. `className` sets the size; the content scrolls on its own unless `still`. */
+export function Sheet({ open, onClose, title, sub, busy, buttons, className, still, initialFocus, finalFocus, children }: {
+  open: boolean; onClose: () => void; title: ReactNode; sub?: ReactNode; busy?: boolean; buttons?: ReactNode; className?: string; still?: boolean;
+  initialFocus?: ComponentProps<typeof Dialog.Popup>['initialFocus']; finalFocus?: ComponentProps<typeof Dialog.Popup>['finalFocus']; children: ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
   return (
-    <ol aria-label="First-time setup" className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-      {SETUP_STEPS.map((label, i) => (
-        <li key={label} aria-current={i === at ? 'step' : undefined}
-          className={cx('flex items-center gap-1.5', i === at ? 'font-medium text-text' : i < at ? 'text-text-2' : 'text-muted')}>
-          <span aria-hidden="true" className={cx('flex size-[18px] shrink-0 items-center justify-center rounded-full text-[10.5px] tabular-nums',
-            i < at ? 'bg-ok/15 text-ok' : i === at ? 'bg-primary text-on-primary' : 'border border-line-2')}>
-            {i < at ? <SetupCheck /> : i + 1}
-          </span>
-          <span>{label}{i < at && <span className="sr-only"> (done)</span>}</span>
-          {i < SETUP_STEPS.length - 1 && <span aria-hidden="true" className="ml-0.5 h-px w-5 bg-line-2 max-sm:hidden" />}
-        </li>
-      ))}
-    </ol>
+    <Dialog.Root open={open} onOpenChange={o => { if (!o && !busy) onClose(); }}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        {/* The keyboard starts on the main button, not on Close, where the dialog names no other place. */}
+        <Dialog.Popup ref={box} initialFocus={initialFocus ?? (() => box.current?.querySelector<HTMLElement>('[data-variant="primary"]:not(:disabled)') ?? true)} finalFocus={finalFocus} aria-busy={busy || undefined}
+          className={cx('pop sheet fixed top-1/2 left-1/2 z-50 flex max-h-[min(700px,calc(100vh-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden', className ?? 'w-[min(560px,calc(100vw-32px))]')}>
+          <div className="flex shrink-0 items-start gap-3 pt-4 pr-3 pb-3 pl-5">
+            <div className="min-w-0 flex-1">
+              <Dialog.Title className="font-display text-md font-semibold tracking-tight [overflow-wrap:anywhere]">{title}</Dialog.Title>
+              {sub && <p className="mt-0.5 truncate text-sm text-muted">{sub}</p>}
+            </div>
+            <Dialog.Close render={<IconButton label="Close (Esc)" disabled={busy} className="-mt-1" />}><X size={16} aria-hidden="true" /></Dialog.Close>
+          </div>
+          {still ? children : <div className="quiet-scroll flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 pt-1 pb-5 text-sm leading-relaxed text-text-2">{children}</div>}
+          {buttons && <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line px-5 py-3.5">{buttons}</div>}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 
-function SetupCheck() {
-  return <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M2 5.2 4.1 7.2 8 3" /></svg>;
+/** One way of several, or one thing to take along: the box, its name and what it means. */
+export function Choice({ label, text, className, ...input }: { label: ReactNode; text?: ReactNode } & Omit<ComponentProps<'input'>, 'children'>) {
+  return (
+    <label className={cx('flex items-start gap-2.5 text-sm', input.disabled && 'opacity-50', className)}>
+      <input type="checkbox" {...input} className="mt-px" />
+      <span className="min-w-0"><span className="text-text">{label}</span>{text && <span className="block text-muted">{text}</span>}</span>
+    </label>
+  );
 }
 
 /** The drag edge between two columns, as VS Code's sash: the left-right resize cursor on an 8 px
@@ -205,11 +283,10 @@ function SetupCheck() {
  *  default width, and the keyboard of a WAI-ARIA window splitter (arrows, Shift for bigger steps,
  *  Home, End, Enter to reset). While dragging it sets the column's width directly and saves once,
  *  on release, so nothing else renders on each move. `grow` is 1 when dragging right widens the
- *  column (the sidebar) and -1 when dragging left does (the panel). `gap`: the edge sits in the
- *  8 px gap before it, not on a column's border. */
-export function Resizer({ label, value, min, max, reset, grow, target, onChange, gap }: {
+ *  column (the sidebar) and -1 when dragging left does (the panel). */
+export function Resizer({ label, value, min, max, reset, grow, target, onChange }: {
   label: string; value: number; min: number; max: () => number; reset: number; grow: 1 | -1;
-  target: () => HTMLElement | null | undefined; onChange: (w: number) => void; gap?: boolean;
+  target: () => HTMLElement | null | undefined; onChange: (w: number) => void;
 }) {
   const [dragging, setDragging] = useState(false);
   const drag = useRef<{ x: number; w: number; last: number } | null>(null);
@@ -253,9 +330,14 @@ export function Resizer({ label, value, min, max, reset, grow, target, onChange,
         e.preventDefault();
         onChange(fit(to));
       }}>
-      <span aria-hidden="true" className={cx('absolute inset-y-0 w-2 cursor-col-resize touch-none', gap ? '-left-2' : '-left-1')}>
+      <span aria-hidden="true" className="absolute inset-y-0 -left-1 w-2 cursor-col-resize touch-none">
         <span className="absolute inset-y-3 left-1/2 w-[2px] -translate-x-1/2 rounded-full bg-accent opacity-0 transition-opacity duration-150 group-hover:opacity-70 group-hover:delay-300 group-focus-visible:opacity-100 group-data-[dragging]:opacity-100 group-data-[dragging]:delay-0" />
       </span>
     </div>
   );
+}
+
+/** A line of a diff or of output: a changed one shows its sign in the colour of the change. */
+export function DiffText({ l }: { l: { kind?: 'add' | 'del' | 'hunk' | null; text: string } }) {
+  return l.kind === 'add' || l.kind === 'del' ? <><span className="sign">{l.text[0]}</span>{l.text.slice(1)}</> : l.text || ' ';
 }

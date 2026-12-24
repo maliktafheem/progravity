@@ -1,11 +1,12 @@
-// Data & risk notice (R7): shared between the first-run welcome gate and Settings -> Privacy.
+// Data & risk notice (R7): shared between the first-run welcome gate and Settings, Storage and privacy.
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { ChevronRight, FolderOpen, ShieldCheck } from 'lucide-react';
+import { ChevronRight, ShieldCheck } from 'lucide-react';
 import { PERMS } from './logic';
-import { acceptPrivacy, loadCoreSettings, openDataFolder, startPerm, useApp } from './store';
-import { Button, Link, Mark, SetupSteps } from './ui';
-import { Group, Row } from './Settings';
+import { acceptPrivacy, loadCoreSettings, startPerm, useApp } from './store';
+import { Start, StartTitle } from './Start';
+import { Button, Link, StatusMark } from './ui';
+import { Group } from './Settings';
 
 export const GEMINI_PRIVACY_URL = 'https://support.google.com/gemini/answer/13594961';
 
@@ -28,11 +29,11 @@ export const PRIVACY_ITEMS: { title: string; text: string }[] = [
   },
   {
     title: 'The connector',
-    text: "Gemini reaches Progravity's tools through a custom app you link in Gemini. Google says it does not monitor or secure data from custom connected apps; Progravity accepts only calls signed for your link and confines tools to the project folder you choose.",
+    text: "Gemini reaches Progravity's tools through a custom app you link in Gemini. Google says it does not monitor or secure data from custom connected apps; Progravity accepts only calls that carry the key of your link. Its file tools stay in the project folder and the read-only folders you add; a command runs with your Windows rights and can reach further.",
   },
   {
     title: 'Cloudflare',
-    text: "The link between Gemini and this computer runs through Cloudflare: a temporary quick tunnel, or your own relay on your Cloudflare account. Cloudflare passes the traffic on; Progravity's relay stores nothing.",
+    text: "The link between Gemini and this computer runs through Cloudflare: a temporary address, or your own relay on your Cloudflare account. Cloudflare passes the traffic on; Progravity's relay keeps no messages, files or history.",
   },
   {
     title: 'Web pages',
@@ -40,11 +41,15 @@ export const PRIVACY_ITEMS: { title: string; text: string }[] = [
   },
   {
     title: 'Updates',
-    text: 'Progravity asks GitHub once a day whether a newer version exists; GitHub sees your IP address. You can turn this off in Settings, About.',
+    text: 'Progravity asks GitHub when it starts and once a day whether a newer version exists, and again after a failed try; GitHub sees your IP address. You can turn this off in Settings, About.',
+  },
+  {
+    title: 'Pull requests',
+    text: 'If you press Show under Pull request, Progravity asks GitHub for the pull requests of the open project, through GitHub\'s own tool gh and the account it is signed in with. It never sees that sign-in. The panel pushes or posts there only when you press the button for it; a command you allow can do so too. When you ask for a fix, the logs of the failed checks or the conversation you chose go to Gemini; the logs also go while Keep fixing failing checks is on.',
   },
   {
     title: 'Deleting and local data',
-    text: 'Deleting a chat in Progravity also deletes it in Gemini, and removing a project also deletes its Gemini notebook. Google may still keep a copy for a while, as for any chat you delete in Gemini. Removing the custom app in Gemini is separate from uninstalling Progravity.',
+    text: 'Deleting a chat in Progravity also deletes it in Gemini, and removing a project also deletes its Gemini notebook. What belongs to another of your Google accounts is deleted there when you next use that account, and stays in Gemini if you remove the account first. The chat stays on this computer for 30 days, so you can restore it, or until you delete it for good in Settings, Storage and privacy. If you used version 1.0.12 or earlier, the old chats.json in the data folder still holds the chats of that time. Google may still keep a copy for a while, as for any chat you delete in Gemini. Removing the custom app in Gemini is separate from uninstalling Progravity.',
   },
   {
     title: 'Nothing else',
@@ -57,14 +62,16 @@ const KEY = new Set(['Where your work goes', 'People may read chats', 'Account a
 const KEY_ITEMS = PRIVACY_ITEMS.filter(i => KEY.has(i.title));
 const MORE_ITEMS = PRIVACY_ITEMS.filter(i => !KEY.has(i.title));
 
-function PrivacyItem({ item }: { item: { title: string; text: string } }) {
-  return (
-    <div className="px-4 py-3">
-      <dt className="text-sm font-medium text-text">{item.title}</dt>
-      <dd className="mt-0.5 text-xs leading-relaxed text-text-2">{item.text}</dd>
-    </div>
-  );
-}
+const Points = ({ items }: { items: typeof PRIVACY_ITEMS }) => (
+  <dl className="flex flex-col gap-4">
+    {items.map(i => (
+      <div key={i.title}>
+        <dt className="text-sm font-semibold">{i.title}</dt>
+        <dd className="mt-0.5 max-w-[80ch] text-sm leading-relaxed text-text-2">{i.text}</dd>
+      </div>
+    ))}
+  </dl>
+);
 
 /** Shown once before the first chat (R7) until acknowledged. */
 export function PrivacyGate() {
@@ -81,44 +88,32 @@ export function PrivacyGate() {
     if (fail) setError(fail);
     setBusy(false);
   };
+  const { label, short } = PERMS[perm];
   return (
-    <main ref={page} className="flex h-full items-center justify-center overflow-y-auto bg-frame px-6 py-8" aria-labelledby="privacy-gate-title">
-      <div className="my-auto flex w-full max-w-[600px] flex-col rounded-2xl border border-line bg-panel p-6 shadow-[var(--shadow)]">
-        {firstRun && <div className="mb-5"><SetupSteps at={0} /></div>}
-        <div className="flex items-center gap-2.5">
-          <Mark size={22} />
-          <h1 id="privacy-gate-title" className="font-display text-lg font-semibold tracking-tight">Before you start with Progravity</h1>
-        </div>
-        <p className="mt-2 text-sm leading-relaxed text-text-2">
-          Progravity connects your Google AI Pro Gemini account to the project folders you choose. Review how your data moves and the account risks before continuing.
-        </p>
-        <dl className="mt-4 divide-y divide-line rounded-xl border border-line bg-surface">
-          {KEY_ITEMS.map(item => <PrivacyItem key={item.title} item={item} />)}
-        </dl>
-        <details className="group mt-2">
-          <summary className="flex w-fit cursor-default list-none items-center gap-1 rounded-md py-1 text-sm text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
-            {MORE_ITEMS.length} more points: what Google keeps, the connector, Cloudflare and more
-            <ChevronRight size={14} className="shrink-0 transition-transform group-open:rotate-90" aria-hidden="true" />
-          </summary>
-          <dl className="mt-1 max-h-[min(300px,36vh)] divide-y divide-line overflow-y-auto rounded-xl border border-line bg-surface">
-            {MORE_ITEMS.map(item => <PrivacyItem key={item.title} item={item} />)}
-          </dl>
-        </details>
-        <p className="mt-3 text-xs leading-relaxed text-muted">
-          More on Google&apos;s side: <Link href={GEMINI_PRIVACY_URL} className="text-accent underline underline-offset-2">Gemini Apps Privacy Hub</Link>. You can read this notice any time in Settings, Privacy.
-        </p>
-        {error && <p role="alert" className="mt-2 text-xs text-bad">{error}</p>}
-        <div className="mt-5 flex items-center justify-between gap-4">
-          <span className="flex items-center gap-1.5 text-xs text-muted">
-            <ShieldCheck size={14} className="shrink-0 text-ok" aria-hidden="true" />
-            New chats start in {PERMS[perm].label}
-          </span>
-          <Button variant="primary" autoFocus disabled={busy} className="h-9 px-5" onClick={() => void proceed()}>
-            Continue
-          </Button>
-        </div>
+    <Start step={firstRun && 0} pageRef={page} aria-labelledby="privacy-gate-title">
+      <StartTitle id="privacy-gate-title" text="Progravity turns your own Gemini account into a coding agent for the project folders you choose. Three things to know first.">
+        Before you start
+      </StartTitle>
+      <div className="mt-6"><Points items={KEY_ITEMS} /></div>
+      <details className="group mt-4">
+        <summary className="flex w-fit cursor-default list-none items-start gap-1 rounded-md py-1 text-sm text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
+          <ChevronRight size={14} className="mt-[3px] shrink-0 text-muted transition-transform group-open:rotate-90" aria-hidden="true" />
+          {MORE_ITEMS.length} more points: what Google keeps, the connector, Cloudflare and more
+        </summary>
+        <div className="mt-2 pl-[18px]"><Points items={MORE_ITEMS} /></div>
+      </details>
+      <p className="mt-4 text-sm leading-relaxed text-muted">
+        Google&apos;s side in full: <Link href={GEMINI_PRIVACY_URL} className="text-accent underline underline-offset-2">Gemini Apps Privacy Hub</Link>. All of this stays in Settings, Storage and privacy.
+      </p>
+      {error && <p role="alert" className="mt-3 text-sm text-bad">{error}</p>}
+      <div className="mt-7 flex flex-wrap items-center gap-x-4 gap-y-3">
+        <Button variant="primary" autoFocus disabled={busy} className="h-9 px-5" onClick={() => void proceed()}>Continue</Button>
+        <span className="flex items-center gap-2 text-sm text-text-2">
+          <ShieldCheck size={16} className="shrink-0 text-muted" aria-hidden="true" />
+          <span>New chats start in {label}<span className="text-muted">: {short[0].toLowerCase()}{short.slice(1)}</span></span>
+        </span>
       </div>
-    </main>
+    </Start>
   );
 }
 
@@ -131,50 +126,29 @@ export function SettingsLoadError({ message }: { message: string }) {
     setBusy(false);
   };
   return (
-    <main className="flex h-full items-center justify-center bg-frame px-6">
-      <div className="flex max-w-[420px] flex-col items-center text-center">
-        <Mark size={28} />
-        <h1 className="mt-4 font-display text-lg font-semibold tracking-tight">Could not load settings</h1>
-        <p role="alert" className="mt-2 text-sm leading-relaxed text-text-2">{message}</p>
-        <Button variant="primary" autoFocus disabled={busy} className="mt-6 h-9 px-4" onClick={() => void retry()}>
-          {busy ? 'Retrying' : 'Try again'}
-        </Button>
-      </div>
-    </main>
+    <Start>
+      <StatusMark status="bad" size={28} className="mb-4" />
+      <StartTitle text={<span role="alert">{message}</span>}>Could not load settings</StartTitle>
+      <Button variant="primary" autoFocus disabled={busy} className="mt-6 h-9 px-4" onClick={() => void retry()}>
+        {busy ? 'Trying again…' : 'Try again'}
+      </Button>
+    </Start>
   );
 }
 
-/** Settings -> Privacy (R7). */
-export function PrivacySettings() {
+/** Settings, Storage and privacy (R7): the same facts, one line each until opened. */
+export function PrivacyFacts() {
   return (
-    <>
-      <Group
-        title="How your data moves"
-        note={
-          <>
-            Facts from Google&apos;s{' '}
-            <Link href={GEMINI_PRIVACY_URL} className="text-accent underline underline-offset-2">Gemini Apps Privacy Hub</Link>{' '}
-            and Progravity&apos;s own architecture.
-          </>
-        }
-      >
-        {PRIVACY_ITEMS.map(item => (
-          <div key={item.title} className="px-4 py-3.5">
-            <div className="text-sm font-medium text-text">{item.title}</div>
-            <p className="mt-0.5 text-xs leading-relaxed text-text-2">{item.text}</p>
-          </div>
-        ))}
-      </Group>
-      <Group title="On this computer" note="Uninstall with “Delete the application data” ticked removes this folder, leaving your project folders untouched.">
-        <Row
-          label="App data folder"
-          text={<>Chats, settings, saved connection, agent files and your Gemini sign-in live in <span className="font-mono">%USERPROFILE%\.progravity</span>.</>}
-        >
-          <Button onClick={() => void openDataFolder()}>
-            <FolderOpen size={14} aria-hidden="true" />Open folder
-          </Button>
-        </Row>
-      </Group>
-    </>
+    <Group title="Where your data goes" note={<>From Google&apos;s <Link href={GEMINI_PRIVACY_URL} className="text-accent underline underline-offset-2">Gemini Apps Privacy Hub</Link> and from how Progravity works.</>}>
+      {PRIVACY_ITEMS.map(item => (
+        <details key={item.title} className="group">
+          <summary className="flex cursor-default list-none items-center gap-3 px-4 py-2.5 text-sm hover:bg-fill focus-visible:-outline-offset-2 [&::-webkit-details-marker]:hidden">
+            <span className="min-w-0 flex-1">{item.title}</span>
+            <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" aria-hidden="true" />
+          </summary>
+          <p className="max-w-[80ch] px-4 pb-3.5 text-sm text-text-2">{item.text}</p>
+        </details>
+      ))}
+    </Group>
   );
 }

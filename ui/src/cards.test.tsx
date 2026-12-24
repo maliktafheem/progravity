@@ -2,7 +2,7 @@
 // The cards Gemini's work waits on, in the mock: an answer the core refuses, and answers half written.
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { firstUse } from './logic';
+import { firstUse, workBrief } from './logic';
 import { button, click, forget, press, renderApp, settle, type } from './testing/dom';
 
 let unmount: (() => void) | null = null;
@@ -55,6 +55,14 @@ describe('a program that is new to the project', () => {
   it('has no such line on any other card', async () => {
     await open('?s=ask');
     expect(card().querySelector('[data-first-use]')).toBeNull();
+  });
+
+  it('says in Gemini\'s words what the step does, above the exact command', async () => {
+    await open('?s=ask');
+    const purpose = card().querySelector('[data-purpose]')!;
+    expect(purpose.textContent).toBe('Gemini says: Builds the command line tool and runs its tests.');
+    expect(purpose.compareDocumentPosition(card().querySelector('pre')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(card().querySelector('pre')!.textContent).toContain('npm run build && npm test');
   });
 });
 
@@ -171,8 +179,8 @@ describe("subagents' approvals after the chat's own reply has ended", () => {
     const { core, emit, store } = await open('?s=chat');
     await emit('chat-approval', { chat: 'c4', turn: 31, ask: ask(31, 'agent-1'), detached: true });
     expect(cards()).toHaveLength(0);
-    expect(document.querySelector('[data-chat-row="c4"] [data-dot="waiting"], [data-dot="waiting"]')).not.toBeNull();
-    expect(button(/^Waiting in Make the gallery/)).not.toBeNull();
+    expect(document.querySelector('nav [data-status="you"]'), 'its folded project says so').not.toBeNull();
+    expect(document.querySelector('[data-waiting-nav]')!.textContent).toBe('Waiting for you1');
     // Taken away while the chat is being read, so the list read before is out of date.
     let answer!: (chat: unknown) => void;
     core('chat_get', () => new Promise(r => { answer = r; }));
@@ -185,6 +193,43 @@ describe("subagents' approvals after the chat's own reply has ended", () => {
     expect(store.useApp.getState().asks.c4.map(a => a.id)).toEqual([33, 32]);
     expect(titles()).toEqual(['Allow subagent agent-33 to run a command?', 'Allow subagent agent-2 to run a command?']);
     expect(button(/^Waiting in/)).toBeNull();
+  });
+});
+
+describe('a step that Gemini did not wait for', () => {
+  const step = () => [...document.querySelectorAll<HTMLElement>('[data-step]')].at(-1)!;
+
+  it('keeps its card without an end, and the step says how it went once it ran', async () => {
+    const { core, emit } = await open('?s=chat&late');
+    expect(card().textContent).toContain('Gemini did not wait for this. When you allow it, Progravity runs it and tells Gemini.');
+    expect(card().textContent).not.toContain('Answer within');
+    await click(button(/Worked through/));
+    expect(step().textContent).toContain('Waits for you');
+    expect(step().querySelector('.text-bad')).toBeNull();
+    const sent: unknown[] = [];
+    core('chat_approve', args => { sent.push(args); });
+    await click(button(/^Allow/));
+    expect(sent).toEqual([{ id: 41, allow: true }]);
+    await emit('chat-approval', { chat: 'c1', turn: 2 ** 40 + 41, ask: null, detached: true });
+    await emit('chat-tool-updated', { chat: 'c1', reply: 'rl', waited: 'step-1', tool: { name: 'exec_command', args: { cmd: 'npm install --save-dev csv-parse' }, ok: true, summary: 'exit 0', ms: 900 } });
+    expect(document.querySelector('[data-ask]')).toBeNull();
+    expect(step().textContent).toContain('exit 0');
+  });
+
+  it('never ran when its card is gone, and nothing calls that a failure', async () => {
+    const { emit } = await open('?s=chat&late');
+    await emit('chat-approval', { chat: 'c1', turn: 2 ** 40 + 41, ask: null, detached: true });
+    await click(button(/Worked through/));
+    expect(step().textContent).toContain('Not answered, so it did not run');
+    expect(workBrief([{ name: 'exec_command', ok: false, waits: 'step-1' }], false)).not.toContain('failed');
+  });
+
+  it('takes the reason along that was being written while Gemini still waited', async () => {
+    const { emit, store } = await open('?s=ask');
+    const ask = store.useApp.getState().live!.ask!, chat = store.useApp.getState().running!;
+    store.writeWhy(ask.id, 'Use the fixt');
+    await emit('chat-approval', { chat, turn: 2 ** 40 + ask.id, detached: true, ask: { id: ask.id, kind: 'call', tool: ask.tool, args: ask.args, waits: 'step-9' } });
+    expect(store.useApp.getState().asks[chat][0].why).toBe('Use the fixt');
   });
 });
 
@@ -270,7 +315,7 @@ describe('an answer half written', () => {
   it('a plan keeps the feedback being written', async () => {
     const box = () => card().querySelector<HTMLTextAreaElement>('textarea');
     const { go } = await around('?s=plan', () => expect(box()?.value).toBe('Skip the README'));
-    await click(button('Keep planning'));
+    await click(button('Ask for changes'));
     expect(document.activeElement).toBe(box());
     await type(box()!, 'Skip the README');
     await go();
@@ -325,13 +370,13 @@ describe('an answer half written', () => {
 
 it('two interrupted chats resumed before Gemini is connected both wait, and say so', async () => {
   const { store } = await open('?interrupted&conn=connecting');
-  for (let i = 0; i < 2; i++) { await click(button(/^Resume: /)); await settle(); }
+  for (let i = 0; i < 2; i++) { await click(button(/^Continue: /)); await settle(); }
   const list = document.querySelector('[data-interrupted]')!;
-  expect(list.textContent!.split('Resumes once Gemini is ready')).toHaveLength(3);
+  expect(list.textContent!.split('Goes on once Gemini is ready')).toHaveLength(3);
   expect(store.useApp.getState().held).toHaveLength(2);
   expect(document.body.textContent).toContain('your 2 messages go out once it connects');
-  await click(button('Cancel all'));
-  expect(button(/^Resume: /)).not.toBeNull();
+  await click(button('Take them back'));
+  expect(button(/^Continue: /)).not.toBeNull();
 });
 
 it('Try again on a failed /imagine asks first again, with the words as they were typed', async () => {
@@ -364,11 +409,11 @@ describe('a reply that failed', () => {
 
   it('offers the action its text names: Continue once there is work, Try again before', async () => {
     const { store, core } = await show({ error, ...work });
-    expect(line()).toEqual(['Progravity: The connection to Gemini dropped. Check your internet connection, then press Continue.Continue']);
+    expect(line()).toEqual([expect.stringMatching(/^The connection to Gemini dropped\s*Check your internet connection, then press Continue\..*Continue$/)]);
     core('chat_get', () => ({ id: 'c2', messages: [{ role: 'user', text: 'Fix it' }, { role: 'gemini', id: 'g1', error }] }));
     await store.selectChat('c2');
     await settle();
-    expect(line()).toEqual([`Progravity: ${error}Try again`]);
+    expect(line()).toEqual([expect.stringMatching(/^The connection to Gemini dropped\s*Check your internet connection, then press Try again\..*Try again$/)]);
   });
 
   it('one the app closed on keeps its text and reads as cut off, not as a failure', async () => {
@@ -376,17 +421,17 @@ describe('a reply that failed', () => {
     const { store } = await show({ ...work, partial: true, error: closed, tools: [{ name: 'read_file', ok: true, args: { path: 'a.ts' } }] });
     expect(line()).toEqual([]);
     const note = () => [...document.querySelectorAll('[data-turn]')].at(-1)!.querySelector('[data-app-note]')!;
-    expect(note().textContent).toBe(`Progravity: ${closed}Continue`);
+    expect(note().textContent).toMatch(/^The app closed before Gemini finished this reply(?!\.).*Continue$/);
     expect(document.querySelector('[data-fold]')!.textContent).toContain('Cut off after 1 step');
     expect(document.querySelector('[data-turn]')!.textContent).toContain('So far.');
     // Saved before the text was kept: the same words, the same way on.
     await act(async () => { store.useApp.setState(s => ({ messages: [s.messages[0], { role: 'gemini', id: 'g1', tools: s.messages[1].tools }] })); });
-    expect(note().textContent).toBe(`Progravity: ${closed}Continue`);
+    expect(note().textContent).toMatch(/^The app closed before Gemini finished this reply(?!\.).*Continue$/);
   });
 
   it('an older one, which has no button, names none', async () => {
     await show({ ...work }, [{ role: 'user', text: 'Fix it' }, { role: 'gemini', id: 'g0', error }, { role: 'user', text: 'Again' }]);
-    expect(line()).toEqual(['Progravity: The connection to Gemini dropped. Check your internet connection.']);
+    expect(line()).toEqual([expect.stringMatching(/^The connection to Gemini dropped\s*Check your internet connection\.(?!.*(Continue|Try again))/)]);
   });
 
   it('a message of files alone can be tried again too, once its files are back', async () => {
@@ -402,7 +447,7 @@ it('puts the question, plan or step Gemini waits for under everything else of it
   for (const scene of ['?s=question', '?s=plan', '?s=step']) {
     const r = await renderApp(scene);
     await settle(400);
-    const card = document.querySelector('[data-ask]')!, changes = [...document.querySelectorAll('[data-turn] button')].find(b => /Undo file edits/.test(b.textContent ?? ''))!;
+    const card = document.querySelector('[data-ask]')!, changes = [...document.querySelectorAll('[data-turn] button')].find(b => /^Undo$/.test(b.textContent ?? ''))!;
     expect(changes, scene).toBeTruthy();
     expect(changes.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING, scene).toBeTruthy();
     r.unmount();
@@ -425,7 +470,7 @@ it('offers one way on from a failed reply: Continue after its steps, Try again w
     const r = await renderApp(scene);
     await settle(300);
     const error = document.querySelector('[data-error]')!;
-    expect(error.textContent, scene).toContain(`There is no connection to Gemini. Check your internet connection, then press ${way}.`);
+    expect(error.textContent, scene).toMatch(new RegExp(`^There is no connection to Gemini\\s*Check your internet connection, then press ${way}\\.`));
     expect([...error.querySelectorAll('button')].map(b => b.textContent), scene).toEqual([way]);
     expect(error.textContent, scene).not.toContain(other);
     r.unmount();

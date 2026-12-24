@@ -1,6 +1,7 @@
 // Harness² runs in plain words: the stages a run goes through, how far it got, and what to tell the
 // owner before it starts. Pure functions, so the panel, the dialog and the tests share one reading.
 import type { HarnessEdit, HarnessLabel, HarnessRun, HarnessStage, Usage } from './tauri';
+import { upper } from './logic';
 
 /** What each output is, in the owner's words. INV and DOM are Harness²'s two editing dimensions. */
 export const LABEL_NAME: Record<HarnessLabel, string> = {
@@ -46,7 +47,6 @@ function editLine(e: HarnessEdit | undefined): string {
   }
 }
 
-const upper = (s: string) => s && s[0].toUpperCase() + s.slice(1);
 
 /** One line per stage: what happened, or that it has not happened yet. */
 export function harnessSteps(run: HarnessRun): HarnessStep[] {
@@ -141,7 +141,7 @@ export function harnessStatus(run: HarnessRun, time: (ms: number) => string): st
     case 'done': return 'Finished. The result is ready for you to review.';
     case 'stopped': return 'Stopped.';
     case 'failed': return `Ended with an error: ${s.error}`;
-    case 'paused': return s.resume_at ? `${s.reason.replace(/\.?$/, '.')} Resumes at ${time(s.resume_at)}.` : s.reason;
+    case 'paused': return s.resume_at ? `${s.reason.replace(/\.?$/, '.')} Goes on at ${time(s.resume_at)}.` : s.reason;
     default: {
       const step = harnessSteps(run).find(x => x.state === 'current');
       const working = step ? `Working: ${step.title.toLowerCase()}.` : 'Working.';

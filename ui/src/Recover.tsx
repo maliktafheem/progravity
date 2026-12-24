@@ -1,11 +1,11 @@
 // Putting a turn right afterwards: undo the file edits of a reply, and settle a message whose
 // delivery is uncertain (Gemini may or may not have received it).
-import { useRef, useState, type KeyboardEvent, type RefObject } from 'react';
-import { Check, CircleHelp, Copy, Minus, RotateCcw, Send, Trash2, TriangleAlert, X } from 'lucide-react';
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
+import { Check, Copy, RotateCcw, Send } from 'lucide-react';
 import type { Message, UndoFile } from './tauri';
 import { checkDelivery, markDelivered, resendMessage, restoreRemoved, undoEdits, useApp } from './store';
-import { Button, cx } from './ui';
-import { slashes } from './logic';
+import { Button, cx, StatusMark, Trouble, type Status } from './ui';
+import { isUndone, slashes } from './logic';
 
 /** The core's own text for an uncertain delivery (receipt.rs); the card says it, so the error line does not. */
 export const UNCERTAIN = 'Delivery uncertain. Gemini may have received this message. Check the conversation before sending it again.';
@@ -27,13 +27,13 @@ export function editedFiles(m: Message): string[] {
 /** A row of the Undo result. `returned`: a file the reply created, deleted by Undo, then put back with Put back. */
 type Row = UndoFile | { path: string; status: 'returned'; error?: never; kept?: never };
 
-const STATUS: Record<Row['status'], { icon: typeof Check; tone: string; text: string }> = {
-  restored: { icon: Check, tone: 'text-ok', text: 'Restored to how it was before this reply' },
-  returned: { icon: Check, tone: 'text-ok', text: 'Put back as this reply made it' },
-  unchanged: { icon: Minus, tone: 'text-muted', text: 'Already as before' },
-  conflict: { icon: TriangleAlert, tone: 'text-auto', text: 'Changed since this reply, so it was kept' },
-  error: { icon: X, tone: 'text-bad', text: 'Could not be put back' },
-  removed: { icon: Trash2, tone: 'text-muted', text: 'Deleted, since this reply created it. A copy is kept for 30 days.' },
+const STATUS: Record<Row['status'], { mark: Status; text: string }> = {
+  restored: { mark: 'ok', text: 'Restored to how it was before this reply' },
+  returned: { mark: 'ok', text: 'Put back as this reply made it' },
+  unchanged: { mark: 'ok', text: 'Already as before' },
+  conflict: { mark: 'you', text: 'Changed since this reply, so it was kept' },
+  error: { mark: 'bad', text: 'Could not be put back' },
+  removed: { mark: 'hold', text: 'Deleted, since this reply created it. A copy is kept for 30 days.' },
 };
 
 export function undoSummary(files: Row[]): string {
@@ -46,11 +46,10 @@ export function undoSummary(files: Row[]): string {
 const refocus = (el: RefObject<HTMLElement | null>) => requestAnimationFrame(() => el.current?.focus());
 const escape = (cancel: () => void) => (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); } };
 
-const quiet = 'inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted transition-colors hover:bg-fill hover:text-text disabled:opacity-50';
-const panel = 'mt-2 flex flex-col gap-2.5 rounded-xl border border-line-2 px-3.5 py-3 text-[13px]';
+const panel = 'flex flex-col gap-2.5 px-4 py-3.5';
 
-/** "Undo file edits" under a finished reply that has a checkpoint: confirm, undo, then show each file. */
-export function UndoEdits({ m }: { m: Message }) {
+/** Undo in the receipt of a finished reply that has a checkpoint: `start` asks first, then `view` shows each file. */
+export function useUndo(m: Message): { idle: boolean; opener: RefObject<HTMLButtonElement | null>; start: () => void; view: ReactNode } {
   const [phase, setPhase] = useState<'idle' | 'confirm' | 'force'>('idle');
   const [busy, setBusy] = useState(false);
   const [files, setFiles] = useState<Row[] | null>(null);
@@ -59,15 +58,24 @@ export function UndoEdits({ m }: { m: Message }) {
   const opener = useRef<HTMLButtonElement>(null);
   const replace = useRef<HTMLButtonElement>(null);
   const result = useRef<HTMLElement>(null);
-  const edited = editedFiles(m);
-  const run = async (force: boolean) => {
+  const edited = editedFiles(m).filter(f => !isUndone(m, f));
+  const run = async (replace?: string[]) => {
     setBusy(true);
     try {
-      const r = await undoEdits(m.id!, force);
-      if (r) { setFiles(r); setPhase('idle'); refocus(result); }
+      const r = await undoEdits(m.id!, replace);
+      // Replacing one file leaves what was said about the others.
+      if (r) { setFiles(before => [...(before ?? []).map(b => r.find(f => f.path === b.path) ?? b), ...r.filter(f => !before?.some(b => b.path === f.path))]); setPhase('idle'); refocus(result); }
     } finally { setBusy(false); }
   };
+  // What it asks or says opens at the foot of the reply, so it comes into view whole.
+  useEffect(() => { result.current?.scrollIntoView({ block: 'nearest' }); }, [phase, files]);
   const cancel = () => { setPhase('idle'); refocus(opener); };
+  // Undo leaves the receipt once nothing is left to undo: then the focus goes to the receipt.
+  const done = () => {
+    const receipt = result.current?.closest<HTMLElement>('[data-receipt]');
+    setFiles(null);
+    requestAnimationFrame(() => (opener.current ?? receipt)?.focus());
+  };
   // A file this reply created was deleted with a copy kept; Put back writes the copy where it was.
   const putBack = async (path: string, kept: string) => {
     setBusy(true);
@@ -77,65 +85,58 @@ export function UndoEdits({ m }: { m: Message }) {
   };
   const conflicts = files?.filter(f => f.status === 'conflict') ?? [];
 
+  const made = (view: ReactNode) => ({ idle: view == null, opener, start: () => setPhase('confirm'), view });
   if (phase === 'confirm') {
-    return (
-      <section aria-label="Undo file edits" className={panel} onKeyDown={escape(cancel)}>
-        <p className="font-medium">Undo the file edits from this reply?</p>
+    return made(
+      <section ref={result} aria-label="Undo file edits" className={panel} onKeyDown={escape(cancel)}>
+        <p className="font-semibold">Undo the file edits from this reply?</p>
         <p className="text-text-2">
           {edited.length ? 'These files go back to how they were before it:' : 'The files it edited go back to how they were before it.'}
         </p>
-        {edited.length > 0 && <ul className="flex flex-col gap-0.5 font-mono text-xs">{edited.map(f => <li key={f} className="break-all">{f}</li>)}</ul>}
-        <p className="text-xs text-muted">A file changed since is kept as it is. Commands this reply ran are not undone.</p>
+        {edited.length > 0 && <ul className="flex flex-col gap-0.5 font-mono text-[12.5px]">{edited.map(f => <li key={f} className="break-all">{f}</li>)}</ul>}
+        <p className="text-text-2">A file changed since is kept as it is. Commands this reply ran are not undone.</p>
         <div className="flex items-center gap-2">
-          <Button variant="primary" autoFocus disabled={busy || blocked} onClick={() => void run(false)}><RotateCcw size={13} />Undo edits</Button>
-          <Button variant="ghost" disabled={busy} onClick={cancel}>Cancel</Button>
+          <Button variant="primary" autoFocus disabled={busy || blocked} onClick={() => void run()}><RotateCcw size={13} />Undo edits</Button>
+          <Button variant="ghost" disabled={busy} onClick={cancel}>Keep the edits</Button>
           {blocked && <span className="text-xs text-muted">Wait until Gemini finishes its reply.</span>}
         </div>
-      </section>
+      </section>,
     );
   }
   if (files) {
-    return (
+    return made(
       <section ref={result} tabIndex={-1} aria-label="Undo results" className={cx(panel, 'outline-none')}>
-        <p className="font-medium">{undoSummary(files)}</p>
-        <ul className="flex flex-col gap-1">
-          {files.map(f => {
-            const s = STATUS[f.status];
-            const Icon = s.icon;
-            return (
-              <li key={f.path} className="grid grid-cols-[16px_1fr_auto] items-start gap-x-2">
-                <Icon size={13} className={cx('mt-[3px]', s.tone)} />
-                <span className="min-w-0">
-                  <span className="font-mono text-xs break-all">{slashes(f.path)}</span>
-                  <span className="block text-xs text-muted">{f.error ?? s.text}</span>
-                </span>
-                {f.status === 'removed' && <Button variant="ghost" className="h-7 px-2 text-xs" disabled={busy || blocked} onClick={() => void putBack(f.path, f.kept)}>Put back</Button>}
-              </li>
-            );
-          })}
+        <p role="status" className="font-semibold">{undoSummary(files)}</p>
+        <ul className="flex flex-col gap-1.5">
+          {files.map(f => (
+            <li key={f.path} className="grid grid-cols-[16px_1fr_auto] items-start gap-x-2.5">
+              <StatusMark status={STATUS[f.status].mark} className="mt-px" />
+              <span className="min-w-0">
+                <span className="font-mono text-[12.5px] break-all">{slashes(f.path)}</span>
+                <span className="block text-muted">{f.error ?? STATUS[f.status].text}</span>
+              </span>
+              {f.status === 'removed' && <Button variant="ghost" className="btn-sm" disabled={busy || blocked} onClick={() => void putBack(f.path, f.kept)}>Put back</Button>}
+            </li>
+          ))}
         </ul>
         {phase === 'force' ? (
           <div className="flex flex-col gap-2 border-t border-line pt-2.5" onKeyDown={escape(() => { setPhase('idle'); refocus(replace); })}>
             <p className="text-text-2">Replace {conflicts.length === 1 ? 'this file' : `these ${conflicts.length} files`} with how {conflicts.length === 1 ? 'it was' : 'they were'} before this reply? The changes made since are lost.</p>
             <div className="flex items-center gap-2">
-              <Button variant="primary" autoFocus disabled={busy || blocked} onClick={() => void run(true)}>Replace</Button>
+              <Button variant="primary" autoFocus disabled={busy || blocked} onClick={() => void run(conflicts.map(f => f.path))}>Replace</Button>
               <Button variant="ghost" disabled={busy} onClick={() => { setPhase('idle'); refocus(replace); }}>Cancel</Button>
             </div>
           </div>
         ) : (
           <div className="flex items-center gap-2">
             {conflicts.length > 0 && <Button ref={replace} disabled={busy} onClick={() => setPhase('force')}>Replace anyway</Button>}
-            <Button variant="ghost" onClick={() => { setFiles(null); refocus(opener); }}>Done</Button>
+            <Button variant="ghost" onClick={done}>Done</Button>
           </div>
         )}
-      </section>
+      </section>,
     );
   }
-  return (
-    <div className="mt-1">
-      <button ref={opener} type="button" className={quiet} onClick={() => setPhase('confirm')}><RotateCcw size={12} />Undo file edits</button>
-    </div>
-  );
+  return made(null);
 }
 
 /** The card on a reply whose message may or may not have reached Gemini. Nothing is sent again by itself. */
@@ -161,29 +162,25 @@ export function DeliveryCard({ m, prompt, files }: { m: Message; prompt: string;
   });
   const copy = () => navigator.clipboard.writeText(prompt).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
   return (
-    <section aria-label="Delivery uncertain" className="mt-3 flex flex-col gap-2.5 rounded-xl border border-auto/35 bg-auto/[0.06] px-4 py-3">
-      <div className="flex min-h-6 items-center gap-2.5 font-semibold">
-        <CircleHelp size={15} className="text-auto" />
-        <h3 className="text-sm">Delivery uncertain</h3>
-      </div>
-      <p className="text-[13.5px] leading-snug text-text-2">Gemini may have received this message. Check the conversation before sending it again.</p>
-      {files > 0 && <p className="text-xs text-muted">To send it again, first attach the same {files === 1 ? 'file' : `${files} files`} in the message box.</p>}
-      {note && <p className="text-xs text-text-2">{note}</p>}
-      {confirm ? (
-        <div ref={ask} className="flex flex-wrap items-center gap-2 border-t border-auto/25 pt-2.5" onKeyDown={escape(cancel)}>
-          <p className="w-full text-[13px] text-text-2">Send this message again? Gemini may run its tools twice.</p>
-          <Button variant="primary" disabled={busy || blocked || !filesReady} onClick={() => void act(async () => { await resendMessage(reply, files); setConfirm(false); })}><Send size={13} />Send again</Button>
+    <Trouble status="you" label="Did this message arrive?" title="Did this message arrive?" safe="Nothing is sent again unless you say so."
+      actions={confirm ? (
+        <div ref={ask} className="flex flex-wrap items-center gap-2" onKeyDown={escape(cancel)}>
+          <p className="w-full text-text">Send this message again? Gemini may run its tools twice.</p>
+          <Button variant="you" disabled={busy || blocked || !filesReady} onClick={() => void act(async () => { await resendMessage(reply, files); setConfirm(false); })}><Send size={13} />Send again</Button>
           <Button variant="ghost" disabled={busy} onClick={cancel}>Cancel</Button>
           {!filesReady && <span className="text-xs text-muted">Attach {files === 1 ? 'the file' : `the ${files} files`} first ({attached} attached).</span>}
         </div>
       ) : (
-        <div className="flex flex-wrap items-center gap-2">
-          <Button disabled={busy || blocked} onClick={() => void check()}>Check conversation</Button>
+        <>
+          <Button variant="you" disabled={busy || blocked} onClick={() => void check()}>Check in Gemini</Button>
+          <Button ref={again} disabled={busy || blocked} onClick={open}>Send again…</Button>
+          <Button variant="ghost" disabled={busy || blocked} onClick={() => void act(() => markDelivered(reply))}>It arrived</Button>
           <Button variant="ghost" onClick={() => void copy()}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? 'Copied' : 'Copy message'}</Button>
-          <Button variant="ghost" disabled={busy || blocked} onClick={() => void act(() => markDelivered(reply))}>Mark as delivered</Button>
-          <Button ref={again} variant="ghost" disabled={busy || blocked} className="ml-auto" onClick={open}>Send again…</Button>
-        </div>
-      )}
-    </section>
+        </>
+      )}>
+      <p>The connection dropped while it was sent, so Gemini may have it already. Look in the conversation before you send it again.</p>
+      {files > 0 && <p>To send it again, first attach the same {files === 1 ? 'file' : `${files} files`} in the message box.</p>}
+      {note && <p role="status" className="text-text">{note}</p>}
+    </Trouble>
   );
 }

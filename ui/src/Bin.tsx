@@ -10,7 +10,7 @@ import { Button, cx, keepFocus } from './ui';
 
 /** Rows shown before "Show all". */
 const FIRST = 8;
-const SMALL = 'h-7 px-2.5 text-xs';
+const SMALL = 'btn-sm';
 
 export function DeletedChats() {
   const projects = useApp(s => s.projects);
@@ -47,21 +47,21 @@ export function DeletedChats() {
   const more = (entries?.length ?? 0) - shown.length;
   const many = (n: number) => (n === 1 ? '1 chat' : `${n} chats`);
   return (
-    <Group title="Deleted chats" note="A deleted chat is gone from Gemini at once. Here it stays for 30 days with its messages, images and files. One you restore goes on in a new Gemini conversation.">
+    <Group title="Deleted chats" note="A deleted chat is gone from Gemini at once. Here it stays for 30 days, and one you bring back goes on in a new Gemini conversation.">
       <div ref={box} tabIndex={-1} aria-label="Deleted chats" role="group" className="divide-y divide-line outline-none">
-        {!entries && <p className="px-4 py-3.5 text-sm text-muted">Reading…</p>}
-        {entries && !entries.length && <p className="px-4 py-3.5 text-sm text-muted">Nothing here. A chat you delete can be brought back from here for 30 days.</p>}
+        {!entries && <p className="px-4 py-3.5 text-sm text-muted">Reading</p>}
+        {entries && !entries.length && <p className="px-4 py-3.5 text-sm text-muted">No deleted chats.</p>}
         {shown.map(e => {
           const chat = back[e.id], title = e.title || 'Untitled chat';
-          const where = chat ? (chat.project === PLAIN ? 'Chats' : projects.find(p => p.id === chat.project)?.name ?? 'its project') : null;
+          const where = chat ? (chat.project === PLAIN ? 'the chats without a project' : projects.find(p => p.id === chat.project)?.name ?? 'its project') : null;
           return (
             <div key={e.id} data-bin-row={e.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-2.5">
               <div className="min-w-0 flex-[1_1_260px]">
-                <p className={cx('truncate text-sm', chat ? 'text-muted' : 'text-text')}>{title}</p>
+                <p className={cx('truncate text-sm font-medium', chat ? 'text-muted' : 'text-text')}>{title}</p>
                 {asks === e.id
-                  ? <p className="mt-0.5 text-xs text-bad">Delete for good? It cannot be brought back.</p>
-                  : chat ? <p className="mt-0.5 flex items-center gap-1.5 text-xs text-text-2"><Check size={12} className="shrink-0 text-ok" aria-hidden="true" />Back in {where}</p>
-                  : <p className="mt-0.5 text-xs text-muted">{e.subagent ? 'Subagent in ' : ''}{e.project ?? 'Chats'}, {binWhen(e, now)}, {fileSize(e.bytes)}{e.subagents > 0 && ` with ${e.subagents === 1 ? '1 subagent' : `${e.subagents} subagents`}`}</p>}
+                  ? <p className="text-sm text-bad">Delete for good? It cannot be brought back.</p>
+                  : chat ? <p className="flex items-center gap-1.5 text-sm text-text-2"><Check size={12} className="shrink-0 text-ok" aria-hidden="true" />Back in {where}</p>
+                  : <p className="text-sm text-muted">{e.subagent ? 'Subagent in ' : ''}{e.project ?? (e.subagent ? 'a chat without a project' : 'Without a project')}, {binWhen(e, now)}, {fileSize(e.bytes)}{e.subagents > 0 && ` with ${e.subagents === 1 ? '1 subagent' : `${e.subagents} subagents`}`}</p>}
               </div>
               <div className="flex shrink-0 gap-1.5">
                 {chat ? <Button className={SMALL} data-open-chat={chat.id} onClick={() => void jumpToChat(chat)}>Open<span className="sr-only"> {title}</span></Button>
@@ -69,7 +69,7 @@ export function DeletedChats() {
                     <Button variant="ghost" className={SMALL} onClick={() => { setAsks(null); keepFocus(box.current, () => box.current?.querySelector<HTMLElement>(`[data-bin-row="${e.id}"] button`)); }}>Cancel</Button>
                     <Button key="sure" className={cx(SMALL, 'text-bad')} autoFocus disabled={busy} onClick={() => void remove([e.id])}>Delete for good</Button>
                   </> : <>
-                    <Button className={SMALL} disabled={busy} onClick={() => void restore(e)}><RotateCcw size={12} aria-hidden="true" />Restore<span className="sr-only"> {title}</span></Button>
+                    <Button className={SMALL} disabled={busy} onClick={() => void restore(e)}><RotateCcw size={13} aria-hidden="true" />Restore<span className="sr-only"> {title}</span></Button>
                     <Button variant="ghost" className={SMALL} disabled={busy} onClick={() => setAsks(e.id)}>Delete now<span className="sr-only"> {title}</span></Button>
                   </>}
               </div>
@@ -79,7 +79,7 @@ export function DeletedChats() {
         {(more > 0 || left.length > 0) && (
           <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
             {more > 0 && <Button variant="ghost" className={SMALL} onClick={() => setAll(true)}>Show all {entries!.length}</Button>}
-            {asks === 'all' && <p className="min-w-0 flex-1 text-right text-xs text-bad">Delete {many(left.length)} for good? {left.length === 1 ? 'It' : 'They'} cannot be brought back.</p>}
+            {asks === 'all' && <p className="min-w-0 flex-1 text-right text-sm text-bad">Delete {many(left.length)} for good? {left.length === 1 ? 'It' : 'They'} cannot be brought back.</p>}
             <div className="ml-auto flex gap-1.5">
               {asks === 'all' ? <>
                 <Button variant="ghost" className={SMALL} onClick={() => { setAsks(null); keepFocus(box.current, () => box.current?.querySelector<HTMLElement>('[data-empty-bin]')); }}>Cancel</Button>

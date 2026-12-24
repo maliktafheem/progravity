@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // Settings in the mock: what a page says when something fails, and text that must not be lost.
 import { afterEach, describe, expect, it } from 'vitest';
+import { act } from 'react';
 import type { SettingsSection } from './store';
 import { button, click, forget, press, renderApp, settle, type } from './testing/dom';
 
@@ -9,11 +10,25 @@ afterEach(() => { unmount?.(); unmount = null; forget(); });
 const open = async (search: string, section?: SettingsSection) => {
   const r = await renderApp(search);
   unmount = r.unmount;
-  if (section) { r.store.openSettings(section); await settle(); }
+  if (section) { await act(async () => { r.store.openSettings(section); }); await settle(); }
   return r;
 };
 const page = () => document.querySelector('[data-region="settings-page"]')!;
 const said = (role: 'alert' | 'status') => [...page().querySelectorAll(`[role="${role}"]`)].map(x => x.textContent).join(' ');
+
+it('explains a timed-out update check and clears it after a successful retry', async () => {
+  const { core } = await open('?s=chat', 'about');
+  core('update_check', () => ({ state: 'failed', reason: 'check_timeout' }));
+  await click(button('Check now'));
+  await settle();
+  expect(page().textContent).toContain('GitHub took too long');
+  expect(page().textContent).toContain('Could not check for updates');
+  core('update_check', () => ({ state: 'current' }));
+  await click(button('Try again'));
+  await settle();
+  expect(page().textContent).toContain('Progravity is up to date');
+  expect(page().textContent).not.toContain('GitHub took too long');
+});
 
 describe('notices in Settings', () => {
   it('show on the page they belong to, good news and problems apart, and are gone in the chat', async () => {
@@ -45,7 +60,7 @@ describe('notices in Settings', () => {
   it('a switch that could not be saved says so', async () => {
     const { core } = await open('?s=chat', 'general');
     core('settings_set', () => { throw 'The settings file could not be written.'; });
-    await click(document.querySelector('[role="switch"][aria-label="Keep running in the tray when closed"]'));
+    await click(document.querySelector('[role="switch"][aria-label="Keep running when the window is closed"]'));
     await settle();
     expect(said('alert')).toContain('The settings file could not be written.');
   });

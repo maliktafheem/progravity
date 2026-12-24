@@ -1,9 +1,9 @@
 // The tray icon's menu, in the app's own look (the core opens this page in a small frameless window
 // on right-click and destroys it when it loses focus). Nothing else of the app loads here.
 import { useEffect, useRef, useState } from 'react';
-import { AppWindow, Hand, Power } from 'lucide-react';
+import { AppWindow, Power } from 'lucide-react';
 import { bridge, type WaitingChat } from './tauri';
-import { Mark } from './ui';
+import { Mark, StatusMark } from './ui';
 
 const act = (action: 'open' | 'quit' | 'close') => { bridge.invoke('tray_action', { action }).catch(() => {}); };
 
@@ -50,16 +50,16 @@ export function Tray() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-  const item = 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-sm outline-none hover:bg-raised focus-visible:bg-raised';
+  const item = 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-sm outline-none hover:bg-nav focus-visible:bg-nav';
   return (
-    <div ref={box} role="menu" tabIndex={-1} aria-label="Progravity" className="flex flex-col gap-px bg-surface p-1.5 outline-none select-none">
-      <div className="flex items-center gap-2 px-2.5 pt-1 pb-2 text-xs font-medium text-muted"><Mark size={13} />Progravity</div>
+    <div ref={box} role="menu" tabIndex={-1} aria-label="Progravity" className="flex flex-col gap-px bg-pop p-1.5 outline-none select-none">
+      <div className="flex items-center gap-2 px-2.5 pt-1 pb-2 text-sm font-medium text-text-2"><Mark size={15} />Progravity</div>
       {waiting.length > 0 && (
         <>
           <div className="px-2.5 pb-1 text-xs text-muted">Waiting for you</div>
           {waiting.slice(0, MAX_SHOWN).map(w => (
             <button key={w.chat} type="button" role="menuitem" className={item} onClick={() => open(w.chat)}>
-              <Hand size={15} className="shrink-0 text-auto" /><span className="min-w-0 truncate">{w.title || 'Untitled chat'}</span>
+              <StatusMark status="you" size={15} /><span className="min-w-0 truncate">{w.title || 'Untitled chat'}</span>
             </button>
           ))}
           {waiting.length > MAX_SHOWN && <div className="px-2.5 py-1 text-xs text-muted">{waiting.length - MAX_SHOWN} more in the app</div>}

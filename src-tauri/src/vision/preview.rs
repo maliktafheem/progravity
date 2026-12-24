@@ -27,7 +27,7 @@ pub fn make(chat: &str, files: &[Attachment]) -> Vec<String> {
     if !plain_id(chat) { return vec![]; }
     let mut out = vec![];
     for f in files {
-        let pages = if f.name.to_lowercase().ends_with(".pdf") { render::pdf(&f.path, PAGE_WIDTH, MAX_PAGES) }
+        let pages = if f.name.to_lowercase().ends_with(".pdf") { render::pdf(&f.path, PAGE_WIDTH, 0..MAX_PAGES) }
             else if f.image { render::image(&f.path, MAX_SIDE).map(|p| vec![p]) }
             else { continue };
         let saved = pages.and_then(|pages| {
@@ -97,6 +97,13 @@ pub async fn look_image(webview: tauri::Webview, image: String) -> Result<tauri:
     let path = kept(&image).ok_or("This preview is no longer kept.")?;
     let bytes = tokio::fs::read(&path).await.map_err(|_| "This preview is no longer kept.")?;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// For the file view (files/show.rs).
+pub(crate) fn pdf_pages(path: &std::path::Path) -> Result<u32, String> { render::pdf_pages(path) }
+
+pub(crate) fn pdf_page(path: &std::path::Path, width: u32, page: u32) -> Result<Vec<u8>, String> {
+    render::pdf(path, width, page..page + 1)?.pop().ok_or_else(|| "The PDF has no such page.".into())
 }
 
 /// Remove previews `make` returned (a look that failed after all).
@@ -182,13 +189,33 @@ mod render {
         bytes(&out)
     }
 
-    /// The first `max_pages` pages of a PDF, each `width` pixels wide, as JPEGs.
-    pub fn pdf(path: &Path, width: u32, max_pages: u32) -> Result<Vec<Vec<u8>>, String> {
-        let doc = PdfDocument::LoadFromFileAsync(&file(path)?).map_err(err)?.join().map_err(err)?;
+    // Windows.Data.Pdf can retain a Direct3D device past graphics driver shutdown.
+    // Let COM release unused libraries after the document and pages drop, including on error.
+    struct PdfCleanup;
+    impl Drop for PdfCleanup {
+        fn drop(&mut self) {
+            // SAFETY: COM checks which libraries can unload and applies its normal delay.
+            unsafe { windows::Win32::System::Com::CoFreeUnusedLibraries() }
+        }
+    }
+
+    fn document(path: &Path) -> Result<PdfDocument, String> {
+        PdfDocument::LoadFromFileAsync(&file(path)?).map_err(err)?.join().map_err(err)
+    }
+
+    pub fn pdf_pages(path: &Path) -> Result<u32, String> {
+        let _cleanup = PdfCleanup;
+        document(path)?.PageCount().map_err(err)
+    }
+
+    /// These pages of a PDF (counted from 0, those it has), each `width` pixels wide, as JPEGs.
+    pub fn pdf(path: &Path, width: u32, pages: std::ops::Range<u32>) -> Result<Vec<Vec<u8>>, String> {
+        let _cleanup = PdfCleanup;
+        let doc = document(path)?;
         let options = PdfPageRenderOptions::new().map_err(err)?;
         options.SetDestinationWidth(width).map_err(err)?;
         options.SetBitmapEncoderId(BitmapEncoder::JpegEncoderId().map_err(err)?).map_err(err)?;
-        (0..doc.PageCount().map_err(err)?.min(max_pages)).map(|i| {
+        (pages.start..doc.PageCount().map_err(err)?.min(pages.end)).map(|i| {
             let out = InMemoryRandomAccessStream::new().map_err(err)?;
             doc.GetPage(i).map_err(err)?.RenderWithOptionsToStreamAsync(&out, &options).map_err(err)?.join().map_err(err)?;
             bytes(&out)
@@ -200,12 +227,34 @@ mod render {
 mod render {
     use std::path::Path;
     pub fn image(_: &Path, _: u32) -> Result<Vec<u8>, String> { Err("Previews work on Windows only.".into()) }
-    pub fn pdf(_: &Path, _: u32, _: u32) -> Result<Vec<Vec<u8>>, String> { Err("Previews work on Windows only.".into()) }
+    pub fn pdf(_: &Path, _: u32, _: std::ops::Range<u32>) -> Result<Vec<Vec<u8>>, String> { Err("Previews work on Windows only.".into()) }
+    pub fn pdf_pages(_: &Path) -> Result<u32, String> { Err("Previews work on Windows only.".into()) }
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    /// The file view's PDF: how many pages it has, and one page at a time (files/show.rs).
+    #[test]
+    fn a_pdf_shows_page_by_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.pdf");
+        let parts = ["<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 100]>>", "<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 200]>>"];
+        let mut out = String::from("%PDF-1.4\n");
+        let at: Vec<usize> = parts.iter().enumerate().map(|(i, part)| { let at = out.len(); out.push_str(&format!("{} 0 obj{part}endobj\n", i + 1)); at }).collect();
+        let table = out.len();
+        out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", parts.len() + 1));
+        for at in at { out.push_str(&format!("{at:010} 00000 n \n")); }
+        out.push_str(&format!("trailer<</Size {}/Root 1 0 R>>\nstartxref\n{table}\n%%EOF", parts.len() + 1));
+        std::fs::write(&path, out).unwrap();
+        assert_eq!(pdf_pages(&path).unwrap(), 2);
+        assert!(pdf_page(&path, 300, 1).unwrap().starts_with(&[0xFF, 0xD8]), "a JPEG");
+        assert!(pdf_page(&path, 300, 2).is_err());
+        std::fs::write(&path, "not a PDF").unwrap();
+        assert!(pdf_pages(&path).is_err());
+    }
 
     #[test]
     fn previews_a_png_scaled_down_as_a_jpeg_and_ids_stay_in_their_folder() {

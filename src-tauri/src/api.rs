@@ -392,6 +392,8 @@ pub struct Settings {
     pub notebooks: bool,
     /// Background work that ends sends the chat's next message by itself (chat/wake.rs).
     pub wake_chats: bool,
+    /// A reply that Gemini's usage limit ended goes on by itself after the reset (chat/wake.rs).
+    pub go_on_after_limit: bool,
 }
 
 fn made() -> bool { true }
@@ -441,7 +443,7 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true } }
+    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true } }
 }
 
 /// The most subagents at once: one per extra relay entry (`gemini::PAGES` is the main page and three
@@ -495,10 +497,6 @@ pub fn load_settings() -> Result<(), String> {
 pub fn settings() -> Settings {
     loaded_settings().unwrap_or_default()
 }
-
-/// Tests only: this many subagents at once, until the guard drops.
-#[cfg(test)]
-pub(crate) fn test_subagents(n: u8) -> impl Drop { test_settings(move |s| s.subagents = n) }
 
 /// Tests only: other settings, until the guard drops.
 #[cfg(test)]
@@ -628,6 +626,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     let previous = self::settings();
     let notebooks_on = settings.notebooks && !previous.notebooks;
     let more_workers = settings.subagents > previous.subagents;
+    let limit_off = previous.go_on_after_limit && !settings.go_on_after_limit;
     {
         let mut current = SETTINGS.lock().unwrap();
         settings.tray_note_shown = current.as_ref().is_some_and(|saved| saved.tray_note_shown);
@@ -644,6 +643,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
         tauri::Manager::state::<crate::server::Shared>(&app).lock().unwrap().prepare_workers(count);
     }
     if notebooks_on { crate::notebooks::kick(&app); }
+    if limit_off { crate::chat::wake::limit_off(); }
     crate::chat::interaction::wake_queue();
     Ok(())
 }

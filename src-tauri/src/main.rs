@@ -41,6 +41,7 @@ mod harness {
     pub(crate) const PROMPT_BESIDE_CHECKOUT: &str = "system-prompt.md";
 }
 mod log;
+mod main_chat;
 #[cfg(windows)]
 mod local_bridge;
 mod mcp_client;
@@ -125,7 +126,7 @@ fn main() {
         startup::startup_retry,
         accounts::accounts_get, accounts::account_add, accounts::account_switch, accounts::account_remove, accounts::account_limit_reply,
         agents::agents_list,
-        agents::agents_cancel,
+        agents::agents_go_on, agents::agents_cancel, agents::order::agents_pause, agents::order::agents_looked, agents::proposal::chat_agents_decide,
         api::chat_get, api::chat_seen, chat::recall::chat_earlier, chat::search::chat_find,
         api::chat_context,
         tools::checkpoints::chat_checkpoints, tools::checkpoints::chat_undo_edits, tools::checkpoints::checkpoints_clear,
@@ -143,6 +144,7 @@ fn main() {
         actions::action_delete, actions::action_revoke, actions::actions_suggest,
         checks::checks_list, checks::check_get, checks::checks_running,
         api::project_add,
+        main_chat::project_main, main_chat::project_main_set, main_chat::project_goal,
         api::project_context_folder_add,
         api::project_context_folder_remove,
         api::project_context_folder_open,
@@ -154,10 +156,11 @@ fn main() {
         api::data_folder_open, storage::storage_report, storage::storage_clean,
         chat::bin::bin_list, chat::bin::bin_restore, chat::bin::bin_delete,
         portable::export_save, portable::import_check, portable::import_run,
-        files::files_list, files::files_read, files::files_find,
+        files::files_list, files::files_read, files::files_find, files::show::files_image, files::show::files_page, files::show::files_open,
         git::git_status, git::git_diff, git::git_review_bundle, git::git_commit, git::git_commit_stop, git::git_suggest_message, git::git_push,
         git::git_stage_file, git::git_unstage_file, git::git_stage_hunk, git::git_unstage_hunk,
         git::git_worktree_create, git::git_worktree_handoff, git::git_worktree_remove,
+        git::prs::pr_status, git::prs::git_branch_create, git::prs::pr_open, git::prs::pr_comment, git::prs::pr_collect, git::prs::watch::pr_watch,
         agent_files::instructions_get_global, agent_files::instructions_set_global,
         agent_files::instructions_open_global, agent_files::instructions_get_local,
         agent_files::instructions_set_local, agent_files::context::agent_files_status,
@@ -720,7 +723,7 @@ fn show_main(app: &AppHandle) {
 /// a new tunnel (new URL) means a new entry.
 async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: tokio::sync::mpsc::Receiver<accounts::Request>) -> Result<(), Reason> {
     connect::status(app, "starting");
-    startup::work(app, startup::connection_step(app), "Starting the local tool server", 5);
+    startup::work(app, startup::connection_step(app), "Starting the project tools", 5);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|_| Reason::LocalServerFailed)?;
     let port = listener.local_addr().map_err(|_| Reason::LocalServerFailed)?.port();
     let router = server::loopback_router(conn.clone(), port);

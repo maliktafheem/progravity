@@ -74,9 +74,9 @@ fn write_app_state(
 ) {
     if let Some(connection) = connection {
         let kind = if connection.stable {
-            "stable relay"
+            "stable address"
         } else {
-            "quick tunnel"
+            "temporary address"
         };
         writeln!(
             report,
@@ -333,7 +333,7 @@ mod tests {
             &events,
         );
         for expected in [
-            "Connection: stable relay",
+            "Connection: stable address",
             "Accounts: 1",
             "Relay script: 2",
             "Cloudflare token kept: yes",

@@ -1184,16 +1184,16 @@ $$";
         assert_eq!(p[7], json!({ "s": "3.85", "m": tex("3.85") }));
         assert_eq!(parse_inline("It costs $5 and $10 a month."), vec![json!({ "s": "It costs $5 and $10 a month." })], "money stays text");
 
-        let md = "| Axis | Milestones |\n|---|---|\n| **1. Provable PnP** | • **RED-PRO** (Cohen et al., *SIAM JIS* 2021)<br>• $D_\\sigma(x)$ |";
+        let md = "| Axis | Milestones |\n|---|---|\n| **1. Proven limits** | • **Method A** (Smith et al., *Journal A* 2021)<br>• $D_\\sigma(x)$ |";
         let table = &markdown_to_blocks(md)[0];
-        assert_eq!(table["rows"], json!([["Axis", "Milestones"], ["1. Provable PnP", "• RED-PRO (Cohen et al., SIAM JIS 2021)\n• D_\\sigma(x)"]]));
+        assert_eq!(table["rows"], json!([["Axis", "Milestones"], ["1. Proven limits", "• Method A (Smith et al., Journal A 2021)\n• D_\\sigma(x)"]]));
         let cell = &table["cells"][1][1];
         assert_eq!(cell[0], json!({ "s": "• " }));
-        assert_eq!(cell[1], json!({ "s": "RED-PRO", "b": true }));
-        assert_eq!(cell[3], json!({ "s": "SIAM JIS", "i": true }));
+        assert_eq!(cell[1], json!({ "s": "Method A", "b": true }));
+        assert_eq!(cell[3], json!({ "s": "Journal A", "i": true }));
         assert_eq!(cell[5], json!({ "s": "\n", "br": true }), "<br> is a line break, not text");
         assert_eq!(cell[7]["m"][0], "math");
-        assert_eq!(table["cells"][1][0], json!([{ "s": "1. Provable PnP", "b": true }]));
+        assert_eq!(table["cells"][1][0], json!([{ "s": "1. Proven limits", "b": true }]));
     }
 
     #[test]
@@ -1392,7 +1392,7 @@ $$";
             { "t": "p", "c": [{ "s": "converges if " }, { "s": r"\mu < \frac{2}{0.27}", "code": true }, { "s": " and " }, { "s": "Pz = q", "code": true },
                 { "s": "; from $4$ to $3.85$ costs $5" }, { "s": r"C:\Users\x", "code": true }] },
             { "t": "code", "lang": "LaTeX", "s": r"\min_x f(x)" },
-            { "t": "table", "rows": [["Axis", "Work"], ["**1. PnP**", "• **RED-PRO** (*SIAM* 2021)<br>• $D_\\sigma$"]] },
+            { "t": "table", "rows": [["Axis", "Work"], ["**1. Limits**", "• **Method A** (*Journal* 2021)<br>• $D_\\sigma$"]] },
         ]);
         upgrade(&mut old);
         let p = old[0]["c"].as_array().unwrap();
@@ -1406,9 +1406,9 @@ $$";
         assert_eq!(p[8], json!({ "s": " costs $5" }), "money stays text");
         assert_eq!(p[9], json!({ "s": r"C:\Users\x", "code": true }), "a path is not maths");
         assert_eq!(old[1]["t"], "math");
-        assert_eq!(old[2]["rows"], json!([["Axis", "Work"], ["1. PnP", "• RED-PRO (SIAM 2021)\n• D_\\sigma"]]));
-        assert_eq!(old[2]["cells"][1][0], json!([{ "s": "1. PnP", "b": true }]));
-        assert_eq!(old[2]["cells"][1][1][1], json!({ "s": "RED-PRO", "b": true }));
+        assert_eq!(old[2]["rows"], json!([["Axis", "Work"], ["1. Limits", "• Method A (Journal 2021)\n• D_\\sigma"]]));
+        assert_eq!(old[2]["cells"][1][0], json!([{ "s": "1. Limits", "b": true }]));
+        assert_eq!(old[2]["cells"][1][1][1], json!({ "s": "Method A", "b": true }));
         assert_eq!(old[2]["cells"][0][0], json!([{ "s": "Axis" }]));
         let mut sup = json!([{ "s": "P^3", "code": true }, { "s": "snake_case", "code": true }, { "s": "D^{-1} = D^T", "code": true }]);
         upgrade(&mut sup);

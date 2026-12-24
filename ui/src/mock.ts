@@ -1,7 +1,7 @@
 // A stand-in for the Rust core, used only by `npm run dev` outside the app (never in a build), to
 // render every state for design review: ?s=welcome|new|chat|live|ask|question|plan|queue|settings[&section=…]&theme=light|dark
 // ?harness=running|paused|failed|done|result|start: a Harness² run in the panel, its result, or the start dialog (&data=worst: long paths).
-import type { AppState, Bridge, Chat, ChatSummary, CheckResult, CoreSettings, OpenAsk, HarnessRun, Input, Modes, PermissionRulesSnapshot, ProjectAction, Queued, ToolEvent, Perm, BinEntry, FoundMessages, ImportCheck, ImportChoices, Imported, CommandSummary, Wakes } from './tauri';
+import type { AppState, AgentInfo, Bridge, FileShown, Chat, ChatSummary, CheckResult, CoreSettings, OpenAsk, HarnessRun, Input, Modes, PermissionRulesSnapshot, ProjectAction, Queued, ToolEvent, Perm, BinEntry, FoundMessages, ImportCheck, ImportChoices, Imported, CommandSummary, PrCheck, PrComment, PrWatch, Pulls, Wakes } from './tauri';
 import { COMMAND_ASKS, plainText, searchWords, stepArg, typedText } from './logic';
 
 const MIN = 60_000;
@@ -34,10 +34,12 @@ const projects = pick([
   { id: 'p1', name: 'benachrichtigungseinstellungen-migrationswerkzeug', path: 'C:\\Users\\Aleksandra Wiśniewska-Kowalczyk\\OneDrive - Northwind Industries Holdings\\Documents\\GitHub\\benachrichtigungseinstellungen-migrationswerkzeug' },
   { id: 'p2', name: 'jo', path: 'D:\\jo' },
 ]);
+// ?main: the first project has a main chat and a goal (&main=empty: nothing said in it yet, and no goal).
+if (params.has('main')) Object.assign(projects[0], { main_chat: params.get('main') === 'empty' ? 'c0' : 'c1', ...(params.get('main') !== 'empty' ? { goal: 'Get the shop ready for launch' } : {}) });
 // The built-in home of chats without a project (store.rs PLAIN), always there.
 const plainProject = { id: 'chats', name: 'Chats', path: 'C:\\Users\\dev\\.progravity\\chats', plain: true };
 const chats: ChatSummary[] = [
-  { id: 'c1', project: 'p1', title: pick('Add a --json flag to the export command', 'Fix bartholomew.fitzgerald@northwind-industries-holdings.example.com getting duplicate invoices after the Q3 migration'), updated: now - 3 * MIN },
+  { id: 'c1', project: 'p1', title: pick('Add a --json flag to the export command', 'Fix bartholomew.fitzgerald@northwind-industries-holdings.example.com getting duplicate invoices after the Q3 migration'), updated: now - 3 * MIN, waiting: ['question', 'plan', 'step'].includes(scene) || params.has('list') },
   { id: 'c2', project: 'p1', title: pick('Why does the date parser fail on 29 Feb?', 'Hi'), updated: now - 5 * 60 * MIN, interrupted: params.has('interrupted'), archived: params.has('archived') }, // ?chat=c2&archived: an archived chat, open
   { id: 'c3', project: 'p1', title: pick('Explain the tax rounding rules', '为什么二月二十九日的发票导出会失败'), updated: now - 2 * 24 * 60 * MIN, pinned: params.has('organize') },
   { id: 'c4', project: 'p2', title: pick('Make the gallery load lazily', '<script>alert(1)</script> shows up in the PDF preview'), updated: now - 9 * 24 * 60 * MIN, waiting: params.has('waiting'), interrupted: params.has('interrupted'), unread: params.has('unread') },
@@ -45,6 +47,9 @@ const chats: ChatSummary[] = [
   { id: 'c6', project: 'chats', title: pick('Best way to store passwords in 2026?', 'Сравнение библиотек для работы с часовыми поясами в Rust, Go и Python с учётом високосных секунд'), updated: now - 20 * MIN },
   ...(worst ? Array.from({ length: 30 }, (_, i) => ({ id: `cw${i}`, project: 'p2', title: `Spike ${i + 1}: 👩🏽‍💻 try the ${['canvas', 'WebGL', 'SVG'][i % 3]} renderer`, updated: now - (60 + i) * 24 * 60 * MIN })) : []),
 ];
+
+if (params.get('main')) chats.unshift({ id: 'c0', project: 'p1', title: 'Main chat', updated: now });
+else if (params.has('main')) chats[0].title = 'Main chat';
 
 // ?unreadable: the file of c3 is damaged, so the chat is listed and cannot be opened.
 if (params.has('unreadable')) Object.assign(chats[2], { unread_file: `The chat "${chats[2].title}" could not be read: its file is damaged, and there is no good copy of it. The file was left as it is: C:\\Users\\Sam\\.progravity\\history\\chats\\Qm7TxPz4LkVa.json` });
@@ -128,23 +133,23 @@ const messages: Record<string, Chat['messages']> = {
 // A research answer as Gemini writes them (?chat=c3, second reply): maths in $…$ and $$…$$, a numbered list
 // that goes on after a formula, aligned equations, a table with bold, italics, <br> and maths in its cells, a quote,
 // a task list and struck text. The blocks are src-tauri's own parser output (gemini/blocks.rs) for that Markdown.
-messages.c3 = [...messages.c3, { role: 'user', text: 'Review the solver section and what changed since.' }, { id: 'r3b', role: 'gemini', mode: 'Neon', blocks: [{"c": [{"s": "1. What the method does"}], "l": 2, "t": "h"}, {"c": [{"s": "The solver alternates two steps on the image "}, {"m": ["math", {}, ["mi", {}, "x"]], "s": "x"}, {"s": ": a "}, {"b": true, "s": "data step"}, {"s": " that solves "}, {"m": ["math", {}, ["mi", {}, "P"], ["mi", {}, "z"], ["mo", {}, "="], ["mi", {}, "q"]], "s": "Pz = q"}, {"s": ", where "}, {"m": ["math", {}, ["mi", {}, "P"], ["mo", {}, "="], ["mfrac", {}, ["mrow", {}, ["msup", {}, ["mi", {}, "H"], ["mi", {}, "T"]], ["mi", {}, "H"]], ["msup", {}, ["mi", {}, "σ"], ["mn", {}, "2"]]], ["mo", {}, "+"], ["mi", {}, "λ"], ["mi", {}, "I"]], "s": "P = \\frac{H^T H}{\\sigma^2} + \\lambda I"}, {"s": ", and a "}, {"b": true, "s": "denoising step"}, {"s": " "}, {"m": ["math", {}, ["mi", {}, "f"], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"]], "s": "f(x)"}, {"s": "."}], "t": "p"}, {"items": [[{"b": true, "s": "Step-size limit:"}, {"s": " The iterations converge only if "}, {"m": ["math", {}, ["mi", {}, "μ"], ["mo", {}, "<"], ["mfrac", {}, ["mn", {}, "2"], ["mrow", {}, ["msub", {}, ["mi", {}, "λ"], ["mrow", {}, ["mspace", {}], ["mi", {}, "max"]]], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "P"], ["mo", {"stretchy": "false"}, ")"]]]], "s": "\\mu < \\frac{2}{\\lambda_{\\max}(P)}"}, {"s": ". With "}, {"m": ["math", {}, ["msup", {}, ["mi", {}, "σ"], ["mn", {}, "2"]], ["mo", {}, "="], ["mn", {}, "4"]], "s": "\\sigma^2 = 4"}, {"s": " and "}, {"m": ["math", {}, ["mi", {}, "λ"], ["mo", {}, "="], ["mn", {}, "0.02"]], "s": "\\lambda = 0.02"}, {"s": ", the bound is:"}]], "t": "ol"}, {"m": ["math", {"display": "block"}, ["msub", {}, ["mi", {}, "μ"], ["mrow", {}, ["mspace", {}], ["mi", {}, "max"]]], ["mo", {}, "="], ["mfrac", {}, ["mn", {}, "2"], ["mn", {}, "0.27"]], ["mo", {}, "≈"], ["mn", {}, "7.41"]], "s": "\\mu_{\\max} = \\frac{2}{0.27} \\approx 7.41", "t": "math"}, {"items": [[{"b": true, "s": "Why runs diverged:"}, {"s": " dropping "}, {"m": ["math", {}, ["msup", {}, ["mi", {}, "σ"], ["mn", {}, "2"]]], "s": "\\sigma^2"}, {"s": " from "}, {"m": ["math", {}, ["mn", {}, "4"]], "s": "4"}, {"s": " to "}, {"m": ["math", {}, ["mn", {}, "3.85"]], "s": "3.85"}, {"s": " lowers the bound below "}, {"m": ["math", {}, ["mi", {}, "μ"], ["mo", {}, "="], ["mn", {}, "7.25"]], "s": "\\mu = 7.25"}, {"s": ", so the run diverges."}], [{"b": true, "s": "A better solver:"}, {"s": " for a shift-invariant blur "}, {"m": ["math", {}, ["mi", {}, "H"]], "s": "H"}, {"s": ", solve "}, {"m": ["math", {}, ["mi", {}, "P"], ["mi", {}, "z"], ["mo", {}, "="], ["mi", {}, "q"]], "s": "Pz = q"}, {"s": " in one step with the 2-D FFT, in "}, {"m": ["math", {}, ["mi", {}, "O"], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "N"], ["mspace", {"width": "0.1667em"}], ["mrow", {}, ["mrow", {}, ["mspace", {}], ["mi", {}, "log"]], ["mo", {"lspace": "0.1667em"}, "⁡"], ["mi", {}, "N"]], ["mo", {"stretchy": "false"}, ")"]], "s": "O(N \\log N)"}, {"s": "."}]], "start": 2, "t": "ol"}, {"c": [{"s": "The update is"}], "t": "p"}, {"m": ["math", {"display": "block"}, ["mtable", {"displaystyle": "true", "scriptlevel": "0"}, ["mtr", {}, ["mtd", {"style": "text-align: right;justify-items: end;padding-right: 0;"}, ["msub", {}, ["mi", {}, "z"], ["mi", {}, "k"]]], ["mtd", {"style": "text-align: left;justify-items: start;padding-left: 0;"}, ["mo", {}, "="], ["msub", {}, ["mi", {}, "z"], ["mrow", {}, ["mi", {}, "k"], ["mo", {"lspace": "0", "rspace": "0"}, "−"], ["mn", {}, "1"]]], ["mo", {}, "−"], ["mi", {}, "μ"], ["mspace", {"width": "0.16666667em"}], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "P"], ["msub", {}, ["mi", {}, "z"], ["mrow", {}, ["mi", {}, "k"], ["mo", {"lspace": "0", "rspace": "0"}, "−"], ["mn", {}, "1"]]], ["mo", {}, "−"], ["mi", {}, "q"], ["mo", {"stretchy": "false"}, ")"]]], ["mtr", {}, ["mtd", {"style": "text-align: right;justify-items: end;padding-right: 0;"}, ["msub", {}, ["mi", {}, "x"], ["mrow", {}, ["mi", {}, "k"], ["mo", {"lspace": "0", "rspace": "0"}, "+"], ["mn", {}, "1"]]]], ["mtd", {"style": "text-align: left;justify-items: start;padding-left: 0;"}, ["mo", {}, "="], ["mrow", {}, ["mrow", {}, ["mspace", {}], ["mi", {}, "arg"]], ["mo", {"lspace": "0.1667em"}, "⁡"], ["mrow", {}, ["munder", {}, ["mrow", {}, ["mspace", {}], ["mi", {}, "min"]], ["mi", {}, "x"]], ["mo", {"lspace": "0.1667em"}, "⁡"], ["mfrac", {"displaystyle": "false"}, ["mn", {}, "1"], ["mn", {}, "2"]]]], ["mo", {"lspace": "0", "rspace": "0", "stretchy": "false"}, "‖"], ["mi", {}, "x"], ["mo", {}, "−"], ["msub", {}, ["mi", {}, "z"], ["mi", {}, "k"]], ["msubsup", {}, ["mo", {"lspace": "0", "rspace": "0", "stretchy": "false"}, "‖"], ["mn", {}, "2"], ["mn", {}, "2"]], ["mo", {}, "+"], ["mi", {}, "λ"], ["mspace", {"width": "0.16666667em"}], ["mi", {}, "r"], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"]]]]], "s": "\\begin{aligned}\nz_k &= z_{k-1} - \\mu\\,(P z_{k-1} - q) \\\\\nx_{k+1} &= \\arg\\min_x \\tfrac{1}{2}\\|x - z_k\\|_2^2 + \\lambda\\, r(x)\n\\end{aligned}", "t": "math"}, {"t": "hr"}, {"c": [{"s": "What changed since 2021"}], "l": 3, "t": "h"}, {"cells": [[[{"s": "Axis"}], [{"s": "Key work"}], [{"s": "What it means here"}]], [[{"b": true, "s": "Provable PnP"}], [{"s": "• "}, {"b": true, "s": "RED-PRO"}, {"s": " (Cohen et al., "}, {"i": true, "s": "SIAM JIS"}, {"s": " 2021)"}, {"br": true, "s": "\n"}, {"s": "• "}, {"b": true, "s": "Prox-PnP"}, {"s": " (Hurault et al., "}, {"i": true, "s": "ICLR"}, {"s": " 2022)"}], [{"s": "Defines "}, {"m": ["math", {}, ["msub", {}, ["mi", {}, "D"], ["mi", {}, "σ"]], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"], ["mo", {}, "="], ["mi", {}, "x"], ["mo", {}, "−"], ["mo", {}, "∇"], ["msub", {}, ["mi", {}, "g"], ["mi", {}, "σ"]], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"]], "s": "D_\\sigma(x) = x - \\nabla g_\\sigma(x)"}, {"s": ", so convergence holds."}]], [[{"b": true, "s": "Diffusion priors"}], [{"s": "• "}, {"b": true, "s": "DiffPIR"}, {"s": " ("}, {"i": true, "s": "CVPR"}, {"s": " 2023)"}, {"br": true, "s": "\n"}, {"s": "• "}, {"b": true, "s": "RED-diff"}, {"s": " ("}, {"i": true, "s": "ICLR"}, {"s": " 2024)"}], [{"s": "Sharper results, but can invent detail in the null space of "}, {"m": ["math", {}, ["mi", {}, "H"]], "s": "H"}, {"s": "."}]]], "rows": [["Axis", "Key work", "What it means here"], ["Provable PnP", "• RED-PRO (Cohen et al., SIAM JIS 2021)\n• Prox-PnP (Hurault et al., ICLR 2022)", "Defines D_\\sigma(x) = x - \\nabla g_\\sigma(x), so convergence holds."], ["Diffusion priors", "• DiffPIR (CVPR 2023)\n• RED-diff (ICLR 2024)", "Sharper results, but can invent detail in the null space of H."]], "t": "table"}, {"c": [{"b": true, "s": "Note:"}, {"s": " report the final iterate, not the best PSNR across iterations; the best one is chosen with the ground truth."}], "t": "quote"}, {"items": [[{"s": "☑ Read the paper"}], [{"s": "☐ Re-run the results table on the standard benchmark"}]], "t": "ul"}, {"c": [{"s": "Run the check with "}, {"code": true, "s": "python eval.py --images set12"}, {"s": ", then compare against "}, {"del": true, "s": "29.93 dB"}, {"s": " "}, {"b": true, "s": "30.00 dB"}, {"s": "."}], "t": "p"}] }];
+messages.c3 = [...messages.c3, { role: 'user', text: 'Review the forecast section and what changed since.' }, { id: 'r3b', role: 'gemini', mode: 'Neon', blocks: [{"c": [{"s": "1. What the method does"}], "l": 2, "t": "h"}, {"c": [{"s": "The solver alternates two steps on the forecast "}, {"m": ["math", {}, ["mi", {}, "x"]], "s": "x"}, {"s": ": a "}, {"b": true, "s": "fitting step"}, {"s": " that solves "}, {"m": ["math", {}, ["mi", {}, "P"], ["mi", {}, "z"], ["mo", {}, "="], ["mi", {}, "q"]], "s": "Pz = q"}, {"s": ", where "}, {"m": ["math", {}, ["mi", {}, "P"], ["mo", {}, "="], ["mfrac", {}, ["mrow", {}, ["msup", {}, ["mi", {}, "H"], ["mi", {}, "T"]], ["mi", {}, "H"]], ["msup", {}, ["mi", {}, "σ"], ["mn", {}, "2"]]], ["mo", {}, "+"], ["mi", {}, "λ"], ["mi", {}, "I"]], "s": "P = \\frac{H^T H}{\\sigma^2} + \\lambda I"}, {"s": ", and a "}, {"b": true, "s": "smoothing step"}, {"s": " "}, {"m": ["math", {}, ["mi", {}, "f"], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"]], "s": "f(x)"}, {"s": "."}], "t": "p"}, {"items": [[{"b": true, "s": "Step-size limit:"}, {"s": " The iterations converge only if "}, {"m": ["math", {}, ["mi", {}, "μ"], ["mo", {}, "<"], ["mfrac", {}, ["mn", {}, "2"], ["mrow", {}, ["msub", {}, ["mi", {}, "λ"], ["mrow", {}, ["mspace", {}], ["mi", {}, "max"]]], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "P"], ["mo", {"stretchy": "false"}, ")"]]]], "s": "\\mu < \\frac{2}{\\lambda_{\\max}(P)}"}, {"s": ". With "}, {"m": ["math", {}, ["msup", {}, ["mi", {}, "σ"], ["mn", {}, "2"]], ["mo", {}, "="], ["mn", {}, "4"]], "s": "\\sigma^2 = 4"}, {"s": " and "}, {"m": ["math", {}, ["mi", {}, "λ"], ["mo", {}, "="], ["mn", {}, "0.02"]], "s": "\\lambda = 0.02"}, {"s": ", the bound is:"}]], "t": "ol"}, {"m": ["math", {"display": "block"}, ["msub", {}, ["mi", {}, "μ"], ["mrow", {}, ["mspace", {}], ["mi", {}, "max"]]], ["mo", {}, "="], ["mfrac", {}, ["mn", {}, "2"], ["mn", {}, "0.27"]], ["mo", {}, "≈"], ["mn", {}, "7.41"]], "s": "\\mu_{\\max} = \\frac{2}{0.27} \\approx 7.41", "t": "math"}, {"items": [[{"b": true, "s": "Why runs diverged:"}, {"s": " dropping "}, {"m": ["math", {}, ["msup", {}, ["mi", {}, "σ"], ["mn", {}, "2"]]], "s": "\\sigma^2"}, {"s": " from "}, {"m": ["math", {}, ["mn", {}, "4"]], "s": "4"}, {"s": " to "}, {"m": ["math", {}, ["mn", {}, "3.85"]], "s": "3.85"}, {"s": " lowers the bound below "}, {"m": ["math", {}, ["mi", {}, "μ"], ["mo", {}, "="], ["mn", {}, "7.25"]], "s": "\\mu = 7.25"}, {"s": ", so the run diverges."}], [{"b": true, "s": "A better solver:"}, {"s": " for a pattern that repeats "}, {"m": ["math", {}, ["mi", {}, "H"]], "s": "H"}, {"s": ", solve "}, {"m": ["math", {}, ["mi", {}, "P"], ["mi", {}, "z"], ["mo", {}, "="], ["mi", {}, "q"]], "s": "Pz = q"}, {"s": " in one step with the 2-D FFT, in "}, {"m": ["math", {}, ["mi", {}, "O"], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "N"], ["mspace", {"width": "0.1667em"}], ["mrow", {}, ["mrow", {}, ["mspace", {}], ["mi", {}, "log"]], ["mo", {"lspace": "0.1667em"}, "⁡"], ["mi", {}, "N"]], ["mo", {"stretchy": "false"}, ")"]], "s": "O(N \\log N)"}, {"s": "."}]], "start": 2, "t": "ol"}, {"c": [{"s": "The update is"}], "t": "p"}, {"m": ["math", {"display": "block"}, ["mtable", {"displaystyle": "true", "scriptlevel": "0"}, ["mtr", {}, ["mtd", {"style": "text-align: right;justify-items: end;padding-right: 0;"}, ["msub", {}, ["mi", {}, "z"], ["mi", {}, "k"]]], ["mtd", {"style": "text-align: left;justify-items: start;padding-left: 0;"}, ["mo", {}, "="], ["msub", {}, ["mi", {}, "z"], ["mrow", {}, ["mi", {}, "k"], ["mo", {"lspace": "0", "rspace": "0"}, "−"], ["mn", {}, "1"]]], ["mo", {}, "−"], ["mi", {}, "μ"], ["mspace", {"width": "0.16666667em"}], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "P"], ["msub", {}, ["mi", {}, "z"], ["mrow", {}, ["mi", {}, "k"], ["mo", {"lspace": "0", "rspace": "0"}, "−"], ["mn", {}, "1"]]], ["mo", {}, "−"], ["mi", {}, "q"], ["mo", {"stretchy": "false"}, ")"]]], ["mtr", {}, ["mtd", {"style": "text-align: right;justify-items: end;padding-right: 0;"}, ["msub", {}, ["mi", {}, "x"], ["mrow", {}, ["mi", {}, "k"], ["mo", {"lspace": "0", "rspace": "0"}, "+"], ["mn", {}, "1"]]]], ["mtd", {"style": "text-align: left;justify-items: start;padding-left: 0;"}, ["mo", {}, "="], ["mrow", {}, ["mrow", {}, ["mspace", {}], ["mi", {}, "arg"]], ["mo", {"lspace": "0.1667em"}, "⁡"], ["mrow", {}, ["munder", {}, ["mrow", {}, ["mspace", {}], ["mi", {}, "min"]], ["mi", {}, "x"]], ["mo", {"lspace": "0.1667em"}, "⁡"], ["mfrac", {"displaystyle": "false"}, ["mn", {}, "1"], ["mn", {}, "2"]]]], ["mo", {"lspace": "0", "rspace": "0", "stretchy": "false"}, "‖"], ["mi", {}, "x"], ["mo", {}, "−"], ["msub", {}, ["mi", {}, "z"], ["mi", {}, "k"]], ["msubsup", {}, ["mo", {"lspace": "0", "rspace": "0", "stretchy": "false"}, "‖"], ["mn", {}, "2"], ["mn", {}, "2"]], ["mo", {}, "+"], ["mi", {}, "λ"], ["mspace", {"width": "0.16666667em"}], ["mi", {}, "r"], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"]]]]], "s": "\\begin{aligned}\nz_k &= z_{k-1} - \\mu\\,(P z_{k-1} - q) \\\\\nx_{k+1} &= \\arg\\min_x \\tfrac{1}{2}\\|x - z_k\\|_2^2 + \\lambda\\, r(x)\n\\end{aligned}", "t": "math"}, {"t": "hr"}, {"c": [{"s": "What changed since 2021"}], "l": 3, "t": "h"}, {"cells": [[[{"s": "Axis"}], [{"s": "Key work"}], [{"s": "What it means here"}]], [[{"b": true, "s": "Proven limits"}], [{"s": "• "}, {"b": true, "s": "Fixed step"}, {"s": " (Smith et al., "}, {"i": true, "s": "Journal A"}, {"s": " 2021)"}, {"br": true, "s": "\n"}, {"s": "• "}, {"b": true, "s": "Line search"}, {"s": " (Lee et al., "}, {"i": true, "s": "Conference B"}, {"s": " 2022)"}], [{"s": "Defines "}, {"m": ["math", {}, ["msub", {}, ["mi", {}, "D"], ["mi", {}, "σ"]], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"], ["mo", {}, "="], ["mi", {}, "x"], ["mo", {}, "−"], ["mo", {}, "∇"], ["msub", {}, ["mi", {}, "g"], ["mi", {}, "σ"]], ["mo", {"stretchy": "false"}, "("], ["mi", {}, "x"], ["mo", {"stretchy": "false"}, ")"]], "s": "D_\\sigma(x) = x - \\nabla g_\\sigma(x)"}, {"s": ", so convergence holds."}]], [[{"b": true, "s": "Learned models"}], [{"s": "• "}, {"b": true, "s": "Model one"}, {"s": " ("}, {"i": true, "s": "Conference C"}, {"s": " 2023)"}, {"br": true, "s": "\n"}, {"s": "• "}, {"b": true, "s": "Model two"}, {"s": " ("}, {"i": true, "s": "Conference B"}, {"s": " 2024)"}], [{"s": "Closer results, but can invent values where nothing was measured by "}, {"m": ["math", {}, ["mi", {}, "H"]], "s": "H"}, {"s": "."}]]], "rows": [["Axis", "Key work", "What it means here"], ["Proven limits", "• RED-PRO (Smith et al., Journal A 2021)\n• Prox-PnP (Lee et al., Conference B 2022)", "Defines D_\\sigma(x) = x - \\nabla g_\\sigma(x), so convergence holds."], ["Learned models", "• DiffPIR (Conference C 2023)\n• RED-diff (Conference B 2024)", "Closer results, but can invent values where nothing was measured by H."]], "t": "table"}, {"c": [{"b": true, "s": "Note:"}, {"s": " report the last round, not the best one; picking the best needs the right answer."}], "t": "quote"}, {"items": [[{"s": "☑ Read the paper"}], [{"s": "☐ Re-run the results table on the standard benchmark"}]], "t": "ul"}, {"c": [{"s": "Run the check with "}, {"code": true, "s": "python eval.py --year 2025"}, {"s": ", then compare against "}, {"del": true, "s": "29.93 %"}, {"s": " "}, {"b": true, "s": "30.00 %"}, {"s": "."}], "t": "p"}] }];
 
 // Deep research (2026-12-20): one finished, then a /deepresearch plan waiting for Start, Change or Cancel.
-const researchQuestion = 'What changed in plug-and-play image restoration since 2021, for a method that uses RED with a learned denoiser and a gradient inner solver? Compare provably convergent PnP, diffusion priors and test-time adaptation; for each, what a first paper could build on.';
+const researchQuestion = 'What changed in electronic invoicing in Europe since 2021, for a small tool that exports invoices? Compare the formats, the countries that require one and the free validators; for each, what the tool would need.';
 messages.c3 = [...messages.c3,
-  { role: 'user', text: `${COMMAND_ASKS.research[1]}Benchmarks for deblurring since 2022` },
+  { role: 'user', text: `${COMMAND_ASKS.research[1]}Tax rounding rules by country since 2022` },
   { id: 'r3c', role: 'gemini', mode: 'Neon', blocks: [{ t: 'p', c: [{ s: 'The research is done: the report is saved with its sources.' }] }],
-    tools: [{ name: 'deep_research', args: { question: 'Benchmarks for deblurring since 2022', path: 'docs/research/deblurring-benchmarks.md' }, ok: true,
-      summary: 'Report saved, 41 sources', saved: 'docs/research/deblurring-benchmarks.md',
-      research: { id: 'rs0', state: 'done', sources: 41, question: 'Benchmarks for deblurring since 2022',
-        plan: 'Deblurring benchmarks since 2022\n(1) List the standard and new deblurring benchmarks.\n(2) Compare their blur models and metrics.\n(3) Note which recent papers report on each.' } }] },
-  { role: 'user', text: `${COMMAND_ASKS.research[1]}What changed in plug-and-play restoration since 2021` },
+    tools: [{ name: 'deep_research', args: { question: 'Tax rounding rules by country since 2022', path: 'docs/research/tax-rounding.md' }, ok: true,
+      summary: 'Report saved, 41 sources', saved: 'docs/research/tax-rounding.md',
+      research: { id: 'rs0', state: 'done', sources: 41, question: 'Tax rounding rules by country since 2022',
+        plan: 'Tax rounding rules since 2022\n(1) List the countries that set a rounding rule.\n(2) Compare rounding by line and by total.\n(3) Note what changed and when.' } }] },
+  { role: 'user', text: `${COMMAND_ASKS.research[1]}What changed in electronic invoicing since 2021` },
   { id: 'r3d', role: 'gemini', mode: 'Neon', blocks: [{ t: 'p', c: [{ s: 'Gemini drafted a research plan. Start it, or change it first.' }] }],
-    tools: [{ name: 'deep_research', args: { question: researchQuestion, path: 'docs/research/pnp-since-2021.md', files: ['paper.pdf'] }, ok: true,
+    tools: [{ name: 'deep_research', args: { question: researchQuestion, path: 'docs/research/e-invoicing-since-2021.md', files: ['formats.pdf'] }, ok: true,
       summary: 'Research plan ready',
-      research: { id: 'rs1', state: 'plan', question: researchQuestion, files: ['paper.pdf'], changes: ['also cover Equivariant PnP'],
-        plan: 'Plug-and-play image restoration since 2021\n(1) Find provably convergent PnP and RED methods published since 2021, such as RED-PRO and Prox-PnP, and what they assume about the denoiser.\n(2) Survey diffusion and flow priors for inverse problems (DiffPIR, RED-diff, PnP-Flow) and how they handle hallucination.\n(3) Look into Equivariant PnP and test-time adaptation under mismatched blur.\n(4) Compare reported results on CBSD68, Set12 and realistic blur sets.\n(5) Identify open problems a first paper could address, building on adaptive dictionary priors.' } }] },
+      research: { id: 'rs1', state: 'plan', question: researchQuestion, files: ['formats.pdf'], changes: ['also cover credit notes'],
+        plan: 'Electronic invoicing in Europe since 2021\n(1) Find the invoice formats in use, such as UBL and Factur-X, and what each one requires.\n(2) Survey the countries that require electronic invoices, with the dates and the kinds of business.\n(3) Look into credit notes and corrections in each format.\n(4) Compare the free validators and what they check.\n(5) Identify the smallest set of fields an export from a small tool would need.' } }] },
 ];
 
 // A chat that moved to a fresh Gemini conversation (?chat=c2), with text between a reply's steps.
@@ -191,10 +196,10 @@ const modes: Modes = {
 // Design review of the activity panel's subagents (?agents): one per state that reads differently. With
 // ?stopped the chat's own reply was stopped while they go on, and a message goes out beside them;
 // &beside=auto: they work in that mode, so a message in another one waits for them.
-const agents = [
-  { handle: 'agent-1', status: 'done', task: 'Check which tests cover the CSV writer', steps: 5, model: 'Neon High', chat: 'a1', result: 'Only export.test.ts covers it; the JSON path has no test yet.' },
-  { handle: 'agent-2', status: 'running', task: 'Find other callers of formatRow', steps: 3, model: 'Neon High', chat: 'a2', recent_steps: ['Read src/report.ts'] },
-  { handle: 'agent-3', status: 'queued', task: 'Draft the changelog entry', steps: 0, waiting: 'Waiting for Gemini to connect.' },
+const agents: AgentInfo[] = [
+  { handle: 'agent-1', status: 'done', name: 'Test coverage', task: 'Check which tests cover the CSV writer', steps: 5, ms: 252_000, model: 'Neon High', chat: 'a1', result: 'Only export.test.ts covers it; the JSON path has no test yet.' },
+  { handle: 'agent-2', status: 'running', name: 'Callers of formatRow', task: 'Find other callers of formatRow', steps: 3, model: 'Neon High', chat: 'a2', recent_steps: ['read_file src/report.ts: 88 lines'] },
+  { handle: 'agent-3', status: 'queued', name: 'Changelog entry', task: 'Draft the changelog entry', steps: 0, waiting: 'Waiting for Gemini to connect.' },
 ];
 messages.a2 = [
   { role: 'user', text: 'Find every caller of formatRow and say which would break if it returned JSON. Read only; change nothing.' },
@@ -245,6 +250,16 @@ const detachedAsks: OpenAsk[] = [
   { chat: 'c1', turn: 21, detached: true, ask: { id: 21, kind: 'call', tool: 'exec_command', args: { cmd: 'npm test -- report', yield_ms: 10000 }, left_ms: 95_000, worker: 'agent-1' } },
   { chat: 'c1', turn: 22, detached: true, ask: { id: 22, kind: 'call', tool: 'write_file', args: { path: 'CHANGELOG.md', content: '## Unreleased\n\n- `export --json`\n' }, left_ms: 110_000, worker: 'agent-2' } },
 ];
+if (params.has('threads')) detachedAsks.splice(0, 2, { chat: 'c1', turn: 31, detached: true, ask: { id: 31, kind: 'call', tool: 'exec_command', stays: true, args: { cmd: 'npx tsx scripts/release-notes.ts --write', purpose: 'Writes the draft of the release notes.' }, left_ms: 95_000, worker: 'agent-3' } });
+
+// ?late: the user was away, so Gemini ended its reply without an answer to one step, which still waits.
+if (params.has('late')) {
+  const waits = { name: 'exec_command', args: { cmd: 'npm install --save-dev csv-parse' }, ok: false, summary: 'Waits for you', waits: 'step-1', ms: 45_000 };
+  messages.c1 = [...messages.c1, { role: 'user', text: 'Read the old exports back in as well.' },
+    { id: 'rl', role: 'gemini', tools: [{ name: 'read_file', args: { path: 'package.json' }, ok: true, summary: '41 lines', ms: 40 }, waits],
+      blocks: [{ t: 'p', c: [{ s: 'Reading them back needs the package csv-parse. Installing it waits for your permission.' }] }], mode: '4 Hydrogen Low · Ask first', done: now }];
+  detachedAsks.splice(0, 2, { chat: 'c1', turn: 2 ** 40 + 41, detached: true, ask: { id: 41, kind: 'call', tool: 'exec_command', args: waits.args, waits: 'step-1' } });
+}
 
 // ?earlier[=N]: chat c1 is long, and 74 (or N) older messages are kept outside it.
 const OLDER = params.has('earlier') ? Number(params.get('earlier')) || 74 : 0;
@@ -265,6 +280,38 @@ function saidIn(m: Chat['messages'][number]): string[] {
 }
 
 /** The messages that hold every word, the newest of each chat. ?found=busy|older|none|error shows a state of the search. */
+const wait = (ms: number) => new Promise(done => setTimeout(done, ms));
+let prNow = params.has('pr') ? params.get('pr') || 'open' : 'none';
+let prWatch: PrWatch | null = null;
+const prNote = (id: number, more: Partial<PrComment>): PrComment => ({
+  id, kind: 'line', author: 'mara-lind', member: true, mine: false, text: '', cut: false, path: 'src/commands/export.ts', line: 48,
+  at: new Date(Date.now() - (40 - id) * 3_600_000).toISOString(), answers: null, resolved: false, ...more,
+});
+const PR_COMMENTS: PrComment[] = [
+  prNote(1, { text: 'Name this `writeRows`, please.', line: 12, resolved: true }),
+  prNote(2, { text: 'Renamed.', author: 'you', mine: true, line: 12, answers: 1, resolved: true }),
+  prNote(3, { text: 'This reads the whole table before it writes the first row. With the 2 GB sample from the docs it needs 6 GB of memory here.\n\nCould the writer take rows as they come, like `csv.ts` does?' }),
+  prNote(4, { kind: 'talk', path: null, line: null, resolved: null, author: 'drive-by-dan', member: false, text: 'Nice! Would love this in the next release.' }),
+];
+/** What GitHub says of the branch in the scene `?pr=…`. */
+function mockPulls(look: boolean): Pulls {
+  if (prNow === 'none') return { state: 'none' };
+  if (prNow === 'off' && !look) return { state: 'off', repo: 'acme/invoice-cli' };
+  if (prNow === 'notool') return { state: 'no_tool' };
+  if (prNow === 'signedout') return { state: 'signed_out' };
+  if (prNow === 'noaccess') return { state: 'no_access', repo: 'acme/invoice-cli' };
+  const at = { state: 'ready' as const, repo: 'acme/invoice-cli', public: false, into: 'acme/invoice-cli', base: 'main', branch: 'feat/json-export', head: 'abc1234' };
+  if (prNow === 'main') return { ...at, branch: 'main', pr: null, offer: null };
+  if (prNow === 'offer') return { ...at, pr: null, offer: { title: 'Json export', body: '- Add a --json flag to export\n- Test the JSON writer', commits: 2 } };
+  const check = (name: string, state: PrCheck['state']): PrCheck => ({ name, state, url: 'https://github.com/acme/invoice-cli/actions/runs/7/job/1' });
+  const checks = prNow === 'draft' ? [] : prNow === 'passed' || prNow === 'merged' ? [check('lint', 'passed'), check('linux', 'passed'), check('windows', 'passed')]
+    : [check('windows', 'failed'), check('macos', 'running'), check('lint', 'passed'), check('linux', 'passed'), check('docs', 'skipped')];
+  return { ...at, offer: null, pr: {
+    number: 18, title: 'Add a JSON export', url: 'https://github.com/acme/invoice-cli/pull/18', state: prNow === 'merged' ? 'merged' : prNow === 'draft' ? 'draft' : 'open', base: 'main',
+    conflicts: prNow === 'draft' ? null : false, here: prNow === 'open' ? 'ahead' : 'same', checks, comments: prNow === 'draft' ? [] : [...PR_COMMENTS], more_comments: false,
+    approved: prNow === 'passed' ? ['mara-lind'] : [], changes_asked: prNow === 'open' ? ['mara-lind'] : [], watch: prWatch,
+  } };
+}
 function findMessages(query: string): FoundMessages | Promise<never> {
   const how = params.get('found'), words = searchWords(query);
   if (how === 'busy') return new Promise<never>(() => {});
@@ -339,6 +386,85 @@ if (background != null) {
         blocks: [{ t: 'p' as const, c: [{ s: 'The build failed on one type error in ' }, { s: 'export.ts', code: true }, { s: '. I fixed it and started the build again.' }] }] }])];
   if (background === 'queued') inputs[scene] = { queue: [{ id: 'w1', kind: 'message', text: 'From the app', config, background: { wake: news } },
     { id: 'm1', kind: 'message', text: 'Then update the README section on exports', config }], steering: [], paused: null, request: null };
+}
+
+// ?limit: the usage limit cut the last reply off, and it goes on at 18:40.
+const resets = () => new Date(new Date().setHours(18, 40, 0, 0)).getTime();
+if (params.has('limit') && scene === 'chat') {
+  messages.c1 = [...messages.c1, { role: 'user', text: 'Now do the same for the import command, with tests.' },
+    { id: 'rz', role: 'gemini', mode: '4 Hydrogen Low · Ask first', time: now - 9 * MIN, done: now - 6 * MIN, tools: tools.slice(0, 3), blocks: [], error: "Gemini usage limit: You've reached your usage limit. Limit resets at 6:40 PM." }];
+  inputs[scene] = { queue: [{ id: 'z1', kind: 'message', text: 'From the app', config, background: { wake: [{ text: 'The usage limit cut the last reply off.', limit: true }] } }], steering: [], paused: null, request: null };
+}
+
+// ?list: Gemini proposes four subagents for a big job, and nothing runs before Start.
+if (params.has('list')) {
+  const planned = [
+    { name: 'Fix checkout', brief: 'Find out why checkout is slow and fix it.\nMeasure it before and after with scripts/bench.mjs, and keep the prices exact.', model: 'Neon', level: 'High' },
+    { name: 'Checkout test', brief: 'Add a test that fails when checkout asks for a price twice.', after: [0], model: 'Neon', level: 'High' },
+    { name: 'Mobile layout', brief: 'Make the shop work on a phone from 360 px, starting with the cart.', model: 'Neon', level: 'High' },
+    { name: 'Release notes', brief: 'Draft the release notes from the last tag and what the other three changed.', after: [0, 2], model: 'Hydrogen', level: 'Low' }];
+  messages.c1 = [...messages.c1, { role: 'user', text: 'Get the shop ready for launch on Friday.' },
+    { id: 'rl', role: 'gemini', mode: 'Neon High · Ask first', time: now - 3 * MIN, done: now - 2 * MIN,
+      tools: [tools[0], { name: 'propose_agents', args: { agents: planned }, ok: true, summary: '4 subagents proposed', requestId: 'l1' }],
+      blocks: [{ t: 'p', c: [{ s: 'Four things stand between the shop and Friday. Checkout comes first, because it loses orders today.' }] }] }];
+  inputs[scene] = { queue: [], steering: [], paused: null, request: { id: 'l1', reply: 'rl', config, kind: 'agents', agents: planned } };
+}
+
+// ?threads: a reply that started five subagents, one in each state, and the report of the first.
+if (params.has('threads')) {
+  const start = (n: number, name: string, brief: string): ToolEvent => ({ name: 'start_agent', args: { name, brief }, ok: true, summary: `agent-${n} queued` });
+  messages.c1 = [...messages.c1, { role: 'user', text: 'Checkout feels slow. Fix it, add a test, and get the release notes ready too.' },
+    { id: 'rq', role: 'gemini', mode: 'Neon High · Ask first', time: now - 9 * MIN, done: now - 8 * MIN,
+      tools: [start(1, 'Fix checkout', 'Find out why checkout is slow and fix it.'), start(2, 'Checkout test', 'Add a test.'), start(3, 'Release notes', 'Draft the notes.'), start(4, 'Update the docs', 'Update the docs.'), start(5, 'Load test', 'Measure checkout under load.')],
+      blocks: [{ t: 'p', c: [{ s: 'On it. The cart asks for every price twice, so I start with that. You can go on writing here.' }] }] },
+    { role: 'user', text: 'From the app', wake: [{ text: 'Fix checkout is done after 4 min.' }] },
+    { id: 'rw', role: 'gemini', mode: 'Neon High · Ask first', time: now - 4 * MIN, done: now - 4 * MIN + 12_000,
+      blocks: [{ t: 'p', c: [{ s: 'Checkout is fast again: 340 ms instead of 2.1 s. The change is in ' }, { s: 'src/cart.ts', code: true }, { s: '. The test is next.' }] }] }];
+  agents.splice(0, 3,
+    { handle: 'agent-1', status: 'done', name: 'Fix checkout', task: 'Find out why checkout is slow and fix it.', steps: 12, ms: 252_000, model: 'Neon High', chat: 'a1', result: 'The cart asked for every price twice.' },
+    { handle: 'agent-2', status: 'running', name: 'Checkout test', task: 'Add a test.', steps: 3, model: 'Neon High', chat: 'a2', recent_steps: ['exec_command npm test -- checkout: exit 0'] },
+    { handle: 'agent-3', status: 'running', name: 'Release notes', task: 'Draft the notes.', steps: 2, model: 'Neon High', chat: 'a2', recent_steps: ['read_file CHANGELOG.md: 210 lines'] },
+    { handle: 'agent-4', status: 'queued', name: 'Update the docs', task: 'Update the docs.', steps: 0, waiting: 'Starts after Checkout test.' },
+    { handle: 'agent-5', status: 'interrupted', name: 'Load test', task: 'Measure checkout under load.', steps: 4, chat: 'a1', error: 'The app closed while this subagent worked, so it stopped there. It goes on after the user pressed Continue.' });
+}
+
+// ?made: a script left a spreadsheet, a PDF and a chart; Gemini wrote a report. &file=<path> opens one.
+if (params.has('made')) messages.c1 = [...messages.c1, { role: 'user', text: 'Turn the November invoices into something for the board: the numbers, a chart and a short report.' },
+  { id: 'rm', role: 'gemini', mode: 'Neon High · Accept edits', time: now - 9 * MIN, done: now - 6 * MIN, made: ['reports/november.xlsx', 'reports/november.pdf', 'reports/revenue.svg'],
+    tools: [{ name: 'exec_command', args: { cmd: 'python scripts/board_report.py --month 2026-11' }, ok: true, summary: 'exit 0', ms: 4_100 },
+      { name: 'write_file', args: { path: 'reports/summary.md' }, ok: true, summary: '+14 −0', detail: '--- a/reports/summary.md\n+++ b/reports/summary.md\n@@ -0,0 +1 @@\n+# November' }],
+    blocks: [{ t: 'p', c: [{ s: 'Revenue grew 12 % to $48,200. The numbers, the chart and a one-page report are ready.' }] }] }];
+const board = {
+  sheets: [
+    { name: 'By customer', more: false, formulas: true, drawings: true, rows: [['Customer', 'Invoices', 'Revenue', 'Share', 'Last invoice'],
+      ['Harbor Bikes', '14', '$18,450.00', '38.3%', '2026-11-28'], ['Nordlicht Studio', '9', '$12,900.50', '26.8%', '2026-11-30'], ['Kite & Co', '21', '$9,120.00', '18.9%', '2026-11-19'],
+      ['Tern Travel', '6', '$7,729.50', '16.0%', '2026-11-25'], [], ['Total', '=SUM(B2:B5)', '=SUM(C2:C5)']] },
+    { name: 'By week', more: false, formulas: false, drawings: false, rows: [['Week', 'Revenue'], ['45', '$9,800.00'], ['46', '$11,250.00'], ['47', '$12,400.00'], ['48', '$14,750.00']] }],
+  blocks: [{ t: 'h' as const, l: 1, c: [{ s: 'November' }] }, { t: 'p' as const, c: [{ s: 'Revenue grew ' }, { s: '12 %', b: true }, { s: ' to $48,200, the best month of the year.' }] },
+    { t: 'h' as const, l: 2, c: [{ s: 'What stood out' }] }, { t: 'ul' as const, items: [[{ s: 'Harbor Bikes ordered twice as often as in October.' }], [{ s: 'Two invoices are more than 30 days late.' }]] },
+    { t: 'table' as const, rows: [['Month', 'Revenue'], ['October', '$43,000'], ['November', '$48,200']] }],
+  chart: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" font-family="sans-serif" font-size="14"><rect width="640" height="360" fill="#fff"/><text x="40" y="36" font-size="18">Revenue by week</text>${
+    [98, 112, 124, 148].map((h, i) => `<rect x="${70 + i * 140}" y="${310 - h * 1.6}" width="80" height="${h * 1.6}" rx="4" fill="#4477cc"/><text x="${110 + i * 140}" y="332" text-anchor="middle" fill="#555">Week ${45 + i}</text>`).join('')}</svg>`,
+};
+const SOURCE = "import { load } from '../load';\nimport { writeCsv } from '../writers/csv';\n\nexport function register(cli) {\n  cli.command('export')\n    .option('--json', 'write JSON instead of CSV')\n    .action(async (opts) => { /* … */ });\n}\n";
+/** A project file as the core shows it (files/show.rs). */
+function shownFile(path: string): FileShown {
+  const file = { text: '', truncated: false, size: 18_400, opens: true };
+  if (path.endsWith('.xlsx')) return { ...file, kind: 'table', sheets: board.sheets };
+  if (path.endsWith('.pdf')) return { ...file, kind: 'pdf', pages: 3, size: 240_000 };
+  if (path.endsWith('.svg')) return { ...file, kind: 'image' };
+  if (path.endsWith('summary.md')) return { ...file, kind: 'rich', text: '# November\n\nRevenue grew **12 %** to $48,200, the best month of the year.\n', blocks: board.blocks };
+  if (path.endsWith('.pptx')) return { ...file, kind: 'other', note: 'Progravity does not show this kind of file.' };
+  return { ...file, opens: false, kind: 'text', size: 5_400, text: SOURCE };
+}
+async function pdfPage(page: number): Promise<ArrayBuffer> {
+  const c = document.createElement('canvas'), g = c.getContext?.('2d');
+  if (!g) return new ArrayBuffer(0);
+  [c.width, c.height] = [700, 990];
+  g.fillStyle = '#fff'; g.fillRect(0, 0, 700, 990); g.fillStyle = '#222';
+  g.font = '28px sans-serif'; g.fillText(['November for the board', 'By customer', 'Late invoices'][page] ?? '', 70, 110);
+  g.fillStyle = '#ccc'; for (let i = 0; i < 18; i++) g.fillRect(70, 160 + i * 34, 420 + (i * 97) % 140, 10);
+  return new Promise(done => c.toBlob(b => void b!.arrayBuffer().then(done), 'image/jpeg'));
 }
 
 // ?watch: a dev server that Gemini watches, and a reply that a line of it started.
@@ -488,9 +614,12 @@ const handlers: Record<string, (args: never) => unknown> = {
   command_stop: ({ id }: { id: number }) => { const c = commandList.find(x => x.id === id); if (c) c.stopped = true; },
   // ?undo (on the default chat): r1's edits have a checkpoint; the first undo meets a later save.
   chat_checkpoints: ({ chat }: { chat: string }) => (chat === 'c1' && scene !== 'uncertain' ? ['r1'] : []),
-  chat_undo_edits: ({ force }: { force?: boolean }) => {
+  chat_undo_edits: ({ chat, reply, replace }: { chat: string; reply: string; replace?: string[] }) => {
+    const gone = (paths: string[]) => emit('chat-undone', { chat, replies: { [reply]: Object.fromEntries(paths.map(p => [p, reply])) } });
+    gone(['src/lib/write-json.ts', 'README.md', ...(replace ?? [])]);
+    if (replace) return replace.map(path => ({ path, status: 'restored' }));
     const rows = [
-      { path: 'src/commands/export.ts', status: force ? 'restored' : 'conflict' },
+      { path: 'src/commands/export.ts', status: 'conflict' },
       { path: 'src/lib/write-json.ts', status: 'restored' },
       { path: 'README.md', status: 'unchanged' },
     ];
@@ -519,7 +648,8 @@ const handlers: Record<string, (args: never) => unknown> = {
         emit('chat-organized', viewed);
       }
     },
-    chat_get: ({ id }: { id: string }) => unreadable(id) ?? ({ ...(chats.find(c => c.id === id) ?? { id, project: 'p1', title: id, updated: now }), messages: messages[id] ?? [], ...(id === 'c1' && OLDER ? { recall_archived: OLDER } : {}), input: id === 'c1' ? inputs[scene] : undefined, ...(id === 'c1' && params.has('asks') ? { asks: detachedAsks } : {}),
+    chat_get: ({ id }: { id: string }) => unreadable(id) ?? ({ ...(chats.find(c => c.id === id) ?? { id, project: 'p1', title: id, updated: now }), messages: messages[id] ?? [], ...(id === 'c1' && OLDER ? { recall_archived: OLDER } : {}), input: id === 'c1' ? inputs[scene] : undefined, ...(id === 'c1' && (params.has('asks') || params.has('late')) ? { asks: detachedAsks } : {}),
+      ...(id === 'c1' && params.has('limit') ? { wakes: { chat: 'c1', pending: true, held: null, row: 5, limit: true } } : {}),
       ...(id === 'c1' && background ? { wakes: { chat: 'c1', pending: true, held: background === 'queued' ? null : background as Wakes['held'], row: 5 } } : {}) }),
     chat_earlier: ({ before = OLDER, after = 0 }: { before?: number; after?: number }) => {
       const from = Math.max(after, before - 50);
@@ -537,18 +667,18 @@ const handlers: Record<string, (args: never) => unknown> = {
     const ids = ['connection', 'engine', 'signin', 'tools', 'models'] as const;
     return {
       ready: false, started_ms: l === 'line' ? Date.now() - 10_000 : Date.now() + 600_000,
-      ...(l === 'fatal' ? { fatal: { title: 'Could not restart Progravity', detail: 'Progravity could not finish waiting for its previous browser, so restart Progravity when that browser closes.', reason: 'previous_browser_running' as const, action: 'restart' as const } } : {}),
-      ...(l === 'damaged' ? { fatal: { title: 'Could not load connection.json', detail: 'A Progravity data file is damaged, so preserve it and restore a valid copy before restarting Progravity.', reason: 'saved_state_corrupt' as const, action: 'restart' as const, file: 'connection.json' as const } } : {}),
+      ...(l === 'fatal' ? { fatal: { title: 'Could not restart Progravity', detail: 'The browser from the last start is still closing. Wait a moment, then restart Progravity.', reason: 'previous_browser_running' as const, action: 'restart' as const } } : {}),
+      ...(l === 'damaged' ? { fatal: { title: 'Could not load connection.json', detail: 'A Progravity data file is damaged. Keep it, put a good copy in its place, then restart Progravity.', reason: 'saved_state_corrupt' as const, action: 'restart' as const, file: 'connection.json' as const } } : {}),
       steps: ids.map((id, i) => i < at ? { id, status: 'done' } : i > at ? { id, status: 'waiting' }
-        : l === 'signin' ? { id, status: 'needs_user', action: 'sign_in', reason: 'sign_in_required', detail: 'Gemini needs your Google sign-in, so sign in in Gemini’s window.' }
-        : l === 'robot' ? { id, status: 'needs_user', action: 'robot_check', reason: 'robot_check', detail: 'Google needs you to complete its robot check in Gemini’s window.' }
-        : l === 'setup' ? { id, status: 'needs_user', action: 'setup', reason: 'cloudflared_missing', detail: 'The quick tunnel program is missing, so open Connection settings to set up a stable address.' }
-        : l === 'failed' ? { id, status: 'failed', action: 'retry', reason: 'tunnel_unavailable', detail: 'The quick tunnel did not become reachable, so check your internet connection and retry.' }
+        : l === 'signin' ? { id, status: 'needs_user', action: 'sign_in', reason: 'sign_in_required', detail: 'Gemini needs your Google sign-in. Sign in in Gemini’s window.' }
+        : l === 'robot' ? { id, status: 'needs_user', action: 'robot_check', reason: 'robot_check', detail: 'Google wants to check you are not a robot. Answer it in Gemini’s window.' }
+        : l === 'setup' ? { id, status: 'needs_user', action: 'setup', reason: 'cloudflared_missing', detail: 'The program for the temporary address is missing. Reinstall Progravity, or set up a stable address in Connection settings.' }
+        : l === 'failed' ? { id, status: 'failed', action: 'retry', reason: 'tunnel_unavailable', detail: 'The temporary address could not be reached. Check your internet connection, then press Try again.' }
         : { id, status: 'running' }),
     };
   },
     startup_quit: () => undefined,
-    diagnostic_report: () => 'Progravity (preview)\nConnection: quick tunnel\nAccounts: 1\n',
+    diagnostic_report: () => 'Progravity (preview)\nConnection: temporary address\nAccounts: 1\n',
     startup_restart: () => undefined,
     startup_without_file: () => undefined,
     startup_retry: () => undefined,
@@ -602,6 +732,15 @@ const handlers: Record<string, (args: never) => unknown> = {
     account_switch: ({ id }: { id: string }) => ({ ...accounts, activeId: (accounts.activeId = id) }),
     account_limit_reply: () => undefined, chat_compact: () => undefined,
     // As the core does: Skip takes the request away, Remove and Steer now take the queued message away.
+    chat_agents_decide: ({ chat, requestId, keep }: { chat: string; requestId: string; keep: number[] | null }) => {
+      const input = store.useApp.getState().input, list = input?.request?.kind === 'agents' ? input.request.agents : [];
+      const started = (keep ?? []).map((i, n) => ({ handle: `agent-${n + 1}`, status: n ? 'queued' : 'running', name: list[i].name, task: list[i].brief, steps: 0 }) as typeof agents[number]);
+      agents.splice(0, agents.length, ...started);
+      for (const agent of started) emit('agent', { parent: chat, agent });
+      const last = messages.c1.at(-1)!, step = { ...last.tools!.at(-1)!, summary: keep ? `${started.map(a => a.handle).join(', ')} started` : 'Not started', requestId };
+      emit('chat-tool-updated', { chat, reply: last.id!, tool: step });
+      emit('chat-input', { chat, input: { ...input!, request: null } });
+    },
     chat_request_dismiss: () => { const i = store.useApp.getState().input; if (i) store.useApp.setState({ input: { ...i, request: null } }); },
     chat_queue_edit: ({ id, text }: { id: string; text: string | null }) => {
       const i = store.useApp.getState().input; if (!i) return;
@@ -626,8 +765,8 @@ const handlers: Record<string, (args: never) => unknown> = {
         preview: q.text, position: 0, config, attachment_names: q.files ?? [] }));
       return {
         ...(params.has('agents') && !open.running ? { agents: { chat: 'c1', permission: (params.get('beside') ?? 'ask') as Perm } } : {}),
-        paused: params.get('upnext') === 'paused' ? 'The app restarted. Resume the queue when ready.' : null,
-        held_until: params.get('upnext') === 'held' ? new Date(new Date().setHours(18, 40, 0, 0)).getTime() : null,
+        paused: params.get('upnext') === 'paused' ? 'The app restarted. Press Continue to send what waits.' : null,
+        held_until: params.get('upnext') === 'held' || params.has('limit') ? resets() : null,
         items: items.map((q, i) => ({ ...q, position: i + 1 })),
       };
     },
@@ -648,7 +787,7 @@ const handlers: Record<string, (args: never) => unknown> = {
     tray_waiting: () => chats.filter(chat => chat.waiting).map(chat => ({ chat: chat.id, title: chat.title })),
   // ?update: a newer version waits; ?update=failed: the last check failed; ?update=busy: Restart is refused.
   update_status: () => params.get('update') === 'failed' ? { state: 'failed', reason: 'offline' }
-    : params.has('update') ? { state: 'available', version: '0.9.0', notes: 'Commands that outlive their turn now stop by themselves.\nNarrow windows keep the Send button in view.', date: '2026-12-12T09:00:00Z' }
+    : params.has('update') ? { state: 'available', version: '1.2.0', notes: 'Commands that outlive their turn now stop by themselves.\nNarrow windows keep the Send button in view.', date: '2026-12-12T09:00:00Z' }
     : { state: 'current' },
   update_check: () => ({ state: 'current' }),
   update_install: () => {
@@ -656,7 +795,7 @@ const handlers: Record<string, (args: never) => unknown> = {
     let percent = 0;
     const tick = setInterval(() => { percent += 20; emit('update-status', percent > 100 ? { state: 'ready' } : { state: 'downloading', percent }); if (percent > 100) clearInterval(tick); }, 400);
   },
-    settings_get: () => ({ settings: coreSettings, gpuNow: false, subagentsAvailable: params.has('agents') }),
+    settings_get: () => ({ settings: coreSettings, gpuNow: false, subagentsAvailable: params.has('agents') || params.has('threads') }),
     settings_set: ({ settings }: { settings: CoreSettings }) => { coreSettings = { ...settings, closeToTray: settings.closeToTray ?? true }; },
     data_folder_open: () => {},
     // &term=busy: a dev server still printing (closing asks first); &term=exited: the shell ended, with Restart.
@@ -673,6 +812,25 @@ const handlers: Record<string, (args: never) => unknown> = {
     // &term=busy: the shell's job runs a program; &term=guess: the core cannot tell, so the output decides.
     terminal_busy: () => params.get('term') === 'guess' ? null : params.get('term') === 'busy',
     terminal_close: () => {},
+    project_main: ({ project }: { project: string }) => {
+      const p = state.projects.find(x => x.id === project)!;
+      const found = chats.find(c => c.id === p.main_chat);
+      if (found) return found;
+      const created = { id: `main-${project}`, project, title: 'Main chat', updated: Date.now() };
+      chats.unshift(created);
+      p.main_chat = created.id;
+      return created;
+    },
+    project_main_set: ({ project, chat }: { project: string; chat: string | null }) => {
+      const p = state.projects.find(x => x.id === project)!;
+      p.main_chat = chat ?? undefined;
+      return { ...p };
+    },
+    project_goal: ({ project, goal }: { project: string; goal: string }) => {
+      const p = state.projects.find(x => x.id === project)!;
+      p.goal = goal.trim() || undefined;
+      return { ...p };
+    },
     project_context_folder_add: ({ project, path }: { project: string; path: string }) => {
       const p = state.projects.find(x => x.id === project);
       if (!p) throw new Error('That project no longer exists.');
@@ -723,7 +881,12 @@ const handlers: Record<string, (args: never) => unknown> = {
       errors: [],
     }),
     mcp_server_refresh: ({ name }: { name: string }) => ({ name, source: 'global', enabled: true, running: false, tools: [], error: null }),
-    schedules_list: () => [],
+    // ?schedules: one that runs daily with its last runs, one paused.
+    schedules_list: () => (!params.has('schedules') ? [] : [
+      { id: 's1', project: 'p1', name: 'Morning test sweep', prompt: 'Run the tests and the type check. Tell me what broke since yesterday, with the commit that did it, and change nothing.', kind: 'turn', permission: 'plan', cadence: { type: 'daily', hour: 9, minute: 0 }, enabled: true, last_run_at: now - 5 * 60 * MIN, next_run_at: now + 19 * 60 * MIN, last_chat: 'c2', last_status: 'finished',
+        history: [{ at: now - 53 * 60 * MIN, chat: null, status: 'skipped', error: 'Gemini was not connected.' }, { at: now - 29 * 60 * MIN, chat: 'c2', status: 'failed', error: 'The usage limit was reached.' }, { at: now - 5 * 60 * MIN, chat: 'c2', status: 'finished', error: null }] },
+      { id: 's2', project: 'p2', name: 'Weekly dependency look', prompt: 'List outdated dependencies and what each update would change.', kind: 'turn', permission: 'ask', cadence: { type: 'weekly', weekday: 1, hour: 8, minute: 30 }, enabled: false, last_run_at: null, next_run_at: null, last_chat: null, last_status: null, history: [] },
+    ]) as never,
     // &older adds an earlier finished run still waiting for a decision (PR #11 finding 3).
     harness_run_list: () => harnessScene && harnessScene !== 'start' ? [harnessRun(), ...(params.has('older') ? [{
       ...harnessRun(), id: 'run0', task: 'Fix the date parser so ISO week numbers round-trip', created_at: now - 2 * 24 * 60 * MIN,
@@ -797,7 +960,7 @@ const handlers: Record<string, (args: never) => unknown> = {
     },
     attach_add: ({ paths }: { paths: string[] }) => ({ files: paths.map((p, i) => ({ id: `d${Date.now()}${i}`, name: p.split(/[\\/]/).pop()!, size: 1000, image: false })), refused: [] }),
     attach_read: () => { throw new Error('no preview in the mock'); },
-    agents_list: ({ chat }: { chat: string }) => (params.has('agents') && chat === 'c1' ? agents : []),
+    agents_list: ({ chat }: { chat: string }) => ((params.has('agents') || params.has('threads')) && chat === 'c1' ? agents : []),
     // As the core does: a queued one ends at once, a running one a moment later.
     agents_cancel: ({ chat, handle }: { chat: string; handle: string | null }) => {
       const tell = (a: typeof agents[number], status: string) => emit('agent', { parent: chat, agent: { ...a, chat: undefined, status } });
@@ -805,6 +968,19 @@ const handlers: Record<string, (args: never) => unknown> = {
         tell(a, a.status === 'queued' ? 'cancelled' : 'stopping');
         setTimeout(() => tell(a, 'cancelled'), 600);
       }
+    },
+    // A running one finishes its step first.
+    agents_pause: ({ chat, paused }: { chat: string; paused: boolean }) => {
+      for (const a of agents.filter(a => ['queued', 'running'].includes(a.status) || a.paused)) {
+        a.paused = paused;
+        if (!paused) { a.status = a.handle === 'agent-4' ? 'queued' : 'running'; a.error = undefined; }
+        else if (a.status === 'running') setTimeout(() => { if (a.paused) emit('agent', { parent: chat, agent: Object.assign(a, { status: 'interrupted', chat: a.chat }) }); }, 600);
+        emit('agent', { parent: chat, agent: { ...a } });
+      }
+    },
+    agents_looked: ({ chat, handle }: { chat: string; handle: string }) => {
+      const a = agents.find(a => a.handle === handle);
+      if (a) emit('agent', { parent: chat, agent: { ...Object.assign(a, { looked: true }) } });
     },
     project_open: () => undefined,
     // Git for the panel (?git): a feature branch with uncommitted work and a comparison with main.
@@ -830,6 +1006,20 @@ const handlers: Record<string, (args: never) => unknown> = {
         { path: 'src/writers/csv.ts -> src/writers/table.ts', status: 'R', added: 0, removed: 0, binary: false },
       ] },
     } : { repo: false }),
+    // The pull request of the branch (?git&pr=off|offer|main|draft|open|passed|merged|notool|signedout|noaccess); ?pr alone: open.
+    pr_status: ({ look }: { look: boolean }) => mockPulls(look),
+    pr_open: async () => { await wait(400); prNow = 'draft'; return { number: 18, url: 'https://github.com/acme/invoice-cli/pull/18' }; },
+    pr_comment: async ({ text, answers }: { text: string; answers?: number }) => {
+      await wait(300);
+      const to = PR_COMMENTS.find(c => c.id === answers);
+      PR_COMMENTS.push({ ...PR_COMMENTS[0], id: 100 + PR_COMMENTS.length, kind: to ? 'line' : 'talk', author: 'you', mine: true, member: true, text, path: to?.path ?? null, line: to?.line ?? null, answers: answers ?? null, resolved: null, at: new Date().toISOString() });
+    },
+    pr_collect: ({ seenIn, number, comments }: { seenIn?: string; number: number; comments: number[] }) => ({
+      chat: seenIn ?? chats[0].id,
+      entry: { id: 'pr1', command: comments.length ? `Comment from pull request #${number}` : `Failed checks of pull request #${number}`, exit_code: null, output: 'Failed on commit 4ee4aed: windows', truncated: false, duration_ms: 900, time: Date.now(), included: true, page: `https://github.com/acme/invoice-cli/pull/${number}` },
+    }),
+    pr_watch: ({ chat, on }: { chat: string; on: boolean }) => { prWatch = on ? { chat, on: true, phase: 'told', trouble: null } : null; },
+    git_branch_create: () => { prNow = 'offer'; },
     git_stage_file: () => null,
     git_unstage_file: () => null,
     git_stage_hunk: () => null,
@@ -877,7 +1067,10 @@ const handlers: Record<string, (args: never) => unknown> = {
     files_find: ({ query }: { query: string }) => ({ truncated: false, paths: ['src/commands/export.ts', 'src/commands/import.ts', 'test/export.test.ts', 'src/writers/csv.ts'].filter(p => [...query].every(c => p.includes(c))) }),
     files_list: ({ dir }: { dir?: string }) => ({ truncated: false, entries: dir ? [{ name: 'export.ts', dir: false, size: 5_400, dimmed: false }, { name: 'import.ts', dir: false, size: 2_100, dimmed: false }]
       : [{ name: 'node_modules', dir: true, size: 0, dimmed: true }, { name: 'src', dir: true, size: 0, dimmed: false }, { name: 'test', dir: true, size: 0, dimmed: false }, { name: 'package.json', dir: false, size: 812, dimmed: false }, { name: 'README.md', dir: false, size: 3_900, dimmed: false }] }),
-    files_read: () => ({ text: "import { load } from '../load';\nimport { writeCsv } from '../writers/csv';\n\nexport function register(cli) {\n  cli.command('export')\n    .option('--json', 'write JSON instead of CSV')\n    .action(async (opts) => { /* … */ });\n}\n", truncated: false, size: 5_400 }),
+    files_read: ({ path }: { path: string }) => shownFile(path),
+    files_image: () => new TextEncoder().encode(board.chart).buffer,
+    files_page: ({ page }: { page: number }) => pdfPage(page),
+    files_open: () => undefined,
     git_diff: () => ({ text: tools[4].detail ?? '', truncated: false }),
   };
   const store = await import('./store');
@@ -927,7 +1120,7 @@ const handlers: Record<string, (args: never) => unknown> = {
   if (params.has('modelmenu')) setTimeout(() => document.querySelector<HTMLElement>('[data-model-menu]')?.click(), 900);
   if (params.has('modemenu')) setTimeout(() => document.querySelector<HTMLElement>('[data-mode-menu]')?.click(), 900);
   // &picked: three chats selected in the sidebar, with the bar for Move to project and Archive.
-  // ?find=words or &palette=words: what the sidebar or Ctrl+K finds, also in messages; &openfound opens the first one.
+  // &palette=words: what Search (Ctrl+K) finds, also in messages; &openfound opens the first one.
   const type = (field: HTMLInputElement | null, text: string) => {
     if (!field) return;
     field.focus();
@@ -935,18 +1128,23 @@ const handlers: Record<string, (args: never) => unknown> = {
     field.dispatchEvent(new Event('input', { bubbles: true }));
   };
   if (params.has('palette')) setTimeout(() => { store.setPalette(true); setTimeout(() => type(document.querySelector('[role="dialog"] input'), params.get('palette')!), 100); }, 500);
-  if (params.has('find')) setTimeout(() => type(document.querySelector('#search'), params.get('find')!), 700);
-  if (params.has('openfound')) setTimeout(() => document.querySelector<HTMLElement>('[data-found], [data-palette-id^="found-"]')?.click(), 1200);
+  if (params.has('openfound')) setTimeout(() => document.querySelector<HTMLElement>('[data-palette-id^="found-"]')?.click(), 1200);
   // ?quit[=chat|command]: Quit was chosen while 2 chats and a command (or one of them) still run.
   if (params.has('quit')) setTimeout(() => emit('quit-asked', { chats: params.get('quit') === 'command' ? 0 : params.get('quit') === 'chat' ? 1 : 2, commands: params.get('quit') !== 'chat' }), 900);
   if (params.has('rewind')) setTimeout(() => store.openRewindDialog('c1'), 900);
   // ?handoff=compact|fork: Compact this chat, or Continue in a new chat.
   if (params.has('handoff')) setTimeout(() => store.openHandoffDialog('c1', params.get('handoff') === 'fork' ? 'fork' : 'compact'), 900);
+  // ?worktree=new|back: a new chat in a worktree, or bringing c1's work back.
+  if (params.get('worktree') === 'new') setTimeout(() => store.openWorktreeCreate('p1'), 900);
+  if (params.get('worktree') === 'back') setTimeout(() => {
+    store.useApp.setState(s => ({ chats: s.chats.map(c => (c.id === 'c1' ? { ...c, worktree: { root: 'C:\\Users\\dev\\.progravity\\worktrees\\w1', path: 'C:\\Users\\dev\\.progravity\\worktrees\\w1', branch: 'progravity/json-flag', base: '4ee4aed9c1b0' } } : c)) }));
+    store.openWorktreeHandoff('c1');
+  }, 900);
   if (params.has('picked')) setTimeout(() => store.useApp.setState({ picked: [...document.querySelectorAll<HTMLElement>('[data-chat-row]')].slice(0, 3).map(el => el.dataset.chatRow!) }), 900);
   if (params.has('term')) setTimeout(() => store.useApp.setState({ terminalOpen: true }), 600);
   if (params.has('planmenu')) setTimeout(() => document.querySelector<HTMLElement>('[aria-label="Other ways to approve"]')?.click(), 900);
   const press = (label: string) => [...document.querySelectorAll<HTMLElement>('button')].find(b => b.textContent?.trim() === label)?.click();
-  if (params.has('undo')) setTimeout(() => press('Undo file edits'), 900);
+  if (params.has('undo')) setTimeout(() => press('Undo'), 900);
   // ?deleted: a chat was just deleted, with its Undo.
   if (params.has('deleted')) setTimeout(() => void store.deleteChat('c2'), 900);
   if (params.get('undo') === 'done') setTimeout(() => press('Undo edits'), 1300);
@@ -987,14 +1185,14 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
           ask: scene === 'shot' ? { id: 8, kind: 'call', tool: 'screenshot', args: { window: 'invoice-cli preview', question: 'Does the preview show the JSON option?' }, due: Date.now() + 42_000 }
             : scene === 'limit' ? null
             : scene === 'ask' && params.has('action') ? { id: 9, kind: 'call', tool: 'run_action', args: { action: { definition: { name: 'build', program: 'npm', args: ['run', 'build'], folder: 'packages/cli', timeout_ms: 300_000 }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'build'] }, changes: params.get('action') === 'changed' ? ['Project input changed: packages/cli/package.json'] : [] }, due: Date.now() + 42_000 }
-            : scene === 'ask' && params.has('rule') ? { id: 10, kind: 'call', tool: 'exec_command', args: { cmd: 'cargo test --workspace', yield_ms: 10000 }, due: Date.now() + 42_000,
-                suggest_rule: { kind: 'command', pattern: 'cargo test', label: "Always allow 'cargo test' in this project" } }
+            : scene === 'ask' && params.has('rule') ? { id: 10, kind: 'call', tool: 'exec_command', args: { cmd: 'cargo test --workspace', yield_ms: 10000, purpose: 'Runs all tests, to see that the change breaks nothing.' }, due: Date.now() + 42_000,
+                suggest_rule: { kind: 'command', pattern: 'cargo test' } }
             // &new: Auto asks once about programs new to the project (&new=one: a single one).
             : scene === 'ask' && params.has('new') ? { id: 12, kind: 'call', tool: 'exec_command', args: { cmd: 'ffmpeg -i docs/demo.mov -vf scale=960:-1 docs/demo.gif; gifsicle -O3 docs/demo.gif -o docs/demo.min.gif', yield_ms: 10000 }, due: Date.now() + 42_000, new_programs: params.get('new') === 'one' ? ['ffmpeg'] : ['ffmpeg', 'gifsicle'] }
             // ?s=ask&note: a memory note that every project would read.
             : scene === 'ask' && params.has('note') ? { id: 12, kind: 'call', tool: 'remember', args: { scope: 'global', text: 'Use British spelling in every document and commit message.\nAsk before adding a dependency, also a small one, and name what it would replace.' }, due: Date.now() + 42_000 }
-            : scene === 'ask' && params.has('long') ? { id: 11, kind: 'call', tool: 'exec_command', args: { cmd: 'npm ci --no-audit --no-fund --prefer-offline --loglevel=error && npm run build -- --mode production --sourcemap && npm test -- --runInBand --reporters=default --coverage && Remove-Item -Recurse -Force dist-old', workdir: 'packages/cli', yield_ms: 10000 }, due: Date.now() + 42_000 }
-            : scene === 'ask' ? { id: 7, kind: 'call', tool: 'exec_command', args: { cmd: 'npm run build && npm test', workdir: 'packages/cli', yield_ms: 10000 }, due: Date.now() + 42_000 } : null,
+            : scene === 'ask' && params.has('long') ? { id: 11, kind: 'call', tool: 'exec_command', args: { cmd: 'npm ci --no-audit --no-fund --prefer-offline --loglevel=error && npm run build -- --mode production --sourcemap && npm test -- --runInBand --reporters=default --coverage && Remove-Item -Recurse -Force dist-old', workdir: 'packages/cli', yield_ms: 10000, purpose: 'Installs the packages this project lists, builds and tests it, and removes the old build folder.' }, due: Date.now() + 42_000 }
+            : scene === 'ask' ? { id: 7, kind: 'call', tool: 'exec_command', stays: true, args: { cmd: 'npm run build && npm test', workdir: 'packages/cli', yield_ms: 10000, purpose: 'Builds the command line tool and runs its tests.' }, due: Date.now() + 42_000 } : null,
         },
       });
     }, 300);

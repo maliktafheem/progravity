@@ -1,5 +1,6 @@
 //! Git for the activity panel in the main window.
 mod guard;
+pub(crate) mod prs;
 mod worktrees;
 #[cfg(harness)]
 pub(crate) mod run_snapshot;
@@ -189,18 +190,42 @@ async fn execute(
 
 async fn execute_within(
     time: Duration,
-    mut command: Command,
+    command: Command,
     args: &[&str],
     limit: usize,
     input: Option<&[u8]>,
 ) -> Result<Output, String> {
     let operation = args[0];
+    execute_program(time, command, args, limit, input).await.map_err(|failed| match failed {
+        Failed::Start(e) => format!("Could not start Git: {e}"),
+        Failed::Time => match time.as_secs() {
+            seconds @ 0..=120 => format!("git {operation} timed out after {seconds} seconds."),
+            seconds => format!("git {operation} was stopped after {} minutes, with the hooks it ran.", seconds / 60),
+        },
+        Failed::Read(e) => format!("Could not read Git output: {e}"),
+    })
+}
+
+/// Why a program gave no result.
+enum Failed {
+    Start(std::io::Error),
+    Time,
+    Read(std::io::Error),
+}
+
+async fn execute_program(
+    time: Duration,
+    mut command: Command,
+    args: &[&str],
+    limit: usize,
+    input: Option<&[u8]>,
+) -> Result<Output, Failed> {
     command.args(args);
     if input.is_some() {
         command.stdin(Stdio::piped());
     }
     // Dropped on a timeout or when nobody waits any more, the tree ends Git's hooks too.
-    let (mut child, tree) = Tree::spawn(&mut command).map_err(|e| format!("Could not start Git: {e}"))?;
+    let (mut child, tree) = Tree::spawn(&mut command).map_err(Failed::Start)?;
     let (out, err) = (child.stdout.take().expect("piped stdout"), child.stderr.take().expect("piped stderr"));
     let stdin = child.stdin.take();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
@@ -231,12 +256,7 @@ async fn execute_within(
         }
     })
     .await;
-    let status = done
-        .map_err(|_| match time.as_secs() {
-            seconds @ 0..=120 => format!("git {operation} timed out after {seconds} seconds."),
-            seconds => format!("git {operation} was stopped after {} minutes, with the hooks it ran.", seconds / 60),
-        })?
-        .map_err(|e| format!("Could not read Git output: {e}"))?;
+    let status = done.map_err(|_| Failed::Time)?.map_err(Failed::Read)?;
     tree.finished();
     Ok(Output {
         status,
@@ -786,6 +806,9 @@ pub struct RepoStatus {
     branch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     head: Option<String>,
+    /// The whole id of the commit that is checked out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     upstream: Option<String>,
     ahead: u64,
@@ -897,6 +920,7 @@ async fn status(project: &Path) -> Result<GitStatus, String> {
         repo: true,
         branch: state.branch,
         head,
+        commit: state.oid,
         upstream: state.upstream,
         ahead: state.ahead,
         behind: state.behind,
@@ -1343,8 +1367,24 @@ pub struct Push {
     output: String,
 }
 
-async fn push(root: &Path) -> Result<Push, String> {
+/// What the user saw when they said yes to a push.
+#[derive(serde::Deserialize)]
+pub struct Shown {
+    branch: Option<String>,
+    commit: Option<String>,
+    upstream: Option<String>,
+}
+
+const MOVED: &str = "The branch changed since you looked, so nothing was pushed. Look at it again, then push.";
+
+async fn push(root: &Path, shown: &Shown) -> Result<Push, String> {
     let _lock = mutation()?;
+    let now = state(&Guarded::new(root).await?).await?;
+    if now.branch.is_some() && (now.branch != shown.branch || now.oid != shown.commit || now.upstream != shown.upstream) { return Err(MOVED.into()); }
+    push_locked(root, None).await
+}
+
+async fn push_locked(root: &Path, approved: Option<&prs::Local>) -> Result<Push, String> {
     let branch = run(
         root,
         &["symbolic-ref", "--quiet", "HEAD"],
@@ -1392,6 +1432,12 @@ async fn push(root: &Path) -> Result<Push, String> {
     } else {
         (remote, destination)
     };
+    if let Some(expected) = approved {
+        if !expected.matches_push(branch, remote, destination) ||
+            Some(read(root, &["rev-parse", "--verify", branch]).await?.metadata()?.trim()) != expected.commit() {
+            return Err("The branch changed. Refresh before pushing.".into());
+        }
+    }
     let refspec = format!("{branch}:{destination}");
     args.extend(["--", remote, &refspec]);
     let mut command = git_command(root, false);
@@ -1658,10 +1704,10 @@ pub async fn git_review_bundle(
 }
 
 #[tauri::command]
-pub async fn git_push(webview: tauri::Webview, project: String, chat: Option<String>) -> Result<Push, String> {
+pub async fn git_push(webview: tauri::Webview, project: String, chat: Option<String>, shown: Shown) -> Result<Push, String> {
     crate::attach::main_only(&webview)?;
     let _work = crate::update::project_work()?;
-    push(&project_repo(&project, chat.as_deref()).await?).await
+    push(&project_repo(&project, chat.as_deref()).await?, &shown).await
 }
 
 #[tauri::command]
@@ -1794,10 +1840,10 @@ mod tests {
     use super::*;
     use std::fs;
 
-    struct Scratch(PathBuf);
+    pub(super) struct Scratch(pub(super) PathBuf);
 
     impl Scratch {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let temp = std::env::temp_dir().canonicalize().unwrap();
             // Git for Windows accepts drive paths as local remote URLs.
             #[cfg(windows)]
@@ -1807,7 +1853,7 @@ mod tests {
             Self(path)
         }
 
-        async fn init(&self) {
+        pub(super) async fn init(&self) {
             fixture(&self.0, &["init", "-q", "-b", "main"]).await;
             fixture(&self.0, &["config", "--local", "user.name", "Git Test"]).await;
             fixture(
@@ -1829,11 +1875,11 @@ mod tests {
             .await;
         }
 
-        fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
+        pub(super) fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
             fs::write(self.0.join(path), bytes).unwrap();
         }
 
-        fn hook(&self, name: &str, script: &str) {
+        pub(super) fn hook(&self, name: &str, script: &str) {
             let path = format!(".git/hooks/{name}");
             self.write(&path, format!("#!/bin/sh\n{script}"));
             #[cfg(unix)]
@@ -1850,7 +1896,7 @@ mod tests {
         }
     }
 
-    async fn fixture(root: &Path, args: &[&str]) -> String {
+    pub(super) async fn fixture(root: &Path, args: &[&str]) -> String {
         String::from_utf8(
             run(root, args, false, METADATA_LIMIT)
                 .await
@@ -1862,6 +1908,11 @@ mod tests {
         .unwrap()
         .trim_end()
         .to_owned()
+    }
+
+    /// A push right after the user looked.
+    async fn push_seen(root: &Path) -> Result<Push, String> {
+        push(root, &serde_json::from_value(inspect(root).await).unwrap()).await
     }
 
     async fn inspect(root: &Path) -> serde_json::Value {
@@ -1923,7 +1974,7 @@ mod tests {
         let repo = worktree_repo().await;
         let data = Scratch::new();
         let tree = open_worktree(&repo.0, &data.0, "").await;
-        assert_eq!(tree.handoff("apply").await.unwrap_err(), "No changes to hand off.");
+        assert_eq!(tree.handoff("apply").await.unwrap_err(), "This worktree has no changes to bring back.");
         fs::write(tree.root.join("conflict.txt"), "committed change\n").unwrap();
         fixture(&tree.root, &["commit", "-am", "Worktree commit"]).await;
         fs::write(tree.root.join("second.txt"), "unstaged change\n").unwrap();
@@ -2346,7 +2397,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.summary, "First commit");
         assert!(suggest_message(&repo.0).await.unwrap().is_empty());
-        assert!(push(&repo.0).await.err().unwrap().contains("no origin"));
+        assert!(push_seen(&repo.0).await.err().unwrap().contains("no origin"));
 
         let remote = Scratch::new();
         fixture(&remote.0, &["init", "-q", "--bare", "-b", "main"]).await;
@@ -2355,7 +2406,7 @@ mod tests {
             &["remote", "add", "origin", remote.0.to_str().unwrap()],
         )
         .await;
-        assert!(!push(&repo.0).await.unwrap().output.is_empty());
+        assert!(!push_seen(&repo.0).await.unwrap().output.is_empty());
         assert_eq!(
             fixture(&remote.0, &["rev-parse", "refs/heads/main"]).await,
             first.sha
@@ -2379,9 +2430,11 @@ mod tests {
         )
         .await;
         repo.write("work.txt", "one\ntwo\n");
+        let looked = Shown { branch: Some("main".into()), commit: Some(first.sha.clone()), upstream: Some("origin/published".into()) };
         let second = commit(&repo.0, "--amend", false).await.unwrap();
         assert_eq!(second.summary, "--amend");
-        push(&repo.0).await.unwrap();
+        assert_eq!(push(&repo.0, &looked).await.err().unwrap(), MOVED, "the user has not seen the second commit");
+        push_seen(&repo.0).await.unwrap();
         assert_eq!(
             fixture(&remote.0, &["rev-parse", "refs/heads/published"]).await,
             second.sha
@@ -2398,13 +2451,13 @@ mod tests {
 
         fixture(&repo.0, &["reset", "--hard", "-q", &first.sha]).await;
         assert_eq!(inspect(&repo.0).await["behind"], 1);
-        assert!(push(&repo.0).await.is_err());
+        assert!(push_seen(&repo.0).await.is_err());
         assert_eq!(
             fixture(&remote.0, &["rev-parse", "refs/heads/published"]).await,
             second.sha
         );
         fixture(&repo.0, &["switch", "-q", "--detach"]).await;
-        assert!(push(&repo.0)
+        assert!(push_seen(&repo.0)
             .await
             .err()
             .unwrap()

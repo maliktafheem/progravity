@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Resizing the sidebar and the panel by their edge: keys, limits, reset and the saved width.
 import { act } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { press, renderApp, settle } from './testing/dom';
 
 let unmount: (() => void) | null = null;
@@ -15,29 +15,6 @@ const open = async (search: string) => { const r = await renderApp(search, { wid
 const edge = (name: string) => document.querySelector<HTMLElement>(`[role="separator"][aria-label="${name}"]`)!;
 const now = (name: string) => Number(edge(name).getAttribute('aria-valuenow'));
 const saved = () => JSON.parse(localStorage.getItem('progravity.widths') ?? '{}');
-
-it('the title bar\'s brand is as wide as the sidebar is on screen', async () => {
-  let shown = 300;
-  const real = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth')!;
-  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { configurable: true, get(this: HTMLElement) { return this.dataset.region === 'sidebar' ? shown : 0; } });
-  const observers: { el?: Element; run: () => void }[] = [];
-  vi.stubGlobal('ResizeObserver', class { o: typeof observers[number]; constructor(run: () => void) { this.o = { run }; observers.push(this.o); } observe(el: Element) { this.o.el = el; } unobserve() {} disconnect() {} });
-  try {
-    await open('?s=chat&chat=c1');
-    const width = () => document.documentElement.style.getPropertyValue('--sidebar-now');
-    expect(document.querySelector('header > div')!.className).toContain('w-[var(--sidebar-now,264px)]');
-    expect(width()).toBe('300px');
-    // A smaller window squeezes the column below its saved width.
-    shown = 240;
-    observers.filter(o => (o.el as HTMLElement)?.dataset.region === 'sidebar').forEach(o => o.run());
-    expect(width()).toBe('240px');
-    // Settings has its own column.
-    const store = await import('./store');
-    store.openSettings();
-    await settle();
-    expect(width()).toBe('');
-  } finally { Object.defineProperty(HTMLElement.prototype, 'offsetWidth', real); vi.unstubAllGlobals(); }
-});
 
 describe('resizing the sidebar and the panel', () => {
   it('moves the sidebar edge with the arrow keys, stops at its limits and resets', async () => {
@@ -65,15 +42,15 @@ describe('resizing the sidebar and the panel', () => {
   it('widens the panel when its edge moves left, and keeps the width after a restart', async () => {
     await open('?s=chat&chat=c1');
     const e = edge('Resize the panel');
-    expect(now('Resize the panel')).toBe(320);
+    expect(now('Resize the panel')).toBe(400);
     e.focus();
     await press('ArrowLeft');
-    expect(now('Resize the panel')).toBe(336);
-    expect(saved().panel).toBe(336);
+    expect(now('Resize the panel')).toBe(416);
+    expect(saved().panel).toBe(416);
     unmount?.(); unmount = null;
     await open('?s=chat&chat=c1');
-    expect(now('Resize the panel')).toBe(336);
-    expect(document.querySelector<HTMLElement>('[data-region="panel"]')!.style.width).toContain('336px');
+    expect(now('Resize the panel')).toBe(416);
+    expect(document.querySelector<HTMLElement>('[data-region="panel"]')!.style.width).toContain('416px');
   });
 
   it('never lets the chat fall below its minimum width', async () => {
@@ -81,8 +58,8 @@ describe('resizing the sidebar and the panel', () => {
     await open('?s=chat&chat=c1');
     edge('Resize the sidebar').focus();
     await press('End');
-    // 1100 − (320 panel + 24 gaps) − 440 chat = 316
-    expect(now('Resize the sidebar')).toBe(316);
+    // 1100 − 400 panel − 440 chat = 260
+    expect(now('Resize the sidebar')).toBe(260);
     await settle(10);
   });
 });

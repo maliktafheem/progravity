@@ -1,27 +1,31 @@
-// Full checkpoint rewind dialog (Esc+Esc / /rewind / Command Palette) — tools/checkpoints.rs.
+// Go back to an earlier point of a chat (Esc twice, /rewind, a reply's button or the search): tools/checkpoints.rs.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Dialog } from '@base-ui/react/dialog';
-import { AlertTriangle, Check, FileCode2, GitFork, History, RotateCcw, Trash2, X } from 'lucide-react';
 import { bridge, type RewindMode, type RewindPreview, type RewindResult } from './tauri';
-import { findChat, tabKey } from './logic';
+import { filesText, findChat, moment, tabKey, upper } from './logic';
 import { closeRewindDialog, runRewind, useApp } from './store';
-import { Button, cx, IconButton, Segmented } from './ui';
+import { Button, cx, Segmented, Sheet, StatusMark, type Status } from './ui';
 
-/** A file's row after a rewind that stopped, in words. The core's preflight also reports `ready`. */
-const REWIND_ROW: Record<string, string> = {
-  ready: 'not changed yet', restored: 'put back', unchanged: 'already as before', conflict: 'changed since',
-  error: 'failed', removed: 'deleted, copy kept 30 days',
+/** A file's row after an attempt that stopped, in words. The core's preflight also reports `ready`. */
+const REWIND_ROW: Record<string, { mark: Status; word: string }> = {
+  ready: { mark: 'todo', word: 'not changed yet' }, restored: { mark: 'ok', word: 'put back' }, unchanged: { mark: 'ok', word: 'already as before' },
+  conflict: { mark: 'you', word: 'changed since' }, error: { mark: 'bad', word: 'failed' }, removed: { mark: 'hold', word: 'deleted, copy kept 30 days' },
 };
 
-/** With its day: a chat's turns can be weeks apart. */
-const when = (ms: number) => new Date(ms).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
-const MODES: { value: RewindMode; label: string; hint: string }[] = [
-  { value: 'both', label: 'Code & chat', hint: 'Roll back file checkpoints and rewind the conversation to this point.' },
-  { value: 'code_only', label: 'Code only', hint: 'Roll back file checkpoints without changing conversation history.' },
-  { value: 'conversation_only', label: 'Chat only', hint: 'Rewind conversation history without touching files on disk.' },
-  { value: 'fork', label: 'New chat from here', hint: 'Continue from this point in a new chat, without changing this chat or files.' },
+const MODES: { value: RewindMode; label: string }[] = [
+  { value: 'both', label: 'Files and chat' }, { value: 'code_only', label: 'Files only' }, { value: 'conversation_only', label: 'Chat only' },
+  { value: 'fork', label: 'Neither, start a new chat here' },
 ];
+
+/** What going back does, with this chat's numbers. */
+export function rewindText(mode: RewindMode, gone: number, files: number): string {
+  if (mode === 'fork') return 'A new chat goes on from this point. This chat and your files stay as they are.';
+  const chat = gone ? `${gone === 1 ? 'The reply' : `${gone} replies`} after this point ${gone === 1 ? 'leaves' : 'leave'} this chat` : 'No reply leaves this chat';
+  const back = files ? `${filesText(files)} ${files === 1 ? 'goes' : 'go'} back to how ${files === 1 ? 'it was' : 'they were'} then` : 'no file was changed after it';
+  if (mode === 'conversation_only') return `${chat}. Your files stay as they are.`;
+  if (mode === 'code_only') return `${back[0].toUpperCase()}${back.slice(1)}. The chat stays as it is.`;
+  return `${chat}, and ${back}.`;
+}
 
 export function RewindDialog() {
   const chatId = useApp(s => s.rewindDialog);
@@ -62,7 +66,8 @@ export function RewindDialog() {
         setPreview(res);
         setPreviewFor(chatId);
         const last = res.turns.at(-1);
-        setSelectedReply(last?.reply_id ?? null);
+        const from = useApp.getState().rewindFrom;
+        setSelectedReply((res.turns.find(t => t.reply_id === from) ?? last)?.reply_id ?? null);
         if (res.running) setMode('fork');
       })
       .catch(e => {
@@ -119,165 +124,94 @@ export function RewindDialog() {
     }
   };
 
+  const files = mode === 'both' || mode === 'code_only';
+  const gone = selectedIdx < 0 ? 0 : turns.length - selectedIdx - (inclusive ? 1 : 0);
   return (
-    <Dialog.Root open={!!chatId} onOpenChange={open => { if (!open) closeRewindDialog(); }}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
-        <Dialog.Popup
-          initialFocus={listRef}
-          aria-label="Rewind chat and checkpoints"
-          className="pop fixed top-1/2 left-1/2 z-50 flex max-h-[min(660px,86vh)] w-[min(660px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden"
-        >
-          <div className="flex items-center justify-between border-b border-line py-2.5 pr-2 pl-4">
-            <div className="min-w-0">
-              <Dialog.Title className="flex items-center gap-2 font-display text-[15px] font-semibold">
-                <History size={15} className="text-muted" aria-hidden="true" />
-                Rewind chat and checkpoints
-              </Dialog.Title>
-              {chatTitle && <p className="mt-0.5 truncate text-xs text-muted">{chatTitle}</p>}
-            </div>
-            <Dialog.Close render={<IconButton label="Close (Esc)" />}><X size={15} aria-hidden="true" /></Dialog.Close>
+    <Sheet open={!!chatId} onClose={closeRewindDialog} busy={busy} initialFocus={listRef} still className="w-[min(660px,calc(100vw-32px))]"
+      title="Go back to an earlier point" sub={chatTitle}
+      buttons={<>
+        <Button variant="ghost" disabled={busy} onClick={closeRewindDialog}>Cancel</Button>
+        {hasConflicts && <Button className="text-bad" disabled={busy} onClick={() => void apply(true)}>Replace the changed files too</Button>}
+        <Button variant="primary" disabled={busy || !ready || !selectedReply || runningBlocked} onClick={() => void apply(false)}>
+          {busy ? 'Going back…' : mode === 'fork' ? 'Start a new chat here' : 'Go back'}
+        </Button>
+      </>}>
+      {/* Only the replies scroll: what going back does, and to which files, stays in view under them. */}
+      <div ref={listRef} data-sheet-list tabIndex={-1} onFocus={e => { if (e.target === e.currentTarget) chosen()?.focus({ preventScroll: true }); }} className="quiet-scroll min-h-24 flex-1 scroll-py-2 overflow-y-auto overscroll-contain border-t border-line px-3 py-2 outline-none">
+        {loading && <p className="px-2 py-2 text-sm text-muted">Reading the chat…</p>}
+        {ready && turns.length === 0 && <p className="px-2 py-2 text-sm text-text-2">There is nothing to go back to yet: Gemini has not finished a reply in this chat.</p>}
+        {ready && turns.length > 0 && (
+          <div className="flex flex-col gap-px" role="radiogroup" aria-label="Choose a point in the chat"
+            onKeyDown={e => {
+              const to = tabKey(e.key === 'ArrowDown' ? 'ArrowRight' : e.key === 'ArrowUp' ? 'ArrowLeft' : e.key, selectedIdx, turns.length);
+              if (to != null) { e.preventDefault(); choose(to); }
+            }}>
+            {turns.map((t, i) => {
+              const active = t.reply_id === selectedReply;
+              return (
+                <button key={t.reply_id} type="button" role="radio" aria-checked={active} tabIndex={active ? 0 : -1} onClick={() => choose(i)}
+                  className={cx('flex items-start gap-3 rounded-lg px-2.5 py-2 text-left text-sm', active ? 'bg-nav' : 'hover:bg-fill')}>
+                  <span aria-hidden="true" className={cx('mt-0.5 flex size-[15px] shrink-0 items-center justify-center rounded-full border', active ? 'border-accent' : 'border-control')}>
+                    {active && <span className="size-[7px] rounded-full bg-accent" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-text">{t.user_preview || 'A message without text'}</span>
+                    <span className="flex flex-wrap gap-x-3 text-xs text-muted">
+                      {t.time != null && <span className="tabular-nums">{upper(moment(t.time))}</span>}
+                      {t.has_checkpoint && <span>{filesText(t.checkpoint_files.length)} changed</span>}
+                    </span>
+                  </span>
+                </button>
+              );
+            })}
           </div>
+        )}
+      </div>
 
-          {/* Only the turns scroll: what the rewind does, and to which files, stays in view under them. */}
-          <div ref={listRef} tabIndex={-1} onFocus={e => { if (e.target === e.currentTarget) chosen()?.focus({ preventScroll: true }); }} className="min-h-24 flex-1 overflow-y-auto overscroll-contain p-4 outline-none">
-            {loading && <p className="text-sm text-muted">Reading the turns…</p>}
-            {ready && turns.length === 0 && (
-              <p className="text-sm text-muted">This chat has no completed turns to rewind yet.</p>
-            )}
-            {ready && turns.length > 0 && (
-              <div className="flex flex-col gap-1.5" role="radiogroup" aria-label="Choose a turn"
-                onKeyDown={e => {
-                  const to = tabKey(e.key === 'ArrowDown' ? 'ArrowRight' : e.key === 'ArrowUp' ? 'ArrowLeft' : e.key, selectedIdx, turns.length);
-                  if (to != null) { e.preventDefault(); choose(to); }
-                }}>
-                {turns.map((t, i) => {
-                  const active = t.reply_id === selectedReply;
-                  return (
-                    <button
-                      key={t.reply_id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      tabIndex={active ? 0 : -1}
-                      onClick={() => choose(i)}
-                      className={cx(
-                        'flex items-start gap-2.5 rounded-lg border px-3 py-2 text-left transition-colors',
-                        active ? 'border-accent bg-select' : 'border-line bg-surface hover:bg-raised',
-                      )}
-                    >
-                      <span className="mt-0.5 shrink-0 font-mono text-xs text-muted tabular-nums">#{t.index + 1}</span>
-                      <div className="min-w-0 flex-1">
-                        <p className="truncate text-sm text-text">{t.user_preview || '(empty prompt)'}</p>
-                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted">
-                          {t.time != null && <span className="tabular-nums">{when(t.time)}</span>}
-                          {t.has_checkpoint && (
-                            <span className="inline-flex items-center gap-1 text-text-2">
-                              <FileCode2 size={11} aria-hidden="true" />
-                              {t.checkpoint_files.length} {t.checkpoint_files.length === 1 ? 'file' : 'files'} edited
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {ready && turns.length > 0 && (
-            <div data-rewind-options className="flex max-h-[36vh] shrink-0 flex-col gap-2.5 overflow-y-auto border-t border-line px-4 py-3">
-              {preview.running && (
-                <p className="rounded-lg border border-auto/35 bg-auto/10 px-3 py-2 text-xs text-auto">
-                  Gemini is working in this chat. Only a new chat from here is possible until the reply ends.
-                </p>
-              )}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <Segmented<'before' | 'after'>
-                  label="Rewind boundary"
-                  value={inclusive ? 'after' : 'before'}
-                  onChange={v => { setInclusive(v === 'after'); setResult(null); }}
-                  items={[
-                    { value: 'before', label: 'Before this turn' },
-                    { value: 'after', label: 'After this turn' },
-                  ]}
-                />
-                <Segmented<RewindMode>
-                  label="Rewind mode"
-                  value={mode}
-                  onChange={v => { setMode(v); setResult(null); }}
-                  items={MODES.map(m => ({ value: m.value, label: m.label }))}
-                />
-              </div>
-              <p className="text-xs text-muted">
-                {MODES.find(m => m.value === mode)?.hint}
-              </p>
-              {(mode === 'both' || mode === 'code_only') && (
-                <div className="rounded-lg border border-line bg-fill px-3 py-2">
-                  <p className="text-xs font-medium text-text-2">
-                    {affectedFiles.length
-                      ? `Files rolled back (${affectedFiles.length}):`
-                      : 'No file checkpoints in this range.'}
-                  </p>
-                  {affectedFiles.length > 0 && (
-                    <ul className="mt-1 max-h-20 overflow-y-auto font-mono text-xs text-muted">
-                      {affectedFiles.map(f => <li key={f} className="truncate">{f}</li>)}
-                    </ul>
-                  )}
-                </div>
-              )}
-            </div>
+      {ready && turns.length > 0 && (
+        <div data-rewind-options className="flex max-h-[42vh] shrink-0 flex-col gap-3 overflow-y-auto border-t border-line px-5 py-4 text-sm">
+          {preview.running && (
+            <p className="flex items-start gap-2.5"><StatusMark status="work" className="mt-px" />Gemini is working in this chat. Until the reply ends, you can only start a new chat from here.</p>
           )}
-          {(error || (result && !result.ok)) && (
-            <div role="status" className="flex max-h-48 shrink-0 flex-col gap-2 overflow-y-auto border-t border-line px-4 py-3">
-              {result && !result.ok && (
-                <div className="rounded-lg border border-auto/40 bg-auto/10 px-3 py-2.5 text-xs">
-                  <p className="font-medium text-auto">{result.message ?? (result.applied
-                    ? 'Some files were restored, then the rewind stopped. Check the files below and rewind again.'
-                    : 'Some files changed outside these turns. No files or messages were modified.')}</p>
-                  {result.files.length > 0 && (
-                    <ul className="mt-1.5 flex flex-col gap-1 font-mono">
-                      {result.files.map(f => (
-                        <li key={f.path} className="flex items-center gap-1.5">
-                          {f.status === 'conflict'
-                            ? <AlertTriangle size={12} className="shrink-0 text-auto" />
-                            : f.status === 'error'
-                              ? <AlertTriangle size={12} className="shrink-0 text-bad" />
-                              : f.status === 'removed'
-                                ? <Trash2 size={12} className="shrink-0 text-muted" />
-                                : <Check size={12} className="shrink-0 text-ok" />}
-                          <span className="truncate text-text">{f.path}</span>
-                          <span className="ml-auto shrink-0 pl-2 font-sans text-muted">{f.error ?? REWIND_ROW[f.status]}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
-              )}
-              {error && <p role="alert" className="text-xs text-bad">{error}</p>}
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line bg-fill px-4 py-2.5">
-            <Button variant="ghost" disabled={busy} onClick={closeRewindDialog}>Cancel</Button>
-            {hasConflicts && (
-              <Button disabled={busy} onClick={() => void apply(true)}>
-                <AlertTriangle size={13} className="text-auto" />
-                Replace conflicting files anyway
-              </Button>
-            )}
-            <Button
-              variant="primary"
-              disabled={busy || !ready || !selectedReply || runningBlocked}
-              onClick={() => void apply(false)}
-            >
-              {mode === 'fork' ? <GitFork size={13} /> : <RotateCcw size={13} />}
-              {busy ? 'Working…' : mode === 'fork' ? 'New chat from here' : 'Rewind'}
-            </Button>
+          <div className="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-2 max-[559px]:grid-cols-1">
+            <span className="text-text-2">Go back to</span>
+            <div><Segmented<'before' | 'after'> label="Where to go back to" value={inclusive ? 'after' : 'before'} onChange={v => { setInclusive(v === 'after'); setResult(null); }}
+              items={[{ value: 'before', label: 'Before this message' }, { value: 'after', label: 'After its reply' }]} /></div>
+            <span className="text-text-2">What goes back</span>
+            <div><Segmented<RewindMode> label="What goes back" value={mode} onChange={v => { setMode(v); setResult(null); }} items={MODES} /></div>
           </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+          <div>
+            <p data-rewind-says className="text-text">{rewindText(mode, gone, affectedFiles.length)}</p>
+            {files && affectedFiles.length > 0 && <>
+              <ul aria-label="Files that go back" className="mt-1 max-h-20 overflow-y-auto font-mono text-[12.5px] text-text-2">
+                {affectedFiles.map(f => <li key={f} className="truncate">{f}</li>)}
+              </ul>
+              <p className="mt-1 text-muted">If one of them changed since, nothing is touched and you are asked first.</p>
+            </>}
+          </div>
+        </div>
+      )}
+      {(error || (result && !result.ok)) && (
+        <div role="status" className="flex max-h-48 shrink-0 flex-col gap-2 overflow-y-auto border-t border-line px-5 py-4 text-sm">
+          {result && !result.ok && <>
+            <p className="flex items-start gap-2.5 text-text"><StatusMark status={result.applied ? 'bad' : 'you'} className="mt-px" />
+              {result.message ?? (result.applied ? 'Some files went back, then it stopped. Look at the files below and try again.'
+                : 'Some of these files changed after Gemini edited them. Nothing was touched.')}</p>
+            {result.files.length > 0 && (
+              <ul className="flex flex-col gap-1">
+                {result.files.map(f => (
+                  <li key={f.path} className="flex items-center gap-2.5">
+                    <StatusMark status={REWIND_ROW[f.status]?.mark ?? 'hold'} />
+                    <span className="min-w-0 truncate font-mono text-[12.5px]">{f.path}</span>
+                    <span className="ml-auto shrink-0 pl-2 text-muted">{f.error ?? REWIND_ROW[f.status]?.word}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>}
+          {error && <p role="alert" className="text-bad">{error}</p>}
+        </div>
+      )}
+    </Sheet>
   );
 }

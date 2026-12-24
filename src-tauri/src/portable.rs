@@ -1,4 +1,4 @@
-//! Export and import (Settings, Storage): everything of the user's in one JSON file, to keep or to take
+//! Export and import (Settings, Storage and privacy): everything of the user's in one JSON file, to keep or to take
 //! to another computer.
 //!
 //! The file holds projects, chats with their messages and older messages, settings, schedules, global
@@ -121,7 +121,7 @@ fn clean_message(m: Message) -> Result<Message, String> {
         time: m.time, done: m.done, id: m.id, role: m.role, text: m.text, blocks: m.blocks, partial: m.partial, format: m.format, tools: m.tools,
         segments: m.segments, error: m.error, continued: m.continued, skills: m.skills, sources: m.sources, searched: m.searched, searches: m.searches,
         mode: m.mode, mentions: m.mentions, instructions: m.instructions, user_responses: m.user_responses, tokens: m.tokens,
-        tokens_estimated: m.tokens_estimated, bang_context: m.bang_context, wake: m.wake,
+        tokens_estimated: m.tokens_estimated, bang_context: m.bang_context, wake: m.wake, made: m.made, undone: m.undone,
         files: m.files.iter().filter_map(|f| Some(json!({ "name": f["name"].as_str()?, "size": f["size"].as_u64().unwrap_or(0), "image": f["image"] == true }))).collect(),
         ..Default::default()
     };
@@ -164,10 +164,11 @@ fn clean_step(step: &mut Value) -> Result<(), String> {
 }
 
 /// What makes two copies of a chat the same: each message as it is kept once it leaves the chat, so one
-/// that has moved to the older messages since is still the same. The app may count its tokens again.
+/// that has moved to the older messages since is still the same. The app may count its tokens again, and the
+/// user may undo an edit.
 fn prints(saved: &SavedChat) -> Vec<[u8; 32]> {
     saved.earlier.iter().chain(&saved.chat.messages).map(|m| {
-        let m = Message { tokens: None, tokens_estimated: false, ..recall::plain(m) };
+        let m = Message { tokens: None, tokens_estimated: false, made: vec![], undone: Default::default(), ..recall::plain(m) };
         Sha256::digest(json!(m).to_string()).into()
     }).collect()
 }
@@ -808,6 +809,7 @@ mod tests {
             c.input.queue_for_test("QUEUE-SECRET");
             let m = &mut c.messages[1];
             m.account_note = Some("Went on with MAIL-SECRET".into());
+            (m.made, m.undone) = (vec!["new.rs".into()], [("a.rs".to_owned(), "0".to_owned())].into());
             m.files = vec![json!({ "name": "notes.txt", "size": 3, "image": false, "path": "PATH-SECRET" })];
             m.blocks = json!([{ "t": "p", "c": [{ "s": "Here it is" }] }, { "t": "img", "id": "IMG-SECRET", "alt": "" }]);
             m.tools = vec![json!({ "name": "read_file", "args": { "path": "a.rs" }, "ok": true, "summary": "Read a.rs", "requestId": "REQUEST-SECRET", "images": ["IMG-SECRET"], "recall_output": "x" })];
@@ -852,6 +854,7 @@ mod tests {
         assert_eq!(texts(&long_here), ["ask long", "answer long"]);
         assert_eq!((0..2).map(|i| recall::archived(data.path(), &long_here, i).unwrap().text).collect::<Vec<_>>(), ["first of all", "an old answer"]);
         assert_eq!(long_here.messages[1].tools[0]["summary"], "Read a.rs");
+        assert_eq!((long_here.messages[1].made.len(), long_here.messages[1].undone.len()), (1, 1), "an undone edit is not said to be there");
         let found = crate::chat::search::places;
         assert_eq!((found("first all"), found("a.rs")), (vec![(long.clone(), 0)], vec![(long.clone(), 3)]), "search finds what came in");
         assert_eq!(titled("child").parent.as_deref(), Some(long.as_str()));

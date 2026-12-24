@@ -1,86 +1,69 @@
 @import "tailwindcss";
 
 /* Progravity design tokens.
-   Theme: data-theme on <html> ("light" or "dark") is set from Settings; without it, Windows decides. */
+   Every colour is written once, light first, then dark. Windows decides which one shows, unless Settings
+   sets data-theme on <html>.
+   A colour means one thing: --work, Gemini is acting; --accent and --you, your move (also links and focus);
+   --ok, checked or done; --bad, failed or dangerous. Everything else is neutral. */
 :root {
-  color-scheme: light;
-  --frame: #f2f3f6;
-  --panel: #ffffff;
-  --surface: #ffffff;
-  --raised: #f4f5f8;
-  --select: #ffffff;
-  /* The current item of a navigation list (chats, Settings sections, Browse places): a plain fill, never a card. */
-  --nav: rgb(18 20 26 / 0.075);
-  --fill: rgb(18 20 26 / 0.045);
-  --line: rgb(18 20 26 / 0.09);
-  --line-2: rgb(18 20 26 / 0.16);
-  --text: #14151a;
-  --text-2: #434652;
-  --muted: #5f6372;
-  --accent: #1a66d9;
-  --run: #2f66c8;
-  --plan: #0a7872;
-  --auto: #9a5b00;
-  --ok: #137347;
-  --bad: #bd2d26;
-  --code: #f6f7fa;
-  --hl-key: #8a3ab9; --hl-fn: #1a66d9; --hl-str: #137347; --hl-num: #9a5b00; --hl-com: #686d7a;
-  --primary: #14151a;
-  --on-primary: #ffffff;
-  --panel-highlight: inset 0 1px 0 rgb(255 255 255 / 0.9);
-  --shadow: 0 1px 2px rgb(16 18 24 / 0.05), 0 10px 28px -14px rgb(16 18 24 / 0.14);
-  --card-shadow: 0 1px 2px rgb(16 18 24 / 0.04), 0 4px 12px -6px rgb(16 18 24 / 0.08);
-  --pop-shadow: 0 14px 36px -8px rgb(16 18 24 / 0.22), 0 0 0 1px var(--line);
+  color-scheme: light dark;
+  /* Surfaces: the sidebar, the work area, fields and buttons, your own messages, menus, code. */
+  --frame: light-dark(#f3f2f0, #151413);
+  --panel: light-dark(#fcfbfa, #1b1a19);
+  --surface: light-dark(#ffffff, #242221);
+  --raised: light-dark(#f5f3f1, #272624);
+  --pop: light-dark(#ffffff, #262524);
+  --code: light-dark(#f6f5f3, #161514);
+  /* Under the pointer, and the chosen item of a list. */
+  --fill: light-dark(#1b18150a, #ffffff0d);
+  --nav: light-dark(#1b181512, #ffffff17);
+  --select: light-dark(#ffffff, #3b3937);
+  --line: light-dark(#1b181517, #ffffff14);
+  --line-2: light-dark(#1b18152b, #ffffff24);
+  /* The edge of a control that has to be found by its edge (switch, checkbox): 3:1 on every surface. */
+  --control: light-dark(#85807a, #83807a);
+  --text: light-dark(#24211e, #e6e3de);
+  --text-2: light-dark(#4f4b46, #c2beb8);
+  --muted: light-dark(#625d57, #aba7a0);
+  --work: light-dark(#9f4200, #ff9c4a);
+  --accent: light-dark(#1d5bc9, #8ab6ff);
+  --you: light-dark(#2563d4, #2f6bdc);
+  --ok: light-dark(#0f6b44, #63d196);
+  --bad: light-dark(#b62c24, #ff8a80);
+  --primary: light-dark(#1d1b19, #f0eeeb);
+  --on-primary: light-dark(#ffffff, #1a1918);
+  --hl-key: light-dark(#7a3fc4, #c4a7f5); --hl-fn: light-dark(#1d5bc9, #8ab6ff); --hl-str: light-dark(#186e3b, #8fd3a8);
+  --hl-num: light-dark(#9a4c00, #f0b47a); --hl-com: light-dark(#625d57, #aba7a0);
+  /* Find in chat. */
+  --find: light-dark(#ffc82859, #f0b44c4d); --find-now: light-dark(#ffc828, #f0b44c); --find-now-ink: #18181d;
+  /* Only what floats over the page has a shadow. */
+  --pop-shadow: 0 12px 32px light-dark(#1b181524, #00000073), 0 2px 6px light-dark(#1b181512, #0000004d);
 }
-/* Dark: from Windows (media query) unless Settings forces light, or forced by Settings. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --frame: #0b0c0f; --panel: #121317; --surface: #181a20; --raised: #20232b; --select: #232730; --nav: #232730;
-    --fill: rgb(255 255 255 / 0.045); --line: rgb(255 255 255 / 0.08); --line-2: rgb(255 255 255 / 0.145);
-    --text: #f0f1f5; --text-2: #b5b9c6; --muted: #8c91a0;
-    --accent: #8ab4f8;
-    --run: #8ab4f8; --plan: #5ad0c8; --auto: #f2b850; --ok: #5cd69e; --bad: #ff7b72;
-    --code: #0e1014; --primary: #f0f1f5; --on-primary: #111318;
-    --hl-key: #d2a8ff; --hl-fn: #8ab4f8; --hl-str: #7ee2a8; --hl-num: #f2b850; --hl-com: #858a99;
-    --panel-highlight: inset 0 1px 0 rgb(255 255 255 / 0.045);
-    --shadow: 0 1px 2px rgb(0 0 0 / 0.45), 0 12px 32px -16px rgb(0 0 0 / 0.7);
-    --card-shadow: 0 1px 2px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.04);
-    --pop-shadow: 0 20px 48px -10px rgb(0 0 0 / 0.72), 0 0 0 1px var(--line-2), inset 0 1px 0 rgb(255 255 255 / 0.06);
-  }
-}
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --frame: #0b0c0f; --panel: #121317; --surface: #181a20; --raised: #20232b; --select: #232730; --nav: #232730;
-  --fill: rgb(255 255 255 / 0.045); --line: rgb(255 255 255 / 0.08); --line-2: rgb(255 255 255 / 0.145);
-  --text: #f0f1f5; --text-2: #b5b9c6; --muted: #8c91a0;
-  --accent: #8ab4f8;
-  --run: #8ab4f8; --plan: #5ad0c8; --auto: #f2b850; --ok: #5cd69e; --bad: #ff7b72;
-  --code: #0e1014; --primary: #f0f1f5; --on-primary: #111318;
-  --hl-key: #d2a8ff; --hl-fn: #8ab4f8; --hl-str: #7ee2a8; --hl-num: #f2b850; --hl-com: #858a99;
-  --panel-highlight: inset 0 1px 0 rgb(255 255 255 / 0.045);
-  --shadow: 0 1px 2px rgb(0 0 0 / 0.45), 0 12px 32px -16px rgb(0 0 0 / 0.7);
-  --card-shadow: 0 1px 2px rgb(0 0 0 / 0.35), inset 0 1px 0 rgb(255 255 255 / 0.04);
-  --pop-shadow: 0 20px 48px -10px rgb(0 0 0 / 0.72), 0 0 0 1px var(--line-2), inset 0 1px 0 rgb(255 255 255 / 0.06);
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+/* Light letters on dark look heavier than they are: code is drawn a little thinner there. */
+:root { --mono-weight: 400; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --mono-weight: 330; } }
+:root[data-theme="dark"] { --mono-weight: 330; }
 
 @theme inline {
   --color-frame: var(--frame);
   --color-panel: var(--panel);
   --color-surface: var(--surface);
   --color-raised: var(--raised);
+  --color-pop: var(--pop);
   --color-select: var(--select);
   --color-nav: var(--nav);
   --color-fill: var(--fill);
   --color-line: var(--line);
   --color-line-2: var(--line-2);
+  --color-control: var(--control);
   --color-text: var(--text);
   --color-text-2: var(--text-2);
   --color-muted: var(--muted);
+  --color-work: var(--work);
   --color-accent: var(--accent);
-  --color-run: var(--run);
-  --color-plan: var(--plan);
-  --color-auto: var(--auto);
+  --color-you: var(--you);
   --color-ok: var(--ok);
   --color-bad: var(--bad);
   --color-code: var(--code);
@@ -89,105 +72,118 @@
   --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
   --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, monospace;
-  --text-xs: 12px;
-  --text-sm: 13px;
-  --text-base: 14px;
-  --text-md: 15px;
-  --text-lg: 22px;
-  --text-xl: 28px;
+  /* 14 what is read (replies and messages), 13 the interface, 12 times and counts. Nothing is smaller. */
+  --text-xs: 12px; --text-xs--line-height: 16px;
+  --text-sm: 13px; --text-sm--line-height: 18px;
+  --text-base: 14px; --text-base--line-height: 22px;
+  --text-md: 16px; --text-md--line-height: 22px;
+  --text-lg: 20px; --text-lg--line-height: 28px;
+  --text-xl: 30px; --text-xl--line-height: 38px;
   /* Hover colour fades stay short: Tailwind's own default is 150 ms. */
   --default-transition-duration: 110ms;
 }
-
-/* The one place Gemini's colours appear: where Gemini is working, and the brand mark. Text in the
-   gradient uses darker stops on light surfaces, so it keeps 4.5:1 like any other text. */
-:root {
-  --gem: linear-gradient(90deg, #ffb547, #ff8a3d, #ff6a3d, #ff8a3d, #ffb547);
-  --gem-ink: linear-gradient(90deg, #a85a0a, #c2410c, #b23a14, #c2410c, #a85a0a);
-}
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --gem-ink: var(--gem); } }
-:root[data-theme="dark"] { --gem-ink: var(--gem); }
 
 @layer base {
   html, body, #root { height: 100%; }
   body {
     margin: 0;
-    background: var(--frame);
+    background: var(--panel);
     color: var(--text);
-    font: 14px/1.5 var(--font-sans);
+    font: 14px/22px var(--font-sans);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     overflow: hidden;
     position: relative;
   }
   #root { isolation: isolate; }
-  html[data-view="tray"] body { background: var(--surface); }
+  html[data-view="tray"] body { background: var(--pop); }
   html[data-view="tray"] #root { height: auto; }
-  h1, h2, h3 { text-wrap: balance; }
+  h1, h2, h3 { font-weight: 600; text-wrap: balance; }
   p { text-wrap: pretty; }
   button { cursor: default; touch-action: manipulation; }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 7px; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
   ::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
   * { scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
+  .font-mono, code, pre { font-weight: var(--mono-weight); }
   kbd {
-    font: 500 10.5px/1 var(--font-sans);
-    letter-spacing: 0.01em;
+    font: 400 12px/18px var(--font-sans);
     color: var(--muted);
-    background: var(--fill);
-    border: 1px solid var(--line);
+    border: 1px solid var(--line-2);
     border-radius: 5px;
-    padding: 3px 5px;
+    padding: 0 5px;
     white-space: nowrap;
   }
+  /* On a filled button the keys take the button's own colour. */
+  .btn-you kbd, .btn-primary kbd { color: inherit; border-color: color-mix(in srgb, currentColor 45%, transparent); }
+  /* Tick boxes and round choices: the same size and colours everywhere, drawn without an image. */
+  input:is([type="checkbox"], [type="radio"]) {
+    appearance: none; display: inline-grid; place-content: center; flex: none; width: 16px; height: 16px; margin: 0;
+    border: 1.5px solid var(--control); border-radius: 5px; background: transparent; transition: background-color 110ms, border-color 110ms;
+  }
+  input[type="radio"] { border-radius: 50%; }
+  input:is([type="checkbox"], [type="radio"]):is(:checked, :indeterminate):not([type="radio"]:not(:checked)) { background: var(--you); border-color: var(--you); }
+  input:is([type="checkbox"], [type="radio"]):checked::before { content: ""; width: 10px; height: 10px; background: #fff; clip-path: polygon(8% 52%, 22% 38%, 40% 56%, 79% 14%, 93% 28%, 40% 84%); }
+  input[type="radio"]:checked::before { width: 6px; height: 6px; border-radius: 50%; clip-path: none; }
+  input[type="checkbox"]:indeterminate::before { content: ""; width: 8px; height: 2px; border-radius: 1px; background: #fff; clip-path: none; }
 }
 
 /* Shared controls. In this layer, so a class on one button (its height, padding, text size or colour) always
    wins over these: two utilities of one kind would be decided by their order in the stylesheet instead. */
 @layer components {
-  .btn { @apply inline-flex h-8 items-center justify-center gap-1.5 rounded-lg px-3 text-sm whitespace-nowrap transition-colors disabled:pointer-events-none disabled:opacity-50; }
-  .btn-primary { @apply bg-primary text-on-primary shadow-[0_1px_2px_rgb(0_0_0/0.18)] hover:opacity-92 active:opacity-85 font-medium; }
-  .btn-secondary { @apply bg-surface text-text border border-line-2 shadow-[var(--card-shadow)] hover:bg-raised active:bg-select font-medium; }
-  .btn-ghost { @apply text-text-2 hover:bg-fill hover:text-text active:bg-raised; }
-  .icon-btn { @apply inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-raised hover:text-text disabled:opacity-40; }
+  /* A menu or popup never runs out of the window: it scrolls instead. */
+  .pop { max-height: var(--available-height, none); overflow-y: auto; }
+  .btn { @apply inline-flex h-8 items-center justify-center gap-[7px] rounded-lg border border-transparent px-3 text-sm font-medium whitespace-nowrap transition-colors active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45; }
+  .btn-primary { @apply bg-primary text-on-primary hover:bg-[color-mix(in_srgb,var(--primary)_88%,var(--panel))]; }
+  .btn-you { @apply bg-you text-white hover:bg-[color-mix(in_srgb,var(--you)_88%,#000)]; }
+  .btn-secondary { @apply border-line-2 bg-surface text-text hover:bg-raised; }
+  /* A button that reads as text in a line of text. At least 24 px high, so it is easy to hit. */
+  .btn-text { @apply inline-flex min-h-6 items-center gap-1 rounded-md text-left; }
+  .btn-ghost { @apply text-text-2 hover:bg-fill hover:text-text; }
+  .btn-sm { @apply h-7 px-2.5; }
+  .icon-btn { @apply inline-flex size-[30px] shrink-0 items-center justify-center rounded-[7px] text-text-2 transition-colors hover:bg-fill hover:text-text aria-pressed:bg-nav aria-pressed:text-text data-popup-open:bg-nav data-popup-open:text-text disabled:opacity-45; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }
 }
 
-/* Elevated work surfaces: crisp hairline edge + subtle luminous top highlight (software-render safe). */
-.panel-surface {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  box-shadow: var(--panel-highlight), var(--shadow);
-}
-.card-surface {
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: var(--card-shadow);
-}
-.composer-dock {
-  background: var(--surface);
-  box-shadow: var(--card-shadow), 0 10px 28px -16px rgb(0 0 0 / 0.35);
-}
+/* One object the user can act on: a hairline, no shadow. The message box is the one that lifts a little. */
+.card-surface { background: var(--panel); border: 1px solid var(--line-2); }
+.composer-dock { background: var(--surface); box-shadow: 0 4px 16px light-dark(#1b18150f, #0000001f); }
 
-/* ---------- Gemini at work ---------- */
-@keyframes gem-flow { to { background-position: 200% 0; } }
-.gem-text { background: var(--gem-ink); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: gem-flow 3s linear infinite; }
-.gem-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--gem); background-size: 300% 100%; animation: gem-flow 1.6s linear infinite; }
+/* Behind a dialog. */
+.scrim { position: fixed; inset: 0; z-index: 50; background: light-dark(#1b181552, #00000080); }
+
+/* A setting just found by name. */
+[data-setting][data-found] { background: var(--find); }
+section[data-setting][data-found] { border-radius: 4px; box-shadow: 0 0 0 10px var(--find); }
+
+/* The planet beside the first screens: lit from the upper right, its far side in the page's own tone. */
+.planet { fill: none; stroke: var(--line-2); stroke-width: 1.5; }
+.planet-lit { stop-color: light-dark(#ffcb8c, #ffb867); }
+.planet-day { stop-color: light-dark(#ff9f66, #e2743e); }
+.planet-dusk { stop-color: light-dark(#f8bb98, #67321f); }
+.planet-moon { fill: light-dark(#ff9f66, #ffb867); }
+.planet-night { stop-color: light-dark(#f3e2d6, #1c1614); }
+
+/* What Gemini waits for you to answer. Opaque, so its sticky row of buttons hides what scrolls under it. */
+.ask, .ask-foot { background: color-mix(in srgb, var(--you) 7%, var(--panel)); }
+.ask { border-color: color-mix(in srgb, var(--you) 55%, transparent); }
+
+/* ---------- Status: planet, orbit, moon (ui.tsx StatusMark) ----------
+   Drawn in small steps, 14 a second: the app paints in software, and a smooth turn costs four times as much. */
 @keyframes spin { to { transform: rotate(360deg); } }
-.spin { animation: spin 1s linear infinite; }
+.moon { transform-origin: 8px 8px; animation: spin 1.8s steps(26) infinite; }
 
 /* ---------- Gemini's answer ----------
-   Reading first: 15 px at 1.7, about 90 characters a
-   line in the 780 px column (Claude's and ChatGPT's 768 px columns read the same); headings stand
-   apart by size and space, not weight alone; code, maths and tables sit quieter than the words. */
-.prose { font-size: 15px; line-height: 1.7; letter-spacing: 0.001em; overflow-wrap: break-word; }
+   Reading first: 14 px on 23 px lines, at most about 90 characters a line; headings stand apart by size and
+   space, not weight alone; code, maths and tables sit quieter than the words. */
+.prose { font-size: 14px; line-height: 23px; overflow-wrap: break-word; }
 .prose > * + * { margin-top: 0.85em; }
 .prose > :first-child { margin-top: 0; }
 .prose strong { font-weight: 600; }
 .prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 { font-family: var(--font-display); font-weight: 600; letter-spacing: -0.012em; line-height: 1.35; margin-top: 1.6em; }
-.prose h1 { font-size: 21px; } .prose h2 { font-size: 18.5px; } .prose h3 { font-size: 16.5px; } .prose h4, .prose h5, .prose h6 { font-size: 15px; }
+.prose h1 { font-size: 20px; } .prose h2 { font-size: 17px; } .prose h3 { font-size: 15px; } .prose h4, .prose h5, .prose h6 { font-size: 14px; }
 .prose :is(h1, h2, h3, h4, h5, h6) + * { margin-top: 0.45em; }
 .prose hr + :is(h1, h2, h3, h4, h5, h6) { margin-top: 0; }
 .prose ul, .prose ol { padding-left: 1.5em; }
@@ -200,15 +196,15 @@
 /* What sits under an item or in a quote (Blocks bare): spaced like the answer, a little tighter. */
 .prose :is(li, blockquote) > div > * + * { margin-top: 0.6em; }
 .prose li > div { margin-top: 0.4em; }
-.prose blockquote { border-left: 3px solid var(--line-2); padding: 1px 0 1px 14px; color: var(--text-2); }
+.prose blockquote { border-left: 1px solid var(--control); padding: 1px 0 1px 16px; color: var(--text-2); }
 .prose hr { border: 0; border-top: 1px solid var(--line); margin: 1.8em 0; }
 .prose del { color: var(--muted); }
 .prose a { color: var(--accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--accent) 40%, transparent); text-underline-offset: 2.5px; cursor: pointer; }
 .prose a:hover { text-decoration-color: var(--accent); }
 /* A code name in a sentence: a soft tint, no frame, so a line with several still reads as a line. */
 .prose :not(pre) > code {
-  font: 0.86em/1 var(--font-mono);
-  background: color-mix(in srgb, var(--text) 7%, transparent);
+  font: var(--mono-weight) 12.5px/1 var(--font-mono);
+  background: var(--nav);
   border-radius: 5px;
   padding: 0.16em 0.38em;
   /* A chip that wraps keeps its padding on each line, not one box cut open at the break. */
@@ -220,27 +216,26 @@
    table wider than the column scrolls inside its frame. */
 .prose .table-wrap { width: fit-content; max-width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
 .prose .table-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.prose table { width: 100%; border-collapse: collapse; font-size: 13.5px; line-height: 1.55; font-variant-numeric: tabular-nums; overflow-wrap: normal; }
+.prose table { width: 100%; border-collapse: collapse; font-size: 13px; line-height: 20px; font-variant-numeric: tabular-nums; overflow-wrap: normal; }
 .prose th, .prose td { min-width: 6em; padding: 8px 14px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); }
 .prose th { background: var(--fill); font-weight: 600; }
 .prose tbody tr:last-child td { border-bottom: 0; }
 
-/* What Gemini wrote between its steps reads as part of the work: the steps' 13 px in the quieter
-   colour, tight spacing, headings no bigger than the text, so the
-   final answer stands apart from the work. */
-[data-between] .prose { font-size: 13px; line-height: 1.6; color: var(--text-2); }
+/* What Gemini wrote between its steps belongs to the work: tighter, and its headings are no bigger than its text. */
 [data-between] .prose > * + * { margin-top: 0.5em; }
-[data-between] .prose :is(h1, h2, h3, h4, h5, h6) { font-size: 13px; margin-top: 0.8em; color: var(--text); }
+[data-between] .prose :is(h1, h2, h3, h4, h5, h6) { font-size: 14px; margin-top: 0.8em; }
 [data-between] .prose hr { margin: 0.8em 0; }
-[data-between] .prose table { font-size: 12.5px; }
 
 /* Diffs, command output and code */
-.mono-block { font: 12.25px/1.6 var(--font-mono); background: var(--code); border: 1px solid var(--line); border-radius: 10px; overflow: auto; white-space: pre; color: var(--text); }
+/* Positioned, so the words only a screen reader gets scroll with their line and do not widen the list around it. */
+.mono-block { position: relative; font: var(--mono-weight) 12.5px/20px var(--font-mono); background: var(--code); border: 1px solid var(--line); border-radius: 10px; overflow: auto; white-space: pre; color: var(--text); }
 .mono-block > span { display: block; min-width: max-content; padding: 0 13px; }
 .mono-block.wrap { white-space: pre-wrap; overflow-wrap: anywhere; } .mono-block.wrap > span { min-width: 0; }
 .mono-block > span:first-child { padding-top: 9px; } .mono-block > span:last-child { padding-bottom: 9px; }
-.mono-block .add { color: var(--ok); background: color-mix(in srgb, var(--ok) 11%, transparent); }
-.mono-block .del { color: var(--bad); background: color-mix(in srgb, var(--bad) 11%, transparent); }
+/* A changed line keeps the colour of text, so it reads like the code it is; its tint and its sign say which way. */
+.mono-block .add { background: color-mix(in srgb, var(--ok) 13%, transparent); }
+.mono-block .del { background: color-mix(in srgb, var(--bad) 13%, transparent); }
+.mono-block .add .sign { color: var(--ok); } .mono-block .del .sign { color: var(--bad); }
 .mono-block .hunk { color: var(--muted); }
 
 /* A scroll bar that shows only while the pointer is over the list. */
@@ -249,45 +244,45 @@
 
 /* Base UI popups (menus, tooltips) */
 .pop {
-  background: var(--surface); color: var(--text); border-radius: 12px; box-shadow: var(--pop-shadow);
+  background: var(--pop); color: var(--text); border: 1px solid var(--line-2); border-radius: 12px; box-shadow: var(--pop-shadow);
   transform-origin: var(--transform-origin); transition: opacity 130ms cubic-bezier(0.16, 1, 0.3, 1), scale 130ms cubic-bezier(0.16, 1, 0.3, 1); outline: none;
   overscroll-behavior: contain;
 }
 .pop[data-starting-style], .pop[data-ending-style] { opacity: 0; scale: 0.97; }
+/* A very low window (large text on a small screen): the whole dialog scrolls, so its buttons stay reachable. */
+@media (max-height: 420px) {
+  .sheet { overflow-y: auto; }
+  .sheet > * { flex: none; max-height: none; overflow: visible; }
+  .sheet > [data-sheet-list] { max-height: 160px; overflow-y: auto; }
+}
 /* A card that needs you (approval, question, plan, step, usage limit) rises in once when it arrives.
    Answered cards stay in the history, so they never animate when a chat opens. The fold of a
    finished turn stays instant: it happens on every reply, and height animation costs layout in software rendering. */
 [data-ask]:not([data-answered]) { transition: opacity 200ms cubic-bezier(0.16, 1, 0.3, 1), translate 200ms cubic-bezier(0.16, 1, 0.3, 1); }
 @starting-style { [data-ask]:not([data-answered]) { opacity: 0; translate: 0 4px; } }
 .menu-item {
-  display: grid; grid-template-columns: 16px 1fr; column-gap: 10px; align-items: start; padding: 7px 10px; margin: 0 4px;
+  display: grid; grid-template-columns: 16px 1fr; column-gap: 10px; align-items: start; min-height: 32px; padding: 7px 10px; margin: 0 6px;
+  font-size: 13px; line-height: 18px;
   border-radius: 8px; outline: none; user-select: none; transition: background-color 90ms ease;
 }
-.menu-item[data-highlighted] { background: var(--raised); }
+.menu-item[data-highlighted] { background: var(--nav); }
 .menu-item[data-disabled] { opacity: 0.5; cursor: default; }
 /* Our title bar (Chrome.tsx): Close turns Windows' red; an inactive window's bar goes quiet. */
 .caption-close:hover, .caption-close:active { background: #c42b1c; color: #fff; }
 .caption-close:active { background: #c4314b; }
-.titlebar[data-inactive] > :not([role="group"]), .titlebar[data-inactive] .caption:not(:hover, [data-hover]) svg { opacity: 0.55; }
+[data-inactive] :is(.titlebar > *, .caption:not(:hover, [data-hover]) svg) { opacity: 0.6; }
 /* A project file named in a reply opens in the panel. */
 .file-link { display: inline; padding: 0; font: inherit; color: inherit; cursor: pointer; }
 .file-link code { color: var(--accent); transition: border-color 100ms ease; }
 .file-link:hover code { text-decoration: underline; text-underline-offset: 2px; border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
 /* A citation mark after a claim (Gemini's own search): the number of its page in Sources, raised a little. */
-.cite, .prose a.cite { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; margin-left: 3px; border-radius: 5px; font-size: 10.5px; font-weight: 600; line-height: 1; vertical-align: 0.14em; font-variant-numeric: tabular-nums; color: var(--muted); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); text-decoration: none; transition: background-color 120ms ease, color 120ms ease; }
+.cite, .prose a.cite { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 4px; margin-left: 3px; border-radius: 5px; font-size: 12px; font-weight: 500; line-height: 1; vertical-align: 0.1em; font-variant-numeric: tabular-nums; color: var(--muted); background: var(--fill); box-shadow: inset 0 0 0 1px var(--line); text-decoration: none; transition: background-color 120ms ease, color 120ms ease; }
 .cite + .cite { margin-left: 2px; }
 .cite:hover, .cite:focus-visible, .prose a.cite:hover { color: var(--text); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .cite:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 /* Edge's own reveal button in password fields: the app draws its own. */
 input::-ms-reveal, input::-ms-clear { display: none; }
-.tip { white-space: pre-line; overflow-wrap: anywhere; background: var(--primary); color: var(--on-primary); font-size: 12px; line-height: 1.4; padding: 5px 9px; border-radius: 7px; max-width: 280px; }
-
-/* The mark beside a turn: a grey dot once settled; while Gemini works its amber gradient turns. */
-@property --mark-a { syntax: '<angle>'; inherits: false; initial-value: 0deg; }
-@keyframes mark-turn { to { --mark-a: 360deg; } }
-.turn-mark { width: 16px; height: 16px; flex: none; background: var(--muted); clip-path: circle(38%); }
-.turn-mark.live { background: conic-gradient(from var(--mark-a), #ffb547, #ff6a3d, #ffd08a, #ffb547); animation: mark-turn 2.4s linear infinite; }
-@media (prefers-reduced-motion: reduce) { .turn-mark.live { animation: none; } }
+.tip { white-space: pre-line; overflow-wrap: anywhere; font-size: 12px; line-height: 16px; padding: 6px 9px; border-radius: 8px; max-width: 280px; }
 
 /* Gemini's maths (MathML from its page, rendered natively) and code colours (its highlight.js tokens). */
 math { font-family: "Cambria Math", math; font-size: 1.07em; }
@@ -301,9 +296,6 @@ mtd { padding: 0.15em 0.4em; }
 
 /* Find in chat (Ctrl+F): every match tinted, the current one solid; contrast themes use Windows' own
    colours for marked text. */
-:root { --find: rgb(255 200 40 / 0.35); --find-now: #ffc828; --find-now-ink: #18181d; }
-@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --find: rgb(240 180 76 / 0.3); --find-now: #f0b44c; } }
-:root[data-theme="dark"] { --find: rgb(240 180 76 / 0.3); --find-now: #f0b44c; }
 /* Marked text takes the main text colour: on the tint, muted text (dark 2.5–3.1:1) and links or code
    colours (light 4.2:1, dark 3.6:1) fall under 4.5:1; the main colour keeps 6.5:1 or more. */
 ::highlight(find) { background-color: var(--find); color: var(--text); }
@@ -311,6 +303,8 @@ mtd { padding: 0.15em 0.4em; }
 /* The same tint where a search shows a line of a message. */
 mark { background-color: var(--find); color: var(--text); border-radius: 2px; }
 @media (forced-colors: active) {
+  input:is([type="checkbox"], [type="radio"]) { appearance: auto; }
+  input:is([type="checkbox"], [type="radio"])::before { display: none; }
   mark { background-color: Mark; color: MarkText; }
   ::highlight(find) { background-color: Mark !important; color: MarkText !important; }
   ::highlight(find-now) { background-color: Highlight !important; color: HighlightText !important; }
@@ -320,21 +314,19 @@ mark { background-color: var(--find); color: var(--text); border-radius: 2px; }
   [data-fold]:focus-visible { outline: none; }
   :has(> [data-fold]:focus-visible) { outline-color: Highlight; }
   [data-region="conversation"]:focus-visible { outline-offset: -2px; }
-  /* Gradients and clip-path backgrounds vanish in Windows contrast themes: switch to system colours. */
-  .gem-text { background: none; -webkit-background-clip: border-box; background-clip: border-box; color: Highlight; animation: none; }
-  .gem-dot { forced-color-adjust: none; background: Highlight; border: 1px solid Highlight; animation: none; }
-  .turn-mark { forced-color-adjust: none; background: CanvasText; }
-  .turn-mark.live { forced-color-adjust: none; background: Highlight; animation: none; }
-  .spin { border-color: ButtonBorder; border-top-color: Highlight; }
+  /* The one filled status mark keeps its fill, in the theme's own colours. */
+  .mark-you circle:first-child { fill: Highlight; }
+  .mark-you path { stroke: HighlightText; }
+  .mark-you circle:last-child { fill: HighlightText; }
   /* Shadows disappear in contrast themes: give menus, tooltips and cards explicit borders. */
-  .pop, .tip, .panel-surface, .card-surface, .composer-dock { border: 1px solid CanvasText; box-shadow: none; }
+  .pop, .tip, .card-surface, .composer-dock { border: 1px solid CanvasText; box-shadow: none; }
   .tip { background: Canvas; color: CanvasText; }
-  .menu-item[data-highlighted], [aria-current="page"], [aria-current="true"], [role="option"][aria-selected="true"] { forced-color-adjust: none; background-color: Highlight; color: HighlightText; outline: 1px solid Highlight; }
-  .menu-item[data-highlighted] *, [aria-current="page"] *, [aria-current="true"] *, [role="option"][aria-selected="true"] * { color: inherit; background-color: transparent; }
+  .menu-item[data-highlighted], [aria-current="page"], [aria-current="true"], :is([role="option"], [role="tab"])[aria-selected="true"], button[aria-pressed="true"] { forced-color-adjust: none; background-color: Highlight; color: HighlightText; outline: 1px solid Highlight; }
+  .menu-item[data-highlighted] *, [aria-current="page"] *, [aria-current="true"] *, :is([role="option"], [role="tab"])[aria-selected="true"] *, button[aria-pressed="true"] * { color: inherit; background-color: transparent; }
   .menu-item[data-disabled], button:disabled { color: GrayText; border-color: GrayText; opacity: 1; }
   /* Shared primitives (ui.tsx): explicit contrast boundaries for buttons, switches, segments and meters. */
-  [data-variant="primary"] { border: 1px solid ButtonBorder; background-color: ButtonFace; color: ButtonText; }
-  [data-variant="primary"]:hover:not(:disabled) { forced-color-adjust: none; border-color: Highlight; background-color: Highlight; color: HighlightText; }
+  [data-variant="primary"], [data-variant="you"] { border: 1px solid ButtonBorder; background-color: ButtonFace; color: ButtonText; }
+  [data-variant="primary"]:hover:not(:disabled), [data-variant="you"]:hover:not(:disabled) { forced-color-adjust: none; border-color: Highlight; background-color: Highlight; color: HighlightText; }
   [data-segmented] { border: 1px solid ButtonBorder; }
   [data-segment][aria-checked="true"], [role="radio"][aria-checked="true"] { forced-color-adjust: none; background-color: Highlight; color: HighlightText; border: 1px solid Highlight; }
   [data-segment][aria-checked="true"] *, [role="radio"][aria-checked="true"] * { color: inherit; background-color: transparent; }
@@ -346,12 +338,8 @@ mark { background-color: var(--find); color: var(--text); border-radius: 2px; }
   [data-meter-fill], [role="progressbar"] > div { forced-color-adjust: none; background-color: Highlight; }
   /* Chats picked for a group move or archive keep their tint as an outline; the open chat keeps its fill. */
   [data-picked] { outline: 2px solid Highlight; outline-offset: -2px; }
-  /* Small status dots are fills, which contrast themes drop. Shape tells them apart, not colour alone:
-     working is a Highlight dot (.gem-dot), waiting a solid CanvasText dot, a new reply a ring. */
-  [data-dot] { forced-color-adjust: none; background-color: CanvasText; }
-  [data-dot="unread"] { background-color: Canvas; border: 1.5px solid CanvasText; }
-  /* Composer mode cue: distinguish active non-default modes with a 2 px Highlight border. */
-  form[data-perm="plan"], form[data-perm="auto"], form[data-perm="full_access"] { border-width: 2px; border-color: Highlight; }
+  /* The most open mode keeps its cue: a 2 px border round the message box. */
+  form[data-perm="full_access"] { border-width: 2px; border-color: Highlight; }
   /* Diffs: tinted backgrounds are stripped in forced colors, so add crisp edge markers. */
   .mono-block .add { border-left: 3px solid CanvasText; }
   .mono-block .del { border-left: 3px dashed GrayText; }

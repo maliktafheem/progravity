@@ -875,6 +875,86 @@ fn rpc_err(id: Value, code: i64, msg: &str) -> Response {
     Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })).into_response()
 }
 
+/// A call's outcome as Gemini reads it (`result`) and as the app's trace shows it.
+#[derive(Default)]
+pub(crate) struct Told {
+    pub result: Value,
+    pub failed: bool,
+    /// A short, human summary.
+    pub shown: String,
+    pub detail: Value,
+    pub images: Value,
+    pub research: Value,
+    pub recall_output: Option<Value>,
+    /// The saved result of a project action (shell/checks.rs).
+    pub check: Option<Value>,
+    /// A command ended, and the result says how.
+    pub ended: bool,
+}
+
+impl Told {
+    pub(crate) fn of(tool: &str, outcome: Result<Value, String>, harness: bool) -> Self {
+        let mut v = match outcome {
+            Ok(v) => v,
+            // The trace shows the first sentence; the rest is guidance for Gemini.
+            Err(e) => return Self { shown: e.split(". ").next().unwrap_or("").chars().take(120).collect(), result: json!({ "error": e }), failed: true, ..Default::default() },
+        };
+        let mut told = Self { failed: tool == "mcp_call" && v["isError"] == true, ..Default::default() };
+        let mut take = |name: &str| v.as_object_mut().and_then(|o| o.remove(name));
+        if matches!(tool, "exec_command" | "run_action" | "write_stdin") { told.recall_output = take("recall_output"); }
+        // The diff is for the app's trace only; Gemini already knows what it changed.
+        let diff = take("diff");
+        // A look's previews are for the trace (vision/preview.rs); Gemini saw the file.
+        if let Some(images) = take("images") { told.images = images; }
+        // A research job's record is the app's own (research.rs): it goes with the step, not to Gemini.
+        if let Some(record) = take("research") { told.research = record; }
+        told.check = v.get("check_id").filter(|id| tool == "run_action" && id.is_string()).cloned();
+        told.ended = told.recall_output.is_some() && v.get("exit_code").is_some();
+        let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
+        told.shown = if told.failed {
+            "MCP tool returned an error".into()
+        } else if let Some(d) = diff.as_ref().and_then(Value::as_str) {
+            let count = |c: char| d.lines().skip(2).filter(|l| l.starts_with(c)).count();
+            format!("+{} −{}", count('+'), count('-'))
+        } else if let (Some(d), Some(n)) = (v["completed"].as_u64(), v["steps"].as_u64()) {
+            format!("{d} of {n} done")
+        } else if let Some(e) = v["entries"].as_array() {
+            plural(e.len(), "item")
+        } else if v["running"] == true {
+            "still running".into()
+        } else if let Some(c) = v["exit_code"].as_i64() {
+            format!("exit {c}")
+        } else if let Some(to) = v["moved_to"].as_str() {
+            // web_fetch: another site; the next call reads it (and asks again).
+            format!("moved to {}", url::Url::parse(to).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())).unwrap_or_else(|| "another site".into()))
+        } else if v["pdf"] == true {
+            "a PDF".into()
+        } else if let Some(c) = v["content"].as_str() {
+            plural(c.lines().count(), "line")
+        } else if let Some(s) = v["summary"].as_str() {
+            s.to_string()
+        } else if tool == "step_for_you" && v["status"] == "skipped" {
+            "skipped".into()
+        } else if v["answer"].is_string() {
+            "answered".into()
+        } else {
+            "done".into()
+        };
+        // Kept with the chat, so keep it small. A Harness² run chat keeps more: its
+        // saved calls are the evidence its editors read, and Harness² warns that
+        // outputs cut below about 10,000 characters make editors see faults that are
+        // not there (`spec.obs_trunc`). Run chats exist only in developer mode.
+        // A look's answer (vision.rs) shows what Gemini saw.
+        let cap = if harness { 32_000 } else { 8000 };
+        told.detail = diff.or_else(|| v.get("output").or_else(|| v.get("answer")).cloned()).and_then(|d| d.as_str().map(|s| {
+            let n = s.chars().count();
+            if n > cap { format!("{}\n[... {} more characters]", s.chars().take(cap).collect::<String>(), n - cap) } else { s.to_string() }
+        })).map_or(Value::Null, Value::from);
+        told.result = v;
+        told
+    }
+}
+
 async fn mcp(State(a): State<At>, request: Request) -> Response {
     crate::shell::hold_final_read(mcp_request(a, request)).await
 }
@@ -1058,9 +1138,6 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 _ => {}
             }
             let t0 = arrived;
-            let mut detail = Value::Null;
-            let mut look_images = Value::Null;
-            let mut research = Value::Null;
             let mut dest = None;
             let mut denial_reason = None;
             let admitted = if idle && !control {
@@ -1074,8 +1151,6 @@ async fn mcp_request(a: At, request: Request) -> Response {
             };
             let was_admitted = admitted.is_ok();
             let hook = admitted.as_ref().ok().and_then(|admit| admit.hook_scope().map(|scope| (scope, admit.deadline)));
-            let mut recall_output = None;
-            let mut final_command = None;
             #[cfg(debug_assertions)]
             let media = (was_admitted && tools::MEDIA_EXPERIMENT_TOOLS.contains(&tool))
                 .then(|| crate::experiment::media::call(tool, &args));
@@ -1138,67 +1213,9 @@ async fn mcp_request(a: At, request: Request) -> Response {
                     crate::hooks::post(&scope, tool, &args, deadline, value).await;
                 }
             }
-            let (mut result, is_error, shown) = match outcome {
-                Ok(mut v) => {
-                    let external_error = tool == "mcp_call" && v["isError"] == true;
-                    if matches!(tool, "exec_command" | "run_action" | "write_stdin") {
-                        recall_output = v.as_object_mut().and_then(|o| o.remove("recall_output"));
-                        if v.get("exit_code").is_some() {
-                            final_command = recall_output.as_ref().and_then(Value::as_str);
-                        }
-                    }
-                    // The diff is for the app's trace only; Gemini already knows what it changed.
-                    let diff = v.as_object_mut().and_then(|o| o.remove("diff"));
-                    // A look's previews are for the trace (vision/preview.rs); Gemini saw the file.
-                    if let Some(images) = v.as_object_mut().and_then(|o| o.remove("images")) { look_images = images; }
-                    // A research job's record is the app's own (research.rs): it goes with the step, not to Gemini.
-                    if let Some(record) = v.as_object_mut().and_then(|o| o.remove("research")) { research = record; }
-                    // A short, human summary for the trace.
-                    let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-                    let shown = if external_error {
-                        "MCP tool returned an error".into()
-                    } else if let Some(d) = diff.as_ref().and_then(Value::as_str) {
-                        let count = |c: char| d.lines().skip(2).filter(|l| l.starts_with(c)).count();
-                        format!("+{} −{}", count('+'), count('-'))
-                    } else if let (Some(d), Some(n)) = (v["completed"].as_u64(), v["steps"].as_u64()) {
-                        format!("{d} of {n} done")
-                    } else if let Some(e) = v["entries"].as_array() {
-                        plural(e.len(), "item")
-                    } else if v["running"] == true {
-                        "still running".into()
-                    } else if let Some(c) = v["exit_code"].as_i64() {
-                        format!("exit {c}")
-                    } else if let Some(to) = v["moved_to"].as_str() {
-                        // web_fetch: another site; the next call reads it (and asks again).
-                        format!("moved to {}", url::Url::parse(to).ok().and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string())).unwrap_or_else(|| "another site".into()))
-                    } else if v["pdf"] == true {
-                        "a PDF".into()
-                    } else if let Some(c) = v["content"].as_str() {
-                        plural(c.lines().count(), "line")
-                    } else if let Some(s) = v["summary"].as_str() {
-                        s.to_string()
-                    } else if tool == "step_for_you" && v["status"] == "skipped" {
-                        "skipped".into()
-                    } else if v["answer"].is_string() {
-                        "answered".into()
-                    } else {
-                        "done".into()
-                    };
-                    // Kept with the chat, so keep it small. A Harness² run chat keeps more: its
-                    // saved calls are the evidence its editors read, and Harness² warns that
-                    // outputs cut below about 10,000 characters make editors see faults that are
-                    // not there (`spec.obs_trunc`). Run chats exist only in developer mode.
-                    // A look's answer (vision.rs) shows what Gemini saw.
-                    let cap = if dest.as_ref().is_some_and(|d| crate::store::chat_harness(&d.chat).is_some()) { 32_000 } else { 8000 };
-                    detail = diff.or_else(|| v.get("output").or_else(|| v.get("answer")).cloned()).and_then(|d| d.as_str().map(|s| {
-                        let n = s.chars().count();
-                        if n > cap { format!("{}\n[... {} more characters]", s.chars().take(cap).collect::<String>(), n - cap) } else { s.to_string() }
-                    })).map_or(Value::Null, Value::from);
-                    (v, external_error, shown)
-                }
-                // The trace shows the first sentence; the rest is guidance for Gemini.
-                Err(e) => (json!({ "error": e }), true, e.split(". ").next().unwrap_or("").chars().take(120).collect::<String>()),
-            };
+            let harness = dest.as_ref().is_some_and(|d| crate::store::chat_harness(&d.chat).is_some());
+            let Told { mut result, failed: is_error, shown, detail, images: look_images, research, recall_output, check, ended } = Told::of(tool, outcome, harness);
+            let final_command = recall_output.as_ref().filter(|_| ended).and_then(Value::as_str);
             let ms = t0.elapsed().as_millis() as u64;
             // Log schema-backed names only. Unknown tool or field names are caller-controlled.
             let schemas = LOG_SCHEMAS.get_or_init(tools::advertised);
@@ -1235,6 +1252,8 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 tokio::task::spawn_blocking(move || crate::tokens::tool_call(&args, &result))
                     .await.unwrap_or(crate::tokens::WINDOW)
             } else { 0 };
+            // Gemini's time is over and the user's is not: the call waits for them (chat/late.rs).
+            let waits = dest.as_ref().and_then(|d| crate::chat::late::step_of(d, tool, &args, result["error"].as_str()));
             let trace_args = if tool == "remember" && !is_error {
                 // The step shows what was saved: the note goes into every new chat from now on.
                 json!({ "scope": args["scope"], "text": args["text"] })
@@ -1249,7 +1268,10 @@ async fn mcp_request(a: At, request: Request) -> Response {
             if let Some(id) = recall_output {
                 event["recall_output"] = id;
             }
+            if let Some(id) = check { event["check"] = id; }
             if let Some(reason) = denial_reason { event["denialReason"] = json!(reason); }
+            // Its answer finds the step by this name.
+            if let Some(step) = waits { (event["waits"], event["summary"]) = (json!(step), json!("Waits for you")); }
             if !research.is_null() { event["research"] = research; }
             // A write that made a new file reads "Created" in the trace (fresh-user test 2026-12-13).
             if tool == "write_file" && !is_error && result["created"] == json!(true) { event["created"] = json!(true); }

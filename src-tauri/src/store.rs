@@ -59,6 +59,12 @@ pub struct Project {
     /// SHA-256 of the exact `.agents/hooks.json` / `.agents/mcp.json` text the owner approved.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub approved_configs: std::collections::BTreeMap<String, String>,
+    /// The chat where the user opens the project (main_chat.rs). It may be archived or in the bin: see [`main_chat`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_chat: Option<String>,
+    /// What the user wants to reach in the project, one line. It stands above the main chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
     /// The built-in home of chats without a project ([`PLAIN`]): each of its chats works in a
     /// folder of its own, `<path>/<chat id>`, deleted with the chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -72,7 +78,7 @@ impl Project {
     pub(crate) fn new(id: String, path: String) -> Self {
         let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone());
         Self { id, name, path, instructions_enabled: true, context_folders: Vec::new(),
-            permission_rules: Vec::new(), known_programs: Vec::new(), approved_configs: Default::default(), plain: false }
+            permission_rules: Vec::new(), known_programs: Vec::new(), approved_configs: Default::default(), main_chat: None, goal: None, plain: false }
     }
 }
 
@@ -157,6 +163,13 @@ pub struct Message {
     /// Gemini applied one of the account's own skills (Customize › Skills) in this reply.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skills: bool,
+    /// On a reply: documents that appeared or changed while it worked and that no step names (chat/made.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<String>,
+    /// On a reply: its file edits that Undo took back, each path with the reply whose Undo did it
+    /// (tools/checkpoints.rs `mark_undone`), so the receipt never claims a change that is gone.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub undone: std::collections::BTreeMap<String, String>,
     /// The web pages Gemini's answer cites from its own Google Search, shown under the answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<WebSource>,
@@ -204,6 +217,9 @@ pub struct BangEntry {
     pub duration_ms: u64,
     pub time: u64,
     pub included: bool,
+    /// Text the user took over from a page instead of a command's output: `command` says what it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -255,6 +271,9 @@ pub struct Chat {
     /// The app's system prompt version this chat's Gemini conversation has (prompt.rs; 0: none).
     #[serde(default)]
     pub prompt_version: u32,
+    /// What its Gemini conversation knows of being the project's main chat (main_chat.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_told: Option<String>,
     /// A subagent's chat: the chat that started it (agents.rs). Not listed in the sidebar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -458,6 +477,11 @@ struct Taken { at: usize, row: Row, chat: Option<Slot> }
 
 impl Data {
     fn row(&self, id: &str) -> Option<&Row> { self.rows.iter().find(|r| r.id == id) }
+
+    /// `id` as the main chat of `project`: a chat the sidebar lists there.
+    fn main_row(&self, project: &str, id: &str) -> Option<&Row> {
+        self.row(id).filter(|r| r.project == project && !r.archived && r.parent.is_none() && r.harness_run.is_none())
+    }
 
     /// A chat that is in memory ([`ready`]).
     fn chat(&self, id: &str) -> Option<&Chat> { self.held.get(id).map(|s| &s.chat) }
@@ -784,7 +808,7 @@ pub fn load(path: PathBuf) -> Result<(), String> {
             Err(why) => { stay_with_whole(&path, data, &why) }
         }
     };
-    data.queue_pause = data.has_queue().then(|| "The app restarted. Resume the queue when ready.".into());
+    data.queue_pause = data.has_queue().then(|| "The app restarted. Press Continue to send what waits.".into());
     ensure_plain(&mut data, &root);
     if data.files.is_some() && data.held.values().any(|s| s.unsaved) { let _ = data.save(&path, &[]); }
     *DATA.lock().unwrap() = Some((path, data));
@@ -931,7 +955,7 @@ fn ensure_plain(data: &mut Data, data_dir: &Path) {
     match data.projects.iter_mut().find(|p| is_plain(p)) {
         Some(p) => { p.path = path; p.plain = true; }
         None => data.projects.push(Project { id: PLAIN.into(), name: "Chats".into(), path, instructions_enabled: false,
-            context_folders: Vec::new(), permission_rules: Vec::new(), known_programs: Vec::new(), approved_configs: Default::default(), plain: true }),
+            context_folders: Vec::new(), permission_rules: Vec::new(), known_programs: Vec::new(), approved_configs: Default::default(), main_chat: None, goal: None, plain: true }),
     }
 }
 
@@ -1108,7 +1132,7 @@ fn unreadable(name: &str, error: io::Error) -> String {
         Some(32 | 33) => "is locked",
         _ => "cannot be read",
     };
-    format!("{name} {kind}. Close any other app using it or check file permissions, then retry.")
+    format!("{name} {kind}. Close any other app using it or check file permissions, then try again.")
 }
 
 /// Open a store file for reading and keep other programs from writing it while it is open.
@@ -1144,7 +1168,7 @@ fn read_json<T: DeserializeOwned>(path: &Path, name: &str, limit: u64, valid: im
         Ok((file, bytes))
     }).map_err(|e| unreadable(name, e))?;
     if bytes.len() as u64 > limit {
-        return Err(format!("{name} exceeds its size limit. Keep a copy and restore a smaller valid file, then retry."));
+        return Err(format!("{name} exceeds its size limit. Keep a copy and restore a smaller valid file, then try again."));
     }
     Ok(match serde_json::from_slice(&bytes) {
         Ok(data) if valid(&data) => ReadJson::Good(data, bytes, file),
@@ -1153,7 +1177,7 @@ fn read_json<T: DeserializeOwned>(path: &Path, name: &str, limit: u64, valid: im
 }
 
 fn corrupt(name: &str) -> String {
-    format!("{name} is corrupt. Keep a copy of the damaged file, restore a valid copy in .progravity, then retry.")
+    format!("{name} is corrupt. Keep a copy of the damaged file, restore a valid copy in .progravity, then try again.")
 }
 
 pub fn load_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<Option<T>, String> {
@@ -1369,7 +1393,7 @@ pub fn save_json<T: DeserializeOwned>(path: &Path, bytes: &[u8], limit: u64) -> 
 
 fn save_error(name: &str, error: io::Error) -> String {
     let detail = error.raw_os_error().map_or_else(|| error.kind().to_string(), |code| format!("Windows error {code}"));
-    format!("Could not save {name} ({detail}). Check free space and file access, then retry.")
+    format!("Could not save {name} ({detail}). Check free space and file access, then try again.")
 }
 
 pub fn report_error(error: &str) {
@@ -1685,6 +1709,46 @@ pub fn set_project_instructions(id: &str, enabled: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The main chat of a project, while it is one of its listed chats.
+pub fn main_chat(project: &str) -> Option<String> {
+    let guard = DATA.lock().unwrap();
+    let data = &guard.as_ref()?.1;
+    let id = data.projects.iter().find(|p| p.id == project)?.main_chat.as_deref()?;
+    data.main_row(project, id).map(|c| c.id.clone())
+}
+
+/// The main chat of a project, made empty when there is none.
+pub fn open_main_chat(project: &str, account: &str) -> Result<ChatSummary, String> {
+    if project == PLAIN { return Err("Chats without a project have no main chat.".into()); }
+    let mut g = DATA.lock().unwrap();
+    let (path, data) = g.as_mut().expect("store not loaded");
+    let index = data.projects.iter().position(|p| p.id == project).ok_or("That project no longer exists.")?;
+    if let Some(row) = data.projects[index].main_chat.as_deref().and_then(|id| data.main_row(project, id)) { return Ok(row.summary_data()); }
+    let mut chat = prepare_chat(data, None, None, project, MAIN_CHAT, account)?;
+    chat.rename(MAIN_CHAT)?;
+    let summary = chat.summary_data();
+    save_chat(path, data, chat)?;
+    // When this is not saved, an empty chat stays in the project's list and the next click makes another one.
+    let previous = data.projects[index].main_chat.replace(summary.id.clone());
+    if let Err(error) = data.save_projects(path) { data.projects[index].main_chat = previous; return Err(error); }
+    Ok(summary)
+}
+
+/// What the main chat is called until the user renames it.
+const MAIN_CHAT: &str = "Main chat";
+
+/// Make `chat` the main chat of its project; None leaves the project without one.
+pub fn set_main_chat(project: &str, chat: Option<&str>) -> Result<Project, String> {
+    if chat.is_some_and(|id| DATA.lock().unwrap().as_ref().is_none_or(|(_, data)| data.main_row(project, id).is_none())) {
+        return Err("That chat is no longer in this project.".into());
+    }
+    update_project(project, |p| Ok(std::mem::replace(&mut p.main_chat, chat.map(str::to_owned)).as_deref() != chat))
+}
+
+pub fn set_project_goal(project: &str, goal: Option<String>) -> Result<Project, String> {
+    update_project(project, |p| Ok(std::mem::replace(&mut p.goal, goal.clone()) != goal))
+}
+
 /// Approve (Some hash) or withdraw approval (None) of one project config file.
 pub fn set_project_config_approval(id: &str, name: &str, sha256: Option<String>) -> Result<(), String> {
     let mut g = DATA.lock().unwrap();
@@ -1761,6 +1825,14 @@ fn listed<T>(id: &str, f: impl FnOnce(&Row) -> T) -> Option<T> {
 }
 
 pub fn chat_title(id: &str) -> Option<String> { listed(id, |c| c.title.clone()) }
+
+/// A chat's title where nothing says which project it belongs to: a main chat goes by its project's name.
+pub fn title_alone(id: &str) -> Option<String> {
+    let guard = DATA.lock().unwrap();
+    let data = &guard.as_ref()?.1;
+    let main = data.projects.iter().find(|p| p.main_chat.as_deref() == Some(id) && data.main_row(&p.id, id).is_some());
+    main.map(|p| p.name.clone()).or_else(|| data.row(id).map(|c| c.title.clone()))
+}
 
 pub fn chat_project(id: &str) -> Option<String> { listed(id, |c| c.project.clone()) }
 
@@ -2078,7 +2150,7 @@ fn prepare_chat(data: &Data, chat: Option<&str>, parent: Option<&str>, project: 
     });
     Ok(Chat {
         id: fresh, project: project.into(), title: title.into(), title_source: TitleSource::Prompt,
-        pinned: false, archived: false, project_context_pending: false, prompt_version: 0, parent: parent.map(str::to_string), harness_run: None, worktree: None,
+        pinned: false, archived: false, project_context_pending: false, prompt_version: 0, main_told: None, parent: parent.map(str::to_string), harness_run: None, worktree: None,
         url: None, hollow_token: None, hollow_reply_id: None, hollow_turn_index: 0, turn_choice: None, permission: None, updated: now(), last_seen_at: None, reply_finished_at: None, messages: vec![], pending_bangs: vec![], agent_context: vec![], input: Default::default(), background: vec![], previous_urls: vec![], notebook: None,
         account_id: account.into(), compact_notes: None, fork_preamble: None, fork_reason: None, fork_from_url: None, fork_tokens: 0, compact_snapshot: None, snapshot_attempted: None, last_page: None, recall_archived: 0,
         goal: None, tokens_trimmed: 0, tokens_trimmed_estimated: false, interrupted: None, kept_paused: None, detached: None,
@@ -2175,7 +2247,7 @@ pub(crate) fn save_bang(
     next.messages.push(Message {
         role: "bang".into(), text: entry.command.clone(), time: Some(entry.time),
         blocks: serde_json::json!({ "id": entry.id, "exit_code": entry.exit_code,
-            "output": entry.output, "truncated": entry.truncated, "duration_ms": entry.duration_ms }),
+            "output": entry.output, "truncated": entry.truncated, "duration_ms": entry.duration_ms, "page": entry.page }),
         ..Default::default()
     });
     next.pending_bangs.push(entry);
@@ -2365,7 +2437,7 @@ pub fn hold_queue(id: &str) {
     let Ok(mut g) = ready(&[id]) else { return };
     let Some((_, data)) = g.as_mut() else { return };
     let Some(mut chat) = data.held.remove(id).map(|s| s.chat) else { return };
-    chat.input.finish(Some("Chats could not be saved. Resume the queue when ready."));
+    chat.input.finish(Some("Your chats could not be saved. Press Continue to send what waits."));
     data.put(chat);
 }
 

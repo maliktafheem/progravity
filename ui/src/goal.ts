@@ -149,7 +149,7 @@ export type GoalDecision =
   | { action: 'complete'; summary: string; record: GoalTurnRecord }
   | { action: 'pause'; reason: string; record: GoalTurnRecord }
   | { action: 'budget_reached'; reason: string; record: GoalTurnRecord }
-  | { action: 'continue'; nextPrompt: string; record: GoalTurnRecord };
+  | { action: 'continue'; nextPrompt: string; record: GoalTurnRecord; /** The same step goes on after the usage limit, so it counts once. */ again?: boolean };
 
 function normalizePath(p: string): string {
   return p.replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
@@ -177,6 +177,8 @@ export function evaluateGoalTurn(
   input: Input | null,
   checks: CheckSummary[],
   now = Date.now(),
+  /** The usage limit cut the reply off, and the app goes on with it after the reset. */
+  afterLimit = false,
 ): GoalDecision {
   const delivery = reply?.receipt?.delivery ?? 'unrecorded';
   const replyId = reply?.id ?? null;
@@ -205,36 +207,43 @@ export function evaluateGoalTurn(
   if (!reply || reply.role !== 'gemini') {
     return {
       action: 'pause',
-      reason: 'No saved reply was found for the last turn.',
-      record: baseRecord('Missing Gemini reply'),
+      reason: 'The last reply was not saved, so it could not be checked.',
+      record: baseRecord('No reply was saved.'),
     };
   }
   if (goal.expectedReplyId && reply.id !== goal.expectedReplyId) {
     return {
       action: 'pause',
-      reason: 'The completed reply did not match the expected goal turn.',
-      record: baseRecord(`Reply mismatch (${reply.id ?? 'none'})`),
+      reason: 'Another reply finished than the one this goal waits for.',
+      record: baseRecord('Another reply finished instead.'),
+    };
+  }
+  if (reply.error && afterLimit) {
+    return {
+      action: 'continue', again: true,
+      nextPrompt: buildGoalContinuePrompt(goal, goal.turnsUsed, '', null),
+      record: baseRecord('The usage limit cut this off. It goes on after the reset.'),
     };
   }
   if (reply.error) {
     return {
       action: 'pause',
-      reason: `Paused after turn error: ${reply.error}`,
-      record: baseRecord(`Error: ${reply.error}`),
+      reason: `Paused, because the reply did not finish. ${reply.error}`,
+      record: baseRecord(reply.error),
     };
   }
   if (delivery === 'uncertain' || delivery === 'not_sent') {
     return {
       action: 'pause',
-      reason: "Delivery is uncertain. Settle it on the reply's card, then resume the goal.",
+      reason: "It is not clear whether the last message reached Gemini. Settle that in the chat, then press Continue.",
       record: baseRecord(DELIVERY[delivery]),
     };
   }
   if (input?.request || input?.step_request) {
     return {
       action: 'pause',
-      reason: 'Waiting for your answer before continuing the goal.',
-      record: baseRecord('Waiting for user input'),
+      reason: 'Gemini asked you something. It goes on after your answer.',
+      record: baseRecord('Asked you something.'),
     };
   }
 
@@ -245,7 +254,7 @@ export function evaluateGoalTurn(
     return {
       action: 'pause',
       reason: 'Paused because the last reply was empty.',
-      record: baseRecord('Empty reply'),
+      record: baseRecord('The reply was empty.'),
     };
   }
 
@@ -256,7 +265,7 @@ export function evaluateGoalTurn(
         return {
           action: 'complete',
           summary,
-          record: baseRecord(`Completed (${goal.requiredCheck}: passed): ${summary}`),
+          record: baseRecord(`The check ${goal.requiredCheck} passed. ${signal.note}`.trim()),
         };
       }
       const feedback = required && required.state === 'passed' && !checkFreshForTurn
@@ -264,17 +273,20 @@ export function evaluateGoalTurn(
         : checkState
           ? `Required check "${goal.requiredCheck}" is ${checkState} (must be passed).`
           : `Required check "${goal.requiredCheck}" has not passed in this workspace yet.`;
+      // `feedback` goes to Gemini; the user reads the same in the app's words.
+      const says = checkState === 'stale' ? `The check ${goal.requiredCheck} passed before the last changes, so it has to run again.`
+        : checkState === 'failed' ? `The check ${goal.requiredCheck} failed.` : `The check ${goal.requiredCheck} has not passed yet.`;
       if (goal.turnsUsed >= goal.maxTurns) {
         return {
           action: 'budget_reached',
-          reason: `Used all its turns (${goal.turnsUsed} of ${goal.maxTurns}). ${feedback}`,
-          record: baseRecord(feedback),
+          reason: `Used all its replies (${goal.turnsUsed} of ${goal.maxTurns}). ${says}`,
+          record: baseRecord(says),
         };
       }
       return {
         action: 'continue',
         nextPrompt: buildGoalContinuePrompt(goal, goal.turnsUsed + 1, '', feedback),
-        record: baseRecord(`Deferred completion: ${feedback}`),
+        record: baseRecord(`Gemini said it is done. ${says}`),
       };
     }
 
@@ -283,29 +295,29 @@ export function evaluateGoalTurn(
       return {
         action: 'complete',
         summary,
-        record: baseRecord(`Completed: ${summary}`),
+        record: baseRecord(`Done. ${summary}`),
       };
     }
     const feedback = 'Provide concrete verification evidence after GOAL_COMPLETE:.';
     if (goal.turnsUsed >= goal.maxTurns) {
       return {
         action: 'budget_reached',
-        reason: `Used all its turns (${goal.turnsUsed} of ${goal.maxTurns}), and the last reply did not show that the goal is done.`,
-        record: baseRecord(feedback),
+        reason: `Used all its replies (${goal.turnsUsed} of ${goal.maxTurns}), and the last reply did not show that the goal is done.`,
+        record: baseRecord('Gemini said it is done, but showed nothing that proves it.'),
       };
     }
     return {
       action: 'continue',
       nextPrompt: buildGoalContinuePrompt(goal, goal.turnsUsed + 1, '', feedback),
-      record: baseRecord(feedback),
+      record: baseRecord('Gemini said it is done, but showed nothing that proves it.'),
     };
   }
 
   if (goal.turnsUsed >= goal.maxTurns) {
     return {
       action: 'budget_reached',
-      reason: `Used all its turns (${goal.turnsUsed} of ${goal.maxTurns}).`,
-      record: baseRecord(signal.note || 'Turn budget reached'),
+      reason: `Used all its replies (${goal.turnsUsed} of ${goal.maxTurns}).`,
+      record: baseRecord(signal.note || 'Used all its replies.'),
     };
   }
 
@@ -320,7 +332,7 @@ export function evaluateGoalTurn(
   return {
     action: 'continue',
     nextPrompt: buildGoalContinuePrompt(goal, goal.turnsUsed + 1, signal.note, checkNote),
-    record: baseRecord(signal.note || (hadTools ? `Ran ${reply.tools!.length} tool step(s)` : 'Continuing to next turn')),
+    record: baseRecord(signal.note || (hadTools ? reply.tools!.length === 1 ? 'Ran 1 step.' : `Ran ${reply.tools!.length} steps.` : 'Goes on with the next reply.')),
   };
 }
 
@@ -332,7 +344,7 @@ export function hydrateGoals(saved: Record<string, GoalRun> | null | undefined):
     if (!run || typeof run !== 'object' || typeof run.objective !== 'string') continue;
     const perm: Perm = run.perm ?? 'ask';
     out[chatId] = run.status === 'active'
-      ? { ...run, perm, status: 'paused', waitingPrompt: null, activeTurn: null, expectedReplyId: null, pauseReason: 'Paused on app restart. Resume when ready.' }
+      ? { ...run, perm, status: 'paused', waitingPrompt: null, activeTurn: null, expectedReplyId: null, pauseReason: 'The app restarted. Press Continue to go on.' }
       : { ...run, perm };
   }
   return out;

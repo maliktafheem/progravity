@@ -31,7 +31,7 @@ body:
     attributes:
       label: Progravity version
       description: Settings › About shows it.
-      placeholder: "1.0.11"
+      placeholder: "1.2.0"
     validations:
       required: true
   - type: input

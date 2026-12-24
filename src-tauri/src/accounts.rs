@@ -367,7 +367,7 @@ pub async fn continue_at_limit(app: &AppHandle, chat: &str, turn: u64, model: Op
                     offer.to_label, offer.from_label, reset)));
             }
         }
-    }).await.map_err(|_| "The selected Google account was not ready within 120 seconds. Check Settings → Connection.".to_string())?
+    }).await.map_err(|_| "The selected Google account was not ready within 120 seconds. Check Settings, Connection.".to_string())?
 }
 
 pub fn observe(app: &AppHandle, label: &str) -> Result<(), String> {

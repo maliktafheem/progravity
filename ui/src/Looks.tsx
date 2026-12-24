@@ -2,8 +2,9 @@
 // in the trace, and a viewer for a closer look. The core keeps them with the chat (look_image).
 import { useEffect, useState } from 'react';
 import { Dialog } from '@base-ui/react/dialog';
-import { ChevronLeft, ChevronRight, ImageOff, Music, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, FileText, Film, Globe, Image as ImageIcon, ImageOff, Music, Presentation, Sheet as SheetIcon, X } from 'lucide-react';
 import { bridge } from './tauri';
+import { documentKind, type DocumentKind } from './logic';
 import { cx, Tip } from './ui';
 
 function sniffImageMime(bytes: ArrayBuffer): string {
@@ -74,7 +75,7 @@ function Thumb({ image, label, onOpen }: { image: string; label: string; onOpen:
   }
   return (
     <button type="button" onClick={onOpen} aria-label={`Show ${label}`}
-      className="block shrink-0 self-start overflow-hidden rounded-md border border-line bg-raised transition-[border-color,box-shadow] hover:border-line-2 hover:shadow-[var(--shadow)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
+      className="block shrink-0 self-start overflow-hidden rounded-md border border-line bg-raised transition-colors hover:border-line-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
       {/* The whole picture, never cropped: a wide page or window gets narrower, not cut. */}
       {url && tracks.has(image) ? <span className="flex h-24 w-24 items-center justify-center text-muted"><Music size={20} /></span>
         : url && videos.has(image) ? <video src={url} muted preload="metadata" className="block max-h-24 w-auto max-w-[260px] object-contain" />
@@ -130,7 +131,7 @@ export function GeneratedImage({ id, alt = 'Generated image' }: { id: string; al
     <>
       <div className="my-2">
         <button type="button" onClick={() => setOpen(0)} aria-label={`Show ${alt}`}
-          className="block max-w-full overflow-hidden rounded-lg border border-line bg-raised transition-[border-color,box-shadow] hover:border-line-2 hover:shadow-[var(--shadow)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
+          className="block max-w-full overflow-hidden rounded-lg border border-line bg-raised transition-colors hover:border-line-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
           {url ? <img src={url} alt={alt} className="block max-h-[420px] w-auto max-w-full object-contain" draggable={false} />
             : <span className="block h-48 w-64 animate-pulse bg-fill" />}
         </button>
@@ -169,4 +170,12 @@ function Viewer({ images, at, onAt, label }: { images: string[]; at: number | nu
       </Dialog.Portal>
     </Dialog.Root>
   );
+}
+
+const ICONS: Record<DocumentKind, typeof FileText> = {
+  picture: ImageIcon, table: SheetIcon, slides: Presentation, page: Globe, video: Film, sound: Music, document: FileText,
+};
+export function DocumentIcon({ path, size = 14, className }: { path: string; size?: number; className?: string }) {
+  const Icon = ICONS[documentKind(path)?.kind ?? 'document'];
+  return <Icon size={size} className={className} aria-hidden="true" />;
 }

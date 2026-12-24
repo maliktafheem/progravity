@@ -1,30 +1,34 @@
-// Command palette (Ctrl+K): jump to any chat (including archived) or to a message in one, or run an app action.
+// Search (Ctrl+K): any chat (archived ones too) or a message in one, a project, a setting, or something to do.
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Dialog } from '@base-ui/react/dialog';
 import {
-  Archive, BookOpen, Clock, FileSearch2, FlaskConical, Folder, FolderOpen, FolderPlus, Gauge, GitBranch, GitFork, Globe, Hand, HardDrive, History, Info, Keyboard, MessageSquare, MessageSquareText, Monitor, Moon,
-  PanelLeft, Play, Search, Settings, Shield, ShieldCheck, Shrink, SlidersHorizontal, SquarePen, SquareTerminal, Sun, Target, UnfoldVertical, Users,
+  House, Archive, FileSearch2, FlaskConical, Folder, FolderOpen, FolderPlus, GitBranch, GitFork, Globe, Hand, History, Keyboard, MessageSquare, MessageSquareText, Monitor, Moon,
+  PanelLeft, Search, Settings, Shrink, SquarePen, SquareTerminal, Sun, Target, UnfoldVertical,
 } from 'lucide-react';
 import type { ChatSummary, FoundMessage } from './tauri';
 import { Excerpt, useSearch } from './Found';
 import { age, dayText, fileCount, filesText, orderedChats, PLAIN, rankPalette, waitingChats, type PaletteMatchable } from './logic';
 import {
+  openMain,
   addContextFolder, jumpToChat, jumpToNextWaiting, MAX_CONTEXT_FOLDERS, newChat, openDataFolder, openGoalSetup, openHandoffDialog, openFound, openHarnessStart, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, reviewChanges,
   setPalette, setTheme, showGemini, switchProject, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp,
 } from './store';
-import { cx } from './ui';
+import { SECTIONS, SETTINGS } from './Settings';
+import { cx, StatusMark, type Status } from './ui';
 
 const EMPTY_ARCHIVED: ChatSummary[] = [];
 const MESSAGES = 'In messages';
 
 interface PaletteItem extends PaletteMatchable {
   id: string;
-  group: 'Actions' | 'Chats' | 'Projects' | typeof MESSAGES;
+  group: 'Chats' | 'What you can do' | 'Projects' | 'Settings' | typeof MESSAGES;
+  /** Only listed once something is typed. */
+  quiet?: boolean;
   icon: typeof Search;
   shortcut?: string;
   badge?: string;
-  tone?: string;
+  mark?: Status;
   excerpt?: FoundMessage['excerpt'];
   run: () => void;
 }
@@ -38,10 +42,10 @@ export function CommandPalette() {
       if (!next && useApp.getState().view === 'chat') requestAnimationFrame(() => document.getElementById('prompt')?.focus());
     }}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
-        <Dialog.Popup initialFocus={inputRef} aria-label="Command palette"
-          className="pop fixed top-[14%] left-1/2 z-50 flex max-h-[min(520px,72vh)] w-[min(540px,calc(100vw-32px))] -translate-x-1/2 flex-col overflow-hidden">
-          <Dialog.Title className="sr-only">Command palette</Dialog.Title>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup initialFocus={inputRef} aria-label="Search"
+          className="pop fixed top-[12%] left-1/2 z-50 flex max-h-[min(560px,76vh)] w-[min(600px,calc(100vw-32px))] -translate-x-1/2 flex-col overflow-hidden">
+          <Dialog.Title className="sr-only">Search</Dialog.Title>
           <Items inputRef={inputRef} />
         </Dialog.Popup>
       </Dialog.Portal>
@@ -64,7 +68,7 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
 
   const items = useMemo<PaletteItem[]>(() => {
     const now = Date.now();
-    const projectName = new Map(projects.map(p => [p.id, p.name]));
+    const projectName = new Map(projects.map(p => [p.id, p.plain ? 'Without a project' : p.name]));
     const waiting = new Set(waitingIds);
     const close = () => setPalette(false);
 
@@ -75,153 +79,131 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
 
     const actions: PaletteItem[] = [
       ...(projects.length ? [{
-        id: 'act-new-chat', group: 'Actions' as const, icon: SquarePen, title: 'New chat',
-        subtitle: currentProject?.plain ? 'Without a project' : project ? `In ${projectName.get(project) ?? 'current project'}` : undefined,
+        id: 'act-new-chat', group: 'What you can do' as const, icon: SquarePen, title: 'New chat',
+        subtitle: currentProject?.plain ? 'Without a project' : project ? projectName.get(project) : undefined,
         shortcut: 'Ctrl N', keywords: 'create start conversation',
         run: () => { close(); void newChat(); },
       }] : []),
+      ...(currentProject && !currentProject.plain ? [{
+        id: 'act-main-chat', group: 'What you can do' as const, icon: House, title: 'Main chat',
+        subtitle: currentProject.name, keywords: 'open project home goal',
+        run: () => { close(); void openMain(currentProject.id); },
+      }] : []),
       ...(!currentProject?.plain ? [{
-        id: 'act-new-plain-chat', group: 'Actions' as const, icon: SquarePen, title: 'New chat without a project',
-        subtitle: 'A quick question or one-off work, with a folder of its own', keywords: 'create start conversation plain quick no project',
+        id: 'act-new-plain-chat', group: 'What you can do' as const, icon: SquarePen, title: 'New chat without a project',
+        subtitle: 'For a quick question', keywords: 'create start conversation plain quick no project',
         run: () => { close(); void newChat(PLAIN); },
       }] : []),
-      ...(project && !currentProject?.plain && contextCount < MAX_CONTEXT_FOLDERS ? [{
-        id: 'act-context-folder', group: 'Actions' as const, icon: FolderPlus, title: 'Attach read-only context folder...',
-        subtitle: `Let Gemini read another folder alongside ${projectName.get(project) ?? 'current project'} (${contextCount}/${MAX_CONTEXT_FOLDERS})`,
-        keywords: 'context reference folder monorepo read only attach',
-        run: () => { close(); void addContextFolder(project); },
-      }] : []),
-      ...(project && git?.repo ? [{
-        id: 'act-new-worktree', group: 'Actions' as const, icon: GitBranch, title: 'New worktree chat',
-        subtitle: `Isolated Git checkout for ${projectName.get(project) ?? 'current project'}`,
-        keywords: 'git worktree branch isolated checkout',
-        run: () => openWorktreeCreate(project),
-      }] : []),
-      ...(chat && activeWt && running !== chat ? [{
-        id: 'act-worktree-handoff', group: 'Actions' as const, icon: GitBranch, title: 'Worktree handoff / remove',
-        subtitle: `Apply, merge, or remove worktree ${activeWt.branch}`,
-        keywords: 'git worktree apply merge patch detach cleanup',
-        run: () => openWorktreeHandoff(chat),
+      ...(waiting.size > 0 ? [{
+        id: 'act-next-waiting', group: 'What you can do' as const, icon: Hand, title: 'Go to the next chat that waits for you',
+        subtitle: `${waiting.size} ${waiting.size === 1 ? 'waits' : 'wait'}`,
+        shortcut: 'Ctrl Alt A', keywords: 'approval question plan jump',
+        run: () => { close(); void jumpToNextWaiting(); },
       }] : []),
       ...(git?.repo && git.uncommitted.length > 0 ? [{
-        id: 'act-review-uncommitted', group: 'Actions' as const, icon: FileSearch2, title: 'Review my changes (uncommitted)',
-        subtitle: `Read-only review of ${filesText(fileCount(git.uncommitted))}`,
-        keywords: 'git diff code review findings check',
+        id: 'act-review-uncommitted', group: 'What you can do' as const, icon: FileSearch2, title: 'Review what is not committed yet',
+        subtitle: filesText(fileCount(git.uncommitted)),
+        keywords: 'git diff code review my changes findings check uncommitted',
         run: () => { close(); void reviewChanges('uncommitted'); },
       }] : []),
       ...(git?.repo && git.base && git.vs_base && git.vs_base.files.length > 0 ? [{
-        id: 'act-review-base', group: 'Actions' as const, icon: FileSearch2, title: `Review my changes (vs ${git.base})`,
-        subtitle: `Read-only review of ${git.vs_base.files.length} changed ${git.vs_base.files.length === 1 ? 'file' : 'files'}`,
-        keywords: 'git diff branch code review findings',
+        id: 'act-review-base', group: 'What you can do' as const, icon: FileSearch2, title: `Review this branch against ${git.base}`,
+        subtitle: filesText(git.vs_base.files.length),
+        keywords: 'git diff branch code review my changes findings vs',
         run: () => { close(); void reviewChanges('base'); },
       }] : []),
-      ...(chat ? [{
-        id: 'act-rewind', group: 'Actions' as const, icon: History, title: 'Rewind chat & checkpoints (/rewind)',
-        subtitle: 'Roll back file edits and conversation history to an earlier turn, or start a new chat from there',
-        shortcut: 'Esc Esc', keywords: 'undo checkpoint rollback history timeline',
-        run: () => openRewindDialog(chat),
-      }, {
-        id: 'act-compact', group: 'Actions' as const, icon: Shrink, title: 'Compact this chat (/compact)',
-        subtitle: 'Your next message starts a fresh Gemini conversation with a summary of it',
-        keywords: 'handoff shorten summarize reset context',
-        run: () => openHandoffDialog(chat, 'compact'),
-      }, {
-        id: 'act-fork', group: 'Actions' as const, icon: GitFork, title: 'Continue in a new chat',
-        subtitle: 'Start another chat from a summary of this one, which you can change',
-        keywords: 'fork branch split copy handoff',
-        run: () => openHandoffDialog(chat, 'fork'),
-      }] : []),
-      ...(waiting.size > 0 ? [{
-        id: 'act-next-waiting', group: 'Actions' as const, icon: Hand, title: 'Jump to next waiting chat',
-        subtitle: `${waiting.size} ${waiting.size === 1 ? 'chat waits' : 'chats wait'} for your answer`,
-        shortcut: 'Ctrl Alt A', tone: 'text-auto', keywords: 'approval question plan',
-        run: () => { close(); void jumpToNextWaiting(); },
-      }] : []),
-      {
-        id: 'act-density', group: 'Actions', icon: UnfoldVertical,
-        title: expandedWork ? 'Fold reply work steps' : 'Expand reply work steps',
-        subtitle: expandedWork ? 'Collapse tool steps under finished replies by default' : 'Show tool steps open under finished replies by default',
-        shortcut: 'Ctrl O', keywords: 'density steps trace toggle',
-        run: () => { close(); toggleExpandedWork(); },
-      },
-      {
-        id: 'act-sidebar', group: 'Actions', icon: PanelLeft,
-        title: sidebar ? 'Hide the sidebar' : 'Show the sidebar',
-        shortcut: 'Ctrl B', keywords: 'panel navigation',
-        run: () => { close(); toggleSidebar(); },
-      },
-      ...(project && project !== PLAIN && developer ? [{
-        id: 'act-harness', group: 'Actions' as const, icon: FlaskConical,
-        title: 'Tune the harness with this task',
-        subtitle: chat ? 'Try edits to AGENTS.md and .agents on this chat\'s task, in a sandboxed copy' : 'Try edits to AGENTS.md and .agents on a task, in a sandboxed copy',
-        keywords: 'harness2 harness agents.md skills rules improve tune experiment',
-        run: () => { close(); void openHarnessStart(chat ?? null); },
-      }] : []),
       ...(project ? [{
-        id: 'act-goal', group: 'Actions' as const, icon: Target,
-        title: 'Start a goal (/goal)',
-        subtitle: 'Gemini keeps working on it until it is done or has used its turns',
-        keywords: 'goal autonomous budget multi turn verify',
+        id: 'act-goal', group: 'What you can do' as const, icon: Target, title: 'Work toward a goal',
+        subtitle: 'Goes on by itself until it is done', keywords: 'goal /goal autonomous budget multi turn verify start',
         run: () => { close(); openGoalSetup(useApp.getState().draft.trim()); },
-      }] : []),
-      ...(project ? [{
-        id: 'act-terminal', group: 'Actions' as const, icon: SquareTerminal,
-        title: terminalOpen ? 'Hide project terminal' : 'Open project terminal',
-        shortcut: 'Ctrl `', keywords: 'shell powershell conpty console',
+      }, {
+        id: 'act-terminal', group: 'What you can do' as const, icon: SquareTerminal, title: terminalOpen ? 'Hide the terminal' : 'Open the terminal',
+        shortcut: 'Ctrl `', keywords: 'shell powershell conpty console project',
         run: () => { close(); toggleTerminal(); },
       }] : []),
       ...(chat ? [{
-        id: 'act-find', group: 'Actions' as const, icon: Search, title: 'Find in this chat',
+        id: 'act-find', group: 'What you can do' as const, icon: Search, title: 'Find in this chat',
         shortcut: 'Ctrl F', keywords: 'search text message',
         run: () => {
           close();
           useApp.setState({ find: '' });
           requestAnimationFrame(() => document.getElementById('find')?.focus());
         },
+      }, {
+        id: 'act-rewind', group: 'What you can do' as const, icon: History, title: 'Go back to an earlier point',
+        shortcut: 'Esc Esc', keywords: 'undo checkpoint rollback history timeline rewind /rewind files chat',
+        run: () => openRewindDialog(chat),
+      }, {
+        id: 'act-compact', group: 'What you can do' as const, icon: Shrink, title: "Shorten this chat's memory",
+        subtitle: 'Gemini goes on from a summary', keywords: 'handoff summarize reset context compact /compact tokens',
+        run: () => openHandoffDialog(chat, 'compact'),
+      }, {
+        id: 'act-fork', group: 'What you can do' as const, icon: GitFork, title: 'Continue in a new chat',
+        subtitle: 'From a summary of this one', keywords: 'fork branch split copy handoff',
+        run: () => openHandoffDialog(chat, 'fork'),
+      }] : []),
+      ...(project && git?.repo ? [{
+        id: 'act-new-worktree', group: 'What you can do' as const, icon: GitBranch, title: 'New chat in a worktree',
+        subtitle: 'Its own copy of the files, on its own branch', keywords: 'git worktree branch isolated checkout',
+        run: () => openWorktreeCreate(project),
+      }] : []),
+      ...(chat && activeWt && running !== chat ? [{
+        id: 'act-worktree-handoff', group: 'What you can do' as const, icon: GitBranch, title: 'Bring the worktree back',
+        subtitle: activeWt.branch, keywords: 'git worktree apply merge patch detach cleanup handoff remove',
+        run: () => openWorktreeHandoff(chat),
+      }] : []),
+      ...(project && !currentProject?.plain && contextCount < MAX_CONTEXT_FOLDERS ? [{
+        id: 'act-context-folder', group: 'What you can do' as const, icon: FolderPlus, title: 'Let Gemini read another folder', quiet: true,
+        subtitle: `Next to ${projectName.get(project) ?? 'this project'}, to read only`,
+        keywords: 'context reference folder monorepo read only attach',
+        run: () => { close(); void addContextFolder(project); },
+      }] : []),
+      ...(project && project !== PLAIN && developer ? [{
+        id: 'act-harness', group: 'What you can do' as const, icon: FlaskConical, quiet: true,
+        title: 'Tune the harness with this task', subtitle: 'In a sandboxed copy',
+        keywords: 'harness2 harness agents.md skills rules improve tune experiment',
+        run: () => { close(); void openHarnessStart(chat ?? null); },
       }] : []),
       {
-        id: 'act-shortcuts', group: 'Actions', icon: Keyboard, title: 'Keyboard shortcuts',
+        id: 'act-density', group: 'What you can do', icon: UnfoldVertical, quiet: true,
+        title: expandedWork ? 'Fold the steps under finished replies' : 'Show the steps under finished replies',
+        shortcut: 'Ctrl O', keywords: 'density work steps trace toggle expand collapse',
+        run: () => { close(); toggleExpandedWork(); },
+      },
+      {
+        id: 'act-sidebar', group: 'What you can do', icon: PanelLeft, quiet: true, title: sidebar ? 'Hide the sidebar' : 'Show the sidebar',
+        shortcut: 'Ctrl B', keywords: 'panel navigation',
+        run: () => { close(); toggleSidebar(); },
+      },
+      {
+        id: 'act-shortcuts', group: 'What you can do', icon: Keyboard, title: 'Keyboard shortcuts',
         shortcut: 'Ctrl /', keywords: 'keys help hotkeys',
         run: () => { close(); useApp.setState({ keys: true }); },
       },
       {
-        id: 'act-gemini', group: 'Actions', icon: Globe, title: 'Show Gemini window',
-        subtitle: 'Open the Google sign-in / Gemini window',
-        keywords: 'browser sign in captcha',
+        id: 'act-gemini', group: 'What you can do', icon: Globe, title: 'Show the Gemini window', quiet: true, keywords: 'browser google sign in captcha',
         run: () => { close(); showGemini(); },
       },
       {
-        id: 'act-data-folder', group: 'Actions', icon: FolderOpen, title: 'Open app data folder',
-        subtitle: '%USERPROFILE%\\.progravity',
-        keywords: 'explorer files logs storage',
+        id: 'act-data-folder', group: 'What you can do', icon: FolderOpen, title: "Open Progravity's data folder", quiet: true, subtitle: '%USERPROFILE%\\.progravity',
+        keywords: 'explorer files logs storage app',
         run: () => { close(); void openDataFolder(); },
       },
-      {
-        id: 'act-theme-system', group: 'Actions', icon: Monitor, title: 'Theme: Follow Windows',
-        keywords: 'appearance dark light color',
-        run: () => { close(); setTheme('system'); },
-      },
-      {
-        id: 'act-theme-light', group: 'Actions', icon: Sun, title: 'Theme: Light',
-        keywords: 'appearance bright day',
-        run: () => { close(); setTheme('light'); },
-      },
-      {
-        id: 'act-theme-dark', group: 'Actions', icon: Moon, title: 'Theme: Dark',
-        keywords: 'appearance night',
-        run: () => { close(); setTheme('dark'); },
-      },
-      { id: 'act-set-general', group: 'Actions', icon: SlidersHorizontal, title: 'Settings: General', shortcut: 'Ctrl ,', keywords: 'preferences notifications zoom', run: () => openSettings('general') },
-      { id: 'act-set-accounts', group: 'Actions', icon: Users, title: 'Settings: Accounts', keywords: 'google switch profile', run: () => openSettings('accounts') },
-      { id: 'act-set-permissions', group: 'Actions', icon: ShieldCheck, title: 'Settings: Permissions', keywords: 'allow deny rules always command web mcp', run: () => openSettings('permissions') },
-      { id: 'act-set-instructions', group: 'Actions', icon: BookOpen, title: 'Settings: Instructions, Hooks & MCP', keywords: 'agents.md memory skills commands rules hooks mcp servers', run: () => openSettings('instructions') },
-      { id: 'act-set-actions', group: 'Actions', icon: Play, title: 'Settings: Actions', keywords: 'checks scripts build test', run: () => openSettings('actions') },
-      { id: 'act-set-schedules', group: 'Actions', icon: Clock, title: 'Settings: Schedules', keywords: 'automations cron recurring tasks', run: () => openSettings('schedules') },
-      { id: 'act-set-connection', group: 'Actions', icon: Globe, title: 'Settings: Connection & Local Bridge', keywords: 'relay cloudflare tunnel cli tui mcp acp bridge pipe', run: () => openSettings('connection') },
-      { id: 'act-set-usage', group: 'Actions', icon: Gauge, title: 'Settings: Usage', keywords: 'limits quota', run: () => openSettings('usage') },
-      { id: 'act-set-storage', group: 'Actions', icon: HardDrive, title: 'Settings: Storage', keywords: 'disk space size leftovers undo clean', run: () => openSettings('storage') },
-      { id: 'act-set-privacy', group: 'Actions', icon: Shield, title: 'Settings: Privacy', keywords: 'data notice google risk', run: () => openSettings('privacy') },
-      { id: 'act-set-about', group: 'Actions', icon: Info, title: 'Settings: About', keywords: 'version update report problem', run: () => openSettings('about') },
+      ...([['system', Monitor, 'Look like Windows', ''], ['light', Sun, 'Light look', 'bright day'], ['dark', Moon, 'Dark look', 'night']] as const).map(([t, icon, title, more]) => ({
+        id: `act-theme-${t}`, group: 'What you can do' as const, icon, title, quiet: true, keywords: `theme appearance color dark light ${more}`,
+        run: () => { close(); setTheme(t); },
+      })),
+      { id: 'act-settings', group: 'What you can do', icon: Settings, title: 'Settings', shortcut: 'Ctrl ,', keywords: 'preferences options', run: () => openSettings() },
+    ];
+
+    // Every page of Settings, and every setting by its own name.
+    const pages = new Map(SECTIONS.map(s => [s.id, s]));
+    const settings: PaletteItem[] = [
+      ...SECTIONS.map(s => ({ id: `set-${s.id}`, group: 'Settings' as const, icon: s.icon, title: s.label, quiet: true, keywords: `settings ${s.subtitle}`, run: () => openSettings(s.id) })),
+      ...SETTINGS.filter(([id, name]) => pages.get(id)!.label !== name).map(([id, name, words]) => ({
+        id: `set-${id}-${name}`, group: 'Settings' as const, icon: pages.get(id)!.icon, title: name, subtitle: pages.get(id)!.label, quiet: true, keywords: `settings ${words}`,
+        run: () => openSettings(id, name),
+      })),
     ];
 
     const chatItems: PaletteItem[] = [
@@ -230,8 +212,8 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
         title: c.title || 'Untitled chat',
         subtitle: c.worktree ? `${projectName.get(c.project) ?? 'Project'}, worktree ${c.worktree.branch}` : projectName.get(c.project),
         keywords: `${projectName.get(c.project) ?? ''} ${c.pinned ? 'pinned' : ''} ${c.worktree ? `worktree ${c.worktree.branch}` : ''}`,
-        badge: waiting.has(c.id) ? 'Waiting' : running === c.id ? 'Working' : age(c.updated, now),
-        tone: waiting.has(c.id) ? 'text-auto' : running === c.id ? 'text-run' : undefined,
+        badge: waiting.has(c.id) ? 'Waits for you' : running === c.id ? 'Working' : age(c.updated, now),
+        mark: waiting.has(c.id) ? 'you' as const : running === c.id ? 'work' as const : undefined,
         run: () => { close(); void jumpToChat(c); },
       })),
       ...archived.map(c => ({
@@ -251,18 +233,19 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
       run: () => { close(); void switchProject(p.id); },
     }));
 
-    return [...chatItems, ...actions, ...projectItems];
+    return [...chatItems, ...actions, ...projectItems, ...settings];
   }, [projects, chats, archived, chat, project, running, waitingIds, expandedWork, sidebar, git, terminalOpen, developer]);
 
   const search = useSearch(query);
   const named = useMemo(() => {
     if (!query.trim()) {
-      // Show up to 6 recent chats first, then actions and projects so the empty palette is scannable.
-      const recentChats = items.filter(i => i.group === 'Chats').slice(0, 6);
-      const rest = items.filter(i => i.group !== 'Chats');
-      return [...recentChats, ...rest];
+      // The latest chats first, then what can be done here; the rest comes with the first letter.
+      return [...items.filter(i => i.group === 'Chats').slice(0, 5), ...items.filter(i => i.group !== 'Chats' && !i.quiet)];
     }
-    return rankPalette(items, query);
+    // Grouped, the group with the best match first.
+    const ranked = rankPalette(items, query);
+    const groups = [...new Set(ranked.map(i => i.group))];
+    return groups.flatMap(g => ranked.filter(i => i.group === g));
   }, [items, query]);
   // The chats with a message that matches come under those that match by their title, or last.
   const found = search.hits.map((h): PaletteItem => ({
@@ -292,38 +275,35 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
 
   return (
     <>
-      <div className="flex items-center gap-2.5 border-b border-line px-3.5 py-2.5">
-        <Search size={15} className="shrink-0 text-muted" aria-hidden="true" />
+      <div className="flex h-12 shrink-0 items-center gap-3 border-b border-line px-4">
+        <Search size={16} className="shrink-0 text-muted" aria-hidden="true" />
         <input
           ref={inputRef}
           role="combobox"
           aria-expanded={true}
           aria-controls="palette-list"
           aria-activedescendant={active ? `palette-opt-${active.id}` : undefined}
-          aria-label="Search chats, messages and commands"
+          aria-label="Search chats, messages, settings and things to do"
           autoComplete="off"
           spellCheck={false}
           value={query}
           onChange={e => { setQuery(e.target.value); setPicked(null); }}
           onKeyDown={onKey}
-          placeholder="Find a chat, a message or a command…"
-          className="min-w-0 flex-1 bg-transparent text-sm text-text outline-none placeholder:text-muted"
+          placeholder="Search chats, messages, settings and things to do"
+          className="min-w-0 flex-1 bg-transparent text-base text-text outline-none placeholder:text-muted"
         />
         <kbd>Esc</kbd>
       </div>
-      <div ref={listRef} id="palette-list" role="listbox" aria-label="Results" className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5">
+      <div ref={listRef} id="palette-list" role="listbox" aria-label="Results" className="quiet-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
         {filtered.length === 0 ? (
-          <p className="px-3 py-6 text-center text-sm text-muted">{!search.on ? 'No matching chats or commands.' : search.note === search.said ? 'No chats, messages or commands match.' : search.note}</p>
+          <p className="px-3 py-8 text-center text-sm text-text-2">{!search.on ? 'No chat, setting or action has these words.' : search.note === search.said ? 'No chat, message, setting or action has these words.' : search.note}</p>
         ) : (
           filtered.map((item, idx) => {
             const Icon = item.icon;
             const selected = idx === clamped;
-            const prevGroup = idx > 0 ? filtered[idx - 1].group : null;
             return (
               <div key={item.id}>
-                {item.group !== prevGroup && (
-                  <div className="px-2.5 pt-2 pb-1 text-[11px] font-medium text-muted">{item.group}</div>
-                )}
+                {item.group !== filtered[idx - 1]?.group && <div className="px-2.5 pt-3 pb-1 text-xs font-medium text-muted">{item.group}</div>}
                 <button
                   id={`palette-opt-${item.id}`}
                   data-palette-id={item.id}
@@ -334,21 +314,18 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
                   data-highlighted={selected || undefined}
                   onMouseEnter={() => setPicked(item.id)}
                   onClick={item.run}
-                  className={cx('flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-sm transition-colors',
-                    selected ? 'bg-raised text-text' : 'text-text-2 hover:bg-fill hover:text-text')}
+                  className={cx('flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm', selected ? 'bg-nav' : 'hover:bg-fill')}
                 >
-                  <Icon size={14} className={cx('shrink-0', item.tone ?? 'text-muted')} aria-hidden="true" />
+                  {item.mark ? <StatusMark status={item.mark} size={15} /> : <Icon size={15} className="shrink-0 text-muted" aria-hidden="true" />}
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate">{item.title}</span>
-                    {item.subtitle && <span className="block truncate text-xs text-muted">{item.subtitle}</span>}
-                    {item.excerpt && <span dir="auto" className="block truncate text-xs text-muted"><Excerpt parts={item.excerpt} /></span>}
-                  </span>
-                  {item.badge && <span className={cx('shrink-0 text-xs tabular-nums', item.tone ?? 'text-muted')}>{item.badge}</span>}
-                  {item.shortcut && (
-                    <span className="flex shrink-0 gap-1">
-                      {item.shortcut.split(' ').map(k => <kbd key={k} className="rounded border border-line-2 bg-panel px-1 py-0.5 text-[11px] text-muted">{k}</kbd>)}
+                    <span className="flex min-w-0 items-baseline gap-2.5">
+                      <span className="min-w-0 truncate text-text">{item.title}</span>
+                      {item.subtitle && <span className="min-w-0 flex-1 truncate text-xs text-muted">{item.subtitle}</span>}
                     </span>
-                  )}
+                    {item.excerpt && <span dir="auto" className="mt-0.5 block truncate text-xs text-text-2"><Excerpt parts={item.excerpt} /></span>}
+                  </span>
+                  {item.badge && <span className={cx('shrink-0 text-xs tabular-nums', item.mark ? 'text-text-2' : 'text-muted')}>{item.badge}</span>}
+                  {item.shortcut && <span className="flex shrink-0 gap-1">{item.shortcut.split(' ').map((k, i) => <kbd key={i}>{k}</kbd>)}</span>}
                 </button>
               </div>
             );
@@ -356,19 +333,12 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
         )}
         {filtered.length > 0 && search.note && (
           <div className={cx('px-2.5 text-xs', search.failed ? 'text-bad' : 'text-muted')}>
-            {!search.hits.length && <div className="pt-2 pb-1 text-[11px] font-medium text-muted">{MESSAGES}</div>}
+            {!search.hits.length && <div className="pt-3 pb-1 font-medium text-muted">{MESSAGES}</div>}
             <div className="py-1">{search.note}</div>
           </div>
         )}
       </div>
       <p role="status" className="sr-only">{search.failed ? search.note : search.said}</p>
-      <div className="flex items-center justify-between border-t border-line px-3.5 py-1.5 text-[11px] text-muted">
-        <span className="flex items-center gap-2">
-          <Settings size={12} aria-hidden="true" />
-          Arrow keys to choose, Enter to run
-        </span>
-        <span className="max-[559px]:hidden">Ctrl+Tab cycles chats</span>
-      </div>
     </>
   );
 }

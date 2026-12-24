@@ -47,20 +47,32 @@ it('a chat without messages starts like a new chat, and moves on with its first 
   expect(document.querySelector('[data-live]')).not.toBeNull();
 });
 
-it('the command palette reaches every Settings page, and compact and continue by those names', async () => {
-  const { store } = await open('?s=chat');
-  store.setPalette(true);
-  await settle();
-  const entries = [...document.querySelectorAll('[role="option"]')].map(o => o.textContent!);
-  store.setPalette(false);
-  store.openSettings('general');
-  await settle();
-  const pages = [...document.querySelectorAll('[data-region="settings-nav"] nav button, [data-region="settings-nav"] button')].map(b => b.textContent!).filter(t => !t.startsWith('Back'));
-  expect(pages).toContain('Storage');
-  for (const p of pages) expect(entries.some(e => e.startsWith(`Settings: ${p}`)), p).toBe(true);
-  expect(entries.some(e => e.startsWith('Compact this chat'))).toBe(true);
-  expect(entries.some(e => e.startsWith('Continue in a new chat'))).toBe(true);
-});
+it('the search reaches every Settings page and every setting, and the two ways on from a long chat', async () => {
+  const { store } = await open('?s=chat&agents');
+  const { SECTIONS, SETTINGS } = await import('./Settings');
+  const found = async (q: string) => {
+    store.setPalette(true);
+    await settle();
+    await type(document.querySelector<HTMLInputElement>('[role="dialog"] input')!, q);
+    const rows = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map(o => o.querySelector('span span span')!.textContent);
+    store.setPalette(false);
+    await settle();
+    return rows;
+  };
+  for (const p of SECTIONS) expect(await found(p.label), p.label).toContain(p.label);
+  expect(await found('theme')).toContain('Theme');
+  expect(await found('/compact')).toEqual(["Shorten this chat's memory"]);
+  expect(await found('fork')).toContain('Continue in a new chat');
+  // Each entry of the search stands on its page, so opening it finds something to show.
+  const missing: string[] = [];
+  for (const { id } of SECTIONS) {
+    store.openSettings(id);
+    await settle(150);
+    const here = [...document.querySelectorAll<HTMLElement>('[data-setting]')].map(e => e.dataset.setting);
+    missing.push(...SETTINGS.filter(e => e[0] === id && !here.includes(e[1])).map(e => `${id}: ${e[1]}`));
+  }
+  expect(missing).toEqual([]);
+}, 20_000);
 
 it('marks chats in Auto and Full access in the sidebar, and the mode menu changes the open chat only', async () => {
   const { store, core } = await open('?s=chat&modes&organize');
@@ -117,7 +129,7 @@ it('a paused queue names the chat it waits for, and offers the way there', async
   const { store } = await open('?s=chat&upnext=paused');
   const line = () => [...document.querySelectorAll('span')].find(x => x.textContent?.startsWith('Paused.'))?.parentElement;
   expect(line()!.textContent).toContain('The app restarted.');
-  expect(line()!.querySelector('button')!.textContent).toBe('Resume');
+  expect(line()!.querySelector('button')!.textContent).toBe('Continue');
   const queue = store.useApp.getState().queue!;
   store.useApp.setState({ queue: { ...queue, unclear: { chat: 'c2', title: 'Parser rewrite', project: 'p1' } } });
   await settle();

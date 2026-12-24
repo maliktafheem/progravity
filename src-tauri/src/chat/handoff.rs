@@ -237,7 +237,7 @@ pub(crate) fn prepare(chat: &Chat, threshold: Option<u32>, user_message: bool, a
 /// them: this says what was asked, which steps ran and how far the text came. A finished reply ends it.
 pub(super) fn cut_off(chat: &Chat, project: &std::path::Path) -> Option<String> {
     const TURNS: usize = 3;
-    if chat.parent.is_some() || chat.harness_run.is_some() { return None; }
+    if chat.harness_run.is_some() { return None; }
     let mut turns = vec![];
     for (i, reply) in chat.messages.iter().enumerate().rev().filter(|(_, m)| m.role == "gemini") {
         let cut = match (&reply.error, reply.done) {
@@ -750,7 +750,7 @@ mod tests {
         c.messages[3].error = Some(format!("{}Limit resets at 5 PM.", super::super::USAGE_LIMIT));
         assert!(!cut_off(&c, project).unwrap().contains("Last part of your reply"), "a limit message is no answer");
         c.parent = Some("root".into());
-        assert!(cut_off(&c, project).is_none(), "a subagent's chat has one turn");
+        assert!(cut_off(&c, project).is_some(), "a subagent that goes on after an interruption hears of it too");
     }
 
     #[test]

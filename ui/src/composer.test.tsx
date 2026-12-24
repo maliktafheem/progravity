@@ -21,10 +21,10 @@ describe('composer', () => {
     await settle(300);
     r.store.showNotice('Progravity updated to 1.0.2.', true);
     await settle(50);
-    expect(document.querySelector('.pointer-events-auto[role="status"]')?.textContent ?? '').toContain('updated to 1.0.2');
+    expect([...document.querySelectorAll('section[role="status"]')].map(e => e.textContent).join()).toContain('updated to 1.0.2');
     r.store.showNotice('Could not save.');
     await settle(50);
-    expect(document.querySelector('.pointer-events-auto[role="alert"]')?.textContent ?? '').toContain('Could not save.');
+    expect(document.querySelector('section[role="alert"]')?.textContent ?? '').toContain('Could not save.');
   });
   it('takes no click on Stop in the moment Send turned into it', async () => {
     const r = await renderApp('?s=chat'); unmount = r.unmount;
@@ -33,7 +33,7 @@ describe('composer', () => {
     r.core('chat_stop', () => { stops += 1; return null; });
     // A reply starts by itself (a background result, a queued message) just as the user clicks Send.
     await act(async () => { r.store.useApp.setState({ draft: 'And the docs', running: r.store.useApp.getState().chat, turn: 77 }); });
-    const stop = () => act(async () => { document.querySelector<HTMLButtonElement>('button[aria-label="Stop"][type="submit"]')!.click(); });
+    const stop = () => act(async () => { document.querySelector<HTMLButtonElement>('button[aria-label="Stop"]')!.click(); });
     await stop();
     expect(stops).toBe(0);
     expect(r.store.useApp.getState().draft).toBe('And the docs');

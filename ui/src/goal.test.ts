@@ -160,7 +160,7 @@ describe('goal mode', () => {
     const res = evaluateGoalTurn(goal, geminiReply({ id: 'r-other', text: 'GOAL_COMPLETE: Wrong turn!' }), null, []);
     expect(res.action).toBe('pause');
     if (res.action === 'pause') {
-      expect(res.reason).toContain('did not match');
+      expect(res.reason).toContain('Another reply finished');
     }
   });
 

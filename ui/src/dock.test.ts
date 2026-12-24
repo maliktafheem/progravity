@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { announcement, blocksMarkdown, changedFiles, diffLines, mediaLabel, ownComment, replyDiff, withComments, cleanOutput, commandFolder, commandState, inputWaits, liveSegments, shownChat, spokenOf, waitingChats, type Spoken } from './logic';
+import { announcement, blocksMarkdown, changedFiles, columnName, documentKind, diffLines, mediaLabel, ownComment, replyDiff, withComments, cleanOutput, commandFolder, commandState, inputWaits, liveSegments, shownChat, spokenOf, waitingChats, type Spoken } from './logic';
 import type { ChatSummary, CommandSummary, Input, Message } from './tauri';
 
 const cmd = (c: Partial<CommandSummary>): CommandSummary =>
@@ -195,6 +195,16 @@ describe('replyDiff', () => {
     expect(changedFiles([m])).toEqual([{ path: 'docs/r-2.md', add: 0, del: 0, image: true }]);
     expect(mediaLabel('docs/r-2.md')).toBe('new report');
     expect(mediaLabel('assets/theme.mp3')).toBe('new track');
+  });
+
+  it('has the documents that no step names, once, and knows a new document from an edited one', () => {
+    const tools = [{ name: 'write_file', ok: true, args: { path: 'new.md' }, summary: '+4 −0' }, { name: 'edit_file', ok: true, args: { path: 'README.md' }, summary: '+1 −0' },
+      { name: 'write_file', ok: true, args: { path: 'main.rs' }, summary: '+9 −0' }];
+    const m = { role: 'gemini' as const, tools, made: ['new.md', 'out/a.xlsx'] };
+    expect(changedFiles([m, { role: 'gemini' as const, made: ['out/a.xlsx'] }]).map(f => [f.path, f.fresh ?? f.made])).toEqual(
+      [['new.md', true], ['README.md', undefined], ['main.rs', undefined], ['out/a.xlsx', true]]);
+    expect([documentKind('A.XLSX')?.word, documentKind('x/plan.pdf')?.word, documentKind('a.ts'), documentKind('Makefile')]).toEqual(['spreadsheet', 'PDF', null, null]);
+    expect([0, 25, 26, 51, 52].map(columnName)).toEqual(['A', 'Z', 'AA', 'AZ', 'BA']);
   });
 });
 

@@ -114,12 +114,21 @@ enum Kind {
     Media,
 }
 
-#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Config {
     pub(super) mode: Option<String>,
     pub(super) level: Option<String>,
     #[serde(default, deserialize_with = "queued_permission")]
-    pub(super) permission: Option<Permission>,
+    pub(crate) permission: Option<Permission>,
+}
+
+impl Config {
+    /// For work the app starts later by itself: as the chat is set now, and never in Full access, because what
+    /// starts it brings text of other people.
+    pub(crate) fn of(mode: Option<String>, level: Option<String>, permission: Option<Permission>) -> Self {
+        let most = Permission::Auto;
+        Self { mode, level, permission: Some(permission.map_or(Permission::Ask, |p| if p.rank() > most.rank() { most } else { p })) }
+    }
 }
 
 fn queued_permission<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Permission>, D::Error> {
@@ -155,6 +164,8 @@ enum Prompt {
     Question { questions: Vec<Question> },
     Plan { plan: String },
     Step { step: ManualStep, folder: Option<String> },
+    /// Subagents that start when the user says so (agents/proposal.rs). It never holds a call of Gemini's.
+    Agents { agents: Vec<agents::proposal::Planned> },
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -235,6 +246,9 @@ impl Input {
     pub fn waits(&self) -> bool {
         self.request.as_ref().is_some_and(|r| r.staged.is_none())
     }
+
+    /// A list of subagents waits for the user's Start.
+    pub(crate) fn proposes_agents(&self) -> bool { self.request.as_ref().is_some_and(|r| matches!(r.prompt, Prompt::Agents { .. })) }
 
     pub(super) fn is_user_message(&self, queued: Option<&str>) -> bool {
         queued.is_none_or(|id| self.queue.iter().any(|item| item.id == id && matches!(item.kind, Kind::Message | Kind::Steer)))
@@ -392,7 +406,7 @@ impl Input {
 
     pub fn interrupt(&mut self) {
         if self.has_pending() {
-            self.finish(Some("The app restarted. Resume the queue when ready."));
+            self.finish(Some("The app restarted. Press Continue to send what waits."));
         }
     }
 
@@ -420,7 +434,7 @@ impl Input {
         let config = Config { permission, ..request.config };
         let context = match request.prompt {
             Prompt::Plan { plan } => format!("Plan submitted for approval:\n{plan}\n\n"),
-            Prompt::Question { .. } => String::new(),
+            Prompt::Question { .. } | Prompt::Agents { .. } => String::new(),
             Prompt::Step { step, folder } => format!("Manual step request:\n{}\n\n", json!({ "step": step, "folder": folder })),
         };
         let text = format!("{context}My response to your request:\n{}", decision.result);
@@ -540,7 +554,7 @@ impl Prompt {
                     }
                 }
             }
-            Self::Plan { .. } => {}
+            Self::Plan { .. } | Self::Agents { .. } => {}
             Self::Step { step, .. } => {
                 if !bounded(&step.command, 8192) || step.command.chars().any(char::is_control) {
                     return Err("Provide one exact command on one line, up to 8192 bytes.".into());
@@ -675,6 +689,41 @@ pub(super) fn prepare_card(r: &mut Run, tool: &str, card: &Value) -> Result<Opti
         notifications::show(&app, &r.chat, event);
     }
     Ok(None)
+}
+
+/// Show the user the subagents that the reply of `turn` proposes. Returns the request's id.
+pub(crate) fn offer_agents(turn: u64, agents: Vec<agents::proposal::Planned>) -> Result<String, String> {
+    let mut runs = RUN.lock().unwrap();
+    let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
+    if r.gate.is_some() { return Err("Another question of this reply waits for the user. Propose the subagents after it.".into()); }
+    let id = store::new_id();
+    let request = Request { id: id.clone(), reply: r.msg.clone(), config: Config::from(&*r), staged: None, prompt: Prompt::Agents { agents } };
+    update(&r.chat, |c| {
+        if c.input.request.as_ref().is_some_and(|p| p.staged.is_some()) { return Err("The user's last answer is still on its way. Propose the subagents after it.".into()); }
+        // A list or question from before gives way, as for a new card.
+        c.input.request = Some(request);
+        Ok(())
+    })?;
+    r.has_input = true;
+    if let Some(app) = app() { crate::notifications::show(&app, &r.chat, crate::notifications::Event::Plan); }
+    Ok(id)
+}
+
+/// The user decided about the list `id`: `act` starts what they kept, in the mode the chat has now. When it fails the
+/// list stays open. Returns the reply that proposed it, and how that reply was asked for.
+pub(crate) fn settle_agents(chat: &str, id: &str, act: impl FnOnce(&[agents::proposal::Planned], &Config, Permission) -> Result<(), String>) -> Result<(String, Config), String> {
+    let _runs = RUN.lock().unwrap(); // two clicks are one
+    let request = open_request(chat, id)?;
+    let Prompt::Agents { agents } = &request.prompt else { return Err("That request is not a list of subagents.".into()) };
+    let mode = store::chat(chat).and_then(|c| c.permission).or(request.config.permission).unwrap_or(Permission::Ask);
+    let asked = Config { permission: Some(mode), ..request.config.clone() };
+    update(chat, |c| { c.input.request = None; Ok(()) })?;
+    if let Err(e) = act(agents, &asked, mode) {
+        let request = request.clone();
+        update(chat, |c| { c.input.request.get_or_insert(request); Ok(()) })?;
+        return Err(e);
+    }
+    Ok((request.reply, asked))
 }
 
 fn take_key(args: &mut Value) -> Result<String, String> {
@@ -1272,7 +1321,7 @@ pub(super) fn reset_margin() -> u64 { RESET_MARGIN_MS }
 pub(crate) static TEST_RESET_MARGIN: AtomicU64 = AtomicU64::new(RESET_MARGIN_MS);
 #[cfg(test)]
 pub(super) fn reset_margin() -> u64 { TEST_RESET_MARGIN.load(Ordering::Relaxed) }
-const LIMIT_PAUSE: &str = "Gemini's usage limit was reached. Resume when it resets.";
+const LIMIT_PAUSE: &str = "Gemini's usage limit was reached. Press Continue once it resets.";
 
 pub(crate) fn hold_at_limit() { *HOLD.lock().unwrap() = Some(Hold { until: None }); }
 
@@ -1477,9 +1526,9 @@ struct Dispatch {
 
 impl Dispatch {
     /// Whether it may start beside the subagents of `chat`, which work in `mode`: the next message of that
-    /// chat in that mode.
+    /// chat in that mode, or what its own background work has to say.
     fn goes_beside(&self, (chat, mode): (&str, Permission)) -> bool {
-        self.chat == chat && self.item.config.permission == Some(mode) && !self.item.waits_for_all()
+        self.chat == chat && self.item.config.permission == Some(mode) && (!self.item.waits_for_all() || self.item.wake().is_some())
     }
 
     fn next_turn(&self, files: Vec<attach::Attachment>) -> Result<NewTurn, String> {
@@ -2143,6 +2192,7 @@ mod tests {
             Ok(())
         }).unwrap();
         let approval = || vec![Ask {
+            version: None,
             id: 1,
             tool: "exec_command".into(),
             args: json!({ "cmd": "git status" }),

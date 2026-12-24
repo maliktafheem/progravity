@@ -11,16 +11,23 @@ const open = async (search: string) => {
   unmount = r.unmount;
   return r;
 };
+/** Undo in the notice, not a receipt's own. */
+const takeBack = () => document.querySelector<HTMLElement>('button[aria-keyshortcuts="Control+Z"]');
 const row = (title: string) => [...document.querySelectorAll('[data-chat-row]')].find(b => b.textContent?.includes(title)) ?? null;
 const binned = () => [...document.querySelectorAll('[data-bin-row]')];
 const inRow = (title: string, name: RegExp) => [...binned().find(r => r.textContent?.includes(title))!.querySelectorAll('button')].find(b => name.test(b.textContent ?? ''))!;
 
 describe('deleting a chat', () => {
   it('says where it goes, and Undo brings it back open as it was', async () => {
-    const { store, core } = await open('?s=chat&chatmenu');
+    const { store, core } = await open('?s=chat');
     expect(store.useApp.getState().chat).toBe('c1');
-    await settle(300);
-    await click([...document.querySelectorAll('[role="menuitem"]')].find(i => i.textContent === 'Delete')!);
+    const entry = () => [...document.querySelectorAll('[role="menuitem"]')].find(i => i.textContent === 'Delete') ?? null;
+    // Opened here: the mock's own click (&chatmenu) comes once and finds nothing when the app draws late.
+    const more = () => document.querySelector('[aria-label^="More for Add a --json"]');
+    for (let i = 0; i < 40 && !more(); i++) await settle(100);
+    await click(more());
+    for (let i = 0; i < 40 && !entry(); i++) await settle(100);
+    await click(entry());
     const ask = document.querySelector('[role="group"][aria-label^="Delete here and in Gemini?"]')!;
     expect(ask.getAttribute('aria-label')).toBe('Delete here and in Gemini? You can bring it back here for 30 days.');
     const asked: unknown[] = [];
@@ -30,7 +37,7 @@ describe('deleting a chat', () => {
     expect(row('Add a --json flag')).toBeNull();
     expect(store.useApp.getState().chat).toBeNull();
     expect(document.body.textContent).toContain('Deleted "Add a --json flag to the export command"');
-    await click(button('Undo'));
+    await click(takeBack());
     await settle();
     expect(asked).toEqual([['c1']]);
     expect(store.useApp.getState().chat).toBe('c1');
@@ -44,7 +51,7 @@ describe('deleting a chat', () => {
     await settle();
     expect(row('Add a --json flag')).not.toBeNull();
     expect(document.querySelector('[role="alert"]')!.textContent).toContain('nothing was deleted');
-    expect(button('Undo')).toBeNull();
+    expect(takeBack()).toBeNull();
   });
 
   it('a removed project comes back with its chats, or alone when it had none', async () => {
@@ -56,11 +63,11 @@ describe('deleting a chat', () => {
     await store.removeProject('p1');
     await settle();
     expect(document.body.textContent).toContain('Removed invoice-cli and its 2 chats');
-    await click(button('Undo'));
+    await click(takeBack());
     core('project_remove', () => []);
     await store.removeProject('p2');
     await settle();
-    await click(button('Undo'));
+    await click(takeBack());
     await settle();
     expect(calls).toEqual(['c1,c2', 'C:\\Users\\dev\\code\\portfolio-site']);
   });
@@ -115,7 +122,7 @@ describe('the bin', () => {
     expect(binned()).toHaveLength(34);
     unmount!();
     await open('?s=settings&section=storage&bin=empty');
-    expect(document.body.textContent).toContain('A chat you delete can be brought back from here for 30 days.');
+    expect(document.body.textContent).toContain('Here it stays for 30 days, and one you bring back goes on in a new Gemini conversation.No deleted chats.');
     expect(button('Empty bin…')).toBeNull();
   });
 

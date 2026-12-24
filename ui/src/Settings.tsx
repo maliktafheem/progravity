@@ -1,55 +1,95 @@
-// Settings: its own page with a section list on the left, so the sidebar keeps only projects and chats.
+// Settings: its own page with a section list and a search on the left, so the sidebar keeps only projects and chats.
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { Dialog } from '@base-ui/react/dialog';
-import { ArrowLeft, BookOpen, Search, Clock, Play, ChevronRight, Eye, EyeOff, Gauge, Globe, Info, Monitor, Moon, HardDrive, Shield, ShieldCheck, SlidersHorizontal, Sun, Users, X } from 'lucide-react';
+import { ArrowLeft, BookOpen, ChevronRight, Clock, Eye, EyeOff, Globe, HardDrive, Info, Minus, Monitor, Moon, Play, Plus, Search, ShieldCheck, SlidersHorizontal, Sun, Users } from 'lucide-react';
 import { AccountsSettings } from './Accounts';
 import { Instructions } from './AgentFiles';
 import { HarnessLimits, IfDeveloper } from './HarnessViews';
 import { ProjectActions } from './Actions';
 import { Notice } from './Composer';
 import { PermissionRulesSettings } from './PermissionRules';
-import { PrivacySettings } from './Privacy';
+import { PrivacyFacts } from './Privacy';
 import { SchedulesSettings } from './Schedules';
 import { StorageSettings } from './Storage';
 import type { Theme } from './tauri';
-import { connView, hasUsage, keyRowsFor, NEW_CHAT_PERMS, PERM_ICON, PERM_TONE, PERMS, resetText, tokenCount } from './logic';
+import { connView, hasUsage, keyRowsFor, NEW_CHAT_PERMS, PERM_ICON, permTone, PERMS, resetText, settingsFor, tokenCount, type SettingEntry } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
-import { Button, cx, IconButton, Link, Mark, Safe, Segmented, Toggle, type Segment } from './ui';
+import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
+import { Bar } from './Chrome';
+import { Button, cx, FIELD, IconButton, Link, Mark, Safe, Segmented, Sheet, StatusMark, Toggle, type Segment } from './ui';
 import { REPORT_NOTE, ReportProblem } from './Launch';
 
-const SECTIONS: { id: SettingsSection; label: string; subtitle: string; icon: typeof Info }[] = [
-  { id: 'general', label: 'General', subtitle: 'Appearance, the window, the message box, notifications and performance.', icon: SlidersHorizontal },
-  { id: 'accounts', label: 'Accounts', subtitle: 'The Google accounts Gemini runs on, and what happens at a usage limit.', icon: Users },
-  { id: 'permissions', label: 'Permissions', subtitle: 'Rules that let Gemini do some things without asking, or never.', icon: ShieldCheck },
-  { id: 'instructions', label: 'Instructions', subtitle: 'What Gemini reads in every chat, saved commands, hooks and local MCP servers.', icon: BookOpen },
-  { id: 'actions', label: 'Actions', subtitle: 'Named build, test and lint commands Gemini can run once you approve them.', icon: Play },
-  { id: 'schedules', label: 'Schedules', subtitle: 'Tasks that run again and again in a project, while Progravity is open.', icon: Clock },
+export const SECTIONS: { id: SettingsSection; label: string; subtitle: string; icon: typeof Info }[] = [
+  { id: 'general', label: 'General', subtitle: 'The look, notifications, and how Gemini works for you.', icon: SlidersHorizontal },
+  { id: 'accounts', label: 'Accounts and usage', subtitle: 'The Google accounts Gemini runs on, how much of their limits is used, and what happens when one is reached.', icon: Users },
+  { id: 'permissions', label: 'Permissions', subtitle: 'What Gemini may always do without asking, and what it may never do.', icon: ShieldCheck },
+  { id: 'instructions', label: 'Instructions', subtitle: 'What Gemini reads in every chat, what it remembers, and your own commands, hooks and tools.', icon: BookOpen },
+  { id: 'actions', label: 'Actions', subtitle: 'Build, test and lint commands with a name, which Gemini can run once you approve them.', icon: Play },
+  { id: 'schedules', label: 'Schedules', subtitle: 'Tasks that run again and again while Progravity is open.', icon: Clock },
   { id: 'connection', label: 'Connection', subtitle: 'How Gemini reaches this app, and how other programs on this computer can use it.', icon: Globe },
-  { id: 'usage', label: 'Usage', subtitle: "Your Gemini plan's usage limits and when they reset.", icon: Gauge },
-  { id: 'storage', label: 'Storage', subtitle: 'Chats you deleted, how much room the app takes on this computer, and what can be removed.', icon: HardDrive },
-  { id: 'privacy', label: 'Privacy', subtitle: 'How Progravity handles local files, Google data, and network traffic.', icon: Shield },
-  { id: 'about', label: 'About', subtitle: 'Version, updates, diagnostics and keyboard shortcuts.', icon: Info },
+  { id: 'storage', label: 'Storage and privacy', subtitle: 'Deleted chats, your data in one file, how much room it takes, and where it goes.', icon: HardDrive },
+  { id: 'about', label: 'About', subtitle: 'Version, updates, keyboard shortcuts and help.', icon: Info },
 ];
+
+/** What the search finds: each setting by its name on the page, with other words people use for it. */
+export const SETTINGS: SettingEntry<SettingsSection>[] = [
+  ['general', 'Theme', 'appearance dark light colour color system'], ['general', 'Text size', 'zoom larger smaller font'],
+  ['general', 'Enter sends the message', 'ctrl enter new line keyboard'], ['general', 'Mode for new chats', 'permission default plan ask first accept edits'],
+  ['general', 'When a reply ends', 'notifications finished done windows'], ['general', 'When Gemini asks for permission', 'notifications approval'], ['general', 'When Gemini has a question', 'notifications plan step'],
+  ['general', 'Continue when background work ends', 'by itself wake build test watch'], ['general', 'Keep the computer awake', 'sleep power'], ['general', 'Subagents at once', 'parallel how many'],
+  ['general', 'Shorten a chat at', 'chat memory compact tokens context long fresh conversation'], ['general', 'Let Gemini write notes first', 'chat memory compact snapshot summary'],
+  ['general', 'Keep chats in Gemini notebooks', 'history google notebook'], ['general', 'Keep running when the window is closed', 'tray close quit background'], ['general', 'Hardware acceleration', 'performance graphics card gpu memory smooth'],
+  ['accounts', 'Google accounts', 'add switch remove sign in profile'], ['accounts', 'Usage', 'limit quota weekly current percent reset'], ['accounts', 'Switch accounts by itself', 'limit automatic'], ['accounts', 'Continue by itself after the reset', 'usage limit continue'],
+  ['permissions', 'Rules', 'allow deny always never command web mcp tool'], ['permissions', 'Add a rule', 'allow deny new'],
+  ['instructions', 'For every project', 'global instructions agents.md custom'], ['instructions', 'Sent with the next new chat', 'files agents.md claude.md gemini.md skills'],
+  ['instructions', 'Memory', 'remember notes'], ['instructions', 'Commands', 'slash prompts saved'], ['instructions', 'Hooks', 'pretooluse posttooluse stop scripts lifecycle'], ['instructions', 'MCP servers', 'tools external local stdio'],
+  ['actions', 'Actions', 'checks scripts build test lint'], ['schedules', 'Schedules', 'automations cron recurring daily weekly tasks'],
+  ['connection', 'Gemini', 'connected show window sign in'], ['connection', 'Stable address', 'relay cloudflare tunnel token url'], ['connection', 'Other programs on this computer', 'local agent bridge cli mcp acp tui pipe'],
+  ['storage', 'Deleted chats', 'bin restore bring back trash'], ['storage', 'Export and import', 'backup move computer file'], ['storage', 'Space on this computer', 'disk size folder data'],
+  ['storage', 'Remove leftovers', 'clean free up space'], ['storage', 'Clear undo history', 'free up space checkpoints'], ['storage', 'Where your data goes', 'privacy google cloudflare telemetry reviewers risk notice'],
+  ['about', 'Updates', 'version new check automatically release'], ['about', 'Keyboard shortcuts', 'keys hotkeys'], ['about', 'Report a problem', 'bug help diagnostics log'],
+];
+const sectionName = (id: SettingsSection) => SECTIONS.find(s => s.id === id)!.label;
 
 export function SettingsNav() {
   const section = useApp(s => s.section);
+  const [query, setQuery] = useState('');
+  const found = settingsFor(SETTINGS, query, sectionName);
+  const item = 'flex shrink-0 items-center gap-2.5 rounded-lg px-2.5 text-left text-sm transition-colors max-[559px]:justify-center';
   return (
     // Below 560 px (a small window, or 400 % zoom) the names give way to an icon rail; they stay as the
     // buttons' names for Narrator, and the page's own heading says where you are.
-    <aside data-region="settings-nav" className="flex w-[264px] shrink-0 flex-col overflow-y-auto px-2.5 pt-1.5 pb-2.5 max-[719px]:w-[184px] max-[559px]:w-auto max-[559px]:px-1.5" aria-label="Settings sections">
-      <button type="button" onClick={closeSettings}
-        className="flex h-8 shrink-0 items-center gap-2.5 rounded-lg px-2 text-sm text-text-2 hover:bg-fill hover:text-text max-[559px]:justify-center">
-        <ArrowLeft size={15} aria-hidden="true" /><span className="max-[559px]:sr-only">Back to chats</span><span className="ml-auto max-[559px]:hidden"><kbd>Esc</kbd></span>
-      </button>
-      <h1 className="px-2 pt-5 pb-2 font-display text-lg font-semibold tracking-tight max-[559px]:sr-only">Settings</h1>
-      <nav className="flex flex-col gap-px max-[559px]:mt-3" aria-label="Settings">
+    <aside data-region="settings-nav" className="flex w-[264px] shrink-0 flex-col overflow-y-auto border-r border-line bg-frame px-2 pb-3 max-[719px]:w-[200px] max-[559px]:w-auto max-[559px]:px-1.5" aria-label="Settings sections">
+      <Bar><button type="button" onClick={closeSettings}
+        className="flex h-8 w-full items-center gap-2.5 rounded-lg px-2 text-sm font-medium text-text hover:bg-fill max-[559px]:justify-center">
+        <ArrowLeft size={16} aria-hidden="true" /><span className="max-[559px]:sr-only">Back to chats</span><span className="ml-auto text-xs font-normal text-muted max-[559px]:hidden">Esc</span>
+      </button></Bar>
+      <h1 className="px-2.5 pt-4 pb-3 font-display text-lg font-semibold tracking-tight max-[559px]:sr-only">Settings</h1>
+      <div className="mb-3 flex h-8 shrink-0 items-center gap-2 rounded-lg border border-line-2 bg-surface px-2.5 focus-within:border-control max-[559px]:hidden">
+        <Search size={14} className="shrink-0 text-muted" aria-hidden="true" />
+        <input type="search" value={query} onChange={e => setQuery(e.target.value)} aria-label="Find a setting" placeholder="Find a setting" spellCheck={false}
+          onKeyDown={e => {
+            if (e.key === 'Escape' && query) { e.preventDefault(); e.stopPropagation(); setQuery(''); }
+            else if (e.key === 'Enter' && found?.[0]) { e.preventDefault(); openSettings(found[0][0], found[0][1]); }
+          }}
+          className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted" />
+      </div>
+      {/* Narrow, the search box is not there, so its results are not either. */}
+      {found && (
+        <nav className="flex flex-col gap-px max-[559px]:hidden" aria-label="Settings found">
+          {!found.length && <p role="status" className="px-2.5 py-1.5 text-sm text-muted">No setting is called that.</p>}
+          {found.map(([id, name]) => (
+            <button key={id + name} type="button" onClick={() => openSettings(id, name)} className={cx(item, 'py-1.5 text-text-2 hover:bg-fill hover:text-text')}>
+              <span className="min-w-0"><span className="block text-text">{name}</span><span className="block text-xs text-muted">{sectionName(id)}</span></span>
+            </button>
+          ))}
+        </nav>
+      )}
+      <nav className={cx('flex flex-col gap-px max-[559px]:mt-3', found && 'min-[560px]:hidden')} aria-label="Settings">
         {SECTIONS.map(({ id, label, icon: Icon }) => (
           <button key={id} type="button" onClick={() => openSettings(id)} aria-current={section === id ? 'page' : undefined}
-            className={cx('flex h-8 shrink-0 items-center gap-2.5 rounded-lg px-2.5 text-sm transition-[background-color,color,box-shadow] duration-100 max-[559px]:justify-center',
-              section === id ? 'bg-nav font-medium text-text' : 'text-text-2 hover:bg-fill hover:text-text')}>
-            <Icon size={15} aria-hidden="true" /><span className="max-[559px]:sr-only">{label}</span>
+            className={cx(item, 'h-8', section === id ? 'bg-nav font-medium text-text' : 'text-text-2 hover:bg-fill hover:text-text')}>
+            <Icon size={16} aria-hidden="true" /><span className="min-w-0 truncate max-[559px]:sr-only">{label}</span>
           </button>
         ))}
       </nav>
@@ -57,85 +97,120 @@ export function SettingsNav() {
   );
 }
 
-export function Group({ title, children, note }: { title: string; children: ReactNode; note?: ReactNode }) {
+/** Settings that belong together: a name, what there is to know about them, and one row each. */
+export function Group({ title, name = title, children, note, action }: { title: string; name?: string; children: ReactNode; note?: ReactNode; action?: ReactNode }) {
   return (
-    <section className="mb-7">
-      <h2 className="mb-2 px-0.5 text-[13px] font-semibold text-text-2">{title}</h2>
+    <section data-setting={name} className="mb-9">
+      <div className="mb-3 flex flex-wrap items-end gap-x-4 gap-y-2 px-0.5">
+        <div className="min-w-0 flex-[1_1_260px]">
+          <h2 className="text-base font-semibold">{title}</h2>
+          {note && <p className="mt-0.5 max-w-[80ch] text-sm text-muted">{note}</p>}
+        </div>
+        {action}
+      </div>
       <div className="card-surface divide-y divide-line overflow-hidden rounded-xl">{children}</div>
-      {note && <p className="mt-2 px-1 text-xs leading-relaxed text-muted">{note}</p>}
     </section>
   );
 }
 
 export function Row({ label, text, children }: { label: string; text?: ReactNode; children?: ReactNode }) {
   return (
-    <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 px-4 py-3.5">
+    <div data-setting={label} className="flex flex-wrap items-center gap-x-8 gap-y-2.5 px-4 py-3.5">
       {/* The label keeps 220 px; a control that does not fit beside it moves below. */}
       <div className="min-w-0 flex-[1_1_220px]">
-        <div className="text-sm">{label}</div>
-        {text && <div className="mt-0.5 text-xs leading-relaxed text-muted">{text}</div>}
+        <div className="text-sm font-medium">{label}</div>
+        {text && <div className="mt-0.5 text-sm text-muted">{text}</div>}
       </div>
       {children}
     </div>
   );
 }
 
+/** A line in a group that says how things are, or that there is nothing yet. */
+export const Line = ({ children, bad, ...p }: { children: ReactNode; bad?: boolean; tabIndex?: number; role?: string }) =>
+  <p {...p} role={p.role ?? (bad ? 'alert' : undefined)} className={cx('px-4 py-3.5 text-sm outline-none', bad ? 'text-bad' : 'text-muted')}>{children}</p>;
+
+/** A switch with its row. */
+function Switch({ label, text, on, set }: { label: string; text?: ReactNode; on: boolean; set: (on: boolean) => void }) {
+  return <Row label={label} text={text}><Toggle label={label} checked={on} onChange={set} /></Row>;
+}
+
 function General() {
-  const { theme, enterSends, newChatMode, zoom, toTray } = useApp(useShallow(s => ({ theme: s.theme, enterSends: s.enterSends, newChatMode: s.newChatMode, zoom: s.zoom, toTray: s.core?.settings.closeToTray ?? true })));
+  const { theme, enterSends, newChatMode, zoom, core } = useApp(useShallow(s => ({ theme: s.theme, enterSends: s.enterSends, newChatMode: s.newChatMode, zoom: s.zoom, core: s.core })));
   const modeItems = [{ value: 'last' as NewChatMode, label: 'Last used' },
-    ...NEW_CHAT_PERMS.map(p => { const I = PERM_ICON[p]; return { value: p as NewChatMode, label: PERMS[p].label, icon: <I size={13} className={PERM_TONE[p]} /> }; })];
+    ...NEW_CHAT_PERMS.map(p => { const I = PERM_ICON[p]; return { value: p as NewChatMode, label: PERMS[p].label, icon: <I size={14} className={permTone(p)} /> }; })];
+  const at = ZOOMS.indexOf(zoom);
   return (
     <>
       <Group title="Appearance">
-        <Row label="Theme" text="System follows the Windows setting, including when it changes.">
+        <Row label="Theme" text="System follows Windows.">
           <Segmented<Theme> label="Theme" value={theme} onChange={setTheme} items={[
-            { value: 'system', label: 'System', icon: <Monitor size={13} /> },
-            { value: 'light', label: 'Light', icon: <Sun size={13} /> },
-            { value: 'dark', label: 'Dark', icon: <Moon size={13} /> },
+            { value: 'system', label: 'System', icon: <Monitor size={14} /> },
+            { value: 'light', label: 'Light', icon: <Sun size={14} /> },
+            { value: 'dark', label: 'Dark', icon: <Moon size={14} /> },
           ]} />
         </Row>
-        <Row label="Text size" text="Ctrl+= makes everything larger, Ctrl+− smaller, and Ctrl+0 sets it back to 100%.">
-          <Segmented<string> label="Text size" value={String(zoom)} onChange={v => setZoom(Number(v))}
-            items={ZOOMS.map(z => ({ value: String(z), label: `${Math.round(z * 100)}%` }))} />
+        <Row label="Text size" text="Ctrl + and Ctrl − change it anywhere in the app. Ctrl 0 goes back to 100%.">
+          <span role="group" aria-label="Text size" className="flex items-center gap-1">
+            <IconButton label="Smaller text" disabled={at <= 0} onClick={() => setZoom(ZOOMS[at - 1])}><Minus size={15} aria-hidden="true" /></IconButton>
+            <span role="status" className="w-12 text-center text-sm font-medium tabular-nums">{Math.round(zoom * 100)}%</span>
+            <IconButton label="Larger text" disabled={at >= ZOOMS.length - 1} onClick={() => setZoom(ZOOMS[at + 1])}><Plus size={15} aria-hidden="true" /></IconButton>
+          </span>
         </Row>
       </Group>
-      <Group title="Window">
-        <Row label="Keep running in the tray when closed" text={toTray
-          ? 'Close hides the window; replies, commands and the connection to Gemini go on. Quit from the tray icon.'
-          : 'Close quits Progravity, like Quit in the tray menu.'}>
-          <Toggle label="Keep running in the tray when closed" checked={toTray} onChange={v => void setCloseToTray(v)} />
-        </Row>
-      </Group>
-      <Group title="Message box">
-        <Row label="Enter sends the message" text={enterSends ? 'Shift+Enter starts a new line. Ctrl+Enter also sends.' : 'Ctrl+Enter sends; Enter starts a new line.'}>
-          <Toggle label="Enter sends the message" checked={enterSends} onChange={setEnterSends} />
-        </Row>
-        <Row label="Mode for new chats" text={newChatMode === 'last' ? 'The mode you used last. Auto and Full access do not count: you choose those in each chat.'
-          : 'Every new chat starts in this mode. Each chat keeps the mode you choose in it.'}>
+      <Group title="Writing to Gemini">
+        <Switch label="Enter sends the message" text={enterSends ? 'Shift+Enter starts a new line.' : 'Ctrl+Enter sends. Enter starts a new line.'} on={enterSends} set={setEnterSends} />
+        <Row label="Mode for new chats" text={newChatMode === 'last' ? 'The one you used last. Auto and Full access do not count, because you choose those chat by chat.' : 'Every new chat starts in this one. You can change it in each chat.'}>
           <Segmented<NewChatMode> label="Mode for new chats" value={newChatMode} onChange={setNewChatMode} items={modeItems} />
         </Row>
       </Group>
-      <Notifications />
-      <LongChats />
-      <GeminiNotebooks />
-      <BackgroundWork />
-      <Subagents />
-      <Performance />
+      {core && <>
+        <Notifications />
+        <OnItsOwn />
+        <ChatMemory />
+        <Group title="Your Gemini history" note="Every chat here is also a chat in Gemini. Work, school and under-18 accounts have no notebooks, so theirs stay in the normal history.">
+          <Switch label="Keep chats in Gemini notebooks" on={core.settings.notebooks ?? true} set={v => void setNotebooks(v)}
+            text={core.settings.notebooks ?? true ? 'Each project gets a notebook named “Progravity:” and the project. Deleting that notebook in Gemini also deletes its chats there.' : 'New chats go into the normal history. Chats already in a notebook stay there.'} />
+        </Group>
+        <ThisComputer />
+      </>}
     </>
   );
 }
 
-function Subagents() {
-  const { core, note } = useApp(useShallow(s => ({ core: s.core, note: s.subagentNote })));
-  if (!core?.subagentsAvailable) return null;
-  const n = String(Math.min(core.settings.subagents ?? 1, 3)) as '1' | '2' | '3';
-  const items = (['1', '2', '3'] as const).map(v => ({ value: v, label: v }));
+const REPLIES: Segment<NotificationChoices['replies']>[] = [
+  { value: 'never', label: 'Never' }, { value: 'background', label: 'In the background' }, { value: 'always', label: 'Always' },
+];
+
+function Notifications() {
+  const n = useApp(s => s.core!.settings.notifications) ?? NOTIFY_DEFAULT;
   return (
-    <Group title="Subagents">
-      <Row label="Subagents at once" text="Progravity connects this many subagents in the background after sign-in. They share one hidden Gemini page. Running more at once uses your Gemini limit faster.">
-        <Segmented label="Subagents at once" value={n} onChange={v => void setSubagents(Number(v))} items={items} />
+    <Group title="Notifications" note="A Windows notification shows only the chat's title. Click it to open the chat.">
+      <Row label="When a reply ends" text={n.replies === 'always' ? 'Also while Progravity is open on another chat.' : n.replies === 'background' ? 'Only while Progravity is minimized, hidden or behind other windows.' : 'The sidebar still marks the chat.'}>
+        <Segmented label="When a reply ends" value={n.replies} items={REPLIES} onChange={v => void setNotifications({ replies: v })} />
       </Row>
-      {note && <p role="status" className="px-4 py-3 text-xs leading-relaxed text-text-2">{note}</p>}
+      <Switch label="When Gemini asks for permission" text="While Progravity is in the background." on={n.approvals} set={v => void setNotifications({ approvals: v })} />
+      <Switch label="When Gemini has a question" text="Also when a plan or a step waits for you, while Progravity is in the background." on={n.questions} set={v => void setNotifications({ questions: v })} />
+    </Group>
+  );
+}
+
+/** Whether work that ends may start a reply (chat/wake.rs), and how many subagents work at once. */
+function OnItsOwn() {
+  const { core, note } = useApp(useShallow(s => ({ core: s.core!, note: s.subagentNote })));
+  const wakes = core.settings.wakeChats ?? true;
+  return (
+    <Group title="While Gemini works">
+      <Switch label="Continue when background work ends" on={wakes} set={v => void setWakeChats(v)}
+        text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 5 replies in a row it waits for you.' : 'The result waits and goes with your next message.'} />
+      <Switch label="Keep the computer awake" text="Windows does not go to sleep during a reply. The screen can still turn off." on={core.settings.keepAwake ?? true} set={v => void setKeepAwake(v)} />
+      {core.subagentsAvailable && (
+        <Row label="Subagents at once" text="More at once is faster and uses your Gemini limit faster too.">
+          <Segmented label="Subagents at once" value={String(Math.min(core.settings.subagents ?? 1, 3)) as '1' | '2' | '3'} onChange={v => void setSubagents(Number(v))}
+            items={(['1', '2', '3'] as const).map(v => ({ value: v, label: v }))} />
+        </Row>
+      )}
+      {note && <p role="status" className="px-4 py-3 text-sm text-text-2">{note}</p>}
     </Group>
   );
 }
@@ -147,103 +222,33 @@ const TOKEN_FORM = 'https://dash.cloudflare.com/profile/api-tokens?permissionGro
 
 const COMPACT_AT = [200_000, 400_000, 600_000, 800_000];
 /** When a chat's Gemini conversation is handed over to a fresh one (chat/handoff.rs). */
-function LongChats() {
-  const core = useApp(s => s.core);
-  if (!core) return null;
-  const at = core.settings.compactAt === undefined ? 400_000 : core.settings.compactAt;
+function ChatMemory() {
+  const { compactAt, compactSnapshot } = useApp(s => s.core!.settings);
+  const at = compactAt === undefined ? 400_000 : compactAt;
   const values = at == null || COMPACT_AT.includes(at) ? COMPACT_AT : [...COMPACT_AT, at].sort((a, b) => a - b);
-  const items = [{ value: 'off', label: 'Off' }, ...values.map(n => ({ value: String(n), label: tokenCount(n) }))];
+  const items = [{ value: 'off', label: 'Never' }, ...values.map(n => ({ value: String(n), label: tokenCount(n) }))];
   return (
-    <Group title="Long chats" note="Type /compact in a chat to start a fresh conversation yourself, with optional notes for Gemini.">
-      <Row label="Start a fresh Gemini conversation at" text={at == null
-        ? 'Off: a chat stays in one Gemini conversation until it is full, and Gemini may then lose its earliest messages.'
-        : `When a chat reaches about ${tokenCount(at)} tokens, its next message goes to a fresh Gemini conversation with a summary of the chat. Smaller conversations answer faster.`}>
-        <Segmented label="Start a fresh Gemini conversation at" value={at == null ? 'off' : String(at)} items={items}
-          onChange={v => void setCompactAt(v === 'off' ? null : Number(v))} />
+    <Group title="Chat memory" note="A long chat can go on in a fresh Gemini conversation that starts with a summary of it. Shorter ones answer faster. You can also do it yourself from the ring in the message box.">
+      <Row label="Shorten a chat at" text={at == null ? 'A chat stays in one conversation until it is full. Gemini may then lose its earliest messages.' : `The next message after about ${tokenCount(at)} tokens starts the fresh conversation.`}>
+        <Segmented label="Shorten a chat at" value={at == null ? 'off' : String(at)} items={items} onChange={v => void setCompactAt(v === 'off' ? null : Number(v))} />
       </Row>
-      <Row label="Gemini's own notes" text="Before the switch, Gemini writes down in the old conversation what it knows: the goal, decisions, files and next steps. It runs while you read, takes a minute or two and counts toward your Gemini usage. A message you send meanwhile waits for it, or press Skip. The summary and Gemini's search of the chat history work without it.">
-        <Toggle label="Gemini's own notes" checked={core.settings.compactSnapshot ?? true} onChange={v => void setCompactSnapshot(v)} />
-      </Row>
+      <Switch label="Let Gemini write notes first" on={compactSnapshot ?? true} set={v => void setCompactSnapshot(v)}
+        text="It writes down the goal, decisions, files and next steps for itself. This takes a minute or two and counts toward your usage." />
     </Group>
   );
 }
 
-/** Where Progravity's chats sit in Gemini's own history (notebooks.rs). */
-function GeminiNotebooks() {
-  const core = useApp(s => s.core);
-  if (!core) return null;
-  const on = core.settings.notebooks ?? true;
+function ThisComputer() {
+  const { core, note } = useApp(useShallow(s => ({ core: s.core!, note: s.restartNote })));
+  const gpu = core.settings.hardwareAcceleration, pending = gpu !== core.gpuNow, tray = core.settings.closeToTray ?? true;
   return (
-    <Group title="Gemini history" note="Notebooks are not offered on work, school or under-18 Google accounts. Their chats stay in the normal history.">
-      <Row label="Keep chats in Gemini notebooks" text={on
-        ? 'Each project gets its own notebook in Gemini, named “Progravity:” and the project, and chats without a project share “Progravity: Chats”. Your Gemini history stays tidy, and answers are the same. Deleting one of these notebooks in Gemini also deletes its chats there.'
-        : 'New chats stay in your normal Gemini history. Chats already in a notebook stay there.'}>
-        <Toggle label="Keep chats in Gemini notebooks" checked={on} onChange={v => void setNotebooks(v)} />
-      </Row>
-    </Group>
-  );
-}
-
-/** Whether background work that ends may start a reply (chat/wake.rs). */
-function BackgroundWork() {
-  const core = useApp(s => s.core);
-  if (!core) return null;
-  const on = core.settings.wakeChats ?? true;
-  const label = 'Let Gemini go on by itself when background work ends';
-  return (
-    <Group title="Background work">
-      <Row label={label} text={on
-        ? 'When a long build or test that Gemini left running ends, or a log it watches shows a line it looks for, Gemini reads that and goes on, in the mode of the chat. This uses your Gemini limit. After 5 replies in a row it waits for you.'
-        : 'The result waits and goes with your next message.'}>
-        <Toggle label={label} checked={on} onChange={v => void setWakeChats(v)} />
-      </Row>
-    </Group>
-  );
-}
-
-const REPLIES: Segment<NotificationChoices['replies']>[] = [
-  { value: 'never', label: 'Never' }, { value: 'background', label: 'In the background' }, { value: 'always', label: 'Always' },
-];
-
-function Notifications() {
-  const core = useApp(s => s.core);
-  if (!core) return null;
-  const n = core.settings.notifications ?? NOTIFY_DEFAULT;
-  return (
-    <Group title="Notifications" note="A Windows notification shows only the chat's title. Click it to open the chat.">
-      <Row label="When a reply ends" text={n.replies === 'always'
-        ? 'Also while Progravity is open on another chat. Never for the chat you are looking at.'
-        : 'Finished, failed or stopped. In the background: only while Progravity is minimized, hidden or behind other windows.'}>
-        <Segmented label="When a reply ends" value={n.replies} items={REPLIES} onChange={v => void setNotifications({ replies: v })} />
-      </Row>
-      <Row label="When Gemini asks for permission" text="An approval (a command, a file change, a web page or a screenshot) waits for you while Progravity is in the background.">
-        <Toggle label="When Gemini asks for permission" checked={n.approvals} onChange={v => void setNotifications({ approvals: v })} />
-      </Row>
-      <Row label="When Gemini has a question" text="A question, a plan or a step for you waits while Progravity is in the background.">
-        <Toggle label="When Gemini has a question" checked={n.questions} onChange={v => void setNotifications({ questions: v })} />
-      </Row>
-      <Row label="Keep the computer awake while Gemini works" text="Windows does not go to sleep during a reply. The screen can still turn off.">
-        <Toggle label="Keep the computer awake while Gemini works" checked={core.settings.keepAwake ?? true} onChange={v => void setKeepAwake(v)} />
-      </Row>
-    </Group>
-  );
-}
-
-function Performance() {
-  const { core, note } = useApp(useShallow(s => ({ core: s.core, note: s.restartNote })));
-  if (!core) return null;
-  const on = core.settings.hardwareAcceleration;
-  const pending = on !== core.gpuNow;
-  return (
-    <Group title="Performance">
-      <Row label="Hardware acceleration" text="Draws the app with the graphics card. It can feel smoother on slower computers and uses about 190 MB more memory.">
-        <Toggle label="Hardware acceleration" checked={on} onChange={v => void setHardwareAcceleration(v)} />
-      </Row>
+    <Group title="This computer">
+      <Switch label="Keep running when the window is closed" on={tray} set={v => void setCloseToTray(v)}
+        text={tray ? 'Replies, commands and the connection go on. Quit from the icon in the taskbar corner.' : 'Closing the window quits Progravity.'} />
+      <Switch label="Hardware acceleration" text="Draws the app with the graphics card. It can feel smoother, and uses about 190 MB more memory." on={gpu} set={v => void setHardwareAcceleration(v)} />
       {(pending || note) && (
         <div className="flex items-center gap-4 px-4 py-3">
-          <p role="status" className="min-w-0 flex-1 text-xs leading-relaxed text-text-2">
-            {note || `${on ? 'Turns on' : 'Turns off'} when the app restarts.`}
-          </p>
+          <p role="status" className="min-w-0 flex-1 text-sm text-text-2">{note || `${gpu ? 'Turns on' : 'Turns off'} when the app restarts.`}</p>
           {pending && <Button onClick={() => void restartApp()}>Restart now</Button>}
         </div>
       )}
@@ -265,14 +270,14 @@ export function RelaySteps({ again }: { again?: boolean }) {
   };
   return (
     <>
-      <ol className="mt-3 flex flex-col gap-2.5">
+      <ol className="mt-3 flex flex-col gap-3">
         {[
           <>No Cloudflare account yet? <Link href="https://dash.cloudflare.com/sign-up" className="text-accent underline underline-offset-2">Make a free one</Link>. Then open <b className="font-medium text-text">Workers &amp; Pages</b> in its dashboard once; any name works if it asks for one.</>,
           <>Open <Link href={TOKEN_FORM} className="text-accent underline underline-offset-2">Cloudflare's token form</Link>. It is filled in with the only two permissions Progravity needs (Workers Scripts, Edit; Account Settings, Read). Leave <b className="font-medium text-text">TTL</b> empty so the token never expires, then choose <b className="font-medium text-text">Continue to summary</b> and <b className="font-medium text-text">Create Token</b>.</>,
           <>Paste the token here and choose <b className="font-medium text-text">{again ? 'Set up again' : 'Set up'}</b>. It stays encrypted on this computer and is used only to update Progravity's own relays.</>,
         ].map((step, i) => (
           <li key={i} className="flex gap-2.5">
-            <span aria-hidden="true" className="mt-px flex size-5 shrink-0 items-center justify-center rounded-full bg-fill text-[11px] font-semibold text-text-2 tabular-nums">{i + 1}</span>
+            <span aria-hidden="true" className="mt-px flex size-5 shrink-0 items-center justify-center rounded-full bg-fill text-xs font-semibold text-text-2 tabular-nums">{i + 1}</span>
             <span className="min-w-0">{step}</span>
           </li>
         ))}
@@ -282,7 +287,7 @@ export function RelaySteps({ again }: { again?: boolean }) {
         <span className="relative flex min-w-0 flex-1">
           <input id="relay-token" type={shown ? 'text' : 'password'} autoComplete="off" spellCheck={false} value={token} onChange={e => setToken(e.target.value)}
             placeholder="Cloudflare API token"
-            className="h-8 min-w-0 flex-1 rounded-lg border border-line-2 bg-panel pr-9 pl-2.5 font-mono text-xs text-text outline-none placeholder:font-sans placeholder:text-muted focus:border-accent" />
+            className={cx(FIELD, 'min-w-0 flex-1 pr-9 font-mono text-[12.5px] placeholder:font-sans placeholder:text-sm')} />
           {token && <IconButton label={shown ? 'Hide the token' : 'Show the token'} className="absolute top-0.5 right-0.5" onClick={() => setShown(!shown)}>{shown ? <EyeOff size={14} /> : <Eye size={14} />}</IconButton>}
         </span>
         <Button type="submit" variant="primary" disabled={busy}>{again ? 'Set up again' : 'Set up'}</Button>
@@ -298,34 +303,32 @@ function RelayForm() {
   const host = relay ? relay.replace(/^https:\/\//, '') : null;
   const steps = <RelaySteps again={!!host} />;
   return (
-    <Group title="Stable address" note="A free relay on your own Cloudflare account. Its token stays encrypted on this computer.">
-      <div className="px-4 py-3.5 text-sm leading-relaxed text-text-2">
-        <p className="flex items-center gap-2 text-text">
-          <span className={cx('size-2 rounded-full', host ? 'bg-ok' : 'bg-line-2')} aria-hidden="true" />
-          {host ? <>On, at <span className="font-mono text-xs">{host}</span></> : 'Off'}
+    <Group title="Stable address" note="Your own free Cloudflare relay. With it, Gemini reaches this app at the same address on every start.">
+      <div className="px-4 py-3.5 text-sm text-text-2">
+        <p className="flex items-start gap-2.5 text-text">
+          <StatusMark status={host ? 'ok' : 'hold'} className="mt-px" />
+          <span className="min-w-0 [overflow-wrap:anywhere]">{host ? <>On, at <span className="font-mono text-[12.5px]">{host}</span></> : 'Off. Gemini gets a new address on every start, so connecting takes a minute or two.'}</span>
         </p>
-        <p className="mt-1.5">
-          {host ? 'Gemini reaches this app at the same address on every start, so it connects at once.'
-            : 'Without it, Gemini gets a new address for this app on every start, so connecting takes a minute or two.'}
-        </p>
-        {host && (tokenKept ? (
-          <p className="mt-1.5 flex flex-wrap items-center gap-x-2">
-            Relay updates install by themselves with the kept Cloudflare token.
-            <button type="button" disabled={busy} onClick={() => void forgetRelayToken()} className="rounded-md text-text underline underline-offset-2 hover:text-accent disabled:opacity-50">Forget the token</button>
-          </p>
-        ) : <p className="mt-1.5">No Cloudflare token is kept, so a relay update needs Set up again.</p>)}
-        {/* Once it is on, the steps are only needed to set it up again (for example on another Cloudflare account). */}
-        {host ? (
-          <details className="group mt-2">
-            <summary className="flex w-fit list-none items-center gap-1 rounded-md text-text hover:text-accent [&::-webkit-details-marker]:hidden">
-              <ChevronRight size={14} className="text-muted transition-transform group-open:rotate-90" />
-              {relayNotice === 'rename' ? 'Finish the rename: Set up again with a Cloudflare token'
-                : relayNotice === 'update' ? 'Relay update available: Set up again' : 'Set it up again with a new token'}
-            </summary>
-            {steps}
-          </details>
-        ) : steps}
-        {status && <p role="status" className="mt-2 text-xs text-text-2">{status}</p>}
+        <div className="pl-[26px]">
+          {host && (tokenKept ? (
+            <p className="mt-1 text-muted">
+              Updates of the relay install by themselves with the Cloudflare token kept here.{' '}
+              <button type="button" disabled={busy} onClick={() => void forgetRelayToken()} className="rounded-md text-text-2 underline underline-offset-2 hover:text-text disabled:opacity-50">Forget the token</button>
+            </p>
+          ) : <p className="mt-1 text-muted">No Cloudflare token is kept here, so an update of the relay needs you to set it up again.</p>)}
+          {/* Once it is on, the steps are only needed to set it up again (for example on another Cloudflare account). */}
+          {host ? (
+            <details className="group mt-2">
+              <summary className="flex w-fit list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
+                <ChevronRight size={14} className="text-muted transition-transform group-open:rotate-90" />
+                {relayNotice === 'rename' ? 'Finish the rename: set it up again with a Cloudflare token'
+                  : relayNotice === 'update' ? 'The relay has an update: set it up again' : 'Set it up again with a new token'}
+              </summary>
+              {steps}
+            </details>
+          ) : steps}
+          {status && <p role="status" className="mt-2 text-text-2">{status}</p>}
+        </div>
       </div>
     </Group>
   );
@@ -335,72 +338,52 @@ function LocalBridgeSection() {
   const status = useApp(s => s.bridgeStatus);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-
-  useEffect(() => {
-    void loadLocalBridge();
-  }, []);
-
+  useEffect(() => { void loadLocalBridge(); }, []);
   const update = async (enabled: boolean, allowFullAccess?: boolean) => {
+    if (busy) return;
     setBusy(true);
     setError('');
     const err = await setLocalBridge(enabled, allowFullAccess);
     setBusy(false);
     if (err) setError(err);
   };
-
   return (
-    <Group
-      title="Local agent bridge"
-      note="Lets programs on this computer work through Progravity: its command-line tool (progravity-cli) and other coding agents. Only your Windows account can connect, only to projects you added here, and your Google sign-in never leaves the app."
-    >
-      <Row
-        label="Enable local agent bridge"
-        text={status?.running
-          ? `Listening for your Windows account (${status.connected_clients} connected).`
-          : 'Off by default. Turn it on to use progravity-cli, its MCP or ACP adapters, or its terminal view.'}
-      >
-        <Toggle
-          label="Enable local agent bridge"
-          checked={status?.enabled ?? false}
-          onChange={v => { if (!busy) void update(v); }}
-        />
-      </Row>
-      {status?.enabled && (
-        <>
-          <Row
-            label="Allow Full access mode over the bridge"
-            text="Off by default: external clients are capped at Plan, Ask first, Accept edits, and Auto."
-          >
-            <Toggle
-              label="Allow Full access mode over the bridge"
-              checked={status.allow_full_access}
-              onChange={v => { if (!busy) void update(true, v); }}
-            />
-          </Row>
-          <div className="px-4 py-3 text-xs text-muted">
-            <p className="truncate font-mono text-text-2">Pipe: {status.pipe_name}</p>
-            <p className="mt-1.5 font-mono">progravity-cli exec --project &lt;id&gt; --json &quot;…&quot;  |  progravity-cli mcp  |  progravity-cli acp  |  progravity-cli tui</p>
-          </div>
-        </>
-      )}
-      {error && <p role="alert" className="px-4 py-2 text-xs text-bad">{error}</p>}
+    <Group title="Other programs on this computer"
+      note="The command-line tool progravity-cli and other coding agents can work through Progravity. Only your Windows account can connect, and only to projects you added here. Your Google sign-in never leaves the app.">
+      <Switch label="Let other programs connect" on={status?.enabled ?? false} set={v => void update(v)}
+        text={status?.running ? `On for your Windows account. ${status.connected_clients === 1 ? '1 program is' : `${status.connected_clients} programs are`} connected.` : 'Off. The command line, MCP, ACP and the terminal view need it.'} />
+      {status?.enabled && <>
+        <Switch label="Allow Full access for them" on={status.allow_full_access} set={v => void update(true, v)} text="Off, they can go up to Auto." />
+        <div className="px-4 py-3 text-sm text-muted">
+          <p>Start it with one of these. The pipe is <span className="font-mono text-[12.5px] [overflow-wrap:anywhere]">{status.pipe_name}</span>.</p>
+          <ul className="mt-1.5 flex flex-col gap-0.5 font-mono text-[12.5px] text-text-2 [overflow-wrap:anywhere]">
+            <li>progravity-cli exec --project &lt;id&gt; --json &quot;…&quot;</li><li>progravity-cli mcp</li><li>progravity-cli acp</li><li>progravity-cli tui</li>
+          </ul>
+        </div>
+      </>}
+      {error && <Line bad>{error}</Line>}
     </Group>
   );
 }
 
+const CONN_MARK = { ok: 'ok', busy: 'work', you: 'you', bad: 'bad' } as const;
+
 function Connection() {
   const conn = useApp(s => s.conn);
   const cv = connView(conn || '');
-  const tone = { ok: 'bg-ok', busy: 'bg-accent animate-pulse', you: 'bg-auto', bad: 'bg-bad' }[cv.state];
+  // The core's own words, when the heading says less than they do.
+  const detail = conn && conn !== 'connected' && conn !== cv.text ? conn.charAt(0).toUpperCase() + conn.slice(1) : null;
   return (
     <>
-      <Group title="Gemini" note="Gemini runs in a hidden window of this app, signed in with your Google account. Its sign-in stays in that window.">
-        <Row label={cv.text} text={conn === 'connected' ? "Gemini can use this app's tools." : <span className="font-mono">{conn || 'starting'}</span>}>
-          <span className={cx('size-2.5 shrink-0 rounded-full', tone)} aria-hidden="true" />
-        </Row>
-        <Row label="Gemini window" text="Show it to sign in, answer a Google check, or see what Gemini is doing.">
-          <Button onClick={showGemini}>{cv.action ?? 'Show Gemini'}</Button>
-        </Row>
+      <Group title="Gemini" note="Gemini runs in a hidden window of this app, signed in with your Google account. The sign-in stays in that window.">
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 px-4 py-3.5 text-sm">
+          <span role="status" className="flex min-w-0 flex-[1_1_260px] items-start gap-2.5">
+            <StatusMark status={CONN_MARK[cv.state]} className="mt-px" />
+            <span className="min-w-0"><span className="block font-medium">{cv.text}</span>
+              <span className="block text-muted [overflow-wrap:anywhere]">{conn === 'connected' ? 'Gemini can use the tools of this app.' : detail}</span></span>
+          </span>
+          <Button onClick={showGemini}>{cv.action === 'Open Settings' ? 'Show the Gemini window' : cv.action ?? 'Show the Gemini window'}</Button>
+        </div>
       </Group>
       <RelayForm />
       <LocalBridgeSection />
@@ -411,90 +394,86 @@ function Connection() {
 function Meter({ label, used, reset }: { label: string; used: number; reset: string | null }) {
   const high = used >= 80;
   return (
-    <div className="px-4 py-3.5">
-      <div className="flex items-baseline justify-between text-sm">
-        <span>{label}</span>
-        <span className={cx('tabular-nums', high ? 'text-auto' : 'text-text-2')}>{used}% used</span>
+    <div className="px-4 py-3.5 text-sm">
+      <div className="flex items-baseline justify-between gap-4">
+        <span className="font-medium">{label}</span>
+        <span className={cx('tabular-nums', high ? 'font-medium text-text' : 'text-text-2')}>{used}% used</span>
       </div>
-      <div role="progressbar" aria-label={label} aria-valuenow={Math.min(100, used)} aria-valuemin={0} aria-valuemax={100} className="mt-2 h-1.5 overflow-hidden rounded-full bg-line">
-        <div className={cx('h-full rounded-full', high ? 'bg-auto' : 'bg-text-2')} style={{ width: `${Math.min(100, used)}%` }} />
+      <div role="progressbar" aria-label={label} aria-valuenow={Math.min(100, used)} aria-valuemin={0} aria-valuemax={100} className="mt-2 h-1.5 overflow-hidden rounded-full bg-nav">
+        <div className={cx('h-full rounded-full', used >= 100 ? 'bg-bad' : 'bg-text-2')} style={{ width: `${Math.min(100, used)}%` }} />
       </div>
-      {reset && <p className="mt-1.5 text-xs text-muted">{reset}</p>}
+      {reset && <p className="mt-2 text-muted">{reset}</p>}
     </div>
   );
 }
 
-function Usage() {
-  const usage = useApp(s => s.usage);
+function AccountsAndUsage() {
+  const { usage, afterReset } = useApp(useShallow(s => ({ usage: s.usage, afterReset: s.core?.settings.goOnAfterLimit ?? true })));
   return (
-    <>
-      <Group title="Gemini limits" note="Read from Gemini after each reply.">
+    <AccountsSettings usage={
+      <Group title="Usage" note="How much of Gemini's limits the account in use has taken. Read from Gemini after each reply.">
         {hasUsage(usage) ? (
           <>
-            <Meter label="Current" used={usage.current.used} reset={resetText(usage.current.resets)} />
+            <Meter label="Now" used={usage.current.used} reset={resetText(usage.current.resets)} />
             {usage.weekly && usage.weekly.used >= 0 && <Meter label="This week" used={usage.weekly.used} reset={resetText(usage.weekly.resets)} />}
-            {usage.stale && <Row label="Not updated" text="Could not refresh Gemini's usage limits after the last reply." />}
+            {usage.stale && <Line>These numbers are older: Gemini's limits could not be read after the last reply.</Line>}
           </>
-        ) : usage?.stale ? (
-          <Row label="Not updated" text="Could not read Gemini's usage limits after the last reply." />
-        ) : <Row label="No usage read yet" text="It appears after Gemini's first reply." />}
+        ) : <Line>{usage?.stale ? "Gemini's limits could not be read after the last reply." : "This shows after Gemini's first reply."}</Line>}
       </Group>
-      <IfDeveloper><HarnessLimits /></IfDeveloper>
-    </>
+    } after={
+      <Switch label="Continue by itself after the reset" on={afterReset} set={v => void setGoOnAfterLimit(v)}
+        text={afterReset ? 'Gemini goes on with a reply the limit cut off once the limit has reset, while Progravity is open. After 3 times in a row it waits for you.' : 'The reply waits until you press Continue. Messages in the queue still go out after the reset.'} />
+    } />
   );
 }
 
-const KEYS: [string, string][] = [
-  ['Ctrl N', 'New chat'], ['Ctrl K', 'Command palette (chats and actions)'], ['Ctrl Tab', 'Next chat (Shift for previous)'],
-  ['Ctrl 1–9', 'Jump to chat 1 to 9'], ['Ctrl Alt A', 'Jump to next waiting chat'], ['Ctrl O', 'Expand or fold reply work steps'],
-  ['Esc Esc', 'Rewind chat and checkpoints (/rewind)'], ['Ctrl Z', 'Undo the last archive or queue removal, outside a text field'], ['↑', 'Recall your last message, in an empty message box'], ['!', 'Run a local shell command in the composer'],
-  ['Ctrl Shift M', 'Mode menu (what Gemini may do)'], ['Ctrl Shift I', 'Model and thinking menu'], ['1–9', 'Pick a row, in an open mode or model menu'], ['Ctrl Click', 'Select several chats in the sidebar (Shift Click for a run)'], ['Ctrl F', 'Find in this chat'], ['Ctrl `', 'Show or hide project terminal'], ['Ctrl B', 'Show or hide the sidebar'],
-  ['F6', 'Move between sidebar, chat, message box and panel (Shift for back)'],
-  ['Ctrl =', 'Larger text'], ['Ctrl −', 'Smaller text'], ['Ctrl 0', 'Text at 100%'], ['Ctrl ,', 'Settings'], ['Esc', 'Close Settings'],
-  ['Ctrl Enter', 'Send (Enter too, unless turned off in General)'], ['Shift Enter', 'New line'],
-  ['Ctrl Enter', 'Allow what Gemini asks for, with an empty message box'], ['Esc', 'Deny what Gemini asks for, with an empty message box'],
-  ['Enter', 'Steer Gemini with a typed message while it works'], ['Tab', 'Queue a typed message while Gemini works'],
-  ['Alt ↑', 'Move a waiting message up'], ['Alt ↓', 'Move a waiting message down'],
-  ['@', 'Mention a file, in the message box'], ['/', 'Commands, at the start of a message'],
-  ['F2', 'Rename a chat, in the sidebar'], ['Ctrl /', 'This list of shortcuts'],
+// What each key does, in groups. Ctrl+/ shows them.
+const KEYS: [string, string, string][] = [
+  ['Ctrl N', 'New chat', 'Chats'], ['Ctrl K', 'Search chats, files, settings and actions', 'Chats'], ['Ctrl Tab', 'Next chat (Shift for the previous one)', 'Chats'],
+  ['Ctrl 1–9', 'Go to chat 1 to 9', 'Chats'], ['Ctrl Alt A', 'Go to the next chat that waits for you', 'Chats'], ['F2', 'Rename a chat, in the sidebar', 'Chats'],
+  ['Ctrl Click', 'Select several chats in the sidebar (Shift Click for a run)', 'Chats'], ['Ctrl Z', 'Undo the last archive, or a message taken out of the queue', 'Chats'],
+  ['Ctrl Enter', 'Send (Enter too, unless turned off in General)', 'Message box'], ['Shift Enter', 'New line', 'Message box'], ['↑', 'Your last message again, in an empty message box', 'Message box'],
+  ['@', 'Mention a file', 'Message box'], ['/', 'Use a command, at the start of a message', 'Message box'], ['!', 'Run a shell command yourself, at the start of a message', 'Message box'],
+  ['Ctrl Shift M', 'What Gemini may do (the mode)', 'Message box'], ['Ctrl Shift I', 'Model and thinking', 'Message box'], ['1–9', 'Pick a row in an open mode or model menu', 'Message box'],
+  ['Enter', 'Tell Gemini now, in the middle of its reply', 'While Gemini works'], ['Tab', 'Send when this reply ends', 'While Gemini works'],
+  ['Alt ↑', 'Move a waiting message up', 'While Gemini works'], ['Alt ↓', 'Move a waiting message down', 'While Gemini works'],
+  ['Ctrl Enter', 'Allow what Gemini asks for, with an empty message box', 'While Gemini works'], ['Esc', 'Deny what Gemini asks for, with an empty message box', 'While Gemini works'],
+  ['Ctrl F', 'Find in this chat', 'In a chat'], ['Ctrl O', 'Show or hide the steps of all replies', 'In a chat'], ['Esc Esc', 'Go back to an earlier point', 'In a chat'],
+  ['Ctrl `', 'Show or hide the terminal', 'Window'], ['Ctrl B', 'Show or hide the sidebar', 'Window'], ['F6', 'Move between sidebar, chat, message box and panel (Shift for back)', 'Window'],
+  ['Ctrl =', 'Larger text', 'Window'], ['Ctrl −', 'Smaller text', 'Window'], ['Ctrl 0', 'Text at 100%', 'Window'],
+  ['Ctrl ,', 'Settings', 'Window'], ['Esc', 'Close Settings', 'Window'], ['Ctrl /', 'This list of shortcuts', 'Window'],
 ];
 
-function KeyRows({ dense, query = '' }: { dense?: boolean; query?: string }) {
+function KeyRows({ query }: { query: string }) {
   const rows = keyRowsFor(KEYS, query);
   if (!rows.length) return <p role="status" className="px-4 py-3 text-sm text-muted">No shortcut matches "{query.trim()}".</p>;
-  return rows.map(([k, what]) => (
-    <div key={k + what} className={cx('flex items-center justify-between gap-6 px-4 text-sm', dense ? 'py-1.5' : 'py-2.5')}>
-      <span className="text-text-2">{what}</span>
-      <span className="flex shrink-0 gap-1">{k.split(' ').map((p, i) => <kbd key={i} className="rounded-md border border-line-2 bg-panel px-1.5 py-1 text-text-2">{p}</kbd>)}</span>
+  return rows.map(([k, what, group], i) => (
+    <div key={k + what}>
+      {group !== rows[i - 1]?.[2] && <h3 className={cx('px-4 pb-1 text-sm font-semibold', i ? 'pt-4' : 'pt-1.5')}>{group}</h3>}
+      <div className="flex items-center justify-between gap-6 px-4 py-1.5 text-sm">
+        <span className="text-text-2">{what}</span>
+        <span className="flex shrink-0 gap-1">{k.split(' ').map((p, j) => <kbd key={j} className="min-w-6 text-center text-text-2">{p}</kbd>)}</span>
+      </div>
     </div>
   ));
 }
 
-/** The shortcut sheet (Ctrl+/), the same list as Settings, About, with a search by what a key does or by the keys. */
+/** The shortcut sheet (Ctrl+/ and Settings, About), with a search by what a key does or by the keys. */
 export function ShortcutSheet() {
   const open = useApp(s => s.keys);
   const box = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   useEffect(() => { if (!open) setQuery(''); }, [open]);
   return (
-    <Dialog.Root open={open} onOpenChange={o => useApp.setState({ keys: o })}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
-        {/* Focus goes to the search, not to Close and its tooltip; Tab moves on to the list, which scrolls with the arrow keys. */}
-        <Dialog.Popup initialFocus={box} className="pop fixed top-1/2 left-1/2 z-50 flex max-h-[calc(100vh-64px)] w-[min(460px,calc(100vw-48px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
-          <div className="flex items-center justify-between border-b border-line py-2 pr-2 pl-4">
-            <Dialog.Title className="font-display text-[15px] font-semibold">Keyboard shortcuts</Dialog.Title>
-            <Dialog.Close render={<IconButton label="Close (Esc)" />}><X size={15} /></Dialog.Close>
-          </div>
-          <div className="flex items-center gap-2 border-b border-line px-4 py-2">
-            <Search size={14} className="shrink-0 text-muted" aria-hidden="true" />
-            <input ref={box} type="search" aria-label="Search shortcuts" placeholder="Search by action or keys" value={query} spellCheck={false}
-              onChange={e => setQuery(e.target.value)} className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted" />
-          </div>
-          <div tabIndex={0} role="region" aria-label="Shortcuts" className="overflow-y-auto py-1.5 focus-visible:-outline-offset-2"><KeyRows dense query={query} /></div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+    // Focus goes to the search, not to Close and its tooltip; Tab moves on to the list, which scrolls with the arrow keys.
+    <Sheet open={open} onClose={() => useApp.setState({ keys: false })} initialFocus={box} still title="Keyboard shortcuts" className="h-[min(640px,calc(100vh-48px))] w-[min(520px,calc(100vw-32px))]">
+      <div className="mx-5 mb-3 flex h-8 shrink-0 items-center gap-2 rounded-lg border border-line-2 bg-surface px-2.5 focus-within:border-control">
+        <Search size={14} className="shrink-0 text-muted" aria-hidden="true" />
+        <input ref={box} type="search" aria-label="Search shortcuts" placeholder="Search by action or keys" value={query} spellCheck={false}
+          onChange={e => setQuery(e.target.value)} className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted" />
+      </div>
+      <div tabIndex={0} role="region" aria-label="Shortcuts" className="quiet-scroll min-h-0 flex-1 overflow-y-auto border-t border-line px-1 py-2 focus-visible:-outline-offset-2"><KeyRows query={query} /></div>
+    </Sheet>
   );
 }
 
@@ -518,11 +497,11 @@ function Updates() {
     label = state === 'ready' ? 'Installing the update' : 'Downloading the update';
     text = 'Progravity restarts by itself when the update is installed.';
     action = <div role="progressbar" aria-label={label} aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}
-      className="h-1.5 w-28 overflow-hidden rounded-full bg-fill"><div className="h-full rounded-full bg-accent" style={{ width: `${percent}%` }} /></div>;
+      className="h-1.5 w-28 overflow-hidden rounded-full bg-nav"><div className="h-full rounded-full bg-work" style={{ width: `${percent}%` }} /></div>;
   }
   if (update?.state === 'failed') {
     // Offline and no release fail the check itself; the others fail an update that was found.
-    label = ['offline', 'not_found'].includes(update.reason) ? 'Could not check for updates' : 'Update failed';
+    label = ['offline', 'check_timeout', 'not_found'].includes(update.reason) ? 'Could not check for updates' : 'Update failed';
     text = updateFailure(update.reason);
     action = <Button onClick={() => void checkUpdate()}>Try again</Button>;
   }
@@ -531,14 +510,14 @@ function Updates() {
     <>
       <Group title="Updates" note={state === 'idle' || state === 'current' ? note || undefined : undefined}>
         <Row label={label} text={text}>{action}</Row>
-        {notes && <div className="px-4 py-3"><p className="mb-1 text-xs font-medium text-text-2">What's new in {update?.state === 'available' && update.version}</p><p className="text-xs leading-relaxed whitespace-pre-wrap text-muted">{notes}</p></div>}
+        {notes && <div className="px-4 py-3.5 text-sm"><p className="font-medium">What's new in {update?.state === 'available' && update.version}</p><p className="mt-0.5 whitespace-pre-wrap text-text-2">{notes}</p></div>}
         <Row label="Check for updates automatically" text="Progravity asks GitHub whether a newer version exists. GitHub sees your IP address, as it does for any website.">
           <Toggle label="Check for updates automatically" checked={auto} onChange={v => void setUpdateCheck(v)} />
         </Row>
       </Group>
       {whatsNew?.notes && (
         <Group title={`What's new in ${whatsNew.version}`}>
-          <p className="px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap text-text-2">{whatsNew.notes}</p>
+          <p className="px-4 py-3.5 text-sm whitespace-pre-wrap text-text-2">{whatsNew.notes}</p>
         </Group>
       )}
     </>
@@ -550,19 +529,21 @@ function About() {
   useEffect(() => { bridge.version().then(setVersion).catch(() => {}); }, []);
   return (
     <>
-      <div className="mb-8 flex items-center gap-4">
-        <Mark size={40} />
+      <div className="mb-9 flex items-center gap-4 px-0.5">
+        <Mark size={48} />
         <div>
           <p className="font-display text-md font-semibold">Progravity</p>
-          <p className="text-xs text-muted">Version {version || 'unknown'}</p>
+          <p className="text-sm text-muted">Version {version || 'unknown'}</p>
         </div>
       </div>
       <Updates />
-      <Group title="Report a problem" note={REPORT_NOTE}>
-        <div className="px-4 py-3"><ReportProblem /></div>
-      </Group>
-      <Group title="Keyboard">
-        <KeyRows />
+      <Group title="Help">
+        <Row label="Keyboard shortcuts" text="Every key the app knows. Ctrl / shows them anywhere."><Button onClick={() => useApp.setState({ keys: true })}>Show them</Button></Row>
+        <div data-setting="Report a problem" className="px-4 py-3.5 text-sm">
+          <p className="font-medium">Report a problem</p>
+          <p className="mt-0.5 mb-3 text-muted">{REPORT_NOTE}</p>
+          <ReportProblem />
+        </div>
       </Group>
     </>
   );
@@ -571,32 +552,42 @@ function About() {
 /** What went wrong or well on this page, kept in view while the page scrolls. */
 function PageNotice() {
   const here = useApp(s => s.noticeIn === 'settings' && !!s.notice);
-  return here ? <div className="pointer-events-none sticky bottom-0 z-10 mx-auto max-w-[700px] px-8 pb-5 max-[559px]:px-4"><Notice /></div> : null;
+  return here ? <div className="pointer-events-none sticky bottom-0 z-10 mx-auto max-w-[724px] px-8 pb-5 max-[559px]:px-4"><Notice alone /></div> : null;
 }
 
 export function SettingsPage() {
-  const section = useApp(s => s.section);
+  const { section, at } = useApp(useShallow(s => ({ section: s.section, at: s.settingAt })));
   const meta = SECTIONS.find(s => s.id === section)!;
+  const page = useRef<HTMLDivElement>(null);
+  // A setting chosen by name (the search, the palette, a link): in view, marked for a moment, its control focused.
+  useEffect(() => {
+    if (!at) return;
+    const found = [...page.current!.querySelectorAll<HTMLElement>('[data-setting]')].findLast(e => e.dataset.setting === at.name);
+    if (!found) return;
+    found.scrollIntoView({ block: 'center' });
+    found.querySelector<HTMLElement>('button, input, textarea, [role="switch"], [role="radio"][tabindex="0"]')?.focus({ preventScroll: true });
+    found.dataset.found = '';
+    const id = setTimeout(() => { delete found.dataset.found; }, 1600);
+    return () => { clearTimeout(id); delete found.dataset.found; };
+  }, [at]);
   return (
-    <div data-region="settings-page" tabIndex={-1} aria-label={meta.label} role="region" className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none">
-      <div className="mx-auto max-w-[700px] px-8 pt-9 pb-14 max-[559px]:px-4 max-[559px]:pt-5">
-        <header className="mb-7 border-b border-line pb-5">
-          <h2 className="font-display text-[22px] font-semibold tracking-[-0.02em] text-text">{meta.label}</h2>
-          <p className="mt-1 text-sm text-muted">{meta.subtitle}</p>
+    <div ref={page} data-region="settings-page" tabIndex={-1} aria-label={meta.label} role="region" className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none">
+      <div className="mx-auto max-w-[724px] px-8 pt-8 pb-14 max-[559px]:px-4 max-[559px]:pt-5">
+        <header className="mb-8 px-0.5">
+          <h2 className="font-display text-lg font-semibold tracking-[-0.015em]">{meta.label}</h2>
+          <p className="mt-0.5 max-w-[80ch] text-base text-muted">{meta.subtitle}</p>
         </header>
         <Safe key={section} what="page">
-{section === 'general' && <General />}
-        {section === 'accounts' && <AccountsSettings />}
-        {section === 'permissions' && <PermissionRulesSettings />}
-        {section === 'instructions' && <Instructions />}
-        {section === 'actions' && <ProjectActions />}
-        {section === 'schedules' && <SchedulesSettings />}
-        {section === 'connection' && <Connection />}
-        {section === 'usage' && <Usage />}
-        {section === 'storage' && <StorageSettings />}
-        {section === 'privacy' && <PrivacySettings />}
-        {section === 'about' && <About />}
-</Safe>
+          {section === 'general' && <General />}
+          {section === 'accounts' && <><AccountsAndUsage /><IfDeveloper><HarnessLimits /></IfDeveloper></>}
+          {section === 'permissions' && <PermissionRulesSettings />}
+          {section === 'instructions' && <Instructions />}
+          {section === 'actions' && <ProjectActions />}
+          {section === 'schedules' && <SchedulesSettings />}
+          {section === 'connection' && <Connection />}
+          {section === 'storage' && <><StorageSettings /><PrivacyFacts /></>}
+          {section === 'about' && <About />}
+        </Safe>
       </div>
       <PageNotice />
     </div>

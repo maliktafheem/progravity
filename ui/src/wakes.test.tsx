@@ -55,7 +55,7 @@ describe('background work in the chat', () => {
     store.useApp.setState({ running: null, wakes: { c1: wakes({ pending: true, held: 'paused' }) }, queue: { items: [], ...queue, paused: 'The app restarted. Resume the queue when ready.' } });
     await settle();
     expect(waits()!.textContent).toContain('The next background result waits, because the queue is paused. The app restarted.');
-    expect([...waits()!.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Resume']);
+    expect([...waits()!.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Continue']);
   });
 
   it('stands in the queue without Edit, and can be removed', async () => {
@@ -146,14 +146,47 @@ it('the setting is on by default and is saved', async () => {
   const { store, core } = await open('?s=settings');
   const saved: { settings: { wakeChats?: boolean } }[] = [];
   core('settings_set', a => { saved.push(a as never); });
-  const toggle = document.querySelector('[aria-label="Let Gemini go on by itself when background work ends"]')!;
+  const toggle = document.querySelector('[aria-label="Continue when background work ends"]')!;
   expect(toggle.getAttribute('aria-checked')).toBe('true');
-  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('This uses your Gemini limit.');
+  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('After 5 replies in a row it waits for you.');
   await click(toggle);
   await settle();
   expect(saved.at(-1)!.settings.wakeChats).toBe(false);
   expect(store.useApp.getState().core!.settings.wakeChats).toBe(false);
   expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('The result waits and goes with your next message.');
+});
+
+describe('a reply that the usage limit cut off', () => {
+  const note = () => [...document.querySelectorAll<HTMLElement>('[data-app-note]')].at(-1)!;
+
+  it('says when it goes on, and one button keeps it from that', async () => {
+    const { core, store } = await open('?s=chat&limit');
+    expect(note().textContent).toMatch(/^Gemini reached its usage limit\s*This continues by itself/);
+    expect(note().textContent).toMatch(/at 18:40\./);
+    expect(document.querySelector('[data-error]')).toBeNull();
+    expect(document.querySelector('[aria-label="Waiting messages"]')).toBeNull();
+    const edits: unknown[] = [];
+    core('chat_queue_edit', a => { edits.push(a); });
+    await click(button('Do not continue'));
+    expect(edits).toEqual([{ chat: 'c1', id: 'z1', text: null }]);
+    // The core took it out of the queue.
+    store.useApp.setState({ input: null, wakes: {} });
+    await settle();
+    expect(document.querySelector('[data-error]')!.textContent).toContain('usage limit');
+    expect(button('Continue')).not.toBeNull();
+  });
+
+  it('has a switch', async () => {
+    const { store, core } = await open('?s=settings&section=accounts');
+    const saved: { settings: { goOnAfterLimit?: boolean } }[] = [];
+    core('settings_set', a => { saved.push(a as never); });
+    const toggle = document.querySelector('[aria-label="Continue by itself after the reset"]')!;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    await click(toggle);
+    await settle();
+    expect(saved.at(-1)!.settings.goOnAfterLimit).toBe(false);
+    expect(store.useApp.getState().core!.settings.goOnAfterLimit).toBe(false);
+  });
 });
 
 describe('a goal whose reply left work in the background', () => {
@@ -188,6 +221,24 @@ describe('a goal whose reply left work in the background', () => {
     expect(sent[0].text).toContain('fix it');
     expect(sent[0].afterAgents).toBe(true);
     expect(now()).toMatchObject({ turnsUsed: 3, activeTurn: 9 });
+  });
+
+  it('goes on after the usage limit as the same turn, and pauses when the user does not want that', async () => {
+    const { store, emit, core } = await open('?s=chat&limit');
+    const cut = store.useApp.getState().messages.at(-1)!;
+    const chat = { id: 'c1', project: 'p1', title: 't', updated: 1, messages: [{ ...cut, id: 'r7' }], input: store.useApp.getState().input, wakes: wakes({ pending: true, limit: true }) };
+    core('chat_get', () => chat as never);
+    store.useApp.setState({ goals: { c1: goal }, running: 'c1', turn: 7, live: { blocks: [], status: '', tools: [], segments: null, started: 1, heard: 1 } });
+    await emit('chat', { chat: 'c1', turn: 7, done: true });
+    await settle(50);
+    const now = () => store.useApp.getState().goals.c1;
+    expect(now()).toMatchObject({ status: 'active', turnsUsed: 0, activeTurn: null });
+    expect(document.querySelector('[aria-label="Goal status"]')!.textContent).toContain('Goes on when the usage limit has reset.');
+    await emit('chat-started', { chat: 'c1', turn: 8, reply: 'r8', id: 'z1', text: 'x', permission: 'ask', wake: true });
+    expect(now()).toMatchObject({ turnsUsed: 1, activeTurn: 8, expectedReplyId: 'r8' });
+    store.useApp.setState({ goals: { c1: { ...goal, waitingPrompt: 'Go on' } } });
+    store.cancelAfterLimit();
+    expect(now().status).toBe('paused');
   });
 
   it('sends its step once nothing can start a reply any more', async () => {

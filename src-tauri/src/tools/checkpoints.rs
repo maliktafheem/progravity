@@ -188,7 +188,13 @@ pub(super) fn before_write(path: &Path, old: Option<&str>, new: impl AsRef<[u8]>
         chat::reply_is_running,
     )?;
     store::write_atomic(&target, &data)
-        .map_err(|e| format!("Could not save the checkpoint. No file was changed. {e}"))
+        .map_err(|e| format!("Could not save the checkpoint. No file was changed. {e}"))?;
+    // A step that ran late, after an Undo of an earlier reply: this edit is there again, and Undo covers it.
+    let file = shown(rel);
+    OWNER.with(|chat| if store::read_chat(chat, |c| c.messages.iter().any(|m| m.id == reply && m.undone.contains_key(&file))) == Some(true) {
+        update_undone(chat, |messages| for m in messages.iter_mut().filter(|m| m.id == reply) { m.undone.remove(&file); });
+    });
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -198,7 +204,7 @@ pub struct UndoFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    kept: Option<String>,
+    pub(crate) kept: Option<String>,
 }
 
 struct RestoreTarget {
@@ -279,7 +285,7 @@ fn apply_restore(
         return Ok(("unchanged", None));
     }
     if super::resolve_at(root, &change.path, true)? != path {
-        return Err("A file location changed while rewinding.".into());
+        return Err("The folder of a file changed while it was put back.".into());
     }
     match (change.original.as_deref(), file) {
         (Some(original), Some(file)) => super::commit_edit(&path, &file, original)?,
@@ -343,6 +349,40 @@ fn delete_verified(path: &Path, file: fs::File) -> Result<(), String> {
     Ok(())
 }
 
+/// A changed file's path as `Message::undone` keeps it.
+fn shown(path: &Path) -> String { path.to_string_lossy().replace('\\', "/") }
+
+/// Files (each with the reply whose undo record put it back) are as they were before `from`: so the edits
+/// of that reply and of every later one are gone from them. An edit undone earlier keeps its own mark.
+fn mark_undone(chat: &str, from: &str, gone: &[(String, String)]) {
+    if gone.is_empty() { return; }
+    update_undone(chat, |messages| {
+        for reply in messages.iter_mut().skip_while(|m| m.id != from).filter(|m| m.role == "gemini") {
+            for (path, by) in gone { reply.undone.entry(path.clone()).or_insert_with(|| by.clone()); }
+        }
+    });
+}
+
+/// A file that the undo of `by` deleted is back with the text it had: the edits that undo took back count again.
+fn unmark_undone(chat: &str, path: &Path, by: &str) {
+    let path = shown(path);
+    update_undone(chat, |messages| for reply in messages { reply.undone.retain(|file, undo| *file != path || undo != by); });
+}
+
+fn update_undone(chat: &str, change: impl FnOnce(&mut [store::Message])) {
+    let saved = store::update_chat_kept(chat, |chat| {
+        change(&mut chat.messages);
+        Ok(chat.messages.iter().filter(|m| !m.undone.is_empty()).map(|m| (m.id.clone(), json!(m.undone))).collect::<serde_json::Map<_, _>>())
+    });
+    match saved {
+        Ok((replies, written)) => {
+            if let Err(e) = written { crate::log::add(format!("checkpoint: the undone edits were not saved yet ({e})")); }
+            if let Some(app) = chat::app() { let _ = app.emit_to("main", "chat-undone", json!({ "chat": chat, "replies": replies })); }
+        }
+        Err(e) => crate::log::add(format!("checkpoint: the undone edits were not kept ({e})")),
+    }
+}
+
 #[derive(Serialize)]
 pub struct RewindTurn {
     index: usize,
@@ -401,7 +441,7 @@ pub(crate) async fn read_preview(chat: String) -> Result<RewindPreview, String> 
         let checkpoint = read(&record_path(&dir, &chat, &reply.id)?)?
             .filter(|checkpoint| workspace_matches(checkpoint, &root, worktree.is_some()));
         let files = checkpoint.into_iter().flat_map(|checkpoint| checkpoint.files)
-            .filter(|file| super::check_rel(&file.path, false).is_ok()).map(|file| file.path).collect::<Vec<_>>();
+            .filter(|file| super::check_rel(&file.path, false).is_ok() && !reply.undone.contains_key(&shown(&file.path))).map(|file| file.path).collect::<Vec<_>>();
         let asked = &saved.messages[user];
         // A message the app sent for background work: what the thread shows for it.
         let said = if asked.wake.is_empty() { asked.text.clone() } else { chat::wake::lines(&asked.wake) };
@@ -452,7 +492,8 @@ fn preflight(
             return Err("A checkpoint belongs to a different workspace.".into());
         }
         journals.push(journal);
-        for change in checkpoint.files {
+        // What Undo already took back is not on the disk: what the file holds now came after it.
+        for change in checkpoint.files.into_iter().filter(|c| !msg.undone.contains_key(&shown(&c.path))) {
             if let Some((newest, chain_broken, _)) = net.get_mut(&change.path) {
                 if newest.original.as_ref().map(|text| hash(text.as_bytes())) != Some(change.intended) {
                     *chain_broken = true;
@@ -485,7 +526,7 @@ fn preflight(
         files.push(UndoFile { path, status, error, kept: None });
     }
     if ready.len() != files.len() {
-        return Err("Some files changed after Gemini edited them, or failed a safety check. Nothing was rewound.".into());
+        return Err("Some files changed after Gemini edited them, or failed a safety check. Nothing was put back.".into());
     }
     Ok(RestorePlan { journals, ready })
 }
@@ -538,7 +579,7 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
     let RewindTarget { reply, inclusive, mode, force } = target;
     let root = workspace.root;
     let (user, answer) = turns(&saved.messages).find(|&(_, at)| saved.messages[at].id == reply)
-        .ok_or("That turn is no longer available for rewind.")?;
+        .ok_or("That point in the chat is no longer kept, so you cannot go back to it.")?;
     let keep = if inclusive { answer + 1 } else { user };
     let mut result = RewindResult { ok: false, applied: false, files: vec![], rolled_back_replies: 0,
         new_chat: None, message: None, withdrawn: vec![] };
@@ -555,6 +596,11 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
         return Ok(result);
     }
     let mut journals = Vec::new();
+    let mut gone = Vec::new();
+    // Kept only when the replies stay: a conversation rewind takes them out with their edits.
+    let settle = |gone: &[_]| if let Some(first) = saved.messages[keep..].iter().find(|m| m.role == "gemini") {
+        mark_undone(&saved.id, &first.id, gone);
+    };
     if matches!(mode, RewindMode::CodeOnly | RewindMode::Both) {
         let plan = match preflight(workspace, &saved.id, &saved.messages[keep..], force, &mut result.files) {
             Ok(plan) => plan,
@@ -575,15 +621,18 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
                     if matches!(status, "restored" | "removed") {
                         result.applied = true;
                     }
+                    gone.push((shown(&change.path), reply));
                 }
                 Err(error) => {
+                    settle(&gone);
                     row.status = "error";
                     row.error = Some(error);
-                    result.message = Some("Rewind stopped during file restoration.".into());
+                    result.message = Some("Not every file could be put back, so it stopped there. The chat is as it was.".into());
                     return Ok(result);
                 }
             }
         }
+        if mode == RewindMode::CodeOnly { settle(&gone); }
     }
     if matches!(mode, RewindMode::ConversationOnly | RewindMode::Both) {
         match rewind_conversation(&saved.id, keep, root) {
@@ -592,6 +641,8 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
                 result.withdrawn = queued;
             }
             Err(error) => {
+                // The replies stay, without the edits that are gone from the files.
+                settle(&gone);
                 result.message = Some(error);
                 return Ok(result);
             }
@@ -601,7 +652,7 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
     result.rolled_back_replies = journals.len();
     for journal in journals {
         if fs::remove_file(&journal).is_err() {
-            result.message = Some("Rewind applied. Some consumed checkpoint records could not be removed.".into());
+            result.message = Some("It went back. Some undo records it used could not be removed.".into());
         }
     }
     result.ok = true;
@@ -619,9 +670,9 @@ pub async fn chat_rewind(
         let _files = FILES.blocking_lock();
         let action = || {
             let saved = store::owner_chat(&chat).ok_or("That chat no longer exists.")?;
-            if saved.parent.is_some() { return Err("Only top-level chats can be rewound.".into()); }
+            if saved.parent.is_some() { return Err("You can go back in main chats only, not in a subagent's.".into()); }
             if mode != RewindMode::Fork && chat::workspace_mutating(&saved.project) {
-                return Err("Wait for the Git worktree operation before rewinding.".into());
+                return Err("Git is still working on this chat's worktree. Go back once it is done.".into());
             }
             let root = crate::files::workspace_root(&saved.project, Some(&chat))?;
             let (_, worktree) = store::workspace(&saved.project, Some(&chat))?;
@@ -635,11 +686,11 @@ pub async fn chat_rewind(
             let changes_files = matches!(mode, RewindMode::CodeOnly | RewindMode::Both);
             chat::while_idle(
                 |owner, active_project| owner == chat || (changes_files && active_project == project),
-                "Wait for the affected running replies before rewinding.",
+                "A reply that changes these files is still running. Go back once it is done.",
                 action,
             )?
         }
-    }).await.map_err(|_| "The rewind task could not finish.")??;
+    }).await.map_err(|_| "Going back could not finish.")??;
     if let Some(summary) = &result.new_chat { let _ = app.emit_to("main", "chat-organized", summary); }
     if result.ok && matches!(mode, RewindMode::ConversationOnly | RewindMode::Both) {
         crate::chat::interaction::withdrawn(&app, &result.withdrawn);
@@ -701,15 +752,16 @@ pub async fn chat_undo_edits(
     webview: tauri::Webview,
     chat: String,
     reply: String,
-    force: Option<bool>,
+    replace: Option<Vec<PathBuf>>,
 ) -> Result<Vec<UndoFile>, String> {
     crate::attach::main_only(&webview)?;
-    undo_edits(chat, reply, force.unwrap_or(false)).await
+    undo_edits(chat, reply, replace).await
 }
 
 /// Undo one reply's file edits (the command above, without its window check; also the R12
-/// "Undo with an outside save" scenario).
-pub(crate) async fn undo_edits(chat: String, reply: String, force: bool) -> Result<Vec<UndoFile>, String> {
+/// "Undo with an outside save" scenario). `replace`: only these files, also when they changed since: the
+/// user was shown them and said so.
+pub(crate) async fn undo_edits(chat: String, reply: String, replace: Option<Vec<PathBuf>>) -> Result<Vec<UndoFile>, String> {
     if store::chat_harness(&chat).is_some() { return Err("That chat no longer exists.".into()); }
     tauri::async_runtime::spawn_blocking(move || {
         let _files = FILES.blocking_lock();
@@ -734,12 +786,19 @@ pub(crate) async fn undo_edits(chat: String, reply: String, force: bool) -> Resu
                 let ignores = crate::agent_files::ProjectIgnores::new(&root);
                 let data = store::data_dir()?;
                 let removal = removed::Owner { data: &data, chat: &chat, reply: &reply };
-                Ok(checkpoint
+                // An edit that is undone already is left alone: a later reply may have changed that file again.
+                let undone = store::chat(&chat).and_then(|c| c.messages.into_iter().find(|m| m.id == reply)).map(|m| m.undone).unwrap_or_default();
+                let files: Vec<_> = checkpoint
                     .files
                     .into_iter()
-                    .map(|change| undo_file(&root, &ignores, change, force, removal,
+                    .filter(|change| !undone.contains_key(&shown(&change.path)) && replace.as_ref().is_none_or(|files| files.contains(&change.path)))
+                    .map(|change| undo_file(&root, &ignores, change, replace.is_some(), removal,
                         || crate::checks::invalidate_workspace(&project, workspace_chat.as_deref())))
-                    .collect())
+                    .collect();
+                let gone: Vec<_> = files.iter().filter(|f| matches!(f.status, "restored" | "removed" | "unchanged"))
+                    .map(|f| (shown(&f.path), reply.clone())).collect();
+                mark_undone(&chat, &reply, &gone);
+                Ok(files)
             },
         )?
     })

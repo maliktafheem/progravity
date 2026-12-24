@@ -14,7 +14,7 @@ const open = async (search: string) => {
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 
 describe('rewind', () => {
-  const rows = () => [...dialog().querySelectorAll<HTMLElement>('[aria-label="Choose a turn"] [role="radio"]')];
+  const rows = () => [...dialog().querySelectorAll<HTMLElement>('[aria-label="Choose a point in the chat"] [role="radio"]')];
   const chosen = () => rows().findIndex(r => r.getAttribute('aria-checked') === 'true');
 
   it('opens at the last turn, with what it will do outside the scrolling list', async () => {
@@ -27,13 +27,13 @@ describe('rewind', () => {
       expect(chosen()).toBe(23);
       expect(seen.at(-1)).toBe(rows()[23]);
       expect(document.activeElement).toBe(rows()[23]);
-      const files = [...dialog().querySelectorAll('p')].find(p => p.textContent!.startsWith('Files rolled back'))!;
-      expect(files.textContent).toBe('Files rolled back (2):');
+      const files = dialog().querySelector('[data-rewind-says]')!;
+      expect(files.textContent).toBe('The reply after this point leaves this chat, and 2 files go back to how they were then.');
       const list = rows()[0].closest('.overflow-y-auto')!;
       expect(list.contains(files)).toBe(false);
-      expect(list.contains(dialog().querySelector('[aria-label="Rewind mode"]'))).toBe(false);
+      expect(list.contains(dialog().querySelector('[aria-label="What goes back"]'))).toBe(false);
       // Turns of different days read apart.
-      const times = rows().map(r => r.querySelector('.tabular-nums:not(.font-mono)')!.textContent);
+      const times = rows().map(r => r.querySelector('.tabular-nums')!.textContent);
       expect(new Set(times).size).toBe(24);
     } finally { Element.prototype.scrollIntoView = into; }
   });
@@ -60,12 +60,12 @@ describe('compact, and continue in a new chat', () => {
     const { core } = await open('?s=chat&handoff=compact');
     const calls: unknown[] = [];
     core('chat_compact', a => { calls.push(a); throw 'Handoff notes can be at most 8,000 bytes.'; });
-    expect(dialog().textContent).toContain('Compact this chat');
+    expect(dialog().textContent).toContain("Shorten this chat's memory");
     expect(summary().readOnly).toBe(true);
     const notes = dialog().querySelector<HTMLInputElement>('#compact-notes')!;
     expect(document.activeElement).toBe(notes);
     await type(notes, 'the parser');
-    await click(button('Compact'));
+    await click(button('Shorten it'));
     await settle();
     expect(calls).toEqual([{ chat: 'c1', notes: 'the parser' }]);
     expect(dialog().querySelector('[role="alert"]')?.textContent).toContain('8,000 bytes');
@@ -92,7 +92,7 @@ describe('compact, and continue in a new chat', () => {
     expect(reads).toBe(0);
     const sent: unknown[] = [];
     core('chat_fork', a => { sent.push(a); throw 'No room.'; });
-    await click(button('Continue in a new chat'));
+    await click(button('Start the new chat'));
     await settle();
     expect(sent).toEqual([{ chat: 'c1', preamble: 'My own summary', title: 'Part two' }]);
   });

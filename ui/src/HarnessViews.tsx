@@ -3,42 +3,34 @@
 // Nothing here changes the project by itself: the owner applies the attempt and adopts each harness file.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { Dialog } from '@base-ui/react/dialog';
-import { ArrowLeft, Check, ChevronRight, CircleAlert, CircleSlash, FlaskConical, Lightbulb, Minus, Pause, Play, Square, X } from 'lucide-react';
+import { ArrowLeft, Check, ChevronRight, CircleSlash, Lightbulb, Pause, Play, Square, X } from 'lucide-react';
 import { bridge, type HarnessFileView, type HarnessLibrary, type HarnessRun } from './tauri';
-import { diffLines, PLAIN } from './logic';
+import { clock, diffLines, moment, PLAIN, upper } from './logic';
 import { harnessEnded, harnessEstimate, harnessPanelRuns, harnessFileDiff, libraryRuns, harnessStatus, harnessSteps, harnessChats, harnessUsage, LABEL_NAME, PROMPT_FILE, type HarnessStep } from './harness';
 import {
   adoptHarnessFile, closeHarnessStart, controlHarnessRun, decideHarnessAttempt, loadHarnessRuns, openHarnessResult, setHarnessLimits, setHarnessModel,
   showNotice, startHarnessRun, useApp,
 } from './store';
 import { Group, Row } from './Settings';
-import { Button, cx, IconButton, Segmented, Tip } from './ui';
+import { FIELD, Sheet, Button, cx, DiffText, IconButton, Segmented, StatusMark, Tip, type Status } from './ui';
 
-const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-const day = (ms: number) => new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
-function StepIcon({ s }: { s: HarnessStep['state'] }) {
-  if (s === 'current') return <span className="size-3 rounded-full border-2 border-run/25 border-t-run spin" aria-hidden="true" />;
-  if (s === 'done') return <Check size={13} className="text-ok" aria-hidden="true" />;
-  if (s === 'failed') return <CircleAlert size={13} className="text-bad" aria-hidden="true" />;
-  if (s === 'skipped') return <Minus size={13} className="text-muted" aria-hidden="true" />;
-  return <span className="size-2 rounded-full border border-line-2" aria-hidden="true" />;
-}
+const STEP_MARK: Record<HarnessStep['state'], Status> = { current: 'work', done: 'ok', failed: 'bad', skipped: 'hold', todo: 'todo' };
 
 const STEP_WORD: Record<HarnessStep['state'], string> = { done: 'done', current: 'in progress', todo: 'not started', skipped: 'skipped', failed: 'failed' };
 
 /** The run's stages as a list: what each did, or that it has not started. */
 function Steps({ run, details }: { run: HarnessRun; details: boolean }) {
+  const held = run.stage.kind === 'paused';
   const steps = harnessSteps(run);
   return (
     <ol className="flex flex-col gap-1">
       {steps.map(s => (
-        <li key={s.key} className="flex items-start gap-2.5 text-[13px]">
-          <span className="flex h-[18px] w-4 shrink-0 items-center justify-center"><StepIcon s={s.state} /></span>
+        <li key={s.key} className="flex items-start gap-2.5 text-sm">
+          <span className="flex h-[18px] w-4 shrink-0 items-center justify-center"><StatusMark status={held && s.state === 'current' ? 'hold' : STEP_MARK[s.state]} size={14} /></span>
           <span className="min-w-0 flex-1">
             <span className={cx(s.state === 'todo' ? 'text-muted' : 'text-text')}>{s.title}</span>
-            <span className="sr-only">, {STEP_WORD[s.state]}</span>
+            <span className="sr-only">, {held && s.state === 'current' ? 'paused' : STEP_WORD[s.state]}</span>
             {s.detail && (details || s.state === 'current' || s.state === 'failed') && (
               <span className={cx('block text-xs', s.state === 'failed' ? 'text-bad' : 'text-muted', details ? '[overflow-wrap:anywhere]' : 'truncate')}>{s.detail}</span>
             )}
@@ -56,7 +48,7 @@ function Controls({ run }: { run: HarnessRun }) {
   return (
     <span className="flex items-center gap-0.5">
       {paused ? (
-        <IconButton label="Resume the run" tipSide="left" className="size-7" disabled={run.in_flight} onClick={() => void controlHarnessRun(run.id, 'resume')}><Play size={13} /></IconButton>
+        <IconButton label="Continue the run" tipSide="left" className="size-7" disabled={run.in_flight} onClick={() => void controlHarnessRun(run.id, 'resume')}><Play size={13} /></IconButton>
       ) : (
         <IconButton label="Pause the run" tipSide="left" className="size-7" onClick={() => void controlHarnessRun(run.id, 'pause')}><Pause size={13} /></IconButton>
       )}
@@ -79,21 +71,21 @@ export function HarnessSection() {
   const chats = harnessChats(run);
   const usage = harnessUsage(run);
   return (
-    <section className="border-t border-line px-4 pt-3 pb-3.5 first:border-t-0" aria-label="Harness run">
-      <h2 className="mb-1.5 flex items-center gap-2 text-sm font-semibold">
-        <FlaskConical size={14} className="text-muted" />Harness run
+    <section className="border-t border-line px-4 pt-3.5 pb-4 first:border-t-0" aria-label="Harness run">
+      <h2 className="mb-1.5 flex min-h-6 items-center gap-2 text-sm font-semibold">
+        Harness run
         {chats && <span className="text-xs font-normal text-muted tabular-nums">{chats}</span>}
         <span className="ml-auto"><Controls run={run} /></span>
       </h2>
-      <p className={cx('mb-2 text-[13px] [overflow-wrap:anywhere]', run.stage.kind === 'failed' ? 'text-bad' : run.stage.kind === 'paused' ? 'text-auto' : 'text-text-2')} role="status">
+      <p className={cx('mb-2 text-sm [overflow-wrap:anywhere]', run.stage.kind === 'failed' ? 'text-bad' : run.stage.kind === 'paused' && !run.stage.resume_at ? 'text-accent' : 'text-text-2')} role="status">
         {harnessStatus(run, clock)}
       </p>
       <Tip label={run.task}><p className="mb-2 truncate text-xs text-muted">Task: {run.task}</p></Tip>
       {usage && <p className="-mt-1 mb-2 text-xs text-muted tabular-nums">{usage}</p>}
       <Steps run={run} details={false} />
       {run.stage.kind === 'done' && (
-        <Button variant="primary" className="mt-2.5 h-7 w-full justify-center" onClick={() => void openHarnessResult(run.id)}>
-          Review the result<ChevronRight size={13} />
+        <Button variant="you" className="btn-sm mt-2.5" onClick={() => void openHarnessResult(run.id)}>
+          Review the result
         </Button>
       )}
       {waiting.length > 0 && (
@@ -104,9 +96,9 @@ export function HarnessSection() {
               <li key={w.id}>
                 <Tip label={w.task}>
                   <button type="button" onClick={() => void openHarnessResult(w.id)}
-                    className="flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-[13px] text-text-2 hover:bg-fill hover:text-text">
+                    className="flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-sm text-text-2 hover:bg-fill hover:text-text">
                     <span className="min-w-0 flex-1 truncate">{w.task}</span>
-                    <span className="shrink-0 text-xs text-muted">{day(w.created_at)}</span>
+                    <span className="shrink-0 text-xs text-muted">{upper(moment(w.created_at))}</span>
                     <ChevronRight size={13} className="shrink-0 text-muted" aria-hidden="true" />
                   </button>
                 </Tip>
@@ -124,11 +116,11 @@ function PlainDiff({ text }: { text: string }) {
   const lines = useMemo(() => diffLines(text), [text]);
   const wrap = useApp(s => s.wrap);
   return (
-    <div className="mono-block overflow-x-auto rounded-lg border border-line py-1 font-mono text-[12px] leading-[1.55]">
+    <div className="mono-block overflow-x-auto rounded-lg border border-line py-1 font-mono text-xs leading-[1.55]">
       {lines.map((l, i) => (
         <div key={i} className={cx('flex', wrap ? 'min-w-0' : 'min-w-max', l.kind)}>
           <span className="w-9 shrink-0 pr-1.5 text-right text-muted tabular-nums select-none">{l.next ?? l.prev ?? ''}</span>
-          <span className={cx('pr-3 pl-1', wrap ? 'min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre')}>{l.text || ' '}</span>
+          <span className={cx('pr-3 pl-1', wrap ? 'min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre')}><DiffText l={l} /></span>
         </div>
       ))}
     </div>
@@ -151,7 +143,7 @@ function HarnessFile({ run, f, prompt = false }: { run: string; f: HarnessFileVi
   return (
     <li className="rounded-lg border border-line">
       <div className="flex items-center gap-2 px-2.5 py-1.5">
-        <button type="button" aria-expanded={open} onClick={() => setOpen(o => !o)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+        <button type="button" aria-expanded={open} onClick={() => setOpen(o => !o)} className="flex min-h-7 min-w-0 flex-1 items-center gap-2 text-left">
           <ChevronRight size={13} className={cx('shrink-0 text-muted transition-transform', open && 'rotate-90')} aria-hidden="true" />
           <span className="min-w-0 truncate font-mono text-[12.5px]">{f.path}</span>
           <span className="shrink-0 text-xs text-muted">{FILE_WORD[f.status]}</span>
@@ -159,7 +151,7 @@ function HarnessFile({ run, f, prompt = false }: { run: string; f: HarnessFileVi
         {f.adopted ? (
           <span className="inline-flex shrink-0 items-center gap-1 text-xs text-ok"><Check size={12} />{prompt ? 'Proposal written' : 'Adopted'}</span>
         ) : (
-          <Button className="h-7 shrink-0" disabled={busy} onClick={() => void adopt()}>{prompt ? 'Write a proposal' : f.status === 'removed' ? 'Remove from project' : 'Adopt'}</Button>
+          <Button className="btn-sm shrink-0" disabled={busy} onClick={() => void adopt()}>{prompt ? 'Write a proposal' : f.status === 'removed' ? 'Remove from project' : 'Adopt'}</Button>
         )}
       </div>
       {error && <p role="alert" className="px-2.5 pb-2 text-xs text-bad">{error}</p>}
@@ -205,51 +197,51 @@ export function HarnessView() {
   };
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex items-center gap-2 border-b border-line px-3 py-2.5">
-        <IconButton label="Back to the panel" tipSide="bottom" onClick={() => void openHarnessResult(null)}><ArrowLeft size={15} /></IconButton>
+      <div className="flex min-h-11 items-center gap-2 border-b border-line py-1.5 pr-2.5 pl-2">
+        <IconButton data-back label="Back" tipSide="bottom" onClick={() => void openHarnessResult(null)}><ArrowLeft size={15} /></IconButton>
         <span className="min-w-0 flex-1 truncate text-sm font-semibold">Harness run result</span>
-        {run && <span className="shrink-0 text-xs text-muted">{day(run.created_at)}</span>}
+        {run && <span className="shrink-0 text-xs text-muted">{upper(moment(run.created_at))}</span>}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
-        {!r ? <p className="text-[13px] text-muted" role={h.error ? 'alert' : 'status'}>{h.error || 'Reading the result'}</p> : (
+        {!r ? <p className="text-sm text-muted" role={h.error ? 'alert' : 'status'}>{h.error || 'Reading the result'}</p> : (
           <div className="flex flex-col gap-5">
             <section aria-labelledby="hr-task">
-              <h3 id="hr-task" className="mb-1 text-[13px] font-semibold text-text-2">Task</h3>
-              <p className="text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.run.task}</p>
+              <h3 id="hr-task" className="mb-1 text-sm font-semibold text-text-2">Task</h3>
+              <p className="text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{r.run.task}</p>
             </section>
 
             <section aria-labelledby="hr-attempt">
-              <h3 id="hr-attempt" className="mb-1 text-[13px] font-semibold text-text-2">The chosen attempt</h3>
+              <h3 id="hr-attempt" className="mb-1 text-sm font-semibold text-text-2">The chosen attempt</h3>
               {sel && (
-                <p className="mb-2 text-[13px] text-text-2 [overflow-wrap:anywhere]">
+                <p className="mb-2 text-sm text-text-2 [overflow-wrap:anywhere]">
                   The pick, made without knowing which harness produced it: <span className="font-medium text-text">{LABEL_NAME[sel.choice].toLowerCase()}</span>.
                   {sel.why && <> {sel.why}</>}
                 </p>
               )}
-              {r.attempt_diff ? <PlainDiff text={r.attempt_diff + more.join('')} /> : <p className="text-[13px] text-muted">The attempt changed no files.</p>}
+              {r.attempt_diff ? <PlainDiff text={r.attempt_diff + more.join('')} /> : <p className="text-sm text-muted">The attempt changed no files.</p>}
               {!allShown && (
                 <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
                   <p className="text-xs text-muted" role="status">Part {shown} of {parts} of this large change is shown. Apply is offered once you have seen every part.</p>
-                  <Button className="h-7" disabled={loading} onClick={() => void nextPart()}>{loading ? 'Reading the next part' : 'Show the next part'}</Button>
+                  <Button className="btn-sm" disabled={loading} onClick={() => void nextPart()}>{loading ? 'Reading the next part' : 'Show the next part'}</Button>
                 </div>
               )}
               {r.reply && (
                 <div className="mt-2">
-                  <button type="button" aria-expanded={showReply} onClick={() => setShowReply(v => !v)} className="inline-flex items-center gap-1 text-xs text-text-2 hover:text-text">
+                  <button type="button" aria-expanded={showReply} onClick={() => setShowReply(v => !v)} className="btn-text text-xs text-text-2 hover:text-text">
                     <ChevronRight size={12} className={cx('transition-transform', showReply && 'rotate-90')} />Gemini's final reply
                   </button>
-                  {showReply && <p className="mt-1.5 rounded-lg border border-line bg-fill px-3 py-2 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.reply}</p>}
+                  {showReply && <p className="mt-1.5 rounded-lg border border-line bg-fill px-3 py-2 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{r.reply}</p>}
                 </div>
               )}
               <div className="mt-2.5 flex flex-wrap items-center gap-2">
                 {decided ? (
-                  <span className={cx('inline-flex items-center gap-1 text-[13px]', decided === 'applied' ? 'text-ok' : 'text-muted')}>
+                  <span className={cx('inline-flex items-center gap-1 text-sm', decided === 'applied' ? 'text-ok' : 'text-muted')}>
                     {decided === 'applied' ? <><Check size={13} />Applied to your project</> : <><CircleSlash size={13} />Discarded</>}
                   </span>
                 ) : (
                   <>
-                    <Button variant="primary" className="h-7" disabled={busy || !r.attempt_diff || !allShown} onClick={() => void decide(true)}>Apply to my project</Button>
-                    <Button className="h-7" disabled={busy} onClick={() => void decide(false)}><X size={12} />Discard</Button>
+                    <Button variant="primary" className="btn-sm" disabled={busy || !r.attempt_diff || !allShown} onClick={() => void decide(true)}>Apply to my project</Button>
+                    <Button className="btn-sm" disabled={busy} onClick={() => void decide(false)}><X size={12} />Discard</Button>
                     <span className="text-xs text-muted">It applies only if the same files have not changed since the run started.</span>
                   </>
                 )}
@@ -258,17 +250,17 @@ export function HarnessView() {
             </section>
 
             <section aria-labelledby="hr-harness">
-              <h3 id="hr-harness" className="mb-1 text-[13px] font-semibold text-text-2">Harness change</h3>
+              <h3 id="hr-harness" className="mb-1 text-sm font-semibold text-text-2">Harness change</h3>
               {r.files.length ? (
                 <>
-                  <p className="mb-2 text-[13px] text-text-2">
+                  <p className="mb-2 text-sm text-text-2">
                     From the {LABEL_NAME[sel?.harness ?? 'base'].toLowerCase()}. Each file reaches your project only when you adopt it, and only if your copy has not changed since the run started.
                   </p>
-                  {r.notes && <p className="mb-2 rounded-lg border border-line bg-fill px-3 py-2 text-[13px] whitespace-pre-wrap [overflow-wrap:anywhere]">{r.notes}</p>}
+                  {r.notes && <p className="mb-2 rounded-lg border border-line bg-fill px-3 py-2 text-sm whitespace-pre-wrap [overflow-wrap:anywhere]">{r.notes}</p>}
                   {projectFiles.length > 0 && <ul className="flex flex-col gap-1.5">{projectFiles.map(f => <HarnessFile key={f.path} run={h.run} f={f} />)}</ul>}
                   {promptFiles.length > 0 && (
                     <div className="mt-3">
-                      <h4 className="mb-1 text-[13px] font-medium">Progravity's own prompt (all projects)</h4>
+                      <h4 className="mb-1 text-sm font-medium">Progravity's own prompt (all projects)</h4>
                       <p className="mb-2 text-xs leading-relaxed text-text-2">
                         This prompt reaches every project and chat, so adopting it never changes this project or the running app: it writes a proposal (the new prompt.rs and its diff) for a Progravity release, which ships only after a second project agrees.
                       </p>
@@ -276,23 +268,23 @@ export function HarnessView() {
                     </div>
                   )}
                 </>
-              ) : <p className="text-[13px] text-muted">No harness change is offered: your current harness did as well as the edits.</p>}
+              ) : <p className="text-sm text-muted">No harness change is offered: your current harness did as well as the edits.</p>}
             </section>
 
             <section aria-labelledby="hr-lesson">
-              <h3 id="hr-lesson" className="mb-1 flex items-center gap-1.5 text-[13px] font-semibold text-text-2"><Lightbulb size={13} />Lesson for the library</h3>
+              <h3 id="hr-lesson" className="mb-1 flex items-center gap-1.5 text-sm font-semibold text-text-2"><Lightbulb size={13} />Lesson for the library</h3>
               {lesson ? (
-                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[13px] [&_dd]:[overflow-wrap:anywhere]">
+                <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-sm [&_dd]:[overflow-wrap:anywhere]">
                   <dt className="text-muted">When</dt><dd>{lesson.cue}</dd>
                   <dt className="text-muted">Lesson</dt><dd>{lesson.lesson}</dd>
                   <dt className="text-muted">Evidence</dt><dd className="whitespace-pre-wrap">{lesson.evidence}</dd>
                   <dt className="text-muted">Confidence</dt><dd>{lesson.confidence}</dd>
                 </dl>
-              ) : <p className="text-[13px] text-muted">{r.run.record?.reflection?.error ?? 'This run wrote no lesson.'}</p>}
+              ) : <p className="text-sm text-muted">{r.run.record?.reflection?.error ?? 'This run wrote no lesson.'}</p>}
             </section>
 
             <section aria-labelledby="hr-steps">
-              <h3 id="hr-steps" className="mb-1.5 text-[13px] font-semibold text-text-2">What the run did</h3>
+              <h3 id="hr-steps" className="mb-1.5 text-sm font-semibold text-text-2">What the run did</h3>
               <Steps run={r.run} details />
               {r.run.excluded_paths.length > 0 && (
                 <p className="mt-2 text-xs text-muted [overflow-wrap:anywhere]">Kept out of the run: {r.run.excluded_paths.join(', ')}</p>
@@ -326,43 +318,23 @@ export function HarnessStartDialog() {
     if (e) setError(e);
   };
   return (
-    <Dialog.Root open={!!dialog} onOpenChange={open => { if (!open && !busy) closeHarnessStart(); }}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
-        <Dialog.Popup initialFocus={taskBox} aria-label="Tune the harness with this task"
-          className="pop fixed top-1/2 left-1/2 z-50 flex max-h-[min(640px,85vh)] w-[min(560px,calc(100vw-32px))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
-          <div className="flex items-center justify-between border-b border-line py-2.5 pr-2 pl-4">
-            <div className="min-w-0">
-              <Dialog.Title className="flex items-center gap-2 font-display text-[15px] font-semibold">
-                <FlaskConical size={15} className="shrink-0 text-accent" aria-hidden="true" />Tune the harness with this task
-              </Dialog.Title>
-              {project && <p className="mt-0.5 truncate text-xs text-muted">{project}</p>}
-            </div>
-            <Dialog.Close render={<IconButton label="Close (Esc)" disabled={busy} />}><X size={15} aria-hidden="true" /></Dialog.Close>
-          </div>
-          <div className="flex flex-col gap-3 overflow-y-auto p-4">
-            <p className="text-xs leading-relaxed text-text-2">
-              Gemini does the task with your project's harness (AGENTS.md, the .agents folder and Progravity's own prompt), proposes two edits to it, tries them, and picks the best result without knowing which harness made it. Everything runs in a private copy of the project inside a Windows sandbox. Your project changes only when you apply the attempt or adopt a harness file.
-            </p>
-            <div className="flex flex-col gap-1">
-              <label htmlFor="harness-task" className="text-xs font-medium text-text-2">Task</label>
-              <textarea ref={taskBox} id="harness-task" value={task} onChange={e => setTask(e.target.value)} rows={6}
-                placeholder="A real task from this project, as you would ask Gemini."
-                className="resize-y rounded-lg border border-line-2 bg-panel px-2.5 py-2 text-[13px] text-text outline-none focus:border-accent" />
-              {tooLong && <p className="text-xs text-bad">The task can be up to 32 KB.</p>}
-            </div>
-            <p className={cx('rounded-lg border px-3 py-2 text-xs leading-relaxed', estimate.waits ? 'border-auto/30 bg-auto/[0.06] text-text' : 'border-line bg-fill text-text-2')}>{estimate.text}</p>
-            {error && <p role="alert" className="text-xs text-bad">{error}</p>}
-          </div>
-          <div className="flex items-center justify-end gap-2 border-t border-line bg-fill px-4 py-2.5">
-            <Button variant="ghost" disabled={busy} onClick={closeHarnessStart}>Cancel</Button>
-            <Button variant="primary" disabled={busy || !task.trim() || tooLong} onClick={() => void start()}>
-              <FlaskConical size={13} aria-hidden="true" />{busy ? 'Starting…' : 'Start the run'}
-            </Button>
-          </div>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <Sheet open={!!dialog} onClose={closeHarnessStart} busy={busy} initialFocus={taskBox} title="Tune the harness with this task" sub={project}
+      buttons={<>
+        <Button variant="ghost" disabled={busy} onClick={closeHarnessStart}>Cancel</Button>
+        <Button variant="primary" disabled={busy || !task.trim() || tooLong} onClick={() => void start()}>{busy ? 'Starting…' : 'Start the run'}</Button>
+      </>}>
+      <p>
+        Gemini does the task with your project's harness (AGENTS.md, the .agents folder and Progravity's own prompt), proposes two edits to it, tries them, and picks the best result without knowing which harness made it. Everything runs in a private copy of the project inside a Windows sandbox. Your project changes only when you apply the attempt or adopt a harness file.
+      </p>
+      <div className="flex flex-col gap-1.5">
+        <label htmlFor="harness-task" className="text-text">Task</label>
+        <textarea ref={taskBox} id="harness-task" value={task} onChange={e => setTask(e.target.value)} rows={6}
+          placeholder="A real task from this project, as you would ask Gemini." className={cx(FIELD, 'h-auto resize-y px-3 py-2.5 leading-relaxed')} />
+        {tooLong && <p className="text-bad">The task can be up to 32 KB.</p>}
+      </div>
+      <p className="flex items-start gap-2.5"><StatusMark status={estimate.waits ? 'you' : 'hold'} className="mt-0.5" />{estimate.text}</p>
+      {error && <p role="alert" className="text-bad">{error}</p>}
+    </Sheet>
   );
 }
 
@@ -383,7 +355,7 @@ export function HarnessLibrarySection({ project }: { project: string | null }) {
   return (
     <Group title="Harness library" note="Each harness run adds its lesson and the harness it offered. Later runs read these lessons before they propose edits. Nothing here is sent in ordinary chats.">
       {!lib ? <Row label="Reading the library" /> : empty ? (
-        <Row label="No runs yet" text="Start one from a chat's menu or the command palette: Tune the harness with this task." />
+        <Row label="No runs yet" text="Start one from a chat's menu or from Search: Tune the harness with this task." />
       ) : (
         <div className="flex flex-col gap-2.5 px-4 py-3.5">
           {runs.length > 0 && (
@@ -441,7 +413,7 @@ export function HarnessLimits() {
       items={[...new Set([...LIMITS, value])].sort((a, b) => a - b).map(n => ({ value: String(n), label: `${n}%` }))} />
   );
   return (
-    <Group title="Harness runs" note="Every chat of a run uses this model. A run checks usage before every step and pauses above these limits. It resumes by itself when usage resets.">
+    <Group title="Harness runs" note="Every chat of a run uses this model. A run checks usage before every step and pauses above these limits. It goes on by itself after the reset.">
       <Row label="Model for runs" text={modes ? (chosen ? undefined : `${model} is not offered by this account now, so a run waits.`) : 'Gemini’s model list loads once it is connected.'}>
         <Segmented<string> label="Model for runs" value={shownModel} items={models.map(m => ({ value: m, label: m }))}
           onChange={m => { const next = offered.find(o => o.label === m); const keep = next?.levels.find(l => l.label.toLowerCase() === level.toLowerCase()); void setHarnessModel(m, keep?.label ?? next?.levels.at(-1)?.label ?? level); }} />

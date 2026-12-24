@@ -613,7 +613,7 @@ pub fn look_model_choice(options: &[ModelOption]) -> Result<(String, u32, u32), 
 }
 
 /// A usage limit Gemini reported only as a code.
-const LIMIT_REACHED: &str = "nothing is left on your plan for now. Try again after the reset shown in Settings, Usage.";
+const LIMIT_REACHED: &str = "nothing is left on your plan for now. Try again after the reset shown in Settings, Accounts and usage.";
 
 /// Detect a Gemini usage-limit signal from a WebChannel status error or reply text.
 /// Returns a concise human-readable reason (e.g. `"Limit resets ..."` or `"Gemini usage limit reached."`).

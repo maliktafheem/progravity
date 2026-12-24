@@ -44,7 +44,8 @@ const cutoff = Number(process.env.PROGRAVITY_CUTOFF ?? 300) * 1000;
 const minSteps = Number(process.env.PROGRAVITY_STEPS ?? 0);
 const askDelay = Number(process.env.PROGRAVITY_ASK_DELAY ?? 0) * 1000;
 let askSeenAt = 0;
-const MODES = ['plan', 'ask', 'accept_edits', 'auto', 'full_access'];
+const MODE_LABELS = { plan: 'Plan', ask: 'Ask first', accept_edits: 'Accept edits', auto: 'Auto', full_access: 'Full access' };
+const MODES = Object.keys(MODE_LABELS);
 const files = (process.env.PROGRAVITY_FILES ?? '').split('|').filter(Boolean);
 if (turnCmd && ((!a?.trim() && !files.length) || !['allow', 'deny', 'plan'].includes(b) || !MODES.includes(c))) {
   throw new Error('Usage: send|follow <prompt> <allow|deny|plan> <plan|ask|accept_edits|auto|full_access>');
@@ -89,7 +90,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function pickMode(mode) {
   await ev(`progravity.setPerm(${JSON.stringify(mode)})`);
   for (let i = 0; i < 100; i++) {
-    if (await ev(`!progravity.state().switching && progravity.state().perm === ${JSON.stringify(mode)}`)) return mode;
+    // `perm` stays null while the chat's own mode is the one asked for, so read what the message box shows.
+    if (await ev(`!progravity.state().switching && [...document.querySelectorAll('form button')].some(b => b.textContent.trim() === ${JSON.stringify(MODE_LABELS[mode])})`)) return mode;
     await sleep(100);
   }
   throw new Error(`Mode did not switch to ${mode}`);

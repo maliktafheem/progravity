@@ -79,7 +79,7 @@ pub fn create_pipe(name: &str, sid: &str, first: bool) -> Result<NamedPipeServer
 
 pub fn connect_pipe(name: &str, user: &str) -> Result<NamedPipeClient, String> {
     let pipe = ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION.0).open(name)
-        .map_err(|_| "Open Progravity and enable Settings → Local Agent Bridge.")?;
+        .map_err(|_| "Open Progravity and turn on Let other programs connect in Settings, Connection.")?;
     let mut pid = 0;
     unsafe {
         GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).map_err(|_| SECURITY_ERROR)?;

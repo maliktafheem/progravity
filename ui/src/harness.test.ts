@@ -26,7 +26,7 @@ describe('harness run stages', () => {
   it('shows a paused run at the stage it left, with when it resumes', () => {
     const r = run({ kind: 'paused', reason: 'Your 5-hour window is at 72%', resume_at: 5 }, { attempts: { base: ok } }, { resume: { kind: 'propose' } });
     expect(states(r).slice(0, 3)).toEqual(['done', 'current', 'todo']);
-    expect(harnessStatus(r, t => `T${t}`)).toBe('Your 5-hour window is at 72%. Resumes at T5.');
+    expect(harnessStatus(r, t => `T${t}`)).toBe('Your 5-hour window is at 72%. Goes on at T5.');
     expect(harnessStatus(run({ kind: 'paused', reason: 'Paused by the owner.', resume_at: null }), String)).toBe('Paused by the owner.');
   });
 

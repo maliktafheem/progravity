@@ -1638,7 +1638,7 @@ test('smoke clicks Stop at the quiet cutoff or total cap', async () => {
           if (selector.includes('[data-step]')) return state.running && hasStep ? {} : null;
           return null;
         },
-        querySelectorAll() { return []; },
+        querySelectorAll: selector => selector === 'form button' ? [{ textContent: 'Ask first' }] : [],
       },
     });
     const run = vm.runInNewContext('(async () => {' + script + '})', {
@@ -1875,6 +1875,11 @@ test('publish-public refuses a different checkout, branch or local files before 
   for (const status of [' M README.md', '?? draft', '!! local']) {
     assert.throws(() => checkTarget(remote, 'main', status), /clean/);
   }
+});
+
+test('publish-public sends an earlier snapshot out as well', () => {
+  const script = readFileSync(join(import.meta.dirname, 'publish-public.mjs'), 'utf8');
+  assert.match(script, /already matches HEAD\.'\);\r?\n  if \(push\)/, 'nothing new to commit does not end it before --push');
 });
 
 test('publish-public refuses a mistyped flag before it touches the checkout', async t => {

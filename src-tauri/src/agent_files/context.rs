@@ -896,7 +896,7 @@ mod tests {
         let root = fixture.0.join("chat").join("checkout");
         let project = store::Project {
             id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false,
+            context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, approved_configs: Default::default(), plain: false,
         };
         let (shipped, _) = harness_message(&root, &project).unwrap();
         assert!(shipped.starts_with(&crate::prompt::system("p", false)));

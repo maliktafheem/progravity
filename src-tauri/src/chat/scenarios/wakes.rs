@@ -16,14 +16,20 @@ impl Working {
     async fn new(mode: Permission, calls: &[(&str, Value)]) -> Working { Self::set(mode, calls, true).await }
 
     /// `goes_on`: the setting that lets Gemini go on by itself.
-    async fn set(mode: Permission, calls: &[(&str, Value)], goes_on: bool) -> Working {
+    async fn set(mode: Permission, calls: &[(&str, Value)], goes_on: bool) -> Working { Self::with(mode, calls, goes_on, false).await }
+
+    /// `after_limit`: the setting that goes on with a reply the usage limit cut off (limit.rs has its tests).
+    async fn with(mode: Permission, calls: &[(&str, Value)], goes_on: bool, after_limit: bool) -> Working {
         let scene = Scene::new().await;
         *USAGE.lock().unwrap() = Value::Null;
         interaction::TEST_RESET_MARGIN.store(300, Ordering::Relaxed);
-        let _settings = Box::new(crate::api::test_settings(move |s| s.wake_chats = goes_on));
+        let _settings = Box::new(crate::api::test_settings(move |s| (s.wake_chats, s.go_on_after_limit) = (goes_on, after_limit)));
         let _runner = QueueRunner::start(&scene);
         let sim = Sim::install(vec![calls_then(&entry_title(&scene, 0), calls, "Started.")]);
+        // Only now, with the scene held: before it, this would answer the cards of the test that has it.
+        let allow = tokio::spawn(async { loop { for id in asks() { approve(id, true, None); } tokio::time::sleep(Duration::from_millis(20)).await; } });
         let id = scene.send(None, "Build it", mode).await.id;
+        allow.abort();
         assert_eq!(sim.calls().len(), calls.len());
         Working { id, _runner, sim, _settings, scene }
     }
@@ -61,7 +67,7 @@ impl Drop for Working {
     }
 }
 
-fn write_in(scene: &Scene, chat: Option<&str>, text: &str) -> Value {
+pub(super) fn write_in(scene: &Scene, chat: Option<&str>, text: &str) -> Value {
     send_or_queue(&scene.app, scene.turn(chat, text, Permission::FullAccess), vec![], false).unwrap()
 }
 
@@ -82,7 +88,7 @@ async fn a_background_command_that_ends_after_the_reply_wakes_its_chat_once() {
     assert_eq!(store::chat(&w.id).unwrap().background.len(), 1, "remembered in case the app closes");
     store::update_chat(&w.id, |chat| {
         chat.pending_bangs.push(store::BangEntry { id: "local".into(), command: "echo test".into(),
-            exit_code: Some(0), output: "reserved-output".into(), truncated: false, duration_ms: 1, time: 1, included: true });
+            exit_code: Some(0), output: "reserved-output".into(), truncated: false, duration_ms: 1, time: 1, included: true, page: None });
         Ok(())
     }).unwrap();
     w.sim.push(answer(CONV, "Two tests fail."));
@@ -285,9 +291,7 @@ async fn a_wake_at_the_usage_limit_goes_once_after_the_reset() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wake_is_never_looser_than_its_reply_or_the_chat() {
     for (started, chosen, goes) in [(Permission::FullAccess, Permission::Plan, Permission::Plan), (Permission::Auto, Permission::FullAccess, Permission::Auto)] {
-        let allow = tokio::spawn(async { loop { for id in asks() { approve(id, true, None); } tokio::time::sleep(Duration::from_millis(20)).await; } });
         let w = Working::building(started).await;
-        allow.abort();
         store::organize_chat(&w.id, |c| { c.choose_mode(chosen); Ok(()) }).unwrap();
         w.sim.push(answer(CONV, "Two tests fail."));
         w.tell("go");
@@ -647,6 +651,22 @@ async fn a_result_that_met_the_limit_is_not_lost() {
     assert_eq!(ends(&w.prompt(2)), 1, "the message after the reset brings the result: {}", w.prompt(2));
 }
 
+/// With the switch that goes on after the limit, one message brings both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_that_met_the_limit_goes_along_after_the_reset() {
+    let w = Working::with(Permission::FullAccess, &[build("go")], true, true).await;
+    w.sim.set_usage(sim::usage(100, Some(store::now() + 1_000)));
+    w.sim.push(answer(CONV, LIMIT_TEXT));
+    w.tell("go");
+    w.replied(4).await;
+    w.sim.push(answer(CONV, "Two tests fail."));
+    w.sim.set_usage(sim::usage(4, None));
+    w.replied(6).await;
+    let prompt = w.prompt(2);
+    assert!(ends(&prompt) == 1 && prompt.contains("cut your last reply off") && prompt.contains("Meanwhile background work"), "{prompt}");
+    w.quiet(3).await;
+}
+
 /// The same with the switch to another account: the message goes again there, and must bring the result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_result_goes_along_to_the_other_account() {
@@ -795,4 +815,55 @@ async fn continue_behind_a_paused_queue_still_says_that_it_waits() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(w.sim.sends().len(), 2, "nothing went out");
     assert_ne!(w.held(), Value::Null, "Continue was pressed, nothing goes on, and the line is gone: {}", wake::state(&w.id));
+}
+
+/// "Fix failing checks" on a pull request: what failed there is news like a command's end, with the user's wish beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_checks_of_a_pull_request_wake_the_chat_that_is_to_fix_them() {
+    use crate::git::prs::{tests::run, watch::tests::{begin, finish, hub, look_once, Now}};
+    let w = Working::set(Permission::FullAccess, &[], true).await;
+    let now = std::sync::Arc::new(Mutex::new(Now { state: "open", sha: "a".repeat(40), runs: vec![run(1, "linux", "completed", Some("failure"))], down: false }));
+    let _hub = hub(now.clone()).await;
+    let chat = store::chat(&w.id).unwrap();
+    w.sim.push(answer(CONV, "It is fixed."));
+    let id = begin(&w.id, &chat.project, interaction::Config::of(Some(sim::MODEL.into()), None, Some(Permission::FullAccess)));
+    assert!(look_once(id).await);
+    let chat = w.replied(4).await;
+    assert_eq!(w.sim.sends().len(), 2, "{:?}", chat.messages[3].error);
+    let prompt = w.prompt(1);
+    assert_eq!(said(&chat.messages[2]), ["A check failed on pull request #18."]);
+    assert!(prompt.contains("cart.test.ts failed") && prompt.contains("(From the app, not from the user"), "{prompt}");
+    assert!(prompt.ends_with("say in a sentence or two how it ended.") && prompt.matches("The user switched on in the app that you fix checks").count() == 2, "{prompt}");
+    assert_eq!(chat.messages[3].receipt.as_ref().unwrap().mode, Permission::Auto, "never in Full access: the log is text of other people");
+    // The same failure says nothing more.
+    assert!(look_once(id).await);
+    w.quiet(2).await;
+    // What the user turns off before Gemini heard of it is not told.
+    now.lock().unwrap().sha = "b".repeat(40);
+    now.lock().unwrap().runs = vec![run(2, "linux", "completed", Some("failure"))];
+    wake::count_for_test(&w.id, 5);
+    assert!(look_once(id).await);
+    until("it waits for the user", || w.held() == "row").await;
+    finish(&w.id);
+    interaction::wake_queue();
+    until("nothing waits", || w.held().is_null()).await;
+    w.quiet(2).await;
+}
+
+/// The reply that hears of the end shows what the command wrote, also when that was before it began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_documents_a_command_wrote_show_under_the_reply_that_hears_of_it() {
+    let write = if cfg!(windows) { "Set-Content now.csv 'a,b'" } else { "echo a,b > now.csv" };
+    let later = if cfg!(windows) { "while (-not (Test-Path go)) { Start-Sleep -Milliseconds 50 }; Set-Content later.csv 'c'; Set-Content code.py 'x'" }
+        else { "while [ ! -f go ]; do sleep 0.05; done; echo c > later.csv; echo x > code.py" };
+    let w = Working::new(Permission::FullAccess, &[("exec_command", json!({ "cmd": write })), ("exec_command", json!({ "cmd": later, "background": true }))]).await;
+    let made = |reply: usize| store::chat(&w.id).unwrap().messages[reply].made.clone();
+    until("the first file is found", || !made(1).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    w.sim.push(answer(CONV, "Both are there."));
+    w.tell("go");
+    w.replied(4).await;
+    until("the second file is found", || !made(3).is_empty()).await;
+    // The second reply's search goes back to the start of the background command.
+    assert!(made(1) == ["now.csv"] && made(3).contains(&"later.csv".into()) && !made(3).contains(&"code.py".into()), "{:?} {:?}", made(1), made(3));
 }

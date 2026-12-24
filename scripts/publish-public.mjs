@@ -109,9 +109,10 @@ function main() {
   const found = personalFiles(name => git(out, 'grep', '--cached', '-I', '-i', '-F', '-l', '-e', name));
   if (found.length) throw new Error(`This PC's user or folder names are in the snapshot, nothing committed: ${found.join(', ')}`);
   const version = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
-  if (!git(out, 'status', '--porcelain').trim()) { console.log('The public checkout already matches HEAD.'); return; }
-  git(out, 'commit', '-q', '-m', `Progravity ${version}`);
-  console.log(`Committed Progravity ${version} in ${out}.`);
+  if (git(out, 'status', '--porcelain').trim()) {
+    git(out, 'commit', '-q', '-m', `Progravity ${version}`);
+    console.log(`Committed Progravity ${version} in ${out}.`);
+  } else console.log('The public checkout already matches HEAD.');
   if (push) { git(out, 'push', '-q', 'origin', 'HEAD:refs/heads/main'); console.log('Pushed.'); }
 }
 

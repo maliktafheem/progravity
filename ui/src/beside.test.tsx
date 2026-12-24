@@ -53,7 +53,7 @@ describe('the message box while subagents work', () => {
   it('says Queue, and why, when they work in another mode', async () => {
     const { store } = await open('?s=chat&agents&beside=auto');
     expect(line()).toContain('They work in Auto, so a message in Ask first waits for them.');
-    expect(box().placeholder).toBe('Queue a message for when the subagents are done');
+    expect(box().placeholder).toBe('Goes out when the subagents are done');
     expect(button('Queue')).not.toBeNull();
     store.setPerm('auto');
     await settle();
@@ -62,7 +62,7 @@ describe('the message box while subagents work', () => {
     // In another chat a message waits for this one's subagents.
     await store.selectChat('c2');
     await settle(300);
-    expect(box().placeholder).toBe('Queue a message for when another chat’s subagents are done');
+    expect(box().placeholder).toBe('Goes out when another chat’s subagents are done');
     await store.selectChat('c1');
     await settle(300);
     // A reply that runs decides it instead.

@@ -465,7 +465,7 @@ impl Checkout {
     async fn apply(&self) -> Result<AppliedPatch, String> {
         let patch = self.net_patch().await?;
         if patch.is_empty() {
-            return Err("No changes to hand off.".into());
+            return Err("This worktree has no changes to bring back.".into());
         }
         // Hunk lines are prefixed with a marker. Only these Git headers can set file modes.
         for line in patch.split(|&byte| byte == b'\n') {
@@ -663,7 +663,7 @@ impl Checkout {
         for record in nul_records(output.metadata()?)? {
             let (status, path) = record.split_at_checked(3).ok_or(FORMAT_ERROR)?;
             match status.as_bytes() {
-                b"!! " => return Err("The worktree contains ignored files. Move them out of the checkout or explicitly confirm Force remove.".into()),
+                b"!! " => return Err("The worktree contains ignored files. Move them out of the checkout or choose to lose them.".into()),
                 b"?? " => unpreserved = true,
                 &[index, worktree, b' '] => {
                     let copied = applied.is_some_and(|patch| patch.copied.contains(path));
@@ -674,10 +674,10 @@ impl Checkout {
             }
         }
         if staged {
-            return Err("The worktree contains staged changes that would be lost. Commit them or explicitly confirm Force remove.".into());
+            return Err("The worktree contains staged changes that would be lost. Commit them or choose to lose them.".into());
         }
         if unpreserved {
-            return Err("The worktree has uncommitted changes that would be lost. Commit them or explicitly confirm Force remove.".into());
+            return Err("The worktree has uncommitted changes that would be lost. Commit them or choose to lose them.".into());
         }
         let tagged = read(&self.root, &["ls-files", "-v", "-z"]).await?;
         if nul_records(tagged.metadata()?)?.any(|entry| {
@@ -686,7 +686,7 @@ impl Checkout {
                 .first()
                 .is_some_and(|tag| tag.is_ascii_lowercase() || *tag == b'S')
         }) {
-            return Err("The worktree has files marked assume-unchanged or skip-worktree. Clear those flags to check their local changes, or explicitly confirm Force remove.".into());
+            return Err("The worktree has files marked assume-unchanged or skip-worktree. Clear those flags to check their local changes, or choose to lose them.".into());
         }
         Ok(())
     }
@@ -717,7 +717,7 @@ impl Checkout {
             self.check_clean_for_delete().await?;
             if !self.merged().await? {
                 return Err(
-                    "The worktree has unmerged commits. Merge them or confirm force removal."
+                    "The worktree has unmerged commits. Merge them or choose to lose them."
                         .into(),
                 );
             }

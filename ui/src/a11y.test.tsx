@@ -22,7 +22,7 @@ describe('names, roles and states (axe)', () => {
   // desktop window's title bar and floating cards are not.
   const rules = { 'color-contrast': { enabled: false }, region: { enabled: false } };
   const scenes: [string, number?][] = [
-    ['?s=chat'], ['?s=chat&fold'], ['?s=ask'], ['?s=chat&asks'], ['?s=question'], ['?s=plan'], ['?s=step'], ['?s=queue'], ['?s=chat&git'],
+    ['?s=chat'], ['?s=chat&fold'], ['?s=ask'], ['?s=chat&asks'], ['?s=chat&late'], ['?s=chat&limit'], ['?s=chat&threads&asks'], ['?s=chat&list&main'], ['?s=chat&main=empty&chat=c0'], ['?s=chat&threads&agent=agent-5', 900], ['?s=chat&made&file=reports/november.xlsx', 900], ['?s=chat&made&file=reports/november.pdf', 900], ['?s=chat&made&file=reports/deck.pptx', 900], ['?s=question'], ['?s=plan'], ['?s=step'], ['?s=queue'], ['?s=chat&git'],
     ['?s=new'], ['?s=welcome'], ['?s=limit'], ['?s=settings'], ['?s=settings&section=about'], ['?s=settings&section=permissions'],
     ['?s=ask&new'], ['?s=settings&section=permissions&rules'],
     ['?s=chat&nav', 600], ['?s=settings', 400],
@@ -30,7 +30,7 @@ describe('names, roles and states (axe)', () => {
     // the Phase 3 flow features (UI review 2026-12-12).
     ['?s=chat&harness=running'], ['?s=chat&harness=paused'], ['?s=chat&harness=failed'], ['?s=chat&harness=done'],
     ['?s=chat&harness=result'], ['?s=chat&harness=result', 540], ['?s=chat&harness=start'],
-    ['?s=settings&section=instructions&harness=done'], ['?s=settings&section=usage'], ['?s=settings&section=storage'],
+    ['?s=settings&section=instructions&harness=done'], ['?s=settings&section=accounts'], ['?s=settings&section=storage'],
     ['?s=chat&privacy&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps'], ['?s=chat&cloudflare&launch=steps', 400], ['?s=chat&launch=damaged', 400], ['?s=chat&earlier'],
     ['?s=live&quiet'], ['?s=live&steer'], ['?s=live', 900], ['?interrupted'], ['?upnext=held'], ['?s=chat&organize&picked'], ['?s=chat&background'], ['?s=chat&background=row', 540], ['?s=chat&background=queued'], ['?s=chat&watch'],
   ];
@@ -42,7 +42,7 @@ describe('names, roles and states (axe)', () => {
 
   // States that only show after a moment, or that say what happened to a reply.
   it.each(['?s=chat&quit', '?s=chat&agents&stopped', '?chat=c2&partial', '?chat=c2&archived', '?s=chat&failed', '?s=uncertain', '?s=chat&git&big',
-    '?s=chat&git&slowcommit', '?s=chat&deleted', '?s=chat&nomodels&modelmenu', '?s=chat&commands', '?s=chat&term'])('%s has no violations', async scene => {
+    '?s=chat&git&slowcommit', '?s=chat&deleted', '?s=chat&nomodels&modelmenu', '?s=chat&commands', '?s=chat&term', '?s=chat&git&pr=open', '?s=chat&git&pr=offer', '?s=chat&git&pr=main', '?s=chat&git&pr=off', '?s=chat&git&pr=notool'])('%s has no violations', async scene => {
     await open(scene);
     await settle(1300);
     const r = await axe.run(document.body, { resultTypes: ['violations'], rules });
@@ -62,7 +62,7 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
   const radios = (group: string) => [...document.querySelectorAll<HTMLElement>(`[role="radiogroup"][aria-label="${group}"] [role="radio"]`)];
 
   it('the run\'s usage limits are the app\'s own choices, not a native select', async () => {
-    const store = await open('?s=settings&section=usage');
+    const store = await open('?s=settings&section=accounts');
     expect(document.querySelector('select')).toBeNull();
     const win = radios('Pause at this share of the 5-hour window');
     expect(win.map(r => r.textContent)).toEqual(['50%', '70%', '80%', '90%', '95%']);
@@ -80,12 +80,12 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     const said = () => line.querySelector('[role="status"]')!.textContent;
     const first = said();
     expect(first).toMatch(/^Nothing new from Gemini for \d+ minutes?\. It may still answer/);
-    const shown = line.querySelector('[aria-hidden="true"]')!.textContent;
+    const shown = line.querySelector('p[aria-hidden="true"]')!.textContent;
     const real = Date.now;
     const later = real() + 3 * 60_000;
     Date.now = () => later;
     try { await new Promise(r => setTimeout(r, 1100)); await settle(); } finally { Date.now = real; }
-    expect(line.querySelector('[aria-hidden="true"]')!.textContent).not.toBe(shown);
+    expect(line.querySelector('p[aria-hidden="true"]')!.textContent).not.toBe(shown);
     expect(said()).toBe(first);
   });
 
@@ -123,7 +123,7 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     expect(r.violations.map(v => v.id)).toEqual([]);
   }, 20_000);
 
-  it('Keep paused and Resume keep their visible words in their names (WCAG 2.5.3)', async () => {
+  it('Leave it and Continue keep their visible words in their names (WCAG 2.5.3)', async () => {
     await open('?interrupted');
     const rows = [...document.querySelectorAll<HTMLButtonElement>('[data-interrupted] li button')];
     expect(rows.length).toBe(4);
@@ -148,17 +148,14 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     expect(items.filter(b => b.tabIndex === 0)).toEqual([items[2]]);
   });
 
-  it('the title bar\'s "Waiting for you" gives way to its hand below 800 px, and is still heard', async () => {
-    // At 720 px the words left no room for the chat's title, at 560 px the panel button lay over Minimize.
-    await open('?s=ask');
+  it('the chat that waits elsewhere keeps its mark and count in a narrow title bar, and is still heard', async () => {
+    const store = await open('?s=chat&waiting');
+    store.toggleSidebar(); // with the sidebar open, its own row says so
     await settle(400);
-    const words = [...document.querySelectorAll('span')].find(s => s.textContent === 'Waiting for you' && s.previousElementSibling?.tagName === 'svg');
-    expect(words).toBeDefined();
-    expect(words!.className.split(' ')).toContain('max-[799px]:sr-only');
-    expect(words!.previousElementSibling!.getAttribute('aria-hidden')).toBe('true');
-    // At 360 px the project's name goes as well.
-    const project = [...document.querySelectorAll('span')].find(s => s.textContent === 'invoice-cli' && s.nextElementSibling?.textContent === '/');
-    expect(project!.className.split(' ')).toContain('max-[439px]:sr-only');
+    const b = [...document.querySelectorAll('header button')].find(x => /^Waiting in |chats waiting$/.test(x.querySelector('span')?.textContent ?? ''))!;
+    expect(b).toBeDefined();
+    expect(b.querySelector('span')!.className.split(' ')).toContain('max-[999px]:sr-only');
+    expect(b.querySelector('svg')!.getAttribute('data-status')).toBe('you');
   });
 
   it('marks that contrast themes would drop carry the attributes their forced-colours rules use', async () => {
@@ -166,18 +163,17 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     const picked = document.querySelectorAll('[data-chat-row][data-picked]');
     expect(picked.length).toBe(3);
     expect(document.querySelectorAll('[data-chat-row]:not([data-picked])').length).toBeGreaterThan(0);
-    expect([...document.querySelectorAll('[data-dot]')].map(d => d.getAttribute('aria-label'))).toEqual(['Waiting for you']);
-    expect(document.querySelector('[data-dot]')!.getAttribute('data-dot')).toBe('waiting');
+    const marks = () => [...document.querySelectorAll('nav [data-status]')].map(d => [d.getAttribute('data-status'), d.getAttribute('aria-label')]);
+    expect(marks()).toEqual([['you', 'Waiting for you']]);
     close();
     await open('?s=chat&unread');
-    expect([...document.querySelectorAll('[data-dot]')].map(d => d.getAttribute('aria-label'))).toEqual(['New reply']);
-    // A ring, not a dot, in contrast themes (styles.css), so it differs from waiting by shape.
-    expect(document.querySelector('[data-dot]')!.getAttribute('data-dot')).toBe('unread');
+    expect(marks()).toEqual([['new', 'New reply']]);
+    // A folded list still says it.
+    await click(document.querySelector('nav button[aria-expanded="true"][aria-label^="Chats of"]:not([aria-label$="invoice-cli"])'));
+    expect(marks()).toEqual([['new', 'A new reply in it']]);
     close();
-    await open('?s=settings&section=storage');
-    const parts = [...document.querySelectorAll('[data-storage-part]')];
-    expect(parts.length).toBeGreaterThan(3);
-    for (const p of parts) expect(p.querySelector('[data-meter] > [data-meter-fill]')).not.toBeNull();
+    await open('?s=chat');
+    expect(document.querySelector('[data-region="sidebar"] [data-meter] > [data-meter-fill]')).not.toBeNull();
   });
 });
 
@@ -243,18 +239,6 @@ describe('tabs answer the arrow keys', () => {
     expect(active()).toBe(tabs()[1]);
   });
 
-  it('Git: Uncommitted and vs main', async () => {
-    await open('?s=chat&git');
-    await settle(300);
-    const list = document.querySelector<HTMLElement>('[role="tablist"][aria-label="Changes shown"]');
-    expect(list).not.toBeNull();
-    const tabs = [...list!.querySelectorAll<HTMLElement>('[role="tab"]')];
-    tabs[0].focus();
-    await press('ArrowLeft');
-    const now = [...list!.querySelectorAll<HTMLElement>('[role="tab"]')];
-    expect(now[1].getAttribute('aria-selected')).toBe('true');
-    expect(active()).toBe(now[1]);
-  });
 });
 
 describe('focus is never dropped', () => {
@@ -403,14 +387,14 @@ describe('chats without a project', () => {
     await settle();
     expect(store.useApp.getState().project).toBe('chats');
     expect(store.useApp.getState().chat).toBeNull();
-    expect(document.body.textContent).toContain('No project. Files this chat makes stay in a folder of its own.');
+    expect(document.querySelector('main')!.textContent).toContain('Without a project');
     expect(button('Add a project folder')).not.toBeNull();
   });
 
   it('let a first start chat at once, with a way to add a folder', async () => {
     const store = await open('?s=welcome');
     expect(store.useApp.getState().project).toBe('chats');
-    expect(document.body.textContent).toContain('Add a folder to work on its files with Gemini.');
+    expect(document.body.textContent).toContain('Add a project folder');
     expect(document.getElementById('prompt')).not.toBeNull();
   });
 });
@@ -422,7 +406,7 @@ describe('startup screens', () => {
     await open(`?s=chat&launch=${launch}`);
     await settle(200);
     const text = document.querySelector('main p')?.textContent ?? '';
-    expect(text).toMatch(/^[^.]+\. \S/);
+    expect(text).toMatch(/^[^.]+\.( \S|$)/);
     expect(text).not.toContain('..');
   });
 });

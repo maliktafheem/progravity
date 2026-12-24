@@ -21,7 +21,7 @@ export class RootSafe extends Component<{ children: ReactNode }, { error: string
       <div className="flex h-full flex-col bg-frame">
         <header className="titlebar flex h-9 shrink-0 items-stretch justify-between select-none"
           onMouseDown={e => { if (e.button === 0 && !(e.target as Element).closest('button')) bridge.win.startDragging(); }}>
-          <span className="flex items-center pl-[18px] text-[13px] font-semibold">Progravity</span>
+          <span className="flex items-center pl-[18px] text-sm font-semibold">Progravity</span>
           <div className="flex" role="group" aria-label="Window">
             {CAPTION.map(c => (
               <button key={c.label} type="button" aria-label={c.label} onClick={c.run} className={`caption flex w-[46px] items-center justify-center text-text-2 ${c.label === 'Close' ? 'caption-close' : 'hover:bg-fill'}`}>
@@ -31,7 +31,7 @@ export class RootSafe extends Component<{ children: ReactNode }, { error: string
           </div>
         </header>
         <main role="alert" className="m-auto flex max-w-[440px] flex-col items-center px-6 pb-16 text-center">
-          <h1 className="font-display text-[22px] font-semibold tracking-[-0.02em]">Something went wrong</h1>
+          <h1 className="font-display text-lg font-semibold tracking-[-0.02em]">Something went wrong</h1>
           <p className="mt-2 text-sm leading-relaxed text-text-2">Progravity could not draw its window. Your chats are saved. Reload to go on.</p>
           <p className="mt-3 max-h-32 max-w-full overflow-auto rounded-lg border border-line bg-fill px-3 py-2 text-left font-mono text-xs break-words text-text-2">{error}</p>
           <div className="mt-5 flex gap-2">

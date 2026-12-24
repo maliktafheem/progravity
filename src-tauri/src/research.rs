@@ -90,7 +90,7 @@ impl Job {
 }
 
 pub async fn call(a: &Admit, args: &Value) -> Result<Value, String> {
-    if a.dest.worker.is_some() { return Err("deep_research runs only in the main chat. Return the question to the parent.".into()); }
+    if a.dest.worker.is_some() { return Err("Subagents cannot start deep_research. Return the question to the parent.".into()); }
     let question = args["question"].as_str().map(str::trim).filter(|q| !q.is_empty())
         .ok_or("question is missing. Say what to research, with what this chat already knows.")?.to_string();
     let asked = args["path"].as_str().map(str::trim).filter(|p| !p.is_empty())

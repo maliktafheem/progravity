@@ -2,6 +2,21 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.2.0
+
+- **A new interface.** The whole window is redesigned to be calm and easy to read, in light and dark. Blue marks what needs you, orange marks Gemini at work, green marks what was checked. The panel opens when it has something to show. **Search** (Ctrl+K) finds chats, messages, settings and actions in one place.
+- **What each reply left behind.** Under a reply you see the files it changed, whether a check ran after the last edit and how it ended, and which commands Undo does not take back. It comes from what Progravity recorded, not from what Gemini says.
+- **Undo is remembered.** Edits you undo no longer count as changes in the chat or the panel, also after a restart. **Put back** makes them count again, and an export keeps them.
+- **Project main chat.** Click the project name to open its main chat or choose an existing chat from its menu. A project goal gives Gemini context. The main chat can delegate substantial work. For a large job, review the proposed workers and press **Start**. Other chats use subagents when you ask.
+- **Parallel work.** Follow named workers, pause them after their current step, and resume with **Continue**. A worker can wait for another’s result. Workers stay with their parent chat, and related results can arrive in one follow-up.
+- **Approvals.** Eligible requests stay available after Gemini’s call ends. If you allow an older write, Progravity checks the original file version again. A new read cannot authorize an outdated replacement. Commands and other tool calls can include a short explanation.
+- **Usage recovery.** Eligible interrupted replies and workers can continue after Gemini’s limit resets while the app is open. After three consecutive resumptions, Progravity waits for you. You can turn this off in **Settings › Accounts and usage**, also for the ones that wait already.
+- **File previews.** Open reports, spreadsheets, images and PDFs from the reply, including files produced by scripts. Fixed a Windows shutdown crash after rendering a PDF on a tested AMD system.
+- **GitHub pull requests.** With GitHub CLI signed in, open a pull request, read checks and reply to comments. **Fix with Gemini** can use a failed check log or comment. Automatic fixes never run in Full access. The panel checks the branch, commit and destination again before each push. Review and push fixes yourself.
+- **First replies and updates.** On a recognized first-reply error before any tool call or upload, Progravity can refresh its idle Gemini connection for the existing retry. **Try again** keeps your original request. When Gemini says the project tools are not registered, Progravity asks again by itself. Update errors distinguish a slow check from a stalled download.
+- **Connection refresh.** Changed tool arguments trigger a one-time refresh of linked entries. You can start chatting once the first entry is ready while the others connect.
+- **Nothing before the privacy notice.** On a new installation the first update check waits until you continue.
+
 ## 1.1.0
 
 ### Work you can leave alone

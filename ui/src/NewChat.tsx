@@ -1,13 +1,16 @@
-// A new chat: the message box in the middle (as in Claude and Codex), under one question, with a few
-// suggestions taken from what the app knows about the project instead of generic examples.
+// A new chat: one question, the message box, where the work happens, and then what needs the user in the other
+// chats, or else a few suggestions from what the app knows about the project.
 import { useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { BookOpen, Bug, CircleX, FileCode, FileSearch2, FileText, FolderPlus, GitBranch, History, Image, Telescope, Zap, type LucideIcon } from 'lucide-react';
+import { Menu } from '@base-ui/react/menu';
+import { BookOpen, Bug, ChevronDown, CircleX, Copy, FileCode, FileSearch2, FileText, Folder, FolderPlus, GitBranch, History, Image, MessageSquare, Telescope, Zap, type LucideIcon } from 'lucide-react';
 import { bridge } from './tauri';
-import { fileCount, newChatSuggestions, withSuggestion, type Suggestion } from './logic';
-import { addProject, boxPerm, openSettings, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
-import { Composer } from './Composer';
-import { Button, Mark } from './ui';
+import { fileCount, latestPlan, newChatSuggestions, otherChats, PLAIN, planLine, waitingChats, withSuggestion, type OtherChat, type Suggestion } from './logic';
+import { addProject, boxPerm, jumpToChat, keepPaused, moveNewChat, openSettings, openWorktreeCreate, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
+import { Choice, Composer } from './Composer';
+import { resume } from './Interrupted';
+import { ProjectGoal, useMainProject } from './MainChat';
+import { Button, StatusMark, Tip } from './ui';
 
 const ICONS: Record<Suggestion['key'], LucideIcon> = {
   review: FileSearch2, check: CircleX, agents: FileText, continue: History, explore: BookOpen, bugs: Bug,
@@ -23,16 +26,76 @@ function FasterStarts() {
   const [hidden, setHidden] = useState(() => prefs.get(FASTER_STARTS_HIDDEN, false));
   if (relay || hidden) return null;
   return (
-    <section aria-label="Faster starts" className="mx-8 mt-5 flex items-start gap-3 rounded-xl border border-line-2 bg-surface p-3.5 shadow-[var(--card-shadow)] max-[559px]:mx-4">
-      <Zap size={16} className="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-medium text-text">Connect in a second, every time</p>
-        <p className="mt-0.5 text-xs text-muted">Right now each start links Gemini again, which takes a minute or two. Set up a free address on your own Cloudflare account once (about 3 minutes) and every start after that is instant.</p>
-        <div className="mt-2.5 flex gap-2">
-          <Button variant="primary" onClick={() => openSettings('connection')}>Set it up</Button>
-          <Button variant="ghost" onClick={() => { prefs.set(FASTER_STARTS_HIDDEN, true); setHidden(true); }}>Not now</Button>
-        </div>
-      </div>
+    <section aria-label="Faster starts" className="mt-8 flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line pt-4 text-sm">
+      <Zap size={16} className="shrink-0 text-muted" aria-hidden="true" />
+      <p className="min-w-0 flex-[1_1_260px] text-text-2"><span className="font-semibold text-text">Start in a second instead of a minute.</span> A free address on your own Cloudflare account takes about 3 minutes to set up, once.</p>
+      <span className="flex gap-1 max-[559px]:pl-7">
+        <Button className="btn-sm" onClick={() => openSettings('connection')}>Set it up</Button>
+        <Button variant="ghost" className="btn-sm" onClick={() => { prefs.set(FASTER_STARTS_HIDDEN, true); setHidden(true); }}>Not now</Button>
+      </span>
+    </section>
+  );
+}
+
+const PICK = 'inline-flex h-[30px] min-w-0 items-center gap-[7px] rounded-lg px-2 text-sm text-text-2 transition-colors hover:bg-fill hover:text-text data-popup-open:bg-nav';
+
+/** Where the chat will work: the project, its branch, and whether in a copy of its own. */
+function Place() {
+  const { projects, project, branch } = useApp(useShallow(s => ({ projects: s.projects, project: s.project, branch: s.git?.repo ? s.git.branch : null })));
+  const p = projects.find(x => x.id === project);
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-1">
+      <Menu.Root>
+        <Menu.Trigger className={PICK} aria-label={`Project: ${p?.plain ? 'none' : p?.name ?? 'none'}`}>
+          {p?.plain ? <MessageSquare size={14} className="shrink-0" aria-hidden="true" /> : <Folder size={14} className="shrink-0" aria-hidden="true" />}
+          <span className="truncate">{p?.plain ? 'Without a project' : p?.name ?? 'Choose a project'}</span><ChevronDown size={14} className="shrink-0 text-muted" aria-hidden="true" />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Positioner side="bottom" align="start" sideOffset={6} className="z-50 outline-none">
+            <Menu.Popup aria-label="Project" className="pop max-h-[min(400px,var(--available-height))] w-[300px] overflow-y-auto py-1.5">
+              <Menu.RadioGroup value={project ?? ''} onValueChange={v => void moveNewChat(v as string)}>
+                {projects.filter(x => !x.plain).map(x => <Choice key={x.id} value={x.id} label={x.name} hint={x.path} icon={<Folder size={14} />} />)}
+                <Choice value={PLAIN} label="Without a project" hint="Its files stay in a folder of its own" icon={<MessageSquare size={14} />} />
+              </Menu.RadioGroup>
+              <Menu.Separator className="mx-3 my-1.5 h-px bg-line" />
+              <Menu.Item className="menu-item" onClick={() => void addProject()}><FolderPlus size={14} className="mt-0.5" />Add a project folder</Menu.Item>
+            </Menu.Popup>
+          </Menu.Positioner>
+        </Menu.Portal>
+      </Menu.Root>
+      {branch && project && !p?.plain && <>
+        <span className="inline-flex min-w-0 items-center gap-[7px] px-2 text-sm text-text-2"><GitBranch size={14} className="shrink-0" aria-hidden="true" /><span className="truncate">{branch}</span></span>
+        <Tip label="Gemini works in a copy of the files, on a branch of its own"><button type="button" onClick={() => openWorktreeCreate(project)} className={PICK}><Copy size={14} className="shrink-0" aria-hidden="true" />Use a separate copy</button></Tip>
+      </>}
+    </div>
+  );
+}
+
+const OTHER_ACTION = { you: 'Answer', bad: 'Continue', hold: 'Open', work: 'Open', new: 'Read', todo: 'Open' } as const;
+/** So many of the other chats show; the sidebar has them all. */
+const MOST_OTHERS = 4;
+
+/** What goes on in the other chats, so that a start of the app begins with what needs the user. */
+function OtherChats({ list }: { list: OtherChat[] }) {
+  const held = useApp(s => s.held);
+  return (
+    <section aria-labelledby="other-chats" className="mt-10 text-sm">
+      <h2 id="other-chats" className="mb-2 px-2 font-semibold">In your other chats</h2>
+      <ul>
+        {list.slice(0, MOST_OTHERS).map(({ chat, status, line }) => (
+          <li key={chat.id} data-other-chat={chat.id} className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1 border-t border-line px-2 py-2">
+            <StatusMark status={status} />
+            <span className="flex min-w-0 flex-[1_1_240px] flex-wrap items-baseline gap-x-3">
+              <span className="max-w-full truncate font-medium">{chat.title || 'Untitled chat'}</span><span className="min-w-0 truncate text-text-2">{line}</span>
+            </span>
+            {status === 'bad' && held.some(h => h.chat === chat.id) ? <span className="text-xs text-muted">Goes on once Gemini is ready</span> : <>
+              {status === 'bad' && <Button variant="ghost" className="btn-sm" aria-label={`Leave it: ${chat.title}`} onClick={() => void keepPaused([chat.id])}>Leave it</Button>}
+              <Button variant={status === 'you' ? 'you' : 'secondary'} className="btn-sm" aria-label={`${OTHER_ACTION[status]}: ${chat.title}`} onClick={() => void (status === 'bad' ? resume(chat.id) : jumpToChat(chat))}>{OTHER_ACTION[status]}</Button>
+            </>}
+          </li>
+        ))}
+      </ul>
+      {list.length > MOST_OTHERS && <p className="border-t border-line px-2 pt-2 text-xs text-muted">{list.length - MOST_OTHERS} more in the sidebar</p>}
     </section>
   );
 }
@@ -50,18 +113,18 @@ function choose(s: Suggestion, all: Suggestion[]) {
 export function NewChat() {
   // Every value here must be a primitive or a store reference: a fresh object would never compare equal
   // and would re-render forever.
-  const { project, plain, name, branch, uncommitted, failedCheck, lastChat, firstChat } = useApp(useShallow(s => ({
+  const { project, plain, name, uncommitted, failedCheck, lastChat, firstChat } = useApp(useShallow(s => ({
     project: s.project,
     plain: !!s.projects.find(p => p.id === s.project)?.plain,
     // Only while it is true: the line below names the mode.
     firstChat: s.chats.length === 0 && boxPerm(s) === 'ask',
     name: s.projects.find(p => p.id === s.project)?.name ?? 'your project',
-    branch: s.git?.repo ? s.git.branch : null,
     uncommitted: s.git?.repo ? fileCount(s.git.uncommitted) : 0,
     failedCheck: s.checks?.find(c => c.state === 'failed')?.name ?? null,
     lastChat: s.chats.filter(c => c.project === s.project && !c.archived && c.id !== s.chat)
       .reduce<typeof s.chats[number] | null>((a, c) => (!a || c.updated > a.updated ? c : a), null),
   })));
+  const main = !!useMainProject();
   // A project without an instructions file (AGENTS.md, GEMINI.md or CLAUDE.md) is offered one.
   const [noAgents, setNoAgents] = useState(false);
   useEffect(() => {
@@ -76,58 +139,41 @@ export function NewChat() {
   }, [project, plain]);
   const suggestions = useMemo(() => newChatSuggestions({ uncommitted, failedCheck, noAgents, lastChat, now: Date.now(), plain }),
     [uncommitted, failedCheck, noAgents, lastChat, plain]);
+  const { chats, running, live, asks, queue, chat } = useApp(useShallow(s => ({ chats: s.chats, running: s.running, live: s.live, asks: s.asks, queue: s.queue, chat: s.chat })));
+  const others = otherChats(chats, { waiting: waitingChats(chats, running, live, asks), running, step: planLine(latestPlan([], live?.tools)), queue, open: chat, now: Date.now() });
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-      <div className="m-auto w-full max-w-[780px] py-8 max-[559px]:py-4">
-        <div className="flex flex-col items-center px-8 max-[559px]:px-4 text-center">
-          <div className="relative">
-            <div className="pointer-events-none absolute -inset-8 bg-[radial-gradient(closest-side,#ff8a3d2e,transparent)]" />
-            <Mark size={30} className="relative" />
-          </div>
-          <h1 className="mt-4 font-display text-[26px] font-semibold tracking-[-0.02em] text-text">What should Gemini work on?</h1>
-          {plain ? (
-            <p className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 text-[13px] text-muted">
-              <span>No project. Files this chat makes stay in a folder of its own.</span>
-              <button type="button" onClick={() => void addProject()} className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-text-2 hover:bg-fill hover:text-text">
-                <FolderPlus size={13} aria-hidden="true" />Add a project folder
-              </button>
-            </p>
-          ) : (
-            <p className="mt-1.5 flex items-center gap-2 text-[13px] text-muted">
-              <span className="font-medium text-text-2">{name}</span>
-              {branch && <span className="inline-flex items-center gap-1 font-mono text-[12px]"><GitBranch size={12} aria-hidden="true" />{branch}</span>}
-            </p>
-          )}
+      <div className="m-auto w-full max-w-[792px] pt-4 pb-14 max-[559px]:pb-4">
+        <div className="px-6 max-[559px]:px-4">
+          <h1 className="font-display text-xl tracking-[-0.015em]">{main ? `What do you want to reach in ${name}?` : 'What should Gemini work on?'}</h1>
+          {main && <>
+            <p className="mt-2 max-w-[62ch] text-text-2">This is the main chat of the project. Gemini answers small things right here. For bigger work it starts subagents, which show in the side panel and report back, so you can go on writing.</p>
+            <ProjectGoal centered />
+          </>}
         </div>
-        {/* Room above the box for its status lines (connecting, a queued message), which sit just over it. */}
-        <div className="mt-10 max-[559px]:mt-5"><Composer /></div>
-        <ul className="flex flex-col px-8 max-[559px]:px-4" aria-label="Suggestions">
-          {suggestions.map(s => {
-            const Icon = ICONS[s.key];
-            return (
-              <li key={s.key}>
-                <button type="button" onClick={() => choose(s, suggestions)}
-                  className="group -mx-1 flex h-9 w-[calc(100%+8px)] min-w-0 items-center gap-3 rounded-lg px-2.5 text-left text-sm text-text-2 transition-colors hover:bg-fill hover:text-text">
-                  <Icon size={15} className="shrink-0 text-muted group-hover:text-accent" aria-hidden="true" />
-                  <span className="min-w-0 truncate">{s.label}</span>
-                  {s.meta && <span className="ml-auto shrink-0 pl-3 text-xs text-muted">{s.meta}</span>}
-                </button>
-              </li>
-            );
-          })}
-        </ul>
-        <p className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 px-8 max-[559px]:px-4 text-xs text-muted">
-          <span><kbd>@</kbd> mention a file</span>
-          <span><kbd>!</kbd> run a shell command</span>
-          <span><kbd>/</kbd> commands</span>
-          <span><kbd>Ctrl K</kbd> find anything</span>
-        </p>
-        <FasterStarts />
-        {firstChat && (
-          <p className="mt-3 px-8 max-[559px]:px-4 text-xs text-muted">
-            Ask first is on: Gemini asks before it changes a file or runs a command. Undo file edits puts a reply&apos;s edits back.
-          </p>
-        )}
+        <div className="mt-5"><Composer /></div>
+        <div className="px-6 max-[559px]:px-4">
+          <Place />
+          {firstChat && <p className="mt-2 px-2 text-xs text-muted">Ask first is on: Gemini asks before it changes a file or runs a command. You can undo a reply&apos;s edits.</p>}
+          {others.length ? <OtherChats list={others} /> : (
+            <ul className="mt-9 flex flex-col" aria-label="Suggestions">
+              {suggestions.map(s => {
+                const Icon = ICONS[s.key];
+                return (
+                  <li key={s.key} className="border-t border-line first:border-t-0">
+                    <button type="button" onClick={() => choose(s, suggestions)}
+                      className="flex h-10 w-full min-w-0 items-center gap-3 rounded-lg px-2 text-left text-sm text-text-2 transition-colors hover:bg-fill hover:text-text">
+                      <Icon size={16} className="shrink-0 text-muted" aria-hidden="true" />
+                      <span className="min-w-0 truncate">{s.label}</span>
+                      {s.meta && <span className="ml-auto shrink-0 pl-3 text-xs text-muted">{s.meta}</span>}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <FasterStarts />
+        </div>
       </div>
     </div>
   );

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { failureText, share, researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, withSuggestion, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, isNewChatPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
-import type { ChatSummary, Modes } from './tauri';
+import { changedSince, chatMark, otherChats, type Around, failureText, share, researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, withSuggestion, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, isNewChatPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
+import type { ChatSummary, Modes, QueueSnapshot } from './tauri';
 
 describe('modes and approvals', () => {
   it('lets a new chat start by itself only in a mode that asks before commands', () => {
@@ -14,6 +14,17 @@ describe('modes and approvals', () => {
     expect(v.workdir).toBe('pkg');
     expect(v.rest).toEqual(['env: {"CI":"1"}']);
     expect(v.held).toBe(true);
+  });
+
+  it('shows what Gemini says about a step apart from what runs', () => {
+    const run = (purpose: unknown) => askView({ id: 1, kind: 'call', tool: 'exec_command', args: { cmd: 'npm ci', purpose } });
+    const v = run('  Installs the packages\nthis project lists. ');
+    expect([v.purpose, v.rest, v.preview]).toEqual(['Installs the packages this project lists.', [], [{ kind: null, text: '> npm ci' }]]);
+    expect(run('a'.repeat(400)).purpose).toHaveLength(240);
+    expect(run('Safe\u202E').purpose).not.toContain('\u202E');
+    expect(run('Safe\u202E').notes).toHaveLength(1);
+    expect([run(undefined).purpose, run('  ').purpose]).toEqual([null, null]);
+    expect(run({ a: 1 }).rest, 'anything but text stays with the other arguments').toEqual(['purpose: {"a":1}']);
   });
 
   it('marks characters that cannot be seen or that turn the text round, and says so', () => {
@@ -89,7 +100,8 @@ describe('modes and approvals', () => {
     expect(v.workdir).toBe('the project folder');
     expect(v.starts).toBe('Starts "C:\\Program Files\\nodejs\\node.exe" C:\\npm\\npm-cli.js run build');
     expect(v.limit).toBe('Stopped after 5 min if still running.');
-    expect(v.notes).toEqual(['Changed since you allowed it: Project input changed: package.json.']);
+    expect(v.notes).toEqual(['Changed since you allowed it: package.json.']);
+    expect(changedSince(['Action timeout changed.', 'Action arguments changed.', 'Project input changed: script.js'])).toBe('Changed since you allowed it: its time limit, its arguments and script.js.');
     expect(v.rest).toEqual([]);
     expect(v.remember).toBe(true);
     expect(askView({ id: 10, kind: 'card', tool: 'run_action', args: { action, changes: [] } }).remember).toBe(false);
@@ -121,7 +133,7 @@ describe('connection', () => {
     expect(connView('connected')).toEqual({ state: 'ok', text: 'Connected to Gemini', action: null });
     expect(connView('sign in to Gemini').action).toBe('Open Gemini');
     expect(connView('failed: 403, trying again in 4 min').text).toContain('4 min');
-    expect(connView('the relay says: set up the stable address again').state).toBe('bad');
+    expect(connView('the relay says: set up the stable address again')).toMatchObject({ state: 'bad', action: 'Open Settings' });
     expect(connView('').state).toBe('busy');
   });
 });
@@ -134,7 +146,7 @@ describe('steps', () => {
     expect(stepVerb({ name: 'write_file', ok: false })).toBe('Write');
     expect(stepVerb({ name: 'write_file', ok: true, created: true })).toBe('Created');
     expect(stepVerb({ name: 'write_file', ok: false, created: true })).toBe('Write');
-    expect(stepArg({ name: 'list_files', ok: true })).toBe('project root');
+    expect(stepArg({ name: 'list_files', ok: true })).toBe('top folder');
     expect(stepArg({ name: 'write_stdin', ok: true, args: { kill: true, session_id: 3 } })).toBe('stop 3');
   });
 
@@ -264,24 +276,17 @@ describe('attachments', () => {
 
 describe('work fold and panel', () => {
   const t = (name: string, args: Record<string, unknown> = {}, ok = true, summary?: string) => ({ name, args, ok, summary });
-  it('says in the folded line what a turn changed, ran and failed', () => {
+  it('says in the folded line what a reply ran, and what failed or was denied', () => {
     const reads = [t('read_file', { path: 'a.ts' }), t('read_file', { path: 'b.ts' })];
-    expect(workBrief([...reads, t('edit_file', { path: 'src\\s.ts' }), t('exec_command', { cmd: 'npm test' })], true)).toBe('Edited s.ts, ran 1 command');
-    expect(workBrief([t('write_file', { path: 'a' }), t('edit_file', { path: 'b' }), t('edit_file', { path: 'b' })], true)).toBe('Edited 2 files');
-    expect(workBrief([t('edit_file', { path: 'src/Benachrichtigungseinstellungen.migration.test.tsx' })], true)).toBe('Edited Benachrichtigun…ion.test.tsx');
+    // What it changed stands in the receipt under the reply; the line says how much was done and what went wrong.
+    expect(workBrief([...reads, t('edit_file', { path: 's.ts' }), t('exec_command', { cmd: 'npm test' })], true)).toBe('4 steps, ran 1 command');
     expect(workBrief([t('exec_command', {}, false), t('start_agent')], false)).toBe('Started 1 subagent, 1 failed');
-    // A new file reads as created, also when the turn edited it afterwards.
-    const made = (path: string) => ({ ...t('write_file', { path }), created: true });
-    expect(workBrief([made('notes.md')], true)).toBe('Created notes.md');
-    expect(workBrief([made('a.ts'), t('edit_file', { path: 'a.ts' }), t('edit_file', { path: 'b.ts' })], true)).toBe('Created a.ts, edited b.ts');
-    expect(workBrief([made('a.ts'), made('b.ts')], true)).toBe('Created 2 files');
-    // Reads only: the count when the title gives the time, nothing when the title is the count.
     expect(workBrief(reads, true)).toBe('2 steps');
     expect(workBrief(reads, false)).toBe('');
     expect(workBrief([], true)).toBe('');
-    // A call the user's Stop kept from running is not counted as failed (the title says Stopped).
+    // A call the user's Stop kept from running, or that they denied, did not fail.
     expect(workBrief([t('exec_command', { cmd: 'ping' }, false, 'The user stopped this reply, so this call was not run')], true)).toBe('1 step');
-    expect(workBrief([t('exec_command', {}, false, 'The user stopped this reply, so this call was not run.'), t('read_file', {}, false, 'No such file')], true)).toBe('1 failed');
+    expect(workBrief([t('write_file', {}, false, 'Denied by the user'), t('read_file', {}, false, 'No such file')], true)).toBe('2 steps, 1 failed, 1 denied by you');
   });
   it('names looks and screenshots by what happened', () => {
     expect([stepVerb(t('view_media', { path: 'shot.png', attach: true })), stepArg(t('view_media', { path: 'shot.png' }))]).toEqual(['Asked to see', 'shot.png']);
@@ -343,8 +348,8 @@ describe('context ring', () => {
 
 describe('file paths in replies', () => {
   it('links relative paths with an extension and nothing else', () => {
-    expect(['src/commands/export.ts', 'README.md:12', './a.txt', 'docs\\x.md', 'package.json', '.env.local'].map(filePath))
-      .toEqual(['src/commands/export.ts', 'README.md', 'a.txt', 'docs/x.md', 'package.json', null]);
+    expect(['src/commands/export.ts', 'README.md:12', 'a.py:3-6', './a.txt', 'docs\\x.md', 'package.json', '.env.local'].map(filePath))
+      .toEqual(['src/commands/export.ts', 'README.md', 'a.py', 'a.txt', 'docs/x.md', 'package.json', null]);
     for (const no of ['--json', 'npm test', '1.5', 'v2.0', '../secret.txt', 'C:\\x\\y.txt', 'https://a.b/c.js', 'invoice-cli export --json'])
       expect(filePath(no), no).toBeNull();
   });
@@ -536,8 +541,8 @@ describe('git hunk staging patch extraction', () => {
 
 describe('context folder tool steps', () => {
   it('labels list_context_folders and annotates read-only context_folder reads', () => {
-    expect(stepVerb({ name: 'list_context_folders', ok: true })).toBe('Listed context folders');
-    expect(stepVerb({ name: 'list_context_folders', ok: false })).toBe('List context folders');
+    expect(stepVerb({ name: 'list_context_folders', ok: true })).toBe('Listed other folders');
+    expect(stepVerb({ name: 'list_context_folders', ok: false })).toBe('List other folders');
     expect(stepArg({ name: 'list_context_folders', ok: true, args: {} })).toBe('');
     expect(stepArg({ name: 'list_files', ok: true, args: { context_folder: 'shared-ui' } })).toBe('[shared-ui]');
     expect(stepArg({ name: 'read_file', ok: true, args: { context_folder: 'shared-ui', path: 'src/Button.tsx' } })).toBe('[shared-ui] src/Button.tsx');
@@ -554,7 +559,7 @@ describe('context folder tool steps', () => {
       kind: 'call',
       tool: 'mcp_call',
       args: { server: 'github', tool: 'list_issues', arguments: { state: 'open' } },
-      suggest_rule: { kind: 'mcp', pattern: 'github/list_issues', label: "Always allow 'github/list_issues' in this project" },
+      suggest_rule: { kind: 'mcp', pattern: 'github/list_issues' },
     });
     expect(view.title).toContain('call an MCP tool');
     expect(view.path).toBe('github/list_issues');
@@ -562,14 +567,14 @@ describe('context folder tool steps', () => {
   });
 
   it('says exactly what an Always allow rule covers', () => {
-    const rule = (kind: 'command' | 'web_fetch' | 'tool' | 'mcp', pattern: string) => ruleCoverage({ kind, pattern, label: '' });
-    expect(rule('command', 'cargo test')).toContain('cargo test with any further arguments, run on its own');
-    expect(rule('command', 'cargo test')).toContain('Chains, shell wrappers and full program paths still ask');
-    expect(rule('web_fetch', 'docs.rs')).toContain('its subdomains and other sites still ask');
-    expect(rule('mcp', 'github/list_issues')).toContain('list_issues on the github server, with any arguments');
+    const rule = (kind: 'command' | 'web_fetch' | 'tool' | 'mcp', pattern: string) => ruleCoverage({ kind, pattern }, false);
+    expect(rule('command', 'cargo test')).toContain('cargo test and whatever follows it');
+    expect(rule('command', 'cargo test')).toContain('Joined to another command, run through another shell or by its full path, it still asks');
+    expect(rule('web_fetch', 'docs.rs')).toContain('Its subdomains and other sites still ask');
+    expect(rule('mcp', 'github/list_issues')).toContain('list_issues on the github server, with any input');
     expect(rule('tool', 'write_file')).toContain('create and overwrite any file');
     expect(rule('tool', 'edit_file')).toContain('change any file');
-    for (const k of ['command', 'web_fetch', 'tool', 'mcp'] as const) expect(rule(k, 'a/b')).toContain('Deny rules and Plan still apply');
+    for (const k of ['command', 'web_fetch', 'tool', 'mcp'] as const) expect(rule(k, 'a/b')).toContain('“Never” rules and Plan mode still win');
   });
 });
 
@@ -826,10 +831,10 @@ describe('interrupted chats at start-up', () => {
 });
 
 describe('storage page', () => {
-  it('lists the parts that hold anything, largest first, with their share', () => {
+  it('lists the parts that hold anything, largest first', () => {
     const rows = storageRows({ total: 1000, partial: false, leftovers: 0, parts: [
       { id: 'chats', bytes: 250, files: 3 }, { id: 'browser', bytes: 700, files: 9 }, { id: 'undo', bytes: 0, files: 0 }, { id: 'other', bytes: 50, files: 1 }] });
-    expect(rows.map(r => [r.id, r.share])).toEqual([['browser', 70], ['chats', 25], ['other', 5]]);
+    expect(rows.map(r => r.id)).toEqual(['browser', 'chats', 'other']);
     expect(rows[0].label).toBe('Google sign-in and browser data');
     expect(storageRows({ total: 0, partial: false, leftovers: 0, parts: [{ id: 'chats', bytes: 0, files: 0 }] })).toEqual([]);
   });
@@ -973,5 +978,32 @@ describe('failureText', () => {
     }
     expect(failureText('The reply ended early. Press Continue.', 'Try again')).toBe('The reply ended early. Press Try again.');
     expect(failureText('Try again in a moment.', 'Try again')).toBe('Try again in a moment.');
+  });
+});
+
+describe('one mark for a chat', () => {
+  const chat = (id: string, more: Partial<ChatSummary> = {}) => ({ id, title: id, project: 'p1', updated: 1, ...more }) as ChatSummary;
+  const queue = (paused: string | null, more: object = {}) => ({ items: [{ chat: 'a' }], paused, ...more }) as unknown as QueueSnapshot;
+  const at = (more: Partial<Around> = {}): Around => ({ waiting: [], running: null, open: null, now: 1, ...more });
+
+  it('is the most pressing thing that is so', () => {
+    const all = chat('a', { interrupted: true, unread: true });
+    expect(chatMark(all, at({ waiting: ['a'], running: 'a', queue: queue('x') }))!.status).toBe('you');
+    expect(chatMark(all, at({ running: 'a', step: 'Step 2 of 4' }))).toEqual({ status: 'work', says: 'Working', line: 'Step 2 of 4' });
+    expect(chatMark(all, at())!.status).toBe('bad');
+    expect(chatMark(chat('a', { unread: true }), at())!.status).toBe('new');
+    expect(chatMark(chat('a', { unread: true }), at({ open: 'a' }))).toBeNull();
+  });
+
+  it('says that a message waits there, and why it does', () => {
+    expect(chatMark(chat('a'), at({ queue: queue(null) }))).toMatchObject({ status: 'todo', line: 'A message goes out when Gemini is free' });
+    expect(chatMark(chat('a'), at({ queue: queue('The app restarted.') }))).toMatchObject({ status: 'hold', says: 'A message waits, paused' });
+    expect(chatMark(chat('b'), at({ queue: queue('The app restarted.') }))).toBeNull();
+    expect(chatMark(chat('b'), at({ queue: queue('x', { unclear: { chat: 'b', title: 'b', project: 'p1' } }) }))!.status).toBe('you');
+  });
+
+  it('puts the most pressing chat first, without the open, archived and unreadable ones', () => {
+    const list = [chat('a'), chat('b', { unread: true }), chat('c', { interrupted: true }), chat('d', { interrupted: true, archived: true }), chat('e', { unread_file: 'damaged' }), chat('f', { interrupted: true })];
+    expect(otherChats(list, at({ open: 'f', queue: queue('x') })).map(o => [o.chat.id, o.status])).toEqual([['c', 'bad'], ['a', 'hold'], ['b', 'new']]);
   });
 });

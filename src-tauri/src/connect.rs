@@ -14,7 +14,7 @@ static STATUS: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// Gemini's page for signing in and linking. The steps read its labels, so it is asked for in
 /// English (Google's own `hl`); chats run on the hollow host's page, which has no labels.
 pub(crate) const CHAT_URL: &str = "https://gemini.google.com/app?hl=en";
-const OTHER_LANGUAGE: &str = "Gemini is set to another language, and Progravity can only set itself up in English. Change your Google Account’s language to English at myaccount.google.com/language, then retry.";
+const OTHER_LANGUAGE: &str = "Gemini is set to another language, and Progravity can only set itself up in English. Change your Google Account’s language to English at myaccount.google.com/language, then press Try again.";
 
 // A settings change affects every open document. Each page records the last generation
 // it actually loaded, so a cancelled link or a failed reload is retried before a prompt.
@@ -141,7 +141,7 @@ async fn click(engine: &Arc<Engine>, app: &AppHandle, v: &Value, (dx, dy): (f64,
 /// once sign-in finishes.
 pub async fn signed_in(engine: &Arc<Engine>, app: &AppHandle) -> Result<(), Reason> {
     if !crate::accounts::needs_sign_in(app) {
-        startup::work(app, Step::Engine, "Opening Gemini’s hollow host", 5);
+        startup::work(app, Step::Engine, "Opening Gemini in the background", 5);
         startup::begin_signin(app);
         match gemini::hollow::check_signed_in(app).await {
             // Signed in, but Gemini's first-use steps may still be pending: they need its window.

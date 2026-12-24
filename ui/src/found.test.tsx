@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Search inside the chats: the sidebar, Ctrl+K, and a result opened at its message.
+// Search inside the chats: Ctrl+K, and a result opened at its message.
 import axe from 'axe-core';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -14,22 +14,26 @@ beforeEach(() => {
 afterEach(() => { unmount?.(); unmount = null; forget(); });
 const open = async (search: string, opts?: { width: number }) => { const r = await renderApp(search, opts); unmount = r.unmount; await settle(); return r; };
 const $ = <T extends HTMLElement>(s: string) => document.querySelector<T>(s);
-/** Types into the sidebar's search (or Ctrl+K's) and waits for what it finds. */
-const look = async (text: string, field = '#search') => { await type($<HTMLInputElement>(field)!, text); await settle(250); };
 const palette = '[role="dialog"] input';
-const found = () => [...document.querySelectorAll<HTMLElement>('[data-found]')];
-const list = () => $('[aria-label="Projects"]')!.textContent!;
+/** Opens the search when it is shut, types into it and waits for what it finds. */
+const look = async (text: string, wait = 250) => {
+  if (!$(palette)) await press('k', { ctrlKey: true });
+  await type($<HTMLInputElement>(palette)!, text);
+  await settle(wait);
+};
+const found = () => [...document.querySelectorAll<HTMLElement>('[data-palette-id^="found-"]')];
+const list = () => $('[role="listbox"]')!.textContent!;
+const said = () => $('[role="dialog"] [role="status"]')!.textContent;
 const marks = (name = 'find') => ((CSS.highlights as unknown as Map<string, { ranges: Range[] }>).get(name)?.ranges ?? []).map(r => r.toString());
 
-describe('the sidebar', () => {
+describe('messages', () => {
   it('lists the messages under the titles and opens one at its place, with every word marked', async () => {
     const { store } = await open('?s=chat');
     await look('gives rounded');
-    expect(list()).toContain('No chat titles match.');
-    expect(found().map(f => f.dataset.found)).toEqual(['c3']);
+    expect(found().map(f => f.dataset.paletteId)).toEqual(['found-c3']);
     expect(found()[0].textContent).toContain('Tax is rounded half up to the cent');
     expect([...found()[0].querySelectorAll('mark')].map(m => m.textContent)).toEqual(['rounded']);
-    expect($('nav [role="status"]')!.textContent).toBe('1 chat has a message that matches.');
+    expect(said()).toBe('1 chat has a message that matches.');
     await click(found()[0]);
     await settle(100);
     expect(store.useApp.getState().chat).toBe('c3');
@@ -86,13 +90,13 @@ describe('the sidebar', () => {
     core('chat_find', () => new Promise(r => { answer = r; }));
     await look('zzzz');
     expect(list()).toContain('Searching…');
-    expect($('nav [role="status"]')!.textContent).toBe('');
+    expect(said()).toBe('');
     await act(async () => answer({ hits: [], more: false }));
-    expect(list()).toContain('No messages match.');
-    expect($('nav [role="status"]')!.textContent).toBe('No messages match.');
+    expect(list()).toContain('No chat, message, setting or action has these words.');
+    expect(said()).toBe('No messages match.');
     core('chat_find', () => { throw 'The search failed.'; });
     await look('zzzzz');
-    expect($('nav [role="alert"]')!.textContent).toBe('The search failed.');
+    expect(said()).toBe('The search failed.');
     await look('z');
     expect(list(), 'one letter is no search').not.toContain('In messages');
   });
@@ -103,8 +107,7 @@ describe('the sidebar', () => {
     const answers = [{ hits: [], more: true }, null, { hits: [hit], more: true }, { hits: [hit], more: false }];
     let asked = 0;
     core('chat_find', () => answers[asked++]);
-    await type($<HTMLInputElement>('#search')!, 'old');
-    await settle(170);
+    await look('old', 170);
     expect(list()).toContain('Searching older messages…');
     await settle(700);
     expect(asked).toBe(4);
@@ -112,7 +115,7 @@ describe('the sidebar', () => {
     expect(found()).toHaveLength(1);
   });
 
-  it('offers no chat that is gone, and looks again when the user comes back to the field', async () => {
+  it('offers no chat that is gone, and looks again when it is opened again', async () => {
     const { store, core } = await open('?s=chat');
     await look('json');
     expect(found()).toHaveLength(1);
@@ -120,9 +123,9 @@ describe('the sidebar', () => {
     expect(found()).toHaveLength(0);
     let asked = 0;
     core('chat_find', () => { asked++; return { hits: [], more: false }; });
-    $('#prompt')!.focus();
-    await act(async () => $('#search')!.focus());
-    await settle(250);
+    store.setPalette(false);
+    await settle(200);
+    await look('json');
     expect(asked).toBe(1);
   });
 
@@ -143,11 +146,11 @@ describe('Ctrl+K', () => {
   it('puts the messages under the chats with that title, and Enter opens one', async () => {
     const { store } = await open('?s=chat');
     await press('k', { ctrlKey: true });
-    await look('the', palette);
+    await look('the');
     const groups = rows().map(r => r.dataset.paletteId!.split('-')[0]);
     expect(groups.lastIndexOf('chat')).toBe(groups.indexOf('found') - 1);
     expect(groups.lastIndexOf('act'), 'commands that only mention it come after').toBeGreaterThan(groups.lastIndexOf('found'));
-    await look('gives rounded', palette);
+    await look('gives rounded');
     expect(chosen()).toBe('found-c3');
     expect($('[role="dialog"] [role="status"]')!.textContent).toBe('1 chat has a message that matches.');
     await press('Enter');
@@ -162,7 +165,7 @@ describe('Ctrl+K', () => {
     let answer: (v: unknown) => void = () => {};
     core('chat_find', () => new Promise(r => { answer = r; }));
     await press('k', { ctrlKey: true });
-    await look('the', palette);
+    await look('the');
     await press('End');
     const last = chosen();
     expect(last).toMatch(/^act-/);
@@ -178,9 +181,9 @@ describe('Ctrl+K', () => {
   it('says that it searches and that nothing matches', async () => {
     await open('?s=chat&found=none');
     await press('k', { ctrlKey: true });
-    await look('zzzz', palette);
-    expect($('[role="listbox"]')!.textContent).toBe('No chats, messages or commands match.');
-    await look('json', palette);
+    await look('zzzz');
+    expect($('[role="listbox"]')!.textContent).toBe('No chat, message, setting or action has these words.');
+    await look('json');
     expect($('[role="listbox"]')!.textContent).toMatch(/In messagesNo messages match\.$/);
   });
 });
@@ -256,6 +259,6 @@ it('has names, roles and states for all of it (axe)', async () => {
   await settle(150);
   expect(await problems()).toEqual([]);
   await press('k', { ctrlKey: true });
-  await look('the', palette);
+  await look('the');
   expect(await problems()).toEqual([]);
 }, 30_000);

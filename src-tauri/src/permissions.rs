@@ -49,7 +49,6 @@ pub struct PermissionRulesSnapshot {
 pub struct SuggestedRule {
     pub kind: RuleKind,
     pub pattern: String,
-    pub label: String,
 }
 
 fn identifier(value: &str) -> bool {
@@ -297,9 +296,7 @@ pub(crate) fn suggest_rule(mode: Permission, tool: &str, args: &Value) -> Option
         _ => return None,
     };
     let pattern = normalize(RuleEffect::Allow, kind, &pattern).ok()?;
-    let label = if kind == RuleKind::Tool { format!("Always allow {pattern} in this project") }
-        else { format!("Always allow '{pattern}' in this project") };
-    Some(SuggestedRule { kind, pattern, label })
+    Some(SuggestedRule { kind, pattern })
 }
 
 pub(crate) fn changed(app: &AppHandle, project: Option<&str>) {

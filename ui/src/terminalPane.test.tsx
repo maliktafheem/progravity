@@ -36,12 +36,12 @@ it('mentions the output when asked, and says so when there is none', async () =>
   await settle(700);
   const { id, project } = store.useApp.getState().terminals.p1!;
   await emit('terminal-output', { project, id, data: '\r\nfailed: 2 tests\r\n' });
-  await click(button('Mention output in your next message'));
+  await click(button('Put the output in your message'));
   expect(prompt()).toContain('Output from the project terminal');
   expect(prompt()).toContain('failed: 2 tests');
   const typed = prompt();
-  await click(button('Clear terminal'));
-  await click(button('Mention output in your next message'));
+  await click(button('Clear the terminal'));
+  await click(button('Put the output in your message'));
   await settle();
   expect(prompt()).toBe(typed);
   expect(document.querySelector('[data-region="composer"]')!.textContent).toContain('The terminal has no output to mention yet.');

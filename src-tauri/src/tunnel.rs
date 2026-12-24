@@ -27,7 +27,7 @@ pub fn command(app: &AppHandle) -> Result<Command, Reason> {
 /// and a task that finishes when cloudflared exits.
 pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::JoinHandle<()>), Reason> {
     append_hollow_log("tunnel e1 connect");
-    startup::work(app, startup::connection_step(app), "Starting the quick tunnel", 60);
+    startup::work(app, startup::connection_step(app), "Getting a temporary address", 60);
     let mut cmd = command(app)?;
     let host = format!("127.0.0.1:{port}");
     cmd.args(["tunnel", "--no-autoupdate", "--url", &format!("http://{host}"), "--http-host-header", &host])
@@ -74,7 +74,7 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     // The URL is printed before the tunnel is registered, and a new address can take a few more
     // seconds to answer. Google refuses an address it cannot reach ("The MCP server could not be
     // reached"), so wait for the registration and then for our own server to answer from outside.
-    startup::work(app, startup::connection_step(app), "Waiting for the quick tunnel to register", 60);
+    startup::work(app, startup::connection_step(app), "Waiting for the temporary address", 60);
     let registered = async {
         while let Ok(Some(l)) = rest.next_line().await {
             if l.contains("Registered tunnel connection") { return true; }
@@ -84,7 +84,7 @@ pub async fn start(app: &AppHandle, port: u16) -> Result<(String, tokio::task::J
     let printed = t0.elapsed().as_secs_f32();
     let registered = tokio::time::timeout(Duration::from_secs(30), registered).await.unwrap_or(false);
     let after_register = t0.elapsed().as_secs_f32();
-    startup::work(app, startup::connection_step(app), "Checking the quick tunnel from outside", 60);
+    startup::work(app, startup::connection_step(app), "Checking the temporary address from outside", 60);
     let reachable = reachable(&origin).await;
     // Outcomes with the times, so a failed step never reads like a measurement.
     log::add(format!(
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn the_new_tunnel_reasons_retry_with_plain_text_and_stable_codes() {
         for (reason, code, says) in [
-            (Reason::TunnelRateLimited, "tunnel_rate_limited", "limiting new quick tunnels"),
+            (Reason::TunnelRateLimited, "tunnel_rate_limited", "no new temporary address"),
             (Reason::TunnelNoNetwork, "tunnel_no_network", "could not reach Cloudflare"),
         ] {
             assert!(reason.retryable());

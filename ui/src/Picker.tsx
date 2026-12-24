@@ -1,7 +1,7 @@
 // The composer's picker: `@` finds a project file to mention (Gemini gets its path and reads it
 // itself), `/` at the start lists saved commands. Arrow keys move, Enter or Tab picks, Escape closes.
 // A command typed in full that needs nothing after it runs at the first Enter.
-import { useEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type RefObject } from 'react';
 import { FileText, SquareSlash } from 'lucide-react';
 import { applyPick, pickerAt, type PickAt } from './logic';
 import { addMention, findFiles, loadPrompts, setDraft, useApp } from './store';
@@ -9,13 +9,13 @@ import type { PromptInfo } from './tauri';
 import { cx } from './ui';
 
 interface Item { value: string; label: string; hint?: string; extra?: string; ready?: boolean }
-const COMPACT: PromptInfo = { name: 'compact', description: 'Start a fresh Gemini conversation with a summary of this chat', 'argument-hint': 'notes', scope: 'builtin' };
-const REWIND: PromptInfo = { name: 'rewind', description: 'Rewind code checkpoints and conversation history to an earlier turn', scope: 'builtin' };
-const GOAL: PromptInfo = { name: 'goal', description: 'Gemini keeps working on it until it is done or has used its turns', 'argument-hint': 'objective', scope: 'builtin' };
-const IMAGINE: PromptInfo = { name: 'imagine', description: 'Generate an image with Gemini (shows quota before confirming)', 'argument-hint': 'prompt', scope: 'builtin' };
-const MUSIC: PromptInfo = { name: 'music', description: 'Generate music with Gemini (shows quota before confirming)', 'argument-hint': 'prompt', scope: 'builtin' };
-const VIDEO: PromptInfo = { name: 'video', description: 'Generate a video with Gemini (shows quota before confirming)', 'argument-hint': 'prompt', scope: 'builtin' };
-const RESEARCH: PromptInfo = { name: 'deepresearch', description: 'Research a question in depth with Gemini Deep Research; the report is saved in the project (shows quota before confirming)', 'argument-hint': 'question', scope: 'builtin' };
+const COMPACT: PromptInfo = { name: 'compact', description: 'Shorten the chat memory: Gemini goes on from a summary', 'argument-hint': 'notes', scope: 'builtin' };
+const REWIND: PromptInfo = { name: 'rewind', description: 'Go back to an earlier point, with the files if you want', scope: 'builtin' };
+const GOAL: PromptInfo = { name: 'goal', description: 'Work toward a goal over several replies', 'argument-hint': 'what must be true at the end', scope: 'builtin' };
+const IMAGINE: PromptInfo = { name: 'imagine', description: 'Make an image', 'argument-hint': 'what it shows', scope: 'builtin' };
+const MUSIC: PromptInfo = { name: 'music', description: 'Make music', 'argument-hint': 'how it sounds', scope: 'builtin' };
+const VIDEO: PromptInfo = { name: 'video', description: 'Make a video', 'argument-hint': 'what it shows', scope: 'builtin' };
+const RESEARCH: PromptInfo = { name: 'deepresearch', description: 'Research a question in depth; the report is saved in the project', 'argument-hint': 'question', scope: 'builtin' };
 
 export function usePicker(box: RefObject<HTMLTextAreaElement | null>, draft: string, enterOn: boolean) {
   const [at, setAt] = useState<PickAt | null>(null);
@@ -82,24 +82,46 @@ export function usePicker(box: RefObject<HTMLTextAreaElement | null>, draft: str
   return { open, items, active, kind, setActive, choose, onKey, sync, field };
 }
 
+/** The list's height at most, and what is around it: its label, padding, border and gaps. */
+const LIST_MAX = 288, AROUND = 56;
+/** Where the list goes, from the free height above and below the message box: above, unless it would be cut off there and below has more. */
+export function listPlace(above: number, below: number) {
+  const down = above < LIST_MAX + AROUND && below > above;
+  return { down, max: Math.min(LIST_MAX, Math.max(96, (down ? below : above) - AROUND)) };
+}
+
 export function PickerList({ p }: { p: ReturnType<typeof usePicker> }) {
-  const list = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null), pop = useRef<HTMLDivElement>(null);
+  const [room, setRoom] = useState({ down: false, max: LIST_MAX });
   const { open, active, items } = p;
+  useLayoutEffect(() => {
+    const box = pop.current?.offsetParent;
+    if (!open || !box) return;
+    const place = () => {
+      let clip = box.parentElement;
+      while (clip && getComputedStyle(clip).overflowY === 'visible') clip = clip.parentElement;
+      const at = box.getBoundingClientRect(), view = clip?.getBoundingClientRect() ?? { top: 0, bottom: innerHeight };
+      setRoom(listPlace(at.top - view.top, view.bottom - at.bottom));
+    };
+    place();
+    addEventListener('resize', place);
+    return () => removeEventListener('resize', place);
+  }, [open, items]);
   useEffect(() => { if (open) list.current?.children[active]?.scrollIntoView({ block: 'nearest' }); }, [open, active, items]);
   const cmd = p.kind === 'cmd';
   // Said when the list opens or its length changes; always there, or a screen reader would miss the first.
   const said = <p role="status" className="sr-only">{open && `${items.length} ${cmd ? 'command' : 'file'}${items.length === 1 ? '' : 's'}. Up and Down choose, Enter picks.`}</p>;
   const Icon = cmd ? SquareSlash : FileText;
   return <>{said}{open && (
-    <div className="pop absolute right-0 bottom-full left-0 z-30 mb-2 overflow-hidden py-1.5">
-      <p className="px-3.5 pb-1 text-xs text-muted">{cmd ? 'Commands' : 'Mention a file: Gemini gets its path and reads it'}</p>
-      <div ref={list} id="picker-list" role="listbox" aria-label={cmd ? 'Commands' : 'Files'} className="max-h-[280px] overflow-y-auto">
+    <div ref={pop} className={cx('pop absolute right-0 left-0 z-30 overflow-hidden py-1.5', room.down ? 'top-full mt-2' : 'bottom-full mb-2')}>
+      <p className="px-3.5 pb-1 text-xs text-muted">{cmd ? 'Commands' : 'Files. Gemini gets the path and reads it'}</p>
+      <div ref={list} id="picker-list" role="listbox" aria-label={cmd ? 'Commands' : 'Files'} style={{ maxHeight: room.max }} className="overflow-y-auto px-1.5">
         {items.map((it, i) => (
           <button key={it.value} id={`picker-${i}`} type="button" role="option" aria-selected={i === active} tabIndex={-1}
             onMouseDown={e => e.preventDefault()} onMouseMove={() => { if (i !== active) p.setActive(i); }} onClick={() => p.choose(i)}
-            className={cx('flex w-full items-center gap-2.5 px-3.5 py-1.5 text-left text-sm', i === active && 'bg-raised')}>
+            className={cx('flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2 text-left text-sm', i === active && 'bg-nav')}>
             <Icon size={14} className="shrink-0 text-muted" />
-            <span className={cx('min-w-0 truncate', cmd ? 'font-medium' : 'text-left font-mono text-[12.5px]')} dir={cmd ? undefined : 'rtl'}>
+            <span className={cmd ? 'shrink-0 font-medium' : 'min-w-0 truncate text-left font-mono text-[12.5px]'} dir={cmd ? undefined : 'rtl'}>
               {cmd ? it.label : <bdi>{it.label}</bdi>}
             </span>
             {it.hint && <span className="min-w-0 truncate text-xs text-muted">{it.hint}</span>}

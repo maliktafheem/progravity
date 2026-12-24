@@ -377,7 +377,7 @@ pub(crate) fn of_project(project: &str, since: u64) -> Vec<String> {
     BIN.lock().unwrap().entries.iter().filter(|e| e.project.id == project && e.deleted_at >= since).map(|e| e.id.clone()).collect()
 }
 
-/// The bin, newest first (Settings, Storage).
+/// The bin, newest first (Settings, Storage and privacy).
 #[tauri::command]
 pub async fn bin_list(webview: tauri::Webview) -> Result<Vec<Value>, String> {
     crate::attach::main_only(&webview)?;

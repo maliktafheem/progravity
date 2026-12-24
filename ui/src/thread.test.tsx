@@ -150,32 +150,6 @@ it('says how many hooks ran and what went wrong, with each run on a click', asyn
     'ranbefore write_filenpm run lint40 ms', 'ranat the end of the replynpm run lint40 ms', 'blockedbefore write_filenpm run lint40 ms']);
 });
 
-describe('the notices above the message box', () => {
-  it('leave their room at the end of the thread, and following keeps the last line in view', async () => {
-    const real = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight')!;
-    const observers: { el?: Element; run: () => void }[] = [];
-    vi.stubGlobal('ResizeObserver', class { o: typeof observers[number]; constructor(run: () => void) { this.o = { run }; observers.push(this.o); } observe(el: Element) { this.o.el = el; } unobserve() {} disconnect() {} });
-    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { configurable: true, get(this: HTMLElement) { return this.parentElement?.hasAttribute('data-above-box') ? 100 : 0; } });
-    const padding = () => document.querySelector<HTMLElement>('[data-thread-body]')!.style.paddingBottom;
-    const measure = () => act(async () => { observers.filter(o => o.el?.hasAttribute('data-above-box')).forEach(o => o.run()); });
-    try {
-      const r = await open('?s=chat');
-      await measure();
-      expect(padding()).toBe('52px');
-      await act(async () => { r.store.useApp.setState({ notice: 'Could not read the file.' }); });
-      Object.defineProperty(thread(), 'scrollHeight', { configurable: true, value: 3000 });
-      await measure();
-      expect(padding()).toBe('120px');
-      expect(thread().scrollTop).toBe(3000);
-      // Jump to latest shows only while the user reads elsewhere: it takes no room, or the text would move.
-      await act(async () => { r.store.useApp.setState({ notice: '', scrolledUp: true }); });
-      expect(button('Jump to latest')).toBeTruthy();
-      await measure();
-      expect(padding()).toBe('52px');
-    } finally { Object.defineProperty(HTMLElement.prototype, 'offsetHeight', real); vi.unstubAllGlobals(); }
-  });
-});
-
 it('stays at the end when the view gets shorter, and leaves a reader who scrolled away alone', async () => {
   const observers: { el?: Element; run: () => void }[] = [];
   vi.stubGlobal('ResizeObserver', class { o: typeof observers[number]; constructor(run: () => void) { this.o = { run }; observers.push(this.o); } observe(el: Element) { this.o.el = el; } unobserve() {} disconnect() {} });

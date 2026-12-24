@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod office;
+pub(crate) mod show;
+
 const LIST_LIMIT: usize = 2_000;
 const SCAN_LIMIT: usize = 20_000;
 
@@ -151,11 +154,14 @@ pub(crate) fn list(
     Ok(Directory { entries, truncated })
 }
 
-#[derive(Serialize)]
+/// A file for the panel: its text, or what `kind` says it is.
+#[derive(Serialize, Default)]
 pub(crate) struct Preview {
     text: String,
     truncated: bool,
     size: u64,
+    #[serde(flatten)]
+    shown: show::Shown,
 }
 
 fn read(root: &Path, path: &str) -> Result<Preview, String> {
@@ -180,6 +186,7 @@ fn read(root: &Path, path: &str) -> Result<Preview, String> {
         text: tools::utf8_text(bytes)?,
         truncated,
         size,
+        shown: Default::default(),
     })
 }
 
@@ -297,7 +304,7 @@ pub(crate) async fn files_read(
     path: String,
 ) -> Result<Preview, String> {
     attach::main_only(&webview)?;
-    tokio::task::spawn_blocking(move || read(&workspace_root(&project, chat.as_deref())?, &path))
+    tokio::task::spawn_blocking(move || show::read(&workspace_root(&project, chat.as_deref())?, &path))
         .await
         .map_err(|_| "The file preview failed.")?
 }

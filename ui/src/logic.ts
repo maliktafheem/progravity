@@ -1,19 +1,20 @@
 // Pure rules of the UI, kept apart from React so they can be tested.
 import { FilePen, Map as MapIcon, ShieldCheck, ShieldOff, Zap, type LucideIcon } from 'lucide-react';
-import type { BinEntry, StorageReport, StoragePartId, ActionApproval, AgentInfo, CheckSummary, TurnReceipt, Ask, Block, ChatSummary, CommandSummary, GitFile, Inline, Input, Message, Modes, Perm, PlanStep, QuitWork, StartupState, SuggestedRule, ToolEvent, Usage } from './tauri';
+import type { BinEntry, StorageReport, StoragePartId, ActionApproval, AgentInfo, CheckSummary, TurnReceipt, Ask, Block, ChatSummary, CommandSummary, GitFile, Inline, Input, Message, Modes, Perm, PlanStep, QueueSnapshot, QuitWork, StartupState, SuggestedRule, ToolEvent, Usage } from './tauri';
 
 // What Gemini may do in a turn. The backend enforces it; these are the words the user sees.
 /** Each mode in full (`text`) and in one line for the mode menu (`short`; the menu shows the full text of
  *  each mode in its tooltip, from the ⓘ beside its name). */
 export const PERMS: Record<Perm, { label: string; short: string; text: string }> = {
-  plan: { label: 'Plan', short: 'Reads and plans, changes nothing', text: 'Gemini can list files, read files, and update the plan. New file changes and commands are blocked.' },
-  ask: { label: 'Ask first', short: 'Asks before every change or command', text: 'Gemini asks before changing files, running commands, reading web pages or taking screenshots.' },
+  plan: { label: 'Plan', short: 'Reads and plans, changes nothing', text: 'Gemini can list and read files, update the plan and save notes about the project. File changes and commands are blocked.' },
+  ask: { label: 'Ask first', short: 'Asks before every change or command', text: 'Gemini asks before changing files, running commands, reading web pages or taking screenshots, unless one of your rules allows it.' },
   accept_edits: { label: 'Accept edits', short: 'Edits files, asks before commands', text: "Gemini edits files without asking, and you can undo a reply's edits. It asks before commands, web pages and screenshots. If this project has approved hooks or MCP servers, an edit can change what they run." },
   auto: { label: 'Auto', short: 'Asks before risks and new programs', text: 'Gemini works without asking, except before screenshots, notes for every project and commands that may delete or overwrite files, discard Git changes, push, publish, deploy, install software, change system or Git settings, touch secrets or Progravity\'s own settings, or do something unclear. It asks once about each program that is new to the project.' },
   full_access: { label: 'Full access', short: 'Runs commands without asking', text: 'Gemini can delete files, discard changes, push and take screenshots without asking. Media generation still needs your confirmation.' },
 };
 export const PERM_ICON: Record<Perm, LucideIcon> = { plan: MapIcon, ask: ShieldCheck, accept_edits: FilePen, auto: Zap, full_access: ShieldOff };
-export const PERM_TONE: Record<Perm, string> = { plan: 'text-plan', ask: 'text-text-2', accept_edits: 'text-text-2', auto: 'text-auto', full_access: 'text-bad' };
+/** Only Full access has a colour: the others differ in what they do, not in danger. */
+export const permTone = (p: Perm): string => (p === 'full_access' ? 'text-bad' : 'text-muted');
 
 /** The modes a new chat may start in by itself: never Auto or Full access. */
 /** The modes from the strictest to the loosest, as the core ranks them (chat.rs `Permission::rank`). */
@@ -61,6 +62,9 @@ export function quitText({ chats, commands }: QuitWork): string {
 export type ConnState = 'ok' | 'busy' | 'you' | 'bad';
 export interface ConnView { state: ConnState; text: string; action: string | null }
 
+/** Its status mark (ui.tsx). */
+export const CONN_MARK = { ok: 'ok', busy: 'work', you: 'you', bad: 'bad' } as const;
+
 /** The core's connection string, in the user's words, with the one action that helps. */
 export function connView(s: string): ConnView {
   const v = (state: ConnState, text: string, action: string | null = null) => ({ state, text, action });
@@ -70,29 +74,31 @@ export function connView(s: string): ConnView {
   const retry = s.match(/trying again in (\d+) min/);
   if (s.startsWith('failed') && retry) return v('bad', `Gemini refused the connection. Trying again in ${retry[1]} min`, 'Show Gemini');
   if (s.startsWith('failed')) return v('bad', 'Could not connect to Gemini', 'Show Gemini');
-  if (s.startsWith('waiting for network')) return v('busy', 'Waiting for the network');
+  if (s.startsWith('waiting for network')) return v('busy', 'No internet connection. Progravity reconnects by itself');
   if (s.includes('still publishing')) return v('busy', 'Cloudflare is publishing the stable address');
-  if (s.includes('set up the stable address again')) return v('bad', 'The stable address refused this app. Set it up again in Settings');
+  if (s.includes('set up the stable address again')) return v('bad', 'The stable address refused this app. Set it up again', 'Open Settings');
   if (s.startsWith('waiting for the stable address')) return v('busy', 'Connecting to the stable address');
   return v('busy', 'Connecting to Gemini');
 }
 
 // A step's verb. A call that failed did not happen, so it gets the plain verb ("Write README.md, denied").
 const DONE: Record<string, string> = {
-  list_context_folders: 'Listed context folders',
+  list_context_folders: 'Listed other folders',
   list_files: 'Listed', read_file: 'Read', view_media: 'Asked to see', edit_file: 'Edited', write_file: 'Wrote', exec_command: 'Ran', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Found', grep_search: 'Searched', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Asked you', exit_plan_mode: 'Plan sent',
-  start_agent: 'Started subagent', wait_agent: 'Waited for', cancel_agent: 'Stopped subagent', list_agents: 'Listed subagents',
+  start_agent: 'Started subagent', propose_agents: 'Proposed', wait_agent: 'Waited for', cancel_agent: 'Stopped subagent', list_agents: 'Listed subagents',
   use_skill: 'Used skill', remember: 'Remembered', screenshot: 'Looked at', generate_image: 'Generated image', generate_video: 'Generated video', generate_music: 'Generated music', deep_research: 'Deep research', save_image: 'Saved image',
   mcp_list_tools: 'Listed MCP tools', mcp_call: 'Called MCP tool',
+  run_action: 'Ran action', list_actions: 'Listed actions', recall: 'Looked back', step_for_you: 'Asked you to do',
 };
 const FAILED: Record<string, string> = {
-  list_context_folders: 'List context folders',
+  list_context_folders: 'List other folders',
   list_files: 'List', read_file: 'Read', view_media: 'Ask to see', edit_file: 'Edit', write_file: 'Write', exec_command: 'Run', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Find', grep_search: 'Search', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Ask you', exit_plan_mode: 'Send plan',
-  start_agent: 'Start subagent', wait_agent: 'Wait for', cancel_agent: 'Stop subagent', list_agents: 'List subagents',
+  start_agent: 'Start subagent', propose_agents: 'Propose', wait_agent: 'Wait for', cancel_agent: 'Stop subagent', list_agents: 'List subagents',
   use_skill: 'Use skill', remember: 'Remember', screenshot: 'Look at', generate_image: 'Generate image', generate_video: 'Generate video', generate_music: 'Generate music', deep_research: 'Deep research', save_image: 'Save image',
   mcp_list_tools: 'List MCP tools', mcp_call: 'Call MCP tool',
+  run_action: 'Run action', list_actions: 'List actions', recall: 'Look back', step_for_you: 'Ask you to do',
 };
 /** view_media answers now (a look), unless Gemini asked for the real file with the next message. */
 const looks = (t: ToolEvent) => t.name === 'view_media' && t.args?.attach !== true
@@ -130,7 +136,11 @@ export function stepArg(t: ToolEvent): string {
     }
     case 'web_fetch': return shortUrl(s(a.url));
     case 'ask_user': case 'exit_plan_mode': return '';
-    case 'start_agent': return s(a.agent) || s(a.brief);
+    case 'start_agent': return s(a.name) || s(a.agent) || s(a.brief);
+    case 'propose_agents': {
+      const names = Array.isArray(a.agents) ? a.agents.map(x => s((x as { name?: unknown })?.name)).filter(Boolean) : [];
+      return names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ') || 'subagents';
+    }
     case 'wait_agent': return Array.isArray(a.handles) ? a.handles.map(s).join(', ') : 'subagents';
     case 'cancel_agent': return s(a.handle);
     case 'use_skill': return s(a.name) + (s(a.file) ? ` / ${s(a.file)}` : '');
@@ -138,10 +148,14 @@ export function stepArg(t: ToolEvent): string {
     case 'screenshot': return s(a.window) || 'the screen';
     case 'generate_image': case 'generate_video': case 'generate_music': return s(a.path) || s(a.prompt);
     case 'deep_research': return s(a.path) || s(a.question);
+    case 'run_action': return s(a.name);
+    case 'list_actions': return '';
+    case 'recall': return s(a.query);
+    case 'step_for_you': return s(a.title) || s(a.step);
     case 'mcp_list_tools': return s(a.server) || 'configured servers';
     case 'mcp_call': return [s(a.server), s(a.tool)].filter(Boolean).join('/');
   }
-  const base = s(a.path) || (t.name === 'list_files' ? (ctx ? '' : 'project root') : '');
+  const base = s(a.path) || (t.name === 'list_files' ? (ctx ? '' : 'top folder') : '');
   return withCtx(base);
 }
 
@@ -150,7 +164,7 @@ export interface Line { kind: LineKind; text: string }
 
 /** A diff (edit_file, write_file) or command output, line by line. */
 // Sentences that only instruct Gemini; the app's own text for it, never shown to the person.
-const FOR_GEMINI = /^(Ask the user|Do not retry|Proceed with implementation|Stay in Plan mode|Treat this output)/;
+const FOR_GEMINI = /^(Ask the user|Do not retry|Proceed with implementation|Stay in Plan mode|Treat this output|Or call start_agent)/;
 
 /** The core's text for Gemini (a refused call, an approval, a stopped command), worded for the person
  *  who uses the app: "the user" becomes "you", and sentences that only instruct Gemini are left out
@@ -166,6 +180,9 @@ export function forYou(said: string): string {
     .replace(/\bThe user\b/g, 'You').replace(/\bthe user\b/g, 'you')
     .replace(/ in Progravity\./g, '.');
 }
+
+/** A message of the app that goes on with a reply the usage limit cut off. */
+export const afterLimit = (q: { background?: { wake?: { limit?: boolean }[] } }): boolean => !!q.background?.wake?.some(n => n.limit);
 
 /** The way on from a failed reply: Continue picks up the work it did, Try again asks the same once more. */
 export type NextAction = 'Try again' | 'Continue';
@@ -189,10 +206,24 @@ export const nextAction = (m: Pick<Message, 'blocks' | 'tools'>): NextAction =>
  *  and the plan approval's answer. */
 const appWorded = (t: ToolEvent) => !t.ok || t.name === 'exit_plan_mode';
 
-/** A step's short result beside it, in the app's words where they are the app's. */
-export function stepSummary(t: ToolEvent): string {
+/** A step's short result beside it, in the app's words where they are the app's. `open`: it waits for the user
+ *  and its approval is there to answer. `allowed`: they allowed it, and it runs now. */
+export function stepSummary(t: ToolEvent, open = false, allowed = false): string {
+  if (t.waits) return open ? 'Waits for you' : allowed ? 'Runs now' : 'Not answered, so it did not run';
+  if (deniedStep(t)) return 'Denied by you';
   const s = t.summary || (t.ok ? 'done' : 'failed');
   return appWorded(t) ? forYou(s) : s;
+}
+
+/** A step's detail as the thread shows it: an edit without the file names and line counts a patch carries (the step
+ *  itself names the file), only where each part of it begins. */
+export function stepLines(t: ToolEvent): Line[] {
+  const lines = detailLines(t);
+  if (t.name !== 'edit_file' && t.name !== 'write_file') return lines;
+  return lines.filter(l => l.kind || !/^(\+\+\+|---) /.test(l.text)).map(l => {
+    const at = l.kind === 'hunk' && /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(l.text);
+    return at ? { kind: 'hunk', text: `Line ${at[1]}` } : l;
+  });
 }
 
 export function detailLines(t: ToolEvent): Line[] {
@@ -224,6 +255,8 @@ export interface AskView {
   rest: string[];
   /** The call our server holds; it has a deadline and its exact arguments can be shown. */
   held: boolean;
+  /** What the step does, in Gemini's own words (`purpose`). Nothing is decided by it. */
+  purpose: string | null;
   /** A held run_action: the user can allow it once or remember the exact action. */
   remember: boolean;
   /** Safe project-scoped allow rule suggested by the core for one-click "Always allow". */
@@ -241,22 +274,26 @@ export function firstUse(programs: string[], plain: boolean): string {
 export const commandLine = (program: string, args: string[]) =>
   [program, ...args].map(a => (!a || /[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ');
 
-/** Gemini's request to use a tool, asked here because Gemini's own page is hidden. */
+const ruleScope = (plain: boolean) => (plain ? 'in chats without a project' : 'in this project');
+/** The button that saves the rule. */
+export const ruleLabel = ({ kind, pattern }: SuggestedRule, plain: boolean): string =>
+  `Always allow ${kind !== 'tool' ? `“${pattern}”` : pattern === 'write_file' ? 'writing files' : pattern === 'edit_file' ? 'edits' : pattern} ${ruleScope(plain)}`;
+
 /** What an "Always allow" rule will let through, said exactly (permissions.rs: command rules match the
  *  words given plus any further arguments; web rules one exact host; MCP rules one tool). */
-export function ruleCoverage(rule: SuggestedRule): string {
-  const tail = ' Deny rules and Plan still apply; manage rules in Settings, Permissions.';
+export function ruleCoverage(rule: SuggestedRule, plain: boolean): string {
+  const tail = ' “Never” rules and Plan mode still win. Change it in Settings, Permissions.';
   switch (rule.kind) {
-    case 'command': return `Always allow covers ${rule.pattern} with any further arguments, run on its own. Chains, shell wrappers and full program paths still ask.${tail}`;
-    case 'web_fetch': return `Always allow covers pages on ${rule.pattern} only; its subdomains and other sites still ask.${tail}`;
+    case 'command': return `“Always allow” covers ${rule.pattern} and whatever follows it. Joined to another command, run through another shell or by its full path, it still asks.${tail}`;
+    case 'web_fetch': return `“Always allow” covers pages on ${rule.pattern} only. Its subdomains and other sites still ask.${tail}`;
     case 'mcp': {
       const [server, tool] = rule.pattern.split('/');
-      return `Always allow covers ${tool} on the ${server} server, with any arguments.${tail}`;
+      return `“Always allow” covers ${tool} on the ${server} server, with any input.${tail}`;
     }
     default:
-      return rule.pattern === 'write_file' ? `Always allow lets Gemini create and overwrite any file in this project.${tail}`
-        : rule.pattern === 'edit_file' ? `Always allow lets Gemini change any file in this project.${tail}`
-        : `Always allow covers ${rule.pattern} in this project.${tail}`;
+      return rule.pattern === 'write_file' ? `“Always allow” lets Gemini create and overwrite any file ${ruleScope(plain)}.${tail}`
+        : rule.pattern === 'edit_file' ? `“Always allow” lets Gemini change any file ${ruleScope(plain)}.${tail}`
+        : `“Always allow” covers ${rule.pattern} ${ruleScope(plain)}.${tail}`;
   }
 }
 
@@ -291,15 +328,26 @@ function askLines(kind: LineKind, mark: string, text: string): Line[] {
   return out;
 }
 
+const ACTION_FIELDS: Record<string, string> = { name: 'its name', program: 'its program', arguments: 'its arguments', folder: 'its folder', timeout: 'its time limit' };
+/** What changed since a project action was allowed, in one sentence. The app reports fields and files apart. */
+export function changedSince(changes: string[]) {
+  const what = changes.map(c => {
+    const field = /^Action (\w+) changed\.?$/.exec(c)?.[1];
+    return (field && ACTION_FIELDS[field]) ?? /^Project input changed: (.+)$/.exec(c)?.[1] ?? c.replace(/\.$/, '');
+  });
+  return `Changed since you allowed it: ${new Intl.ListFormat('en-GB').format(what)}.`;
+}
+
 /** What an approval card shows. Nothing in it is hidden from the user: unseen characters are marked, and
  *  a card that has some says so first. */
-export function askView(ask: Ask): AskView {
-  const v = askFields(ask);
+/** `name`: what the user knows the asking subagent by. */
+export function askView(ask: Ask, name?: string): AskView {
+  const v = askFields(ask, name);
   const see = (s: string | null) => s && showUnseen(s);
   const shown: AskView = {
-    ...v, title: showUnseen(v.title), path: see(v.path), workdir: see(v.workdir), session: see(v.session), starts: see(v.starts),
+    ...v, title: showUnseen(v.title), path: see(v.path), purpose: see(v.purpose), workdir: see(v.workdir), session: see(v.session), starts: see(v.starts),
     rest: v.rest.map(showUnseen), notes: v.notes.map(showUnseen),
-    suggestRule: v.suggestRule && { ...v.suggestRule, label: showUnseen(v.suggestRule.label), pattern: showUnseen(v.suggestRule.pattern) },
+    suggestRule: v.suggestRule && { ...v.suggestRule, pattern: showUnseen(v.suggestRule.pattern) },
   };
   if (hasUnseen([ask.args, ask.title])) shown.notes.unshift('This holds characters that cannot be seen or that change the reading order. They are shown as marks, such as ⟨U+202E⟩.');
   return shown;
@@ -314,30 +362,38 @@ function watchNotes(take: (k: string) => unknown, a: Record<string, unknown>): s
   return [`Gemini watches its output for "${text}" for ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}. Lines that match, and its end, can start the next reply.`];
 }
 
-function askFields(ask: Ask): AskView {
+/** Gemini's words about its step, on one line and no longer than a sentence or two. */
+function purposeLine(text: string): string | null {
+  const line = text.replace(/\s+/g, ' ').trim();
+  return line.length > 240 ? `${line.slice(0, 239)}…` : line || null;
+}
+
+function askFields(ask: Ask, name?: string): AskView {
+  const who = ask.worker ? `${name ? 'the ' : ''}subagent ${name || ask.worker}` : 'Gemini';
   const tool = (ask.tool || '').replace(/ /g, '_');
   const a = ask.args && typeof ask.args === 'object' ? ask.args : {};
   const shown = new Set<string>(['yield_ms']); // yield_ms is only how long to wait for output
   const take = (k: string) => { shown.add(k); return a[k]; };
   const lines = askLines;
   const v: AskView = {
-    title: ASK_TEXT[tool] ? `Allow ${ask.worker ? `subagent ${ask.worker}` : 'Gemini'} to ${ASK_TEXT[tool]}?`
-      : ask.worker ? `Allow subagent ${ask.worker} to use a tool?` : ask.title || 'Allow Gemini to use a tool?',
-    path: null, workdir: null, session: null, preview: [], notes: [], starts: null, limit: null, rest: [], held: ask.kind === 'call', remember: false, suggestRule: ask.suggest_rule ?? null, args: a,
+    title: ASK_TEXT[tool] ? `Allow ${who} to ${ASK_TEXT[tool]}?`
+      : ask.worker ? `Allow ${who} to use a tool?` : ask.title || 'Allow Gemini to use a tool?',
+    path: null, workdir: null, session: null, preview: [], notes: [], starts: null, limit: null, rest: [], held: ask.kind === 'call', purpose: null, remember: false, suggestRule: ask.suggest_rule ?? null, args: a,
   };
+  if (typeof a.purpose === 'string') v.purpose = purposeLine(take('purpose') as string);
   const action = tool === 'run_action' && (a.action as ActionApproval['action'] | undefined)?.definition ? (a as unknown as ActionApproval) : null;
   if (typeof a.path === 'string') v.path = take('path') as string;
   if (action) {
     // The resolved program and arguments, exactly as the app starts them; why it asks again, if it does.
     const { definition: d, program_path, launch_args } = action.action;
     take('action'); take('changes');
-    v.title = `Allow ${ask.worker ? `subagent ${ask.worker}` : 'Gemini'} to run the action "${d.name}"?`;
+    v.title = `Allow ${who} to run the action "${d.name}"?`;
     v.preview = lines(null, '> ', commandLine(d.program, d.args));
     v.workdir = d.folder === '.' ? 'the project folder' : d.folder;
     v.starts = `Starts ${commandLine(program_path, launch_args)}`;
     if (d.timeout_ms) v.limit = `Stopped after ${duration(d.timeout_ms)} if still running.`;
     const changes = Array.isArray(action.changes) ? action.changes : [];
-    if (changes.length) v.notes.push(`Changed since you allowed it: ${changes.map(c => c.replace(/\.$/, '')).join('; ')}.`);
+    if (changes.length) v.notes.push(changedSince(changes));
     v.remember = v.held;
   } else if (tool === 'edit_file' && typeof a.old_string === 'string') {
     v.preview = [...lines('del', '-', take('old_string') as string), ...lines('add', '+', String(take('new_string') ?? ''))];
@@ -461,7 +517,7 @@ export function fileSize(n: number): string {
 /** A code span in a reply that names a project file ("src/a.ts", "README.md:12"): the path to open,
  *  or null. Relative paths with an extension only; the panel says so if the file is not there. */
 export function filePath(s: string): string | null {
-  const m = /^(?:\.[\\/])?((?:[\w@.-]+[\\/])*[\w@-][\w@.-]*\.[a-z][a-z0-9]{0,7})(?::\d+(?::\d+)?)?$/i.exec(s.trim());
+  const m = /^(?:\.[\\/])?((?:[\w@.-]+[\\/])*[\w@-][\w@.-]*\.[a-z][a-z0-9]{0,7})(?::\d+(?:[:–-]\d+)?)?$/i.exec(s.trim());
   if (!m || s.length > 240 || /^\d|\.\./.test(m[1])) return null;
   return m[1].replace(/\\/g, '/');
 }
@@ -497,9 +553,19 @@ export function matchesSearch(c: ChatSummary, q: string): boolean {
   return words.every(w => title.includes(w));
 }
 
+/** A setting: its page, its name there, and other words for it. */
+export type SettingEntry<S extends string = string> = [S, string, string];
+/** The settings a search finds, names that start with it first; null while nothing is typed. */
+export function settingsFor<S extends string>(all: SettingEntry<S>[], query: string, page: (s: S) => string): SettingEntry<S>[] | null {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return null;
+  const rank = (e: SettingEntry<S>) => (e[1].toLowerCase().startsWith(words[0]) ? 0 : e[1].toLowerCase().includes(words[0]) ? 1 : e[2].includes(words[0]) ? 2 : 3);
+  return all.filter(e => { const text = `${e[1]} ${e[2]} ${page(e[0])}`.toLowerCase(); return words.every(w => text.includes(w)); }).sort((a, b) => rank(a) - rank(b));
+}
+
 /** The shortcut sheet's search: a row matches by what it does (every word) or by its keys, typed with
  *  spaces or plus signs ("ctrl k", "Ctrl+K"). An empty search keeps every row. */
-export function keyRowsFor<T extends [string, string]>(rows: T[], q: string): T[] {
+export function keyRowsFor<T extends [string, string, ...string[]]>(rows: T[], q: string): T[] {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return rows;
   const keys = q.toLowerCase().replace(/\+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -572,6 +638,14 @@ export function planLine(plan: PlanStep[] | null): string | null {
   if (at < 0) at = plan.findIndex(p => p.status !== 'completed');
   if (at < 0) return null;
   return `Step ${at + 1} of ${plan.length}: ${plan[at].step.split('\n')[0].trim()}`;
+}
+
+/** A commit message for just these files, in the words the core uses for all of them (git.rs, suggest_message). */
+export function commitWords(files: Pick<GitFile, 'path' | 'status'>[]): string {
+  if (!files.length) return '';
+  const verb = files.every(f => f.status === 'A' || f.status === '?') ? 'Add' : files.every(f => f.status === 'D') ? 'Remove' : 'Update';
+  const more = files.length - 1;
+  return `${verb} ${files.map(f => f.path).sort()[0].split('/').pop()}${more ? ` and ${more} more ${more === 1 ? 'file' : 'files'}` : ''}`;
 }
 
 /** How many changed files these lines stand for: a folder of new files is one line. */
@@ -688,43 +762,30 @@ export function quietText(ms: number): string {
 
 // ---------- the work fold and the activity panel ----------
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-const fileName = (p: unknown) => (typeof p === 'string' ? p.split(/[\\/]/).pop() || p : '');
+export const fileName = (p: unknown) => (typeof p === 'string' ? p.split(/[\\/]/).pop() || p : '');
 
-/** A turn's folded line after its title: what it changed, ran and failed ("Edited session.ts, ran 1 command,
- *  1 failed"). Reads, looks and searches are in the fold. A turn that changed nothing shows its step count when
- *  the title already gives its time (else the title holds the count). Failed calls did not happen. */
-const middle = (s: string, max: number) => {
-  const c = [...s];
-  return c.length > max ? `${c.slice(0, max - 13).join('')}…${c.slice(-12).join('')}` : s;
-};
-
+/** A turn's line after its title: how much it did, and what did not go as asked ("14 steps, ran 2 commands,
+ *  1 denied by you"). The files it changed are in its receipt. The title holds the step count when it has no time. */
 export function workBrief(tools: ToolEvent[], timed: boolean): string {
   const ok = tools.filter(t => t.ok);
-  const count = (name: string) => ok.filter(t => t.name === name).length;
-  const name = (t: ToolEvent) => fileName(t.args?.path);
-  // A file made in this turn counts as created, even if it was edited after.
-  const created = [...new Set(ok.filter(t => t.created).map(name))];
-  const edited = [...new Set(ok.filter(t => t.name === 'edit_file' || t.name === 'write_file').map(name))].filter(f => !created.includes(f));
-  // A call the user's Stop kept from running is not a failure: the title already says Stopped.
-  const failed = tools.filter(t => !t.ok && !stoppedStep(t)).length;
-  // A long name is cut in the middle, so the line still reaches "1 failed" and keeps the extension.
-  const files = (verb: string, list: string[]) => list.length && (list.length === 1 ? `${verb} ${middle(list[0], 28)}` : `${verb} ${list.length} files`);
-  const parts = [
-    files('created', created),
-    files('edited', edited),
-    count('exec_command') && `ran ${plural(count('exec_command'), 'command')}`,
-    count('start_agent') && `started ${plural(count('start_agent'), 'subagent')}`,
+  const commands = ok.filter(t => t.name === 'exec_command' || t.name === 'run_action').length;
+  const started = ok.filter(t => t.name === 'start_agent').length + ok.flatMap(fromList).length;
+  const denied = tools.filter(deniedStep).length;
+  // A call that Stop kept from running, or that you denied, is not a failure.
+  const failed = tools.filter(t => !t.ok && !t.waits && !stoppedStep(t) && !deniedStep(t)).length;
+  const s = [
+    timed && tools.length && plural(tools.length, 'step'),
+    commands && `ran ${plural(commands, 'command')}`,
+    started && `started ${plural(started, 'subagent')}`,
     failed && `${failed} failed`,
-  ].filter(Boolean) as string[];
-  if (!parts.length && timed && tools.length) parts.push(plural(tools.length, 'step'));
-  const s = parts.join(', ');
-  return s ? s[0].toUpperCase() + s.slice(1) : '';
+    denied && `${denied} denied by you`,
+  ].filter(Boolean).join(', ');
+  return upper(s);
 }
 
 /** "Worked for 1m 48s" when the time is known, else the step count (older replies kept no time). */
 export function workTitle(tools: ToolEvent[], ms?: number, stopped = false, cutOff = false): string {
-  if (cutOff) return `Cut off after ${plural(tools.length, 'step')}`;
-  if (stopped) return ms != null ? `Stopped after ${elapsed(ms)}` : `Stopped after ${plural(tools.length, 'step')}`;
+  if (cutOff || stopped) return `${cutOff ? 'Cut off' : 'Stopped'} after ${ms != null ? elapsed(ms) : plural(tools.length, 'step')}`;
   return ms != null ? `Worked for ${elapsed(ms)}` : `Worked through ${plural(tools.length, 'step')}`;
 }
 
@@ -735,23 +796,76 @@ export const STOPPED_BY_USER = 'The user stopped this reply, so this call was no
 /** A call that did not run because the user pressed Stop (its summary may lack the full stop). */
 export const stoppedStep = (t: ToolEvent) => !t.ok && !!t.summary && STOPPED_BY_USER.startsWith(t.summary.replace(/\.$/, ''));
 
-export interface Changed { path: string; add: number; del: number; image?: boolean }
+/** A call the user said no to: it did what they asked, so it is no failure. */
+export const deniedStep = (t: ToolEvent) => !t.ok && (t.denialReason != null || /^(?:the user )?denied\b/i.test(t.summary ?? ''));
+
+/** `image`: a step saved it (a picture, a video, a report). `made`: it appeared or changed while Gemini worked, and
+ *  no step names it. `fresh`: a document that a step wrote as a new file. Each of them opens as a file, the rest as a diff. */
+export interface Changed { path: string; add: number; del: number; image?: boolean; made?: boolean; fresh?: boolean;
+  /** Undo took it back since. */
+  undone?: boolean }
 /** The Changed list's word for a file a tool made: an image, video, track or deep_research report. */
 export const mediaLabel = (path: string) => /\.mp4$/i.test(path) ? 'new video' : /\.mp3$/i.test(path) ? 'new track' : /\.md$/i.test(path) ? 'new report' : 'new image';
+
+export type DocumentKind = 'picture' | 'table' | 'slides' | 'page' | 'video' | 'sound' | 'document';
+const DOCUMENTS: [RegExp, DocumentKind, string][] = [
+  [/^(png|jpe?g|gif|webp|avif|svg|bmp|tiff?|ico)$/, 'picture', 'picture'],
+  [/^(xlsx?|xlsm|ods)$/, 'table', 'spreadsheet'], [/^(csv|tsv)$/, 'table', 'table'],
+  [/^(pptx?|odp)$/, 'slides', 'presentation'], [/^html?$/, 'page', 'web page'],
+  [/^(mp4|webm|mov)$/, 'video', 'video'], [/^(mp3|wav)$/, 'sound', 'sound'],
+  [/^pdf$/, 'document', 'PDF'], [/^(docx?|odt|rtf)$/, 'document', 'Word document'], [/^(md|epub)$/, 'document', 'document'],
+];
+/** What kind of document a file is by its name, with the word for it. Null for code and everything else. */
+export function documentKind(path: string): { kind: DocumentKind; word: string } | null {
+  const ext = /\.([^./\\]+)$/.exec(path)?.[1].toLowerCase() ?? '';
+  const found = DOCUMENTS.find(([kinds]) => kinds.test(ext));
+  return found ? { kind: found[1], word: found[2] } : null;
+}
+
+/** A table column's letters: A, Z, AA. */
+export function columnName(i: number): string {
+  return (i >= 26 ? columnName(Math.floor(i / 26) - 1) : '') + String.fromCharCode(65 + i % 26);
+}
+
 /** Files this chat changed, in the order first changed, with their +/− from each edit's summary ("+9 −2").
  *  An image or video Gemini saved (save_image, generate_image, generate_video) has no lines: it is marked as one. */
 export function changedFiles(messages: Message[], liveTools: ToolEvent[] = []): Changed[] {
   const out = new Map<string, Changed>();
-  for (const t of [...messages.flatMap(m => m.tools ?? []), ...liveTools]) {
-    if (t.ok && t.saved) { out.set(t.saved, { path: t.saved, add: 0, del: 0, image: true }); continue; }
-    if (!t.ok || (t.name !== 'edit_file' && t.name !== 'write_file') || typeof t.args?.path !== 'string') continue;
+  const step = (t: ToolEvent, m?: Message) => {
+    if (t.ok && t.saved) { if (!isUndone(m, t.saved)) out.set(t.saved, { path: t.saved, add: 0, del: 0, image: true }); return; }
+    if (!editsFile(t) || typeof t.args?.path !== 'string' || isUndone(m, t.args.path)) return;
+    const first = !out.has(t.args.path);
     const c = out.get(t.args.path) ?? { path: t.args.path, add: 0, del: 0 };
-    const m = /^\+(\d+)\s*[−-](\d+)/.exec(t.summary ?? '');
-    if (m) { c.add += +m[1]; c.del += +m[2]; }
+    const lines = /^\+(\d+)\s*[−-](\d+)/.exec(t.summary ?? '');
+    if (lines) { c.add += +lines[1]; c.del += +lines[2]; }
+    if (first && t.name === 'write_file' && lines && +lines[2] === 0 && documentKind(c.path)) c.fresh = true;
     out.set(c.path, c);
+  };
+  for (const m of messages) {
+    m.tools?.forEach(t => step(t, m));
+    for (const path of m.made ?? []) if (!out.has(path)) out.set(path, { path, add: 0, del: 0, made: true });
   }
+  liveTools.forEach(t => step(t));
   return [...out.values()];
 }
+
+const samePath = (p: string) => p.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '').toLowerCase();
+/** Whether Undo took back what this reply did to a file (Message.undone). */
+export function isUndone(m: Message | undefined, path: string): boolean {
+  if (!m?.undone) return false;
+  const p = samePath(path);
+  // A step may name the file by its whole path.
+  return Object.keys(m.undone).some(k => { const u = samePath(k); return p === u || (/^(?:[a-z]:)?\//.test(p) && p.endsWith(`/${u}`)); });
+}
+
+/** Every file one reply changed, those Undo took back since included and marked. */
+export function replyFiles(m: Message): Changed[] {
+  return changedFiles([{ ...m, undone: undefined }]).map(f => (!f.made && isUndone(m, f.path) ? { ...f, undone: true } : f));
+}
+
+/** What the chat did to a file and still stands, as one diff. */
+export const chatDiff = (messages: Message[], path: string): string =>
+  messages.map(m => (isUndone(m, path) ? '' : replyDiff(m, path))).filter(Boolean).join('\n');
 
 /** What one reply did to one file, from its own edit and write steps, in order (no Git needed). */
 export function replyDiff(m: Message, path: string): string {
@@ -759,6 +873,75 @@ export function replyDiff(m: Message, path: string): string {
     .filter(t => t.ok && (t.name === 'edit_file' || t.name === 'write_file') && t.args?.path === path && t.detail)
     .map(t => String(t.detail).replace(/\n$/, ''))
     .join('\n');
+}
+
+/** Commands whose exit code says whether the project still works: a test, build, lint or type check. */
+const CHECK_COMMAND = new RegExp(String.raw`^(?:(?:npx|bunx|pnpm exec|pnpm dlx|yarn dlx|uv run|poetry run|py(?:thon3?)? -m)\s+(?:--?\S+\s+)*)?(?:`
+  + [String.raw`(?:npm|pnpm|yarn|bun)\s+(?:run\s+|run-script\s+)?(?:t|[\w:.-]*(?:test|lint|check|build|verify)[\w:.-]*)`,
+    String.raw`(?:cargo|go|dotnet|deno|swift|zig|mix|flutter|dart|make|just|(?:\.[\\/])?gradlew?(?:\.bat)?|(?:\.[\\/])?mvnw?(?:\.cmd)?)\s+(?:\S+\s+){0,3}?(?:test|check|clippy|build|vet|lint|analyze|verify|assemble|compile|package)`,
+    String.raw`(?:pytest|unittest|vitest|jest|mocha|playwright\s+test|cypress\s+run|tsc|vue-tsc|eslint|stylelint|biome\s+(?:check|lint|ci)|prettier\s+--check|ruff\s+check|flake8|pylint|mypy|pyright|phpunit|rspec|ctest|tox)`,
+    // A test file run as a script: python test_a.py, node a.test.js, node --test.
+    String.raw`(?:py(?:thon3?)?|node|bun|tsx|deno\s+run|ruby|php)\s+(?:--?[\w-]+\s+)*?(?:--test|(?:\S*[\\/])?(?:test_[\w.-]+|[\w.-]+[._](?:test|spec)\.\w+|tests?\.\w+))`].join('|')
+  + String.raw`)(?=[\s;&|]|$)`, 'i');
+const HELP = /\s(?:--help|--version|-h)(?=\s|$)/;
+const parts = (cmd: string) => cmd.split(/&&|\|\||[;\n]/).map(p => p.trim()).filter(Boolean);
+export const isCheckCommand = (cmd: string) => parts(cmd).some(p => CHECK_COMMAND.test(p) && !HELP.test(p));
+/** Commands that only look, or only move work that is done: they say nothing about whether it works. */
+const looksOnly = (cmd: string) => parts(cmd).every(p => HELP.test(p) || /^(?:git|cd|ls|dir|cat|type|head|tail|echo|pwd|rg|grep|find|where|which|Get-\w+)\b/i.test(p));
+/** Whether an edit left a file other than it was. */
+const editsFile = (t: ToolEvent) => t.ok && (t.name === 'edit_file' || t.name === 'write_file') && (!!t.created || !/^\+0 [−-]0$/.test(t.summary ?? ''));
+
+/** One test or build of a reply, and how it stands. `check`: the saved result it opens. `step`: where it ran. */
+export interface CheckedLine { text: string; tone: 'ok' | 'bad' | 'hold'; said: string; step: number; check?: string;
+  /** It was still running, was stopped or ran out of time: it says nothing about the work. */
+  unfinished?: boolean }
+/** What a reply left behind, from recorded facts only: never from what Gemini says it did. */
+export interface ReplyReceipt {
+  files: Changed[]; add: number; del: number; checks: CheckedLine[];
+  /** It changed code, and nothing that could show whether it works ran after that. */
+  unchecked: boolean;
+  /** Other commands and MCP tools: Undo does not take them back. */
+  ran: { text: string; step: number }[];
+}
+export function replyReceipt(m: Message, saved: CheckSummary[] | null | undefined, now: number): ReplyReceipt {
+  const tools = m.tools ?? [], files = replyFiles(m), left = files.filter(f => !f.undone), undone = left.length < files.length;
+  // A step the user allowed late ran after those that follow it, so the clock counts. Older chats have only the order.
+  const timed = tools.every(t => t.time != null);
+  const end = (step: number) => (timed ? tools[step].time! : step), start = (step: number) => (timed ? tools[step].time! - (tools[step].ms ?? 0) : step);
+  const lastEdit = tools.reduce((last, t, step) => (editsFile(t) ? Math.max(last, end(step)) : last), -1);
+  const checks = new Map<string, CheckedLine>(), ran = new Map<string, number>();
+  tools.map((_, step) => step).sort((a, b) => end(a) - end(b)).forEach(step => {
+    const t = tools[step];
+    if (!t.ok || t.waits) return;
+    const text = stepArg(t).trim();
+    if (t.name === 'mcp_call' && text) { ran.set(text, step); return; }
+    if ((t.name !== 'exec_command' && t.name !== 'run_action') || !text) return;
+    // Gemini may have read the end of a long one with a later step.
+    const later = t.recall_output ? tools.filter(x => x.ok && x.name === 'write_stdin' && x.recall_output === t.recall_output) : [];
+    const stopped = later.some(x => x.args?.kill === true);
+    const code = stopped ? undefined : [t, ...later].map(x => /^exit (-?\d+)$/.exec(x.summary ?? '')?.[1]).find(x => x != null);
+    // A project action keeps its own result, which says when files have changed since.
+    const c = t.check ? saved?.find(x => x.id === t.check) : undefined;
+    if (c) {
+      const v = checkView(c);
+      checks.set(text, { text, step, check: c.id, unfinished: c.state === 'stopped', tone: v.tone === 'ok' || v.tone === 'bad' ? v.tone : 'hold',
+        said: `${lowerFirst(v.word)}${v.detail && `, ${v.detail}`}, ${ago(c.ended_at ?? c.started_at, now)}` });
+      return;
+    }
+    if (t.name !== 'run_action' && !isCheckCommand(text)) { ran.delete(text); ran.set(text, step); return; }
+    // After a pipe, a semicolon, a new line, "|| true" or in the background, the exit code need not be the test's.
+    const own = !/[|;\n]|(?<![&>])&(?!&)/.test(text);
+    const said = stopped ? 'was stopped' : code == null ? 'was still running when the reply ended' : code === '0' ? (own ? 'passed' : 'ended with exit code 0') : `failed, exit code ${code}`;
+    const late = lastEdit < 0 || code == null ? '' : undone ? ', before the undo' : start(step) >= lastEdit ? ', after the last edit' : ', before the last edit';
+    checks.delete(text);
+    checks.set(text, { text, step, unfinished: code == null, said: said + late, tone: code == null ? 'hold' : code !== '0' ? 'bad' : own && start(step) >= lastEdit && !undone ? 'ok' : 'hold' });
+  });
+  const lines = [...checks.values()], others = [...ran].map(([text, step]) => ({ text, step }));
+  const code = left.some(f => !f.image && !f.made && !documentKind(f.path));
+  return {
+    files, add: left.reduce((n, f) => n + f.add, 0), del: left.reduce((n, f) => n + f.del, 0), checks: lines, ran: others,
+    unchecked: code && !lines.length && !others.some(o => start(o.step) >= lastEdit && !(tools[o.step].name === 'exec_command' && looksOnly(o.text))),
+  };
 }
 
 /** One line of a diff with its line numbers: `next` in the file after the change (added and
@@ -920,8 +1103,7 @@ const STOPPED_BY: Record<string, string> = {
 export function commandLimit(c: CommandSummary): string | null {
   if (c.stop_reason) return STOPPED_BY[c.stop_reason] ?? null;
   if (c.ended_at != null || c.expires_at == null) return null;
-  const at = new Date(c.expires_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  return `Stops by itself at ${at} if it is still running.`;
+  return `Stops by itself at ${clock(c.expires_at)} if it is still running.`;
 }
 
 /** Where a command ran: null in the project folder itself, a relative path inside it, else the full path. */
@@ -1044,9 +1226,65 @@ export function liveSegments(seg: Message['segments'] | null | undefined, tools:
   return { work: [...seg.work, ...(seg.answer.length ? [{ blocks: seg.answer }] : []), ...rest], answer: [] };
 }
 
+/** The handles of those that the user started from a list Gemini proposed ("agent-1, agent-2 started"). */
+const fromList = (t: ToolEvent): string[] => (t.ok && t.name === 'propose_agents' && / started$/.test(t.summary ?? '') && t.summary!.match(/agent-\d+/g)) || [];
+
+/** The handles of the subagents that a reply started, from its steps ("agent-2 queued"). */
+export function startedThreads(tools: ToolEvent[]): string[] {
+  return [...new Set(tools.flatMap(t => (t.ok && t.name === 'start_agent' && /^agent-\d+/.exec(t.summary ?? '')) || fromList(t)))];
+}
+
+/** work: it runs. you: it asks the user. line: it waits its turn. hold: the user paused it. off: somebody stopped it. */
+export type ThreadTone = 'work' | 'you' | 'ok' | 'line' | 'hold' | 'off' | 'bad';
+/** A subagent's state in a word, with what the user may want to know about it now. `asks`: one of its steps waits for the user. */
+export function threadState(a: AgentInfo, asks: boolean): { tone: ThreadTone; word: string; line: string } {
+  const took = a.ms ? `after ${elapsed(a.ms)}` : '';
+  if (asks) return { tone: 'you', word: 'Needs you', line: 'open the question in this chat' };
+  if (a.paused) return a.status === 'running' ? { tone: 'work', word: 'Pausing', line: 'after this step' } : { tone: 'hold', word: 'Paused', line: '' };
+  switch (a.status) {
+    case 'queued': return { tone: 'line', word: 'Waiting in line', line: queuedFor(a.waiting) };
+    case 'running': return { tone: 'work', word: 'Working', line: lastStep(a.recent_steps?.at(-1)) };
+    case 'stopping': return { tone: 'line', word: 'Stopping', line: '' };
+    case 'done': return { tone: 'ok', word: 'Done', line: took };
+    case 'cancelled': return { tone: 'off', word: 'Stopped', line: '' };
+    case 'interrupted': return { tone: 'bad', word: 'Interrupted', line: a.error?.startsWith('The app closed') ? 'the app closed before it was done' : lowerFirst(forYou(a.error ?? '')) };
+    default: return { tone: 'bad', word: 'Failed', line: lowerFirst(forYou(a.error ?? '')) };
+  }
+}
+
+/** The subagents of a chat by what the user can do about them, for the panel. An empty group is left out. */
+export function threadGroups(agents: AgentInfo[], asking: string[]): { title: string; agents: AgentInfo[] }[] {
+  const place = (a: AgentInfo) => {
+    if (asking.includes(a.handle)) return 'Needs you';
+    if (a.paused || ['queued', 'running', 'stopping'].includes(a.status)) return 'Working';
+    if (a.status === 'failed' || a.status === 'interrupted') return 'Needs you';
+    return a.status === 'done' && !a.looked ? 'Ready to look at' : 'Done';
+  };
+  return ['Needs you', 'Working', 'Ready to look at', 'Done'].map(title => ({ title, agents: agents.filter(a => place(a) === title) })).filter(g => g.agents.length);
+}
+
+/** Why a subagent waits, when it is more than its turn (agents.rs `dispatch`, chat.rs `start_turn`). */
+function queuedFor(why?: string): string {
+  if (!why || /free subagent page|free connection|message to go first/.test(why)) return '';
+  if (/usage limit/.test(why)) return 'until the usage limit resets';
+  return lowerFirst(forYou(why).replace(/^Waiting: /, '').replace(/^Waiting for /, 'for ').replace(/\.$/, ''));
+}
+
+const lowerFirst = (s: string) => (/^(?!Gemini|Progravity|Google|Windows)[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s);
+
+/** "exec_command npm test: exit 0" (agents.rs `progress`) as the thread says a step: "Ran npm test". */
+function lastStep(step?: string): string {
+  const m = /^([a-z_]+)(?: ([\s\S]*?))?: /.exec(step ?? '');
+  if (!m) return '';
+  const verb = stepVerb({ name: m[1], ok: true });
+  return lowerFirst([verb, m[2]].filter(Boolean).join(' '));
+}
+
 /** The line under a chat whose own reply has ended while its subagents go on: how they stand, and the button
  *  that ends them (none once all are stopping). Null when none is left. */
-export function agentsLeft(agents: Pick<AgentInfo, 'status'>[]): { text: string; stop: string | null } | null {
+export function agentsLeft(agents: Pick<AgentInfo, 'status' | 'paused'>[]): { text: string; stop: string | null; paused?: boolean } | null {
+  const held = agents.filter(a => a.paused && a.status !== 'stopping'), ends = held.filter(a => a.status === 'running').length;
+  if (held.length) return { text: ends ? `Pausing: ${ends === 1 ? 'one subagent finishes' : `${ends} subagents finish`} the step ${ends === 1 ? 'it is' : 'they are'} in` : `${plural(held.length, 'subagent')} ${held.length === 1 ? 'is' : 'are'} paused`, stop: null, paused: true };
   const n = (s: AgentInfo['status']) => agents.filter(a => a.status === s).length;
   const running = n('running'), queued = n('queued'), stopping = n('stopping'), them = running + queued;
   if (!them) return stopping ? { text: `Stopping ${plural(stopping, 'subagent')}`, stop: null } : null;
@@ -1172,7 +1410,7 @@ export function steersOf(tools: ToolEvent[]): { after: number; text: string }[] 
 /** What a reply's fold shows (its steps, and the text between them), as search compares it. */
 export function foldText(tools: ToolEvent[], work?: NonNullable<Message['segments']>['work']): string {
   const steps = tools.map(t => [stepVerb(t), stepArg(t), t.summary || (t.ok ? 'done' : 'failed'), ...(t.steered ?? []).map(m => m.text),
-    ...detailLines(t).map(l => l.text), ...(t.args?.plan ?? []).map(p => p.step)].join('\n'));
+    ...stepLines(t).map(l => l.text), ...(t.args?.plan ?? []).map(p => p.step)].join('\n'));
   const between = (work ?? []).map(w => ('blocks' in w ? blocksText(w.blocks) : ''));
   return plainText([...steps, ...between].join('\n'));
 }
@@ -1315,7 +1553,7 @@ export function newChatSuggestions(p: {
     out.push({ key: 'script', label: 'Write a small script', text: 'Write a small script that ' });
     return out;
   }
-  if (p.uncommitted > 0) out.push({ key: 'review', label: 'Review my uncommitted changes', meta: filesText(p.uncommitted) });
+  if (p.uncommitted > 0) out.push({ key: 'review', label: 'Review the changes that are not committed', meta: filesText(p.uncommitted) });
   if (p.failedCheck) out.push({ key: 'check', label: `Fix the failing ${p.failedCheck} check`, text: `The ${p.failedCheck} check fails. Run it, find the cause and fix it.` });
   if (p.noAgents) out.push({ key: 'agents', label: 'Create AGENTS.md', meta: 'Gemini reads it in every chat', text: 'Write an AGENTS.md for this project: how to build, test and run it, and the rules to follow.' });
   if (p.lastChat) out.push({ key: 'continue', label: `Continue “${p.lastChat.title}”`, meta: ago(p.lastChat.updated, p.now), chat: p.lastChat.id });
@@ -1358,6 +1596,32 @@ export function interruptedChats(chats: ChatSummary[]): ChatSummary[] {
   return chats.filter(c => c.interrupted && !c.archived).sort((a, b) => b.updated - a.updated);
 }
 
+/** How a chat stands. `says`: in two or three words, on its mark in the sidebar. `line`: a sentence, on the start page. */
+export interface ChatMark { status: 'you' | 'bad' | 'hold' | 'work' | 'new' | 'todo'; says: string; line: string }
+/** `step`: where the working one stands. */
+export interface Around { waiting: string[]; running: string | null; step?: string | null; queue?: QueueSnapshot | null; open: string | null; now: number }
+/** One mark says it all: the first of these that is so. An unread reply is one that ended while you were elsewhere. */
+export function chatMark(c: ChatSummary, { waiting, running, step, queue, open, now }: Around): ChatMark | null {
+  const m = (status: ChatMark['status'], says: string, line = says): ChatMark => ({ status, says, line });
+  if (waiting.includes(c.id)) return m('you', 'Waiting for you', 'Waits for your answer');
+  if (c.id === queue?.unclear?.chat) return m('you', 'Did your message arrive?', 'It is not clear whether your message reached Gemini');
+  if (c.id === running) return m('work', 'Working', step ?? 'Gemini works in it');
+  if (c.unread_file) return m('bad', 'This chat could not be read');
+  if (c.interrupted) return m('bad', 'Cut off when the app closed', 'Cut off when the app closed. What it did is saved.');
+  const waits = !!queue?.items.some(q => q.chat === c.id);
+  if (waits && queue!.paused) return m('hold', 'A message waits, paused', 'A message waits here until you press Continue');
+  if (c.unread && c.id !== open) return m('new', 'New reply', `Finished ${ago(c.updated, now)}`);
+  return waits ? m('todo', 'A message waits its turn', queue!.held_until ? `A message goes out ${resetTime(queue!.held_until, now)}, when the usage limit resets` : 'A message goes out when Gemini is free') : null;
+}
+export type OtherChat = ChatMark & { chat: ChatSummary };
+const OTHER_ORDER = ['you', 'bad', 'hold', 'work', 'new', 'todo'] as const;
+/** The other chats worth a look, the most pressing kind first and the newest first within it. */
+export function otherChats(chats: ChatSummary[], around: Around): OtherChat[] {
+  return chats.filter(c => !c.archived && !c.unread_file && c.id !== around.open)
+    .flatMap((chat): OtherChat[] => { const mark = chatMark(chat, around); return mark ? [{ chat, ...mark }] : []; })
+    .sort((a, b) => OTHER_ORDER.indexOf(a.status) - OTHER_ORDER.indexOf(b.status) || b.chat.updated - a.chat.updated);
+}
+
 /** The heading of that list. */
 export function interruptedHeading(n: number): string {
   return n === 1 ? 'A chat stopped when the app closed' : `${n} chats stopped when the app closed`;
@@ -1365,7 +1629,7 @@ export function interruptedHeading(n: number): string {
 
 /** Settings -> Storage: what each part of the data folder is, in plain words. */
 export const STORAGE_PARTS: Record<StoragePartId, { label: string; text: string }> = {
-  chats: { label: 'Chats', text: 'Your chats, their backup copy and what Gemini can recall from older turns.' },
+  chats: { label: 'Chats', text: 'Your chats, their backup copy and what Gemini can look up from earlier replies.' },
   bin: { label: 'Deleted chats', text: 'Chats you deleted in the last 30 days, with their files and images.' },
   browser: { label: 'Google sign-in and browser data', text: 'The app’s own browser, which keeps you signed in to Gemini.' },
   undo: { label: 'Undo history', text: 'What Gemini’s edits replaced, so you can undo them, and files an undo removed (kept 30 days).' },
@@ -1387,17 +1651,28 @@ export function binWhen(e: Pick<BinEntry, 'deleted_at' | 'goes_at'>, now: number
 /** The parts that hold anything, largest first, with each one's share of the total in whole percent. */
 export function storageRows(report: StorageReport) {
   return report.parts.filter(p => p.bytes > 0).sort((a, b) => b.bytes - a.bytes)
-    .map(p => ({ ...p, ...STORAGE_PARTS[p.id], share: report.total ? Math.round((p.bytes / report.total) * 100) : 0 }));
+    .map(p => ({ ...p, ...STORAGE_PARTS[p.id] }));
+}
+
+export const upper = (s: string) => s && s[0].toUpperCase() + s.slice(1);
+/** One clock everywhere: "18:40". */
+export const clock = (ms: number): string => { const at = new Date(ms); return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`; };
+/** One way to say a moment: "today at 18:40", "tomorrow at 09:00", "yesterday at 09:00", "12 Dec at 09:00". */
+export function moment(ms: number, now = Date.now()): string {
+  const midnight = (t: number) => new Date(t).setHours(0, 0, 0, 0), days = Math.round((midnight(ms) - midnight(now)) / 86_400_000);
+  const day = days === 0 ? 'today' : days === 1 ? 'tomorrow' : days === -1 ? 'yesterday' : new Date(ms).toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(new Date(ms).getFullYear() !== new Date(now).getFullYear() ? { year: 'numeric' } : {}) });
+  return `${day} at ${clock(ms)}`;
 }
 
 /** The line on messages held at Gemini's usage limit: when they go, in the 24-hour clock of this
  *  computer, with the day when it is not today. */
-export function heldText(until: number, now = Date.now()): string {
+export const heldText = (until: number, now = Date.now()): string => `Sends ${resetTime(until, now)}, when the usage limit resets`;
+/** "at 18:40", "tomorrow at 18:40", "Friday at 18:40". */
+export function resetTime(until: number, now = Date.now()): string {
   const at = new Date(until), today = new Date(now);
-  const time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  const time = clock(until);
   const days = Math.round((new Date(at.getFullYear(), at.getMonth(), at.getDate()).getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86_400_000);
-  const when = days <= 0 ? time : days === 1 ? `tomorrow at ${time}` : `${at.toLocaleDateString(undefined, { weekday: 'long' })} at ${time}`;
-  return `Sends ${days <= 0 ? 'at ' : ''}${when}, when the usage limit resets`;
+  return days <= 0 ? `at ${time}` : days === 1 ? `tomorrow at ${time}` : `${at.toLocaleDateString(undefined, { weekday: 'long' })} at ${time}`;
 }
 
 // math-core aligns the columns of aligned and cases with inline styles (and colours \color); only
@@ -1440,10 +1715,13 @@ export function researchPlan(plan: string): { title: string; steps: ResearchStep
 export type Column = 'sidebar' | 'panel' | 'view';
 export const COLUMNS: Record<Column, { min: number; max: number; reset: number }> = {
   sidebar: { min: 200, max: 420, reset: 264 },
-  panel: { min: 260, max: 560, reset: 320 },
-  view: { min: 320, max: 960, reset: 560 },
+  panel: { min: 360, max: 560, reset: 400 },
+  view: { min: 360, max: 960, reset: 640 },
 };
 export const CHAT_MIN = 440;
+/** Whether a chat has something for the panel to show: a plan, a subagent or a file it changed. Then the panel opens by itself. */
+export const panelHasWork = (messages: Message[], liveTools: ToolEvent[], agents: number): boolean =>
+  agents > 0 || planState(messages, liveTools, false) != null || changedFiles(messages, liveTools).length > 0;
 /** A saved width brought within its column's limits (a missing or broken one is the default). */
 export function columnWidth(c: Column, w: unknown): number {
   const { min, max, reset } = COLUMNS[c];

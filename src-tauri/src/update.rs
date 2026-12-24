@@ -100,7 +100,11 @@ async fn run_check(app: &AppHandle) -> Result<(Status, bool), &'static str> {
         let checking = state.begin_check()?;
         let _ = app.emit_to("main", "update-status", checking);
     }
+    let started = std::time::Instant::now();
     let found = check(app).await;
+    if let Err(reason) = &found {
+        crate::gemini::hollow::append_hollow_log(&format!("update check failed={reason} ms={}", started.elapsed().as_millis()));
+    }
     let mut state = updater.0.lock().unwrap();
     let earlier = state.candidate.take();
     let known = earlier.as_ref().map(|update| update.version.clone());
@@ -122,7 +126,10 @@ async fn check(app: &AppHandle) -> Result<Option<Update>, &'static str> {
     // (a tester's report, 2026-12-21). It runs in the background, so waiting longer costs nothing.
     let updater = builder(app.updater_builder(), Duration::from_secs(45))
         .build().map_err(error_reason)?;
-    let candidate = updater.check().await.map_err(error_reason)?;
+    let candidate = updater.check().await.map_err(|error| match error {
+        Error::Reqwest(e) if e.is_timeout() => "check_timeout",
+        other => error_reason(other),
+    })?;
     if let Some(update) = &candidate {
         let version = &update.version;
         let expected = format!("{RELEASES}/v{version}/Progravity_{version}_x64-setup.exe");
@@ -187,7 +194,10 @@ async fn download(update: &mut Update, mut progress: impl FnMut(u8)) -> Result<V
         if let Some(total) = total.filter(|&size| size != 0) {
             progress((received.saturating_mul(100) / total).min(100) as u8);
         }
-    }, || {}).await.map_err(error_reason)
+    }, || {}).await.map_err(|error| match error {
+        Error::Reqwest(e) if e.is_timeout() => "download_timeout",
+        other => error_reason(other),
+    })
 }
 
 async fn download_and_install(app: &AppHandle, updater: &Updater, mut update: Update) -> Result<(), &'static str> {
@@ -301,6 +311,8 @@ fn next_check(failures: &mut usize, worked: bool) -> Duration {
 pub fn schedule(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
+        // Before the first run's Continue nothing reaches the internet.
+        while !crate::api::settings().privacy_accepted { tokio::time::sleep(Duration::from_secs(30)).await; }
         let mut failures = 0;
         loop {
             let worked = !crate::api::settings().update_check || run_check(&app).await.is_ok_and(|(_, worked)| worked);
@@ -386,7 +398,7 @@ mod tests {
         // signature refused it.
         assert_eq!(download_from(Duration::from_millis(250), 6).await, (Err("signature"), 100));
         let started = std::time::Instant::now();
-        assert_eq!(download_from(Duration::from_millis(20), 3).await, (Err("offline"), 50));
+        assert_eq!(download_from(Duration::from_millis(20), 3).await, (Err("download_timeout"), 50));
         assert!(started.elapsed() < Duration::from_secs(5), "a line that went quiet ends the download");
     }
 

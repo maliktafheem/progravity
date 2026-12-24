@@ -4,34 +4,37 @@ import { flushSync } from 'react-dom';
 import { createContext, createElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
-  ArchiveRestore, Check, ChevronRight, Copy, FilePen, FilePlus, FileText, FolderTree, Hand, Image as ImageIcon, Keyboard, ListTodo,
-  SquareTerminal, Wrench, BookOpen, FolderSearch, TextSearch, Files, Globe, MessageCircleQuestion, ListChecks, Bot, Hourglass,
-  OctagonX, CircleAlert, CircleSlash, History, Users, Puzzle, BookmarkPlus, ScreenShare, Pencil, Play, RotateCcw, WrapText, ChevronUp, ChevronDown, Search, X, MessageSquareText, Square, CornerDownRight, Info,
+  ArchiveRestore, Check, ChevronRight, Clock, Copy, FilePen, FilePlus, FileText, Folder, FolderTree, Image as ImageIcon, Keyboard, ListTodo,
+  SquareTerminal, Wrench, BookOpen, FolderSearch, TextSearch, Files, Globe, MessageCircleQuestion, ListChecks, Bot, GitPullRequest, Hourglass,
+  OctagonX, CircleAlert, CircleSlash, History, Users, Puzzle, BookmarkPlus, ScreenShare, Pencil, Play, RotateCcw, WrapText, ChevronUp, ChevronDown, Search, X, MessageSquareText, Square, CornerDownRight, Info, TriangleAlert, type LucideIcon, Film, Music, Telescope, UserCheck
 } from 'lucide-react';
 import { LimitCard } from './Accounts';
 import type { BangBlock, CheckSummary, Detached, TurnReceipt, Block, Handoff, WebSource, HookRunEvent, Inline, InputRequest, StepRequest, MathNode, Message, Token, ToolEvent } from './tauri';
 import { RequestCard, ResearchCard, StepCard } from './Input';
-import { DeliveryCard, UndoEdits, UNCERTAIN } from './Recover';
+import { DeliveryCard, UNCERTAIN } from './Recover';
+import { Lined, Receipt } from './Receipt';
 import { WakeLine } from './Wakes';
 import { GeneratedImage, LookStrip } from './Looks';
 import { Earlier } from './Earlier';
+import { ReplyThreads } from './Threads';
 import { FindingCards } from './Findings';
 import { besideText } from './beside';
 import { extractFindings } from './review';
-import { ago, agentsLeft, answerText, mediaLabel, askView, showUnseen, ruleCoverage, blocksMarkdown, mdLink, changedFiles, checkView, replyDiff, detailLines, elapsed, filePath, fileSize, findChat, findQuery, firstUse, foldHolds, foldText, plainPlaces, plainText, PERM_ICON, PERM_TONE, PERMS, PLAIN, receiptLines, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, tokenCount, workBrief, workTitle, STOPPED_BY_USER, stoppedStep, failureText, nextAction, stepSummary, typedText, mathStyle, type Line } from './logic';
-import { approve, CONTINUE, openCheck, openFile, openLink, openReplyDiff, organizeChat, send, setDraft, showNotice, stopAgents, toggleBangEntry, toggleWrap, useApp, writeWhy, type Live, type ShownAsk, boxPerm } from './store';
+import { agentsLeft, answerText, askView, showUnseen, moment, ruleCoverage, ruleLabel, blocksMarkdown, mdLink, changedFiles, checkView, clock, deniedStep, stepLines, elapsed, filePath, fileSize, findChat, findQuery, firstUse, foldHolds, foldText, plainPlaces, plainText, PERMS, PLAIN, receiptLines, replyFiles, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, tokenCount, workBrief, workTitle, afterLimit, resetTime, STOPPED_BY_USER, stoppedStep, failureText, nextAction, stepSummary, typedText, mathStyle, type Line, type NextAction } from './logic';
+import { approve, cancelAfterLimit, CONTINUE, openFile, openLink, openRewindDialog, organizeChat, pauseAgents, send, setDraft, showNotice, stopAgents, toggleBangEntry, toggleWrap, useApp, writeWhy, type Live, type ShownAsk, boxPerm } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
 const stopTurn = () => { const s = useApp.getState(); if (s.running && s.running === s.chat) void send(); };
-import { Button, IconButton, Link, Safe, Tip, cx } from './ui';
+import { Button, IconButton, Link, Safe, StatusMark, Tip, Trouble, cx, DiffText } from './ui';
 
 const TOOL_ICONS: Record<string, typeof FileText> = {
   list_context_folders: FolderTree, list_files: FolderTree, read_file: FileText, view_media: ImageIcon, edit_file: FilePen, write_file: FilePlus,
   exec_command: SquareTerminal, write_stdin: Keyboard, update_plan: ListTodo,
   glob: FolderSearch, grep_search: TextSearch, read_many_files: Files, web_fetch: Globe, screenshot: ScreenShare,
   ask_user: MessageCircleQuestion, exit_plan_mode: ListChecks, use_skill: Puzzle, remember: BookmarkPlus,
-  start_agent: Bot, wait_agent: Hourglass, cancel_agent: OctagonX, list_agents: Users,
-  mcp_list_tools: Wrench, mcp_call: Wrench,
+  start_agent: Bot, propose_agents: Users, wait_agent: Hourglass, cancel_agent: OctagonX, list_agents: Users,
+  mcp_list_tools: Wrench, mcp_call: Wrench, run_action: SquareTerminal, list_actions: SquareTerminal, recall: History, step_for_you: UserCheck,
+  generate_image: ImageIcon, save_image: ImageIcon, generate_video: Film, generate_music: Music, deep_research: Telescope,
 };
 
 function Inlines({ parts }: { parts?: Inline[] }) {
@@ -163,82 +166,10 @@ export function WrapToggle({ className }: { className?: string }) {
   );
 }
 
-/** The files a finished reply changed, each opening that reply's own diff in the wide panel. */
-function ReplyChanges({ m }: { m: Message }) {
-  const files = changedFiles([m]);
-  const [all, setAll] = useState(false);
-  if (!files.length) return null;
-  const add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
-  const shown = all || files.length <= 4 ? files : files.slice(0, 3);
-  return (
-    <section aria-label="Files this reply changed" className="card-surface mt-3.5 overflow-hidden rounded-xl text-[13px]">
-      <div className="flex items-center gap-2 border-b border-line bg-fill/55 px-3 py-1.5 text-xs font-medium text-text-2">
-        <FilePen size={13} className="text-muted" aria-hidden="true" />
-        <span>Changed {files.length === 1 ? '1 file' : `${files.length} files`}</span>
-        {(add > 0 || del > 0) && <span className="ml-auto font-mono text-[11.5px] tabular-nums"><span className="text-ok">+{add}</span> <span className="text-bad">−{del}</span></span>}
-      </div>
-      <ul className="divide-y divide-line/60">
-        {shown.map(f => f.image ? (
-          // An image has no text diff to open; the reply shows the picture itself.
-          <li key={f.path} className="flex h-8 items-center gap-2.5 px-3">
-            <span className="min-w-0 flex-1 truncate text-left font-mono text-[12.5px] text-text" dir="rtl"><bdi>{f.path}</bdi></span>
-            <span className="shrink-0 text-[11.5px] text-muted">{mediaLabel(f.path)}</span>
-          </li>
-        ) : (
-          <li key={f.path}>
-            <Tip label={`${f.path}: open what this reply changed`}>
-              <button type="button" onClick={() => openReplyDiff(f.path, replyDiff(m, f.path))}
-                className="flex h-8 w-full items-center gap-2.5 px-3 text-left transition-colors hover:bg-fill">
-                <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-text" dir="rtl"><bdi>{f.path}</bdi></span>
-                {(f.add > 0 || f.del > 0) && <span className="shrink-0 font-mono text-[11.5px] tabular-nums"><span className="text-ok">+{f.add}</span> <span className="text-bad">−{f.del}</span></span>}
-                <ChevronRight size={13} className="shrink-0 text-muted" aria-hidden="true" />
-              </button>
-            </Tip>
-          </li>
-        ))}
-      </ul>
-      {shown.length < files.length && (
-        <button type="button" onClick={() => setAll(true)} className="w-full border-t border-line px-3 py-1.5 text-left text-xs text-muted hover:bg-fill hover:text-text">Show {files.length - shown.length} more</button>
-      )}
-    </section>
-  );
-}
-
 export function CheckIcon({ c, size = 14 }: { c: CheckSummary; size?: number }) {
   const { tone } = checkView(c);
   const Icon = tone === 'ok' ? Check : tone === 'bad' ? CircleAlert : tone === 'stale' ? History : CircleSlash;
-  return <Icon size={size} className={tone === 'ok' ? 'text-ok' : tone === 'bad' ? 'text-bad' : tone === 'stale' ? 'text-auto' : 'text-muted'} aria-hidden="true" />;
-}
-
-/** The project actions a reply ran, each with its latest result now (a later run or a file change can
- *  have replaced or outdated what the reply saw). A row opens that result. */
-function ReplyChecks({ m }: { m: Message }) {
-  const checks = useApp(s => s.checks);
-  const names = [...new Set((m.tools ?? []).filter(t => t.name.replace(/ /g, '_') === 'run_action' && typeof t.args?.name === 'string').map(t => t.args!.name as string))];
-  const rows = names.map(n => checks?.find(c => c.name === n)).filter((c): c is CheckSummary => !!c);
-  if (!rows.length) return null;
-  const now = Date.now();
-  return (
-    <section aria-label="Checks this reply ran" className="mt-3 text-[13px]">
-      <p className="flex items-center gap-2 text-text-2"><ListChecks size={13} className="text-muted" />{rows.length === 1 ? 'Its check now' : 'Its checks now'}</p>
-      <ul className="mt-1 flex flex-col pl-[21px]">
-        {rows.map(c => {
-          const v = checkView(c);
-          return (
-            <li key={c.id}>
-              <button type="button" onClick={() => void openCheck(c.id)}
-                className="-mx-2 flex h-7 w-[calc(100%+16px)] max-w-[560px] items-center gap-2.5 rounded-md px-2 text-left hover:bg-fill">
-                <CheckIcon c={c} size={13} />
-                <span className="font-mono text-[12.5px] text-text">{c.name}</span>
-                <span className="min-w-0 flex-1 truncate text-xs text-muted">{v.word}{v.detail && `, ${v.detail}`}, {ago(c.ended_at ?? c.started_at, now)}</span>
-                <ChevronRight size={13} className="shrink-0 text-muted" />
-              </button>
-            </li>
-          );
-        })}
-      </ul>
-    </section>
-  );
+  return <Icon size={size} className={tone === 'ok' ? 'text-ok' : tone === 'bad' ? 'text-bad' : 'text-muted'} aria-hidden="true" />;
 }
 
 /** Copy, with a short check mark as confirmation. */
@@ -287,9 +218,9 @@ function CodeBlock({ lang, s, tok }: { lang?: string; s: string; tok?: Token[] }
   const [copied, setCopied] = useState(false);
   const copy = () => navigator.clipboard.writeText(s).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
   return (
-    <div className="overflow-hidden rounded-xl border border-line bg-code shadow-[var(--card-shadow)]">
+    <div className="overflow-hidden rounded-xl border border-line bg-code">
       <div className="flex h-8 items-center justify-between border-b border-line bg-fill/60 pr-1.5 pl-3 text-xs text-muted">
-        <span className="font-mono text-[11.5px]">{lang || 'code'}</span>
+        <span className="font-mono text-xs">{lang || 'code'}</span>
         <span className="flex items-center gap-0.5">
         <WrapToggle />
         <button type="button" onClick={copy} className="inline-flex h-6 items-center gap-1 rounded-md px-2 transition-colors hover:bg-raised hover:text-text">
@@ -306,7 +237,7 @@ function CodeBlock({ lang, s, tok }: { lang?: string; s: string; tok?: Token[] }
 }
 
 // Memoised: a piece of a streamed reply brings the same blocks again but for the last (logic.ts `share`).
-const Blocks = memo(function Blocks({ blocks, bare }: { blocks: Block[]; bare?: boolean }) {
+export const Blocks = memo(function Blocks({ blocks, bare }: { blocks: Block[]; bare?: boolean }) {
   return <div className={bare ? undefined : 'prose'}>{blocks.map((b, i) => <OneBlock key={i} b={b} />)}</div>;
 });
 
@@ -352,19 +283,15 @@ const OneBlock = memo(function OneBlock({ b }: { b: Block }): ReactNode {
 /** Lines of a diff, command or call; long lines follow the app-wide Wrap choice. */
 export function Lines({ lines, className, wrap: forceWrap }: { lines: Line[]; className?: string; wrap?: boolean }) {
   const wrap = useApp(s => s.wrap) || forceWrap;
-  return <pre className={cx('mono-block', wrap && 'wrap', className)}>{lines.map((l, i) => <span key={i} className={l.kind ?? undefined}>{l.text || ' '}</span>)}</pre>;
+  return <pre className={cx('mono-block', wrap && 'wrap', className)}>{lines.map((l, i) => <span key={i} className={l.kind ?? undefined}><DiffText l={l} /></span>)}</pre>;
 }
 
 export function PlanList({ plan, live }: { plan: NonNullable<ToolEvent['args']>['plan']; live?: boolean }) {
   return (
-    <ol className="flex flex-col gap-1 text-sm">
+    <ol className="flex flex-col gap-2 text-sm">
       {(plan ?? []).map((p, i) => (
-        <li key={i} className={cx('flex items-start gap-2.5', p.status === 'completed' && 'text-muted', p.status === 'in_progress' && 'font-medium')}>
-          <span className="mt-[3px] flex size-3.5 shrink-0 items-center justify-center">
-            {p.status === 'completed' ? <Check size={14} className="text-ok" strokeWidth={2.5} />
-              : p.status === 'in_progress' ? <span className={cx('size-2.5 rounded-full border-2 border-accent', live && 'border-t-transparent spin')} />
-              : <span className="size-2.5 rounded-full border-[1.5px] border-line-2" />}
-          </span>
+        <li key={i} className={cx('flex items-start gap-2.5', p.status === 'completed' && 'text-muted', p.status === 'in_progress' && 'font-semibold')}>
+          <StatusMark status={p.status === 'completed' ? 'ok' : p.status === 'in_progress' && live ? 'work' : 'todo'} size={14} className="mt-0.5" />
           <span className="min-w-0">{p.step}</span>
         </li>
       ))}
@@ -372,29 +299,35 @@ export function PlanList({ plan, live }: { plan: NonNullable<ToolEvent['args']>[
   );
 }
 
-const Step = memo(function Step({ t }: { t: ToolEvent }) {
+/** Exit codes other than 0, in the step's result. */
+const FAILED_EXIT = /^exit (?!0$)/;
+
+const Step = memo(function Step({ t, at }: { t: ToolEvent; at?: number }) {
   const Icon = TOOL_ICONS[t.name] ?? Wrench;
   const plan = t.name === 'update_plan' && Array.isArray(t.args?.plan) ? t.args.plan : null;
   const openable = !!t.detail || !!plan;
-  const bad = !t.ok && !stoppedStep(t);
+  const diff = /^\+(\d+) [−-](\d+)$/.exec(t.summary ?? '');
+  const open = useApp(s => !!t.waits && Object.values(s.asks).some(list => list.some(a => a.waits === t.waits)));
+  const allowed = useApp(s => !!t.waits && s.allowed.includes(t.waits));
+  const bad = !t.ok && !t.waits && !stoppedStep(t) && !deniedStep(t);
   const head = (
-    <span className="flex h-7 min-w-0 items-center gap-2.5 text-sm">
+    <span className="flex h-[30px] min-w-0 items-center gap-2.5 text-sm">
       <span className="flex w-4 shrink-0 justify-center"><Icon size={14} className={bad ? 'text-bad' : 'text-muted'} /></span>
-      <span className={cx('shrink-0 font-medium', bad ? 'text-bad' : t.ok ? 'text-text' : 'text-muted')}>{stepVerb(t)}</span>
-      <span className={cx('min-w-0 truncate text-xs text-muted', t.name !== 'update_plan' && 'translate-y-px font-mono')}>{stepArg(t)}</span>
-      <span className="ml-auto shrink-0 pl-3 text-xs text-muted tabular-nums">{stepSummary(t)}</span>
-      {openable && <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" />}
+      <span className={cx('shrink-0 font-medium', bad ? 'text-bad' : t.ok ? 'text-text' : 'text-text-2')}>{stepVerb(t)}</span>
+      <span className={cx('min-w-0 truncate text-text-2', t.name !== 'update_plan' && 'font-mono text-[12.5px]')}>{stepArg(t)}</span>
+      <span className={cx('ml-auto shrink-0 pl-3 text-xs tabular-nums', t.waits && open ? 'font-medium text-accent' : t.ok && FAILED_EXIT.test(t.summary ?? '') ? 'text-bad' : 'text-muted')}>{t.ok && diff ? <Lined add={+diff[1]} del={+diff[2]} /> : stepSummary(t, open, allowed)}</span>
+      {openable ? <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" /> : <span className="w-3.5 shrink-0" />}
     </span>
   );
   // What a look showed Gemini stays in view under its step; the answer opens like any detail.
   const images = t.images?.length ? <LookStrip images={t.images} what={stepArg(t)} /> : null;
-  if (!openable) return <li data-step className="-mx-2 px-2">{head}{images}<Steered t={t} /></li>;
+  if (!openable) return <li data-step={at ?? ''} className="-mx-2 px-2">{head}{images}<Steered t={t} /></li>;
   return (
-    <li data-step className="-mx-2">
+    <li data-step={at ?? ''} className="-mx-2">
       <details className="group">
         <summary className="list-none rounded-lg px-2 hover:bg-fill [&::-webkit-details-marker]:hidden">{head}</summary>
         <div className="mt-1 mb-2 pl-[34px]">
-          {plan ? <PlanList plan={plan} /> : <Lines lines={detailLines(t)} className="max-h-90" />}
+          {plan ? <PlanList plan={plan} /> : <Lines lines={stepLines(t)} className="max-h-90" />}
         </div>
       </details>
       {images && <div className="px-2">{images}</div>}
@@ -407,10 +340,10 @@ const Step = memo(function Step({ t }: { t: ToolEvent }) {
  *  Gemini did after this line is its answer to the steer (Codex keeps the same order). */
 function SteerMark({ text, after }: { text: string; after?: number }) {
   return (
-    <p data-steer className="my-1 flex min-w-0 items-start gap-2 rounded-lg bg-fill/70 py-1.5 pr-2.5 pl-2 text-[13px] leading-snug">
+    <p data-steer className="my-1.5 ml-auto flex w-fit max-w-[560px] min-w-0 items-start gap-2 rounded-[14px] rounded-br-[4px] bg-raised px-3 py-2 text-sm">
       <CornerDownRight size={13} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />
       <span className="min-w-0 break-words whitespace-pre-wrap">
-        <span className="text-muted">{after ? `You steered after step ${after}: ` : 'You steered here: '}</span>{text}
+        <span className="text-muted">{after ? `You added after step ${after}: ` : 'You added: '}</span>{text}
       </span>
     </p>
   );
@@ -418,7 +351,49 @@ function SteerMark({ text, after }: { text: string; after?: number }) {
 
 function Steered({ t }: { t: ToolEvent }) {
   const items = (t.steered ?? []).filter(m => typeof m?.text === 'string' && m.text.trim());
-  return items.length ? <div className="pl-[26px]">{items.map((m, i) => <SteerMark key={m.id ?? i} text={m.text} />)}</div> : null;
+  return items.length ? <div>{items.map((m, i) => <SteerMark key={m.id ?? i} text={m.text} />)}</div> : null;
+}
+
+/** Steps that only look at the project. */
+const LOOKS = new Set(['list_files', 'read_file', 'read_many_files', 'glob', 'grep_search', 'list_context_folders']);
+type Piece = { blocks: Block[]; at: number } | { step: number; at: number } | { looks: number[]; at: number };
+
+/** Three or more looks in a row become one line, so what Gemini changed and ran stands out. `apart`: none do. */
+function pieces(work: NonNullable<Message['segments']>['work'], tools: ToolEvent[], apart: boolean): Piece[] {
+  const out: Piece[] = [];
+  let run: Extract<Piece, { step: number }>[] = [];
+  const flush = () => { out.push(...(run.length > 2 && !apart ? [{ looks: run.map(x => x.step), at: run[0].at }] : run)); run = []; };
+  work.forEach((w, at) => {
+    if ('blocks' in w) { flush(); out.push({ blocks: w.blocks, at }); return; }
+    const t = tools[w.tool];
+    if (!t) return;
+    if (t.ok && LOOKS.has(t.name) && !t.steered?.length) run.push({ step: w.tool, at }); else { flush(); out.push({ step: w.tool, at }); }
+  });
+  flush();
+  return out;
+}
+
+/** "Read 4 files, searched twice": looks in a row, each of them a click away. */
+function Looked({ steps, tools, live }: { steps: number[]; tools: ToolEvent[]; live: boolean }) {
+  const n = (...names: string[]) => steps.filter(i => names.includes(tools[i].name)).length;
+  const files = n('read_file') + steps.filter(i => tools[i].name === 'read_many_files').reduce((k, i) => k + (Array.isArray(tools[i].args?.files) ? (tools[i].args!.files as unknown[]).length : 1), 0);
+  const searches = n('glob', 'grep_search'), lists = n('list_files', 'list_context_folders');
+  const said = [files && `read ${files} ${files === 1 ? 'file' : 'files'}`, searches && `searched ${searches === 1 ? 'once' : searches === 2 ? 'twice' : `${searches} times`}`,
+    lists && `listed ${lists} ${lists === 1 ? 'folder' : 'folders'}`].filter(Boolean).join(', ');
+  return (
+    <li data-looks className="-mx-2">
+      <details className="group/looks">
+        <summary className="flex h-[30px] list-none items-center gap-2.5 rounded-lg px-2 text-sm hover:bg-fill [&::-webkit-details-marker]:hidden">
+          <span className="flex w-4 shrink-0 justify-center"><FolderSearch size={14} className="text-muted" aria-hidden="true" /></span>
+          <span className="shrink-0 font-medium">{said[0].toUpperCase() + said.slice(1)}</span>
+          {/* While it goes on, the last one says where Gemini looks now. */}
+          <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-muted">{live && stepArg(tools[steps.at(-1)!])}</span>
+          <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open/looks:rotate-90" aria-hidden="true" />
+        </summary>
+        <ul className="px-2 pl-[34px]">{steps.map(i => <Step key={i} t={tools[i]} at={i} />)}</ul>
+      </details>
+    </li>
+  );
 }
 
 /** While Gemini works, the newest steps stay in view and older ones gather into one row. */
@@ -427,41 +402,47 @@ const LIVE_TAIL = 3;
  *  looks for something in it). */
 function Work({ work, tools, live, all }: { work: NonNullable<Message['segments']>['work']; tools: ToolEvent[]; live: boolean; all: boolean }) {
   const [opened, setOpened] = useState(false);
+  const rows = pieces(work, tools, all);
+  const count = (p: Piece) => ('looks' in p ? p.looks.length : 'step' in p ? 1 : 0);
   // The first row shown: the third newest step, with the text that leads to it.
   let from = 0;
   if (live && !all && !opened) {
-    for (let i = work.length - 1, n = 0; i >= 0 && n < LIVE_TAIL; i--) if ('tool' in work[i] && ++n === LIVE_TAIL) from = i;
-    while (from > 0 && 'blocks' in work[from - 1]) from--;
+    for (let i = rows.length - 1, n = 0; i >= 0 && n < LIVE_TAIL; i--) if (count(rows[i]) && ++n === LIVE_TAIL) from = i;
+    while (from > 0 && 'blocks' in rows[from - 1]) from--;
   }
-  const hidden = work.slice(0, from).filter(w => 'tool' in w).length;
+  const hidden = rows.slice(0, from).reduce((n, p) => n + count(p), 0);
   if (!hidden) from = 0;
   return (
-    <ul className="mb-1 flex flex-col">
+    <ul className="mt-1.5 flex flex-col">
       {hidden > 0 && (
         <li className="-mx-2">
-          <button type="button" onClick={() => setOpened(true)} className="flex h-7 w-full items-center gap-2.5 rounded-lg px-2 text-sm text-muted hover:bg-fill">
-            <span className="flex w-4 justify-center"><ChevronRight size={13} /></span>{hidden} earlier {hidden === 1 ? 'step' : 'steps'}
+          <button type="button" onClick={() => setOpened(true)} className="flex h-[30px] w-full items-center gap-2.5 rounded-lg px-2 text-sm text-muted hover:bg-fill hover:text-text">
+            <span className="flex w-4 justify-center"><History size={14} aria-hidden="true" /></span>{hidden} earlier {hidden === 1 ? 'step' : 'steps'}
           </button>
         </li>
       )}
-      {work.slice(from).map((w, i) => ('tool' in w
-        ? tools[w.tool] && <Step key={i + from} t={tools[w.tool]} />
-        : <li key={i + from} data-between className="py-1 pl-[26px]"><Blocks blocks={w.blocks} /></li>))}
+      {rows.slice(from).map(p => ('blocks' in p ? <li key={p.at} data-between className="py-2.5"><Blocks blocks={p.blocks} /></li>
+        : 'looks' in p ? <Looked key={p.at} steps={p.looks} tools={tools} live={live && p === rows.at(-1)} /> : <Step key={p.at} t={tools[p.step]} at={p.step} />))}
     </ul>
   );
 }
 
 const HANDOFF_WHY: Record<Handoff['reason'], string> = {
-  auto: 'This chat passed your Long chats setting',
-  compact: 'You asked for a fresh conversation with /compact',
+  auto: 'This chat reached the length set in Settings',
+  compact: 'You asked for it',
   account: 'This chat moved to another Google account',
   fork: 'You continued an earlier chat here',
-  rewind: 'You rewound this chat to an earlier turn',
+  rewind: 'You went back to an earlier point in this chat',
 };
 
 const DETACHED_WHY: Record<Detached, string> = {
   bin: 'You brought this chat back, and its earlier conversation was deleted',
   import: 'This chat came from another copy of Progravity',
+};
+
+const HANDOFF_TITLE: Record<Handoff['reason'], string> = {
+  auto: 'Chat memory shortened', compact: 'Chat memory shortened', account: 'Moved to another Google account',
+  fork: 'Continued from an earlier chat', rewind: 'Went back to an earlier point',
 };
 
 /** Where a chat's next Gemini conversation starts: Gemini got a summary instead of the whole chat. */
@@ -470,12 +451,12 @@ function HandoffDivider({ h }: { h: Handoff }) {
     <section data-handoff aria-label="New Gemini conversation" className="my-7">
       <div className="flex items-center gap-3 text-xs">
         <span className="h-px flex-1 bg-line" />
-        <span className="flex items-center gap-1.5 font-medium text-text-2"><Info size={13} className="text-muted" aria-hidden="true" />New Gemini conversation</span>
+        <span className="flex items-center gap-1.5 font-medium text-text-2"><History size={13} className="text-muted" aria-hidden="true" />{h.detached || h.recovered ? 'New Gemini conversation' : HANDOFF_TITLE[h.reason]}</span>
         <span className="h-px flex-1 bg-line" />
       </div>
       <details className="group mx-auto mt-1.5 w-fit max-w-full text-xs text-muted">
         <summary className="flex list-none items-center justify-center gap-1 rounded-md px-1.5 hover:text-text [&::-webkit-details-marker]:hidden">
-          {h.detached ? DETACHED_WHY[h.detached] : h.recovered ? 'Progravity could not resume the previous Gemini conversation' : `${HANDOFF_WHY[h.reason]} at about ${tokenCount(h.tokens)} tokens`}. Gemini got a summary of about {tokenCount(h.preamble_tokens)} tokens{h.snapshot ? ', with its own notes' : ''}.
+          {h.detached ? DETACHED_WHY[h.detached] : h.recovered ? 'Progravity could not continue the previous Gemini conversation' : `${HANDOFF_WHY[h.reason]} at about ${tokenCount(h.tokens)} tokens`}. Gemini goes on from a summary of about {tokenCount(h.preamble_tokens)} tokens{h.snapshot ? ', with its own notes' : ''}.
           <ChevronRight size={13} className="shrink-0 transition-transform group-open:rotate-90" />
         </summary>
         <pre className="mono-block mt-2 max-h-80 text-left whitespace-pre-wrap">{h.preamble}</pre>
@@ -489,9 +470,9 @@ function HandoffDivider({ h }: { h: Handoff }) {
  *  an error): always this one mark, so it never reads as Gemini's words. `bad`: something failed. */
 export function AppNote({ children, tone = 'muted', className, action }: { children: ReactNode; tone?: 'muted' | 'bad'; className?: string; action?: ReactNode }) {
   return (
-    <div data-app-note className={cx('flex flex-wrap items-center gap-x-3 gap-y-1 text-xs', tone === 'bad' ? 'text-bad' : 'text-muted', className)}>
-      <p className="flex min-w-0 flex-1 items-start gap-1.5 leading-snug">
-        <Info size={13} className="mt-[1.5px] shrink-0" aria-hidden="true" /><span className="sr-only">Progravity: </span>
+    <div data-app-note className={cx('flex flex-wrap items-center gap-x-3 gap-y-1 text-sm', tone === 'bad' ? 'text-bad' : 'text-muted', className)}>
+      <p className="flex min-w-0 flex-1 items-start gap-2.5">
+        <span className="mt-0.5 flex w-4 shrink-0 justify-center"><Info size={14} aria-hidden="true" /></span><span className="sr-only">Progravity: </span>
         <span className="min-w-0">{children}</span>
       </p>
       {action}
@@ -508,7 +489,7 @@ function AgentsLeft() {
   // The button goes once they are stopping, so its focus goes to the message box first.
   const stop = () => { document.getElementById('prompt')?.focus(); void stopAgents(null); };
   return (
-    <AppNote className="mb-4" action={left.stop && <Button variant="ghost" className="h-7 px-2 text-xs" onClick={stop}><Square size={11} aria-hidden="true" />{left.stop}</Button>}>
+    <AppNote className="mb-4" action={left.paused ? <Button variant="ghost" className="btn-sm" onClick={() => { document.getElementById('prompt')?.focus(); void pauseAgents(false); }}><Play size={11} aria-hidden="true" />Continue</Button> : left.stop && <Button variant="ghost" className="btn-sm" onClick={stop}><Square size={11} aria-hidden="true" />{left.stop}</Button>}>
       <span role="status">{left.text}.{left.stop && next && ` ${next}`}</span>
     </AppNote>
   );
@@ -520,15 +501,10 @@ function ArchivedLine() {
   if (!chat) return null;
   const restore = () => { document.getElementById('prompt')?.focus(); void organizeChat({ archived: false }, chat); };
   return (
-    <AppNote className="mb-4" action={<Button variant="ghost" className="h-7 px-2 text-xs" onClick={restore}><ArchiveRestore size={12} aria-hidden="true" />Unarchive</Button>}>
+    <AppNote className="mb-4" action={<Button variant="ghost" className="btn-sm" onClick={restore}><ArchiveRestore size={12} aria-hidden="true" />Unarchive</Button>}>
       This chat is archived.
     </AppNote>
   );
-}
-
-/** The mark beside a turn: the one thing that moves while Gemini works, grey once settled. */
-export function TurnMark({ live }: { live: boolean }) {
-  return <span className={cx('turn-mark', live && 'live')} aria-hidden="true" />;
 }
 
 function LiveClock({ started }: { started: number }) {
@@ -591,25 +567,26 @@ function QuietLine({ started, heard, waits, onStop }: { started: number; heard: 
 function Quiet({ quiet, onStop }: { quiet: number; onStop: () => void }) {
   const [said] = useState(() => `${quietText(quiet)}. It may still answer, or you can stop and try again.`);
   return (
-    <p data-quiet className="mt-1 mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 pl-[26px] text-[13px] text-auto">
+    <div data-quiet className="mt-3 flex items-start gap-2.5 text-sm">
+      <StatusMark status="hold" className="mt-px" />
       <span role="status" className="sr-only">{said}</span>
-      <span aria-hidden="true">{quietText(quiet)}.</span>
-      <span aria-hidden="true" className="text-muted">It may still answer, or you can stop and try again.</span>
-      <Button variant="ghost" className="h-7 px-2 text-xs text-text" onClick={onStop}><Square size={11} aria-hidden="true" />Stop</Button>
-    </p>
+      <p aria-hidden="true" className="min-w-0 text-text">{quietText(quiet)}. <span className="text-muted">It may still answer, or you can stop and try again.</span></p>
+      <Button variant="ghost" className="btn-sm -my-1 text-text" onClick={onStop}><Square size={11} aria-hidden="true" />Stop</Button>
+    </div>
   );
 }
 
-function Countdown({ due }: { due?: number }) {
+function Countdown({ due, stays }: { due?: number; stays?: boolean }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!due) return;
     const id = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(id);
   }, [due]);
-  if (!due) return <p className="text-xs text-muted">Gemini waits less than a minute for this answer.</p>;
+  if (!due) return <>Gemini waits less than a minute for this answer.</>;
   const s = Math.max(0, Math.ceil((due - now) / 1000));
-  return <p className={cx('text-xs tabular-nums', s && s <= 15 ? 'text-auto' : 'text-muted')}>{s ? `Answer within ${s} s, or the call is not run.` : 'This approval expired, so the call was not run.'}</p>;
+  if (stays) return <span className="tabular-nums">{s ? `Gemini waits ${s} s for this. Later answers count too.` : 'Gemini goes on without this. Your answer still counts.'}</span>;
+  return <span className={cx('tabular-nums', s > 0 && s <= 15 && 'font-medium text-text')}>{s ? `Answer within ${s} s, or it does not run.` : 'Nobody answered in time, so it did not run.'}</span>;
 }
 
 /** A long text on the approval card: a box that scrolls until it is opened whole, and that always says how
@@ -644,10 +621,16 @@ function Clipped({ open, onOpen, onBelow, children }: { open: boolean; onOpen: (
   );
 }
 
+/** One thing to know before the answer, with a small sign of what it is about. */
+export function Fact({ icon: Icon, children, className, ...p }: { icon: LucideIcon; children: ReactNode; className?: string } & Record<`data-${string}`, unknown>) {
+  return <li {...p} className={cx('flex items-start gap-2.5', className)}><Icon size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" /><span className="min-w-0 break-words">{children}</span></li>;
+}
+
 /** Gemini's request to use a tool, asked here because Gemini's own page is hidden. */
 function AskCard({ ask }: { ask: ShownAsk }) {
   // The same call keeps its arguments' identity while a reason is typed.
-  const v = useMemo(() => askView(ask), [ask.id, ask.args]); // eslint-disable-line react-hooks/exhaustive-deps
+  const name = useApp(s => (ask.worker ? s.agents.find(a => a.handle === ask.worker)?.name : undefined));
+  const v = useMemo(() => askView(ask, name), [ask.id, ask.args, name]); // eslint-disable-line react-hooks/exhaustive-deps
   const plain = useApp(s => s.project === PLAIN);
   const [answered, setAnswered] = useState(false);
   const cardRef = useRef<HTMLElement>(null);
@@ -703,8 +686,7 @@ function AskCard({ ask }: { ask: ShownAsk }) {
     const th = document.getElementById('thread')?.getBoundingClientRect(), c = cardRef.current?.getBoundingClientRect();
     if (!th || !c) return;
     if (c.top >= th.top - 1 && c.top <= th.bottom) seen.current.top = true;
-    // Not under the notices above the message box, which cover the view's last lines.
-    if (c.bottom <= th.bottom - useApp.getState().stackRoom + 1 && c.bottom >= th.top) seen.current.end = true;
+    if (c.bottom <= th.bottom + 1 && c.bottom >= th.top) seen.current.end = true;
   };
   useEffect(() => {
     // After the thread's own scroll to a card that just arrived.
@@ -762,92 +744,108 @@ function AskCard({ ask }: { ask: ShownAsk }) {
     else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey && e.key !== ' ') document.getElementById('prompt')?.focus();
   };
   return (
-    <section ref={cardRef} data-ask data-approval data-answered={answered || undefined} onKeyDown={onKey} className="group/ask my-3.5 overflow-clip rounded-xl border border-auto/35 bg-surface shadow-[var(--shadow)]" aria-label={ask.worker ? `Approval needed for ${ask.worker}` : 'Approval needed'}>
-      <div className="flex items-center gap-2.5 border-b border-line bg-auto/[0.06] px-4 py-2.5">
-        <span className="flex size-6 items-center justify-center rounded-full bg-auto/15 text-auto"><Hand size={13} aria-hidden="true" /></span>
-        <h3 className="font-display text-[14.5px] font-semibold tracking-[-0.01em]">{v.title}</h3>
-      </div>
-      <div className="flex flex-col gap-2.5 px-4 py-3">
-        {v.path && <p className="font-mono text-xs break-all text-text-2">{v.path}</p>}
-        {v.session && <p className="font-mono text-xs text-text-2">command session {v.session}</p>}
+    <section ref={cardRef} data-ask data-approval data-answered={answered || undefined} onKeyDown={onKey} className="ask my-4 overflow-clip rounded-[14px] border text-sm" aria-label={ask.worker ? `Approval needed for ${ask.worker}` : 'Approval needed'}>
+      <div className="flex flex-col gap-3 px-5 pt-4 pb-4">
+        <h3 className="font-display text-md font-semibold tracking-[-0.01em] break-words">{v.title}</h3>
+        {v.purpose && <p data-purpose dir="auto" className="text-base break-words text-text"><span className="text-text-2">Gemini says: </span>{v.purpose}</p>}
+        {v.path && <p className="font-mono text-[12.5px] break-all text-text">{v.path}</p>}
+        {v.session && <p className="font-mono text-[12.5px] text-text-2">command session {v.session}</p>}
         {/* Always wrapped: a long command never hides its end (what follows && or a pipe) off to the side. */}
         {v.preview.length > 0 && <Clipped open={whole} onOpen={showWhole} onBelow={n => { below.current.preview = n; }}><Lines lines={v.preview} wrap /></Clipped>}
-        {v.workdir && <p className="font-mono text-xs break-all text-muted">in {v.workdir}</p>}
-        {v.starts && <p className="font-mono text-xs break-all text-muted">{v.starts}</p>}
-        {ask.new_programs?.length ? <p data-first-use className="text-sm break-words text-text-2">{firstUse(ask.new_programs, plain)}</p> : null}
-        {v.limit && <p className="text-xs text-muted">{v.limit}</p>}
-        {v.notes.map(n => <p key={n} className="text-sm font-semibold text-bad">{n}</p>)}
-        {v.remember && <p className="text-xs text-muted">Allow and remember runs this exact action without asking until it, or a file it reads, changes.</p>}
-        {!v.remember && v.held && v.suggestRule && <p className="text-xs text-muted">{ruleCoverage(v.suggestRule)}</p>}
+        <ul className="flex flex-col gap-2 text-text-2">
+          {v.notes.map(n => <Fact key={n} icon={TriangleAlert} className="font-medium text-text">{n}</Fact>)}
+          {v.workdir && <Fact icon={Folder}>Runs in <span className="font-mono text-[12.5px] break-all">{v.workdir}</span></Fact>}
+          {v.starts && <Fact icon={SquareTerminal}><span className="font-mono text-[12.5px] break-all">{v.starts}</span></Fact>}
+          {ask.new_programs?.length ? <Fact icon={Puzzle} data-first-use>{firstUse(ask.new_programs, plain)}</Fact> : null}
+          {v.limit && <Fact icon={Clock}>{v.limit}</Fact>}
+          {v.remember && <Fact icon={ListChecks}>Allow and remember runs this exact action without asking until it, or a file it reads, changes.</Fact>}
+          {!v.remember && v.held && v.suggestRule && <Fact icon={ListChecks}>{ruleCoverage(v.suggestRule, plain)}</Fact>}
+          {v.held && (ask.waits ? <Fact icon={Clock}>Gemini did not wait for this. When you allow it, Progravity runs it and tells Gemini.</Fact>
+            : <Fact icon={Clock}><Countdown due={ask.due} stays={ask.stays} /></Fact>)}
+        </ul>
         {v.rest.length > 0 && (
           <Clipped open={whole} onOpen={showWhole} onBelow={n => { below.current.rest = n; }}>
-            <ul className="px-3 py-2 font-mono text-xs break-all whitespace-pre-wrap text-text-2">
+            <ul className="px-3 py-2 font-mono text-[12.5px] break-all whitespace-pre-wrap text-text-2">
               {v.rest.map(r => <li key={r}>{r}</li>)}
             </ul>
           </Clipped>
         )}
         {v.held && (
-          <>
-            <details className="group text-xs">
-              <summary className="flex list-none items-center gap-1 text-muted hover:text-text [&::-webkit-details-marker]:hidden">
-                <ChevronRight size={13} className="transition-transform group-open:rotate-90" />Show the exact call
-              </summary>
-              <pre className="mono-block mt-2 max-h-65 px-3 py-2">{showUnseen(JSON.stringify(v.args, null, 2))}</pre>
-            </details>
-            <Countdown due={ask.due} />
-          </>
+          <details className="group">
+            <summary className="flex w-fit list-none items-center gap-1 rounded text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
+              <ChevronRight size={14} className="-ml-0.5 transition-transform group-open:rotate-90" aria-hidden="true" />Show the exact call
+            </summary>
+            <pre className="mono-block mt-2 max-h-65 px-3 py-2">{showUnseen(JSON.stringify(v.args, null, 2))}</pre>
+          </details>
         )}
-        {failed && <p role="alert" className="text-xs text-bad">{failed}</p>}
-        {again && !answered && <p role="status" className="text-xs text-muted">There was more to read, shown now. Press Ctrl+Enter again to allow it.</p>}
+        {failed && <p role="alert" className="text-bad">{failed}</p>}
+        {again && !answered && <p role="status" className="text-text">There was more to read, shown now. Press Ctrl+Enter again to allow it.</p>}
       </div>
       {whyOpen ? (
-        <form ref={whyForm} className="sticky bottom-0 flex flex-col gap-2 border-t border-line bg-fill px-4 py-2.5" onSubmit={e => { e.preventDefault(); void denyWithReason(); }}>
-          <label htmlFor={`why-${ask.id}`} className="text-xs text-text-2">Tell Gemini why, or what to do instead</label>
+        <form ref={whyForm} className="ask-foot sticky bottom-0 flex flex-col gap-2 border-t border-line px-5 py-3" onSubmit={e => { e.preventDefault(); void denyWithReason(); }}>
+          <label htmlFor={`why-${ask.id}`} className="font-medium">Tell Gemini why, or what to do instead</label>
           {/* Read-only, not disabled, while it is sent: a disabled field drops focus. */}
           <input ref={whyRef} id={`why-${ask.id}`} autoFocus={whyOpened.current} maxLength={500} value={why} readOnly={answered}
             onChange={e => { setWhy(e.target.value); setWhyError(''); }}
             aria-invalid={!!whyError} aria-describedby={whyError ? `why-error-${ask.id}` : undefined}
             placeholder="For example: use the test fixture instead of the real file"
-            className="h-8 rounded-lg border border-line bg-surface px-2.5 text-sm outline-none focus:border-accent" />
-          {whyError && <p id={`why-error-${ask.id}`} role="alert" className="text-xs text-bad">{whyError}</p>}
-          <div className="flex justify-end gap-2">
+            className="h-9 rounded-lg border border-line-2 bg-surface px-3 text-sm outline-none focus:border-accent" />
+          {whyError && <p id={`why-error-${ask.id}`} role="alert" className="text-bad">{whyError}</p>}
+          <div className="flex gap-2">
+            <Button type="submit" variant="you" disabled={answered || !why.trim()}>Deny and tell Gemini</Button>
             <Button variant="ghost" disabled={answered} onClick={closeWhy}>Cancel</Button>
-            <Button type="submit" disabled={answered || !why.trim()}>Deny and tell Gemini</Button>
           </div>
         </form>
       ) : (
       // Sticky: on a card taller than the view (long command, high zoom) the buttons stay reachable.
-      <div className="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 border-t border-line bg-fill px-4 py-2.5">
-        <Button ref={whyOpener} variant="ghost" className="mr-auto -ml-2 text-xs" disabled={answered} onClick={() => { whyOpened.current = true; setWhy(''); }}><MessageSquareText size={13} aria-hidden="true" />Deny and tell Gemini why</Button>
-        <Button disabled={answered} onClick={() => void answer(false)} aria-keyshortcuts={first ? 'Escape' : undefined}>Deny{first && <kbd>Esc</kbd>}</Button>
+      <div className="ask-foot sticky bottom-0 flex flex-wrap items-center gap-2 border-t border-line px-5 py-3">
+        <Button variant="you" disabled={answered} onClick={() => void answer(true)} aria-keyshortcuts={first ? 'Control+Enter' : undefined}>{v.remember || (v.held && v.suggestRule) ? 'Allow once' : 'Allow'}{first && <kbd className="border-0! p-0!">Ctrl+Enter</kbd>}</Button>
         {v.remember && <Button disabled={answered} onClick={() => void answer(true, true)}>Allow and remember</Button>}
         {!v.remember && v.held && v.suggestRule && (
-          <Button disabled={answered} onClick={() => void answer(true, true)}>{v.suggestRule.label}</Button>
+          <Button className="max-w-full" disabled={answered} onClick={() => void answer(true, true)}><span className="truncate">{ruleLabel(v.suggestRule, plain)}</span></Button>
         )}
-        <Button variant="primary" disabled={answered} onClick={() => void answer(true)} aria-keyshortcuts={first ? 'Control+Enter' : undefined}>{v.remember || (v.held && v.suggestRule) ? 'Allow once' : 'Allow'}{first && <kbd className="border-on-primary/20 bg-on-primary/15 text-on-primary">Ctrl+Enter</kbd>}</Button>
+        <span className="ml-auto flex items-center">
+          <Button variant="ghost" className="text-bad hover:text-bad" disabled={answered} onClick={() => void answer(false)} aria-keyshortcuts={first ? 'Escape' : undefined}>Deny{first && <kbd>Esc</kbd>}</Button>
+          <IconButton ref={whyOpener} label="Deny and tell Gemini why" disabled={answered} onClick={() => { whyOpened.current = true; setWhy(''); }}><MessageSquareText size={15} /></IconButton>
+        </span>
       </div>
       )}
     </section>
   );
 }
 
-const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+/** To the second, for the record of how a message was sent. */
+const exactTime = (ms: number) => `${clock(ms)}:${String(new Date(ms).getSeconds()).padStart(2, '0')}`;
+/** When a reply ended: the time today, with its day before that. */
+const endedAt = (ms: number) => moment(ms).replace('today at ', '');
 
-/** The model and the mode a reply ran with: the mode in its own colour and icon, as in the composer.
- *  A finished reply's send record is its tooltip. */
-function ReplyMeta({ label, receipt }: { label: string; receipt?: TurnReceipt }) {
-  const { model, perm } = replyMeta(label);
-  const Icon = perm ? PERM_ICON[perm] : null;
-  const lines = receipt ? receiptLines(receipt, clock).join('\n') : '';
+/** Under a finished reply: the model and the mode it ran with, and when it ended. Its send record is the tooltip. */
+function ReplyMeta({ label, receipt, done }: { label?: string; receipt?: TurnReceipt; done?: number }) {
+  const { model, perm } = label ? replyMeta(label) : { model: '', perm: null };
+  const said = [model, perm && PERMS[perm].label, done && endedAt(done)].filter(Boolean).join(', ');
+  if (!said) return null;
+  const lines = receipt ? receiptLines(receipt, exactTime).join('\n') : '';
   // With a send record it takes focus, so the keyboard opens the same tooltip and a screen reader reads it.
   const meta = (
-    <span data-meta tabIndex={receipt ? 0 : undefined} aria-label={receipt ? `${[model, perm && PERMS[perm].label].filter(Boolean).join(', ')}. ${lines}` : undefined}
-      className="flex min-w-0 items-center gap-2.5 rounded-sm text-xs font-normal text-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
-      {model && <span className="min-w-0 truncate">{model}</span>}
-      {perm && Icon && <span className={cx('inline-flex items-center gap-1', PERM_TONE[perm])}><Icon size={12} />{PERMS[perm].label}</span>}
-    </span>
+    <span data-meta tabIndex={receipt ? 0 : undefined} aria-label={receipt ? `${said}. ${lines}` : undefined}
+      className={cx('min-w-0 truncate rounded-sm text-xs text-muted tabular-nums', perm === 'full_access' && 'text-bad')}>{said}</span>
   );
   return receipt ? <Tip label={lines}>{meta}</Tip> : meta;
+}
+
+/** What is safe after a reply that did not finish, from its own steps. */
+function keptText(m: { tools?: ToolEvent[]; undone?: Message['undone'] }, undo?: boolean): string {
+  const tools = m.tools ?? [], files = changedFiles([m as Message]).length;
+  if (!files && replyFiles(m as Message).length) return 'Its file edits were undone. Its steps are kept.';
+  if (files) return `${files === 1 ? 'The file it changed is' : `The ${files} files it changed are`} saved${undo ? ', and you can undo that below' : ''}.`;
+  return tools.some(t => t.ok && (t.name === 'exec_command' || t.name === 'run_action')) ? 'The steps it finished are kept.' : tools.length ? 'It changed no files, and its steps are kept.' : 'Your message is kept.';
+}
+
+/** An error's first sentence as the title, the rest under it. */
+function titled(text: string): { title: string; more: string } {
+  const at = /[.!?](?=\s)/.exec(text)?.index;
+  if (text.length > 90 && (at == null || at > 90)) return { title: 'This reply did not finish', more: text };
+  return at == null ? { title: text.replace(/\.$/, ''), more: '' } : { title: text.slice(0, at + 1).replace(/\.$/, ''), more: text.slice(at + 1).trim() };
 }
 
 // Memoised: while a reply streams, only the live turn renders again, not the whole chat.
@@ -903,80 +901,99 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
   const delivery = m.receipt?.delivery;
   // The app's own message about background work is not the user's to send again: Gemini goes on from it.
   const next = last ? (prompt && !prompt.wake ? nextAction(m) : 'Continue') : null;
+  // The usage limit cut it off, and the app goes on with it by itself.
+  const goesOn = useApp(s => (last && !live && !subagent && !!m.error && !!s.chat && !!s.wakes[s.chat]?.limit && !!s.input?.queue.some(afterLimit) ? s.queue?.held_until ?? 0 : null));
   const uncertain = !live && delivery === 'uncertain' && !!m.id && !subagent;
+  /** It ended before Gemini was done, for whatever reason but the user's own Stop. */
+  const short = !stopped && !uncertain && (cutOff || !!m.error);
+  const failed = !!m.error && goesOn == null && !stopped && !cutOff && !(uncertain && m.error === UNCERTAIN);
+  const again = (label: NextAction) => (label === 'Try again' && prompt
+    ? <Button variant="you" onClick={() => tryAgain(prompt)}><RotateCcw size={13} />Try again</Button>
+    : <Button variant="you" onClick={continueReply}><Play size={13} />Continue</Button>);
+  const turn = useRef<HTMLElement>(null);
+  /** Opens the fold at one step, with its output. */
+  const showStep = (step: number) => {
+    flushSync(() => setOverride(true));
+    const row = turn.current?.querySelector(`[data-step="${step}"]`);
+    row?.querySelector('details')?.setAttribute('open', '');
+    row?.scrollIntoView({ block: 'center' });
+    row?.querySelector('summary')?.focus({ preventScroll: true });
+  };
   return (
     <CiteSources.Provider value={m.sources ?? []}>
-    <article data-turn data-live={live || undefined} className="group/msg mb-8">
+    <article ref={turn} data-turn data-live={live || undefined} className="group/msg mb-9">
       {m.account_note && <AppNote className="mb-2">{m.account_note}</AppNote>}
       {hasWork && (
-        // The whole row folds and unfolds (the button's ::after covers it), but the model and mode sit
-        // beside the button, not in it: they take focus for their send record, and a focusable inside
-        // a button is lost to Narrator. The row shows the button's focus ring.
-        <div className="relative -mx-2 flex h-8 w-[calc(100%+16px)] min-w-0 items-center gap-2.5 rounded-lg px-2 text-sm hover:bg-fill has-[[data-fold]:focus-visible]:outline-2 has-[[data-fold]:focus-visible]:outline-offset-2 has-[[data-fold]:focus-visible]:outline-accent">
-          <button type="button" data-fold aria-expanded={open} onClick={() => setOverride(!open)}
-            className="flex min-w-0 flex-1 items-center gap-2.5 text-left outline-none after:absolute after:inset-0 after:rounded-lg">
-            <TurnMark live={live} />
-            {waiting ? <span className="shrink-0 font-semibold text-auto">Waiting for you</span>
-              : live ? <span className="gem-text shrink-0 font-semibold tabular-nums">Working{m.started ? <> for <LiveClock started={m.started} /></> : null}</span>
-              : <span className="shrink-0 font-semibold tabular-nums">{workTitle(tools, took, stopped, cutOff)}</span>}
-            {what && <span className="min-w-0 truncate text-muted">{what}</span>}
-          </button>
-          {open && m.mode && <span className="relative z-[1] flex min-w-0 shrink pl-1"><ReplyMeta label={m.mode} receipt={live ? undefined : m.receipt} /></span>}
-          <ChevronRight size={14} aria-hidden="true" className={cx('pointer-events-none shrink-0 text-muted transition-transform', open && 'rotate-90')} />
-        </div>
+        // While Gemini works, the line stays at the top of the view: how long, and the way to fold the steps.
+        <button type="button" data-fold aria-expanded={open} onClick={() => setOverride(!open)}
+          className={cx('-mx-2 flex h-8 w-[calc(100%+16px)] min-w-0 items-center gap-2.5 rounded-lg px-2 text-left text-sm', live ? 'sticky top-0 z-[2] bg-panel hover:bg-raised' : 'hover:bg-fill')}>
+          <StatusMark status={waiting ? 'you' : live ? 'work' : stopped || uncertain || goesOn != null ? 'hold' : short ? 'bad' : 'ok'} className={cx(!live && !waiting && (!short || goesOn != null) && 'text-muted!')} />
+          {waiting ? <span className="shrink-0 font-semibold text-accent">Waiting for you</span>
+            : live ? <span className="shrink-0 font-semibold text-work tabular-nums">Working{m.started ? <> for <LiveClock started={m.started} /></> : null}</span>
+            : <span className="shrink-0 font-medium text-text-2 tabular-nums">{workTitle(tools, took, stopped, short)}</span>}
+          {what && <span className="min-w-0 truncate text-muted">{what}</span>}
+          <ChevronRight size={14} aria-hidden="true" className={cx('shrink-0 text-muted transition-transform', open && 'rotate-90')} />
+        </button>
       )}
-      {!live && (open || !hasWork) && <div className={cx(hasWork ? 'pl-[26px]' : 'mb-1.5')}><Searched m={m} /></div>}
+      {!live && (open || !hasWork) && <Searched m={m} />}
       {open && work.length > 0 && <Work work={work} tools={tools} live={live} all={found} />}
       {/* A shut fold still shows what the user said while Gemini worked, and after which step. */}
-      {!open && steers.length > 0 && <div className="pl-[26px]">{steers.map((x, i) => <SteerMark key={i} text={x.text} after={x.after} />)}</div>}
-      {live && m.reconnecting && !waiting && <p role="status" className="pl-[26px] text-[13px] text-muted">Connection interrupted. Reconnecting to the same reply…</p>}
+      {!open && steers.map((x, i) => <SteerMark key={i} text={x.text} after={x.after} />)}
+      {live && m.reconnecting && !waiting && <p role="status" className="mt-2 text-sm text-text-2">The connection dropped. Reconnecting to the same reply. Nothing is sent twice.</p>}
       {/* One line at every length. No live region: screen readers hear the announcements, not every thought. */}
       {now && (
-        <p data-now className="flex min-w-0 gap-2 pl-[26px] text-[13px]">
-          <span className={cx('gem-text font-medium', thought && 'shrink-0')}>{now}</span>
-          {thought && <span data-thought dir="auto" className="min-w-0 truncate text-muted">{thought}</span>}
+        <p data-now className="mt-1.5 flex min-w-0 gap-2 pl-[26px] text-sm">
+          <span className={cx('font-medium text-work', thought && 'shrink-0')}>{now}</span>
+          {thought && <span data-thought dir="auto" className="min-w-0 truncate text-text-2">{thought}</span>}
         </p>
       )}
-      {/* Under an open fold with text between steps, a wider gap sets the answer apart from that text. */}
-      {parsedReview.blocks.length > 0 && <div data-answer className={cx(hasWork && 'pl-[26px]', hasWork && (open && seg ? 'mt-5' : 'mt-1.5'))}><Blocks blocks={parsedReview.blocks} /></div>}
-      {!live && !!m.sources?.length && <Sources sources={m.sources} className={cx('mt-3', hasWork && 'pl-[26px]')} />}
+      {parsedReview.blocks.length > 0 && <div data-answer className={cx(hasWork && (open ? 'mt-5' : 'mt-2.5'))}><Blocks blocks={parsedReview.blocks} /></div>}
+      {!subagent && <ReplyThreads m={m} />}
+      {!live && !!m.sources?.length && <Sources sources={m.sources} className="mt-4" />}
       {/* A deep research's plan, progress and report stay in view under its reply, whatever the fold. */}
-      {!live && m.id && tools.filter(t => t.name === 'deep_research' && t.research).map(t => <div key={t.research!.id} className={cx(hasWork && 'pl-[26px]')}><ResearchCard reply={m.id!} ev={t} /></div>)}
-      {(parsedReview.cleanReview || parsedReview.findings.length > 0) && <div className={cx(hasWork && 'pl-[26px]')}><FindingCards findings={parsedReview.findings} cleanReview={parsedReview.cleanReview} /></div>}
-      {live && m.offer && <div className={cx(hasWork && 'pl-[26px]')}><LimitCard offer={m.offer} /></div>}
+      {!live && m.id && tools.filter(t => t.name === 'deep_research' && t.research).map(t => <ResearchCard key={t.research!.id} reply={m.id!} ev={t} />)}
+      {(parsedReview.cleanReview || parsedReview.findings.length > 0) && <FindingCards findings={parsedReview.findings} cleanReview={parsedReview.cleanReview} />}
+      {live && m.offer && <LimitCard offer={m.offer} />}
       {live && m.ask ? <Safe key={String(m.ask.id)} what="approval"><AskCard ask={m.ask} /></Safe> : null}
       {live && !m.reconnecting && onStop && m.started != null && <QuietLine started={m.started} heard={m.heard ?? 0} waits={waiting} onStop={onStop} />}
-      {live && m.note && <AppNote className="mt-2 pl-[26px]">{m.note}</AppNote>}
+      {live && m.note && <AppNote className="mt-3">{m.note}</AppNote>}
       {/* Gemini's own skills apply to Progravity chats too (live 2026-12-19), so say when one did. */}
-      {!live && m.skills && <AppNote className={cx('mt-2', hasWork && 'pl-[26px]')}>Gemini also used a skill from your Google account for this reply. You can turn skills off in Gemini under Customize, Skills.</AppNote>}
-      {cutOff && (
-        <AppNote className={cx('mt-1', hasWork && 'pl-[26px]')} action={last && <Button variant="ghost" className="h-7 px-2 text-xs" onClick={continueReply}><Play size={12} />Continue</Button>}>
-          {m.error ?? 'The app closed before Gemini finished this reply.'}
-        </AppNote>
-      )}
+      {!live && m.skills && <AppNote className="mt-3">Gemini also used a skill from your Google account for this reply. You can turn skills off in Gemini under Customize, Skills.</AppNote>}
+      {cutOff && goesOn == null && (last
+        ? <Trouble data-app-note status="bad" label="Reply cut off" title={(m.error ?? 'The app closed before Gemini finished this reply.').replace(/\.$/, '')} safe={keptText(m, undo)} actions={again('Continue')} />
+        : <AppNote className="mt-3">{m.error ?? 'The app closed before Gemini finished this reply.'}</AppNote>)}
       {stopped && (
-        <AppNote className="mt-1 pl-[26px]" action={last && <Button variant="ghost" className="h-7 px-2 text-xs" onClick={continueReply}><Play size={12} />Continue</Button>}>
-          You stopped this reply.
-        </AppNote>
+        <AppNote className="mt-3" action={last && <Button className="btn-sm" onClick={continueReply}><Play size={12} />Continue</Button>}>You stopped this reply.</AppNote>
       )}
-      {m.error && !stopped && !cutOff && !(uncertain && m.error === UNCERTAIN) && (
-        <div data-error data-app-note className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-bad/30 bg-bad/8 py-2 pr-2 pl-3.5 text-sm text-bad">
-          <p className="flex min-w-0 flex-1 items-start gap-2 py-0.5"><Info size={14} className="mt-[3px] shrink-0" aria-hidden="true" /><span className="sr-only">Progravity: </span><span className="min-w-0">{failureText(m.error, next)}</span></p>
-          {/* One way on from a failed last reply: pick up its work, or ask the same again. The text names the same one. */}
-          {next && (next === 'Try again' && prompt
-            ? <Button variant="ghost" className="h-7 px-2 text-xs text-text" onClick={() => tryAgain(prompt)}><RotateCcw size={12} />Try again</Button>
-            : <Button variant="ghost" className="h-7 px-2 text-xs text-text" onClick={continueReply}><Play size={12} />Continue</Button>)}
+      {goesOn != null && (
+        <Trouble data-app-note status="hold" label="Usage limit" title="Gemini reached its usage limit" safe={keptText(m, undo)}
+          actions={<Button onClick={() => { document.getElementById('prompt')?.focus(); cancelAfterLimit(); }}>Do not continue</Button>}>
+          <p>This continues by itself {goesOn ? resetTime(goesOn) : 'when the limit resets'}.</p>
+        </Trouble>
+      )}
+      {failed && (() => {
+        const { title, more } = titled(failureText(m.error!, next));
+        // One way on from a failed last reply: pick up its work, or ask the same again. The text names the same one.
+        return (
+          <Trouble data-error data-app-note status="bad" label="Reply failed" title={title} safe={next ? keptText(m, undo) : undefined} actions={next && again(next)}>
+            {more && <p>{more}</p>}
+          </Trouble>
+        );
+      })()}
+      {uncertain && <DeliveryCard m={m} prompt={typedText(prompt?.text ?? '')} files={prompt?.files?.length ?? 0} />}
+      {!live && delivery === 'marked_delivered' && <AppNote className="mt-3">You said that this message arrived.</AppNote>}
+      {!live && delivery === 'resent' && <AppNote className="mt-3">You sent this message again. The reply is below.</AppNote>}
+      {!live && <Receipt key={m.id} m={m} undo={!!undo && !!m.id} onStep={showStep} />}
+      {/* What Gemini waits for comes last, right above the message box: nothing under it pushes it out of view. */}
+      {request && <RequestCard req={request} />}
+      {step && <StepCard key={step.id} req={step} />}
+      {!live && (answer.length > 0 || m.mode) && (
+        <div className={cx('mt-2 -mb-6 -ml-1.5 flex h-[30px] items-center gap-0.5', !last && 'opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100')}>
+          {answer.length > 0 && <CopyAction text={blocksMarkdown(answer) + (m.sources?.length ? `\n\nSources:\n${m.sources.map((x, i) => `${i + 1}. ${mdLink(x.title, x.url)}`).join('\n')}` : '')} label="Copy reply" />}
+          {m.id && !subagent && <IconButton label="Go back to this point" onClick={() => openRewindDialog(undefined, m.id)}><History size={14} /></IconButton>}
+          <span className="ml-1.5 flex min-w-0"><ReplyMeta label={m.mode} receipt={m.receipt} done={m.done} /></span>
         </div>
       )}
-      {uncertain && <div className={cx(hasWork && 'pl-[26px]')}><DeliveryCard m={m} prompt={typedText(prompt?.text ?? '')} files={prompt?.files?.length ?? 0} /></div>}
-      {!live && delivery === 'marked_delivered' && <AppNote className="mt-1 pl-[26px]">You marked this message as delivered.</AppNote>}
-      {!live && delivery === 'resent' && <AppNote className="mt-1 pl-[26px]">You sent this message again; the reply is below.</AppNote>}
-      {!live && <div className={cx(hasWork && 'pl-[26px]')}><ReplyChanges m={m} /><ReplyChecks m={m} /></div>}
-      {!live && undo && m.id && <div className={cx(hasWork && 'pl-[26px]')}><UndoEdits key={m.id} m={m} /></div>}
-      {/* What Gemini waits for comes last, right above the message box: nothing under it pushes it out of view. */}
-      {request && <div className={cx(hasWork && 'pl-[26px]')}><RequestCard req={request} /></div>}
-      {step && <div className={cx(hasWork && 'pl-[26px]')}><StepCard key={step.id} req={step} /></div>}
-      {!live && answer.length > 0 && <div className={cx(HOVER_ACTIONS, '-mb-7 mt-1', hasWork && 'pl-[26px]', !hasWork && '-ml-1.5')}><CopyAction text={blocksMarkdown(answer) + (m.sources?.length ? `\n\nSources:\n${m.sources.map((x, i) => `${i + 1}. ${mdLink(x.title, x.url)}`).join('\n')}` : '')} label="Copy reply" /></div>}
     </article>
     </CiteSources.Provider>
   );
@@ -987,24 +1004,33 @@ const BangMessage = memo(function BangMessage({ m }: { m: Message }) {
   const pending = useApp(s => (data?.id ? s.pendingBangs.find(b => b.id === data.id) : undefined));
   const ok = data?.exit_code === 0;
   const output = data?.output ?? '';
+  const page = data?.page;
   return (
-    <section aria-label="Local shell command" className="my-4 overflow-hidden rounded-xl border border-line bg-surface">
-      <div className="flex flex-wrap items-center gap-2 border-b border-line bg-fill/60 px-3.5 py-2 text-xs">
-        <SquareTerminal size={13} className="shrink-0 text-accent" aria-hidden="true" />
-        <code className="min-w-0 flex-1 truncate font-mono text-text">! {m.text ?? ''}</code>
-        {data && (
-          <span className={cx('shrink-0 font-mono text-[11px] tabular-nums', ok ? 'text-ok' : 'text-bad')}>
+    <section aria-label={page ? 'From GitHub' : 'Local shell command'} className="card-surface my-5 overflow-hidden rounded-xl">
+      <div className="flex min-h-10 flex-wrap items-center gap-2 border-b border-line py-1.5 pr-1.5 pl-4 text-sm">
+        {page ? (
+          <button type="button" onClick={() => openLink(page)} className="flex min-w-0 flex-1 items-center gap-2 rounded text-left font-medium text-text hover:underline">
+            <GitPullRequest size={14} className="shrink-0 text-muted" aria-hidden="true" /><span className="min-w-0 truncate">{m.text ?? ''}</span><span className="sr-only">, opens on GitHub</span>
+          </button>
+        ) : (
+          <>
+            <SquareTerminal size={14} className="shrink-0 text-muted" aria-hidden="true" />
+            <code className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-text">! {m.text ?? ''}</code>
+          </>
+        )}
+        {data && !page && (
+          <span className={cx('shrink-0 font-mono text-xs tabular-nums', ok ? 'text-ok' : 'text-bad')}>
             {ok ? 'exit 0' : data.exit_code != null ? `exit ${data.exit_code}` : 'timed out'}
           </span>
         )}
-        {data && <span className="shrink-0 text-muted tabular-nums">{data.duration_ms < 1000 ? `${data.duration_ms} ms` : elapsed(data.duration_ms)}</span>}
+        {data && !page && <span className="shrink-0 text-muted tabular-nums">{data.duration_ms < 1000 ? `${data.duration_ms} ms` : elapsed(data.duration_ms)}</span>}
         {pending && (
           <button
             type="button"
             aria-pressed={pending.included}
             onClick={() => void toggleBangEntry(pending.id, !pending.included)}
-            className={cx('shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium transition-colors',
-              pending.included ? 'bg-accent/15 text-accent hover:bg-accent/25' : 'bg-raised text-muted hover:text-text')}
+            className={cx('shrink-0 rounded px-1.5 py-0.5 text-xs font-medium transition-colors',
+              pending.included ? 'bg-nav text-text' : 'text-muted hover:bg-fill hover:text-text')}
           >
             {pending.included ? 'In your next message' : 'Left out'}
           </button>
@@ -1012,12 +1038,12 @@ const BangMessage = memo(function BangMessage({ m }: { m: Message }) {
         {output && <CopyAction text={output} label="Copy output" />}
       </div>
       {output ? (
-        <pre className="max-h-60 overflow-auto bg-code px-3.5 py-2.5 font-mono text-xs leading-relaxed whitespace-pre-wrap text-text-2">
+        <pre className="max-h-60 overflow-auto bg-code px-4 py-3 font-mono text-[12.5px] leading-5 whitespace-pre-wrap text-text-2">
           {output}
           {data?.truncated && '\n[Output truncated.]'}
         </pre>
       ) : (
-        <p className="px-3.5 py-2 text-xs text-muted">No output.</p>
+        <p className="px-4 py-2.5 text-sm text-muted">No output.</p>
       )}
     </section>
   );
@@ -1031,7 +1057,7 @@ function HookRunsStrip({ runs }: { runs: HookRunEvent[] }) {
   if (!runs.length) return null;
   const trouble = (['blocked', 'error', 'timeout'] as const).flatMap(s => { const n = runs.filter(r => r.status === s).length; return n ? [`${n} ${HOOK_STATUS[s]}`] : []; });
   return (
-    <details className="group my-3 rounded-lg border border-line bg-fill/50 px-3 py-2 text-xs">
+    <details className="group my-3 rounded-xl border border-line px-4 py-2.5 text-sm">
       <summary className="flex list-none flex-wrap items-center gap-2 text-text-2 [&::-webkit-details-marker]:hidden">
         <ChevronRight size={12} className="shrink-0 transition-transform group-open:rotate-90" />
         <span className="font-medium">{runs.length === 1 ? '1 hook ran' : `${runs.length} hooks ran`}</span>
@@ -1041,12 +1067,12 @@ function HookRunsStrip({ runs }: { runs: HookRunEvent[] }) {
         {runs.map((r, idx) => (
           <li key={idx} className="flex flex-col gap-0.5">
             <div className="flex items-center gap-2">
-              <span className={cx('font-medium', r.status === 'ok' ? 'text-ok' : r.status === 'blocked' || r.status === 'timeout' ? 'text-bad' : 'text-auto')}>{HOOK_STATUS[r.status]}</span>
+              <span className={cx('font-medium', r.status === 'ok' ? 'text-ok' : 'text-bad')}>{HOOK_STATUS[r.status]}</span>
               <span className="text-text">{HOOK_EVENT[r.event]}{r.tool ? ` ${r.tool}` : ''}</span>
               <span className="text-muted">{r.command_label}</span>
               <span className="ml-auto text-muted tabular-nums">{r.duration_ms} ms</span>
             </div>
-            {r.output_preview && <pre className="max-h-24 overflow-auto rounded bg-code px-2 py-1 font-mono text-[11px] whitespace-pre-wrap text-text-2">{r.output_preview}</pre>}
+            {r.output_preview && <pre className="max-h-24 overflow-auto rounded bg-code px-2 py-1 font-mono text-xs whitespace-pre-wrap text-text-2">{r.output_preview}</pre>}
           </li>
         ))}
       </ul>
@@ -1054,11 +1080,24 @@ function HookRunsStrip({ runs }: { runs: HookRunEvent[] }) {
   );
 }
 
+/** The user's words. A long text (a pasted log) shows its start until it is opened, or while find in chat looks. */
+function Said({ text }: { text: string }) {
+  const [all, setAll] = useState(false);
+  const finding = useApp(s => s.find !== null);
+  const lines = text.split('\n').length, long = lines > 16 || text.length > 1500, cut = long && !all && !finding;
+  return (
+    <div className="max-w-[min(560px,90%)] rounded-2xl rounded-br-[4px] bg-raised px-4 py-2.5 text-base break-words whitespace-pre-wrap">
+      <div className={cx(cut && 'max-h-[264px] overflow-hidden')}>{text}</div>
+      {long && !finding && <button type="button" aria-expanded={all} onClick={() => setAll(!all)} className="mt-1.5 rounded text-sm font-medium text-text-2 hover:text-text">{all ? 'Show less' : lines > 16 ? `Show all ${lines} lines` : 'Show all of it'}</button>}
+    </div>
+  );
+}
+
 // Memoised like GeminiTurn: its hover actions must not render again for each streamed chunk.
 const UserMessage = memo(function UserMessage({ m }: { m: Message }) {
   if (m.wake) return <>{m.handoff && <HandoffDivider h={m.handoff} />}<WakeLine news={m.wake} /></>;
   return (
-    <div className="group/msg mb-5 flex flex-col items-end gap-1.5">
+    <div className="group/msg mb-7 flex flex-col items-end gap-1.5">
       {m.handoff && <div className="w-full"><HandoffDivider h={m.handoff} /></div>}
       {!!m.files?.length && (
         <ul aria-label="Attached files" className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
@@ -1074,9 +1113,9 @@ const UserMessage = memo(function UserMessage({ m }: { m: Message }) {
           })}
         </ul>
       )}
-      {m.text && <div className="max-w-[85%] rounded-[18px] rounded-br-md border border-line/80 bg-raised px-4 py-2.5 text-[14.5px] leading-relaxed break-words whitespace-pre-wrap shadow-[0_1px_2px_rgb(0_0_0/0.04)]">{typedText(m.text)}</div>}
+      {m.text && <Said text={typedText(m.text)} />}
       {m.text && (
-        <div className={cx(HOVER_ACTIONS, '-mt-1 -mb-3')}>
+        <div className={cx(HOVER_ACTIONS, '-mt-1 -mb-5')}>
           <IconButton label="Edit as new message" onClick={() => editAsNew(typedText(m.text!))}><Pencil size={14} /></IconButton>
           <CopyAction text={typedText(m.text)} label="Copy message" />
         </div>
@@ -1154,7 +1193,7 @@ function FindBar({ box, moved }: { box: RefObject<HTMLDivElement | null>; moved:
     CSS.highlights.set('find-now', now);
     if (!jump) return;
     const el = r.startContainer.parentElement;
-    el?.closest('details:not([open])')?.setAttribute('open', '');
+    for (let d = el?.closest('details:not([open])'); d; d = d.closest('details:not([open])')) d.setAttribute('open', '');
     // First any box inside the thread that scrolls on its own (a step's lines, code, a wide table),
     // then the thread, with the match a third of the way down.
     for (let b = el; b && b !== view; b = b.parentElement) {
@@ -1254,7 +1293,6 @@ export function Thread() {
   const finding = useApp(s => s.find !== null);
   const foundAt = useApp(s => s.foundAt);
   // Room under the last line for what shows above the message box; one pill fits without moving the thread.
-  const room = useApp(s => Math.max(52, s.stackRoom + 12));
   const near = useRef(true);
   // Where the thread stopped at a long answer's first line: that place is not the end, however close.
   const stopped = useRef<number | null>(null);
@@ -1300,6 +1338,8 @@ export function Thread() {
 
   // The open question or plan sits under the reply that asked it, else under the last reply.
   let asker = request ? messages.findIndex(m => m.role === 'gemini' && m.id === request.reply) : -1;
+  // An own `!` command may stand under the last reply.
+  const newest = messages.findLastIndex(m => m.role !== 'bang');
   if (request && asker < 0) asker = messages.findLastIndex(m => m.role === 'gemini');
   let stepAsker = step ? messages.findIndex(m => m.role === 'gemini' && m.id === step.reply) : -1;
   if (step && stepAsker < 0) stepAsker = messages.findLastIndex(m => m.role === 'gemini');
@@ -1312,10 +1352,12 @@ export function Thread() {
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
     <FindBar box={box} moved={onScroll} />
-    {/* Focusable, so the arrow and Page keys scroll the conversation; F6 lands here too. */}
+    {/* The scroll bar's room is kept on both sides, so the text stays in line with the message box with and without it.
+        Focusable, so the arrow and Page keys scroll the conversation; F6 lands here too.
+        The padding for scrolling keeps a control that takes the focus clear of the button back to the end. */}
     <div ref={box} onScroll={onScroll} data-region="conversation" tabIndex={0} role="region" aria-label="Conversation"
-      className="min-h-0 flex-1 overflow-y-auto outline-none focus-visible:shadow-[inset_0_0_0_2px_var(--accent)]" id="thread" style={{ scrollPaddingBottom: room }}>
-      <div data-thread-body className={cx('mx-auto max-w-[780px] px-8 max-[559px]:px-4', finding ? 'pt-16' : 'pt-6')} style={{ paddingBottom: room }}>
+      className="min-h-0 flex-1 scroll-pb-16 overflow-y-auto outline-none [scrollbar-gutter:stable_both-edges] focus-visible:shadow-[inset_0_0_0_2px_var(--accent)]" id="thread">
+      <div data-thread-body className={cx('mx-auto max-w-[772px] px-[14px] pb-12 max-[559px]:px-1.5', finding ? 'pt-16' : 'pt-5')}>
         {!!chat && earlier > 0 && <Earlier key={chat} chat={chat} total={earlier} target={foundAt} box={box} row={(m, prompt) => (
           <Safe what="message">{m.role === 'user' ? <UserMessage m={m} /> : m.role === 'bang' ? <BangMessage m={m} /> : <GeminiTurn m={m} live={false} prompt={prompt} />}</Safe>
         )} />}
@@ -1325,10 +1367,10 @@ export function Thread() {
           const place = { 'data-message': earlier + i, className: 'contents' };
           if (m.role === 'user') return <div key={key} {...place}><Safe what="message"><UserMessage m={m} /></Safe></div>;
           if (m.role === 'bang') return <div key={key} {...place}><Safe what="command"><BangMessage m={m} /></Safe></div>;
-          const isLive = running === chat && i === messages.length - 1 && !!live;
+          const isLive = running === chat && i === newest && !!live;
           return <div key={key} {...place}><Safe what="reply"><GeminiTurn m={isLive ? { ...m, ...live } : m} live={isLive} request={i === asker ? request : null} step={i === stepAsker ? step : null}
-            prompt={i === messages.length - 1 ? messages.findLast(p => p.role === 'user') : messages[i - 1]?.role === 'user' ? messages[i - 1] : undefined} undo={!!m.id && checkpoints.includes(m.id)}
-            last={i === messages.length - 1 && running !== chat} onStop={isLive ? stopTurn : undefined} /></Safe></div>;
+            prompt={i === newest ? messages.findLast(p => p.role === 'user') : messages[i - 1]?.role === 'user' ? messages[i - 1] : undefined} undo={!!m.id && checkpoints.includes(m.id)}
+            last={i === newest && running !== chat} onStop={isLive ? stopTurn : undefined} /></Safe></div>;
         })}
         <HookRunsStrip runs={hookRuns} />
         <AgentsLeft />

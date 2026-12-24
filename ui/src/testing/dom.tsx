@@ -20,6 +20,7 @@ function install() {
   (g.CSS as Record<string, unknown>).highlights ??= new Map();
   g.Highlight ??= class { priority = 0; constructor(..._r: unknown[]) {} };
   g.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
+  g.IntersectionObserver ??= class { observe() {} unobserve() {} disconnect() {} };
   Element.prototype.scrollIntoView ??= function () {};
   Range.prototype.getBoundingClientRect ??= () => new DOMRect();
 }

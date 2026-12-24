@@ -63,7 +63,7 @@ async fn a_long_task_survives_the_limit_stop_and_a_crash() {
     let first = chat.messages[1].id.clone();
 
     // The limit: the waiting messages go after the reset, in their order.
-    let reset = store::now() + 1_500;
+    let reset = store::now() + 4_000; // later than a slow computer needs to read it
     sim.set_usage(sim::usage(100, Some(reset)));
     let started = scene.start(Some(&id), "Now the parser", Permission::Auto);
     let turn_id = started.turn;
@@ -127,9 +127,56 @@ async fn a_long_task_survives_the_limit_stop_and_a_crash() {
     assert!(!store::has_uncertain_delivery() && listed_interrupted().is_empty());
     assert_eq!(search::places("changelog"), [(id.clone(), 13)]);
     // The first reply's edit was changed since: Undo says so and takes nothing away.
-    let files = crate::tools::checkpoints::undo_edits(id.clone(), first, false).await.unwrap();
+    let files = crate::tools::checkpoints::undo_edits(id.clone(), first, None).await.unwrap();
     assert_eq!((files[0].status, read(&scene, "notes.txt").as_str()), ("conflict", "the parser and its tests\n"));
     crate::binding::forget_owed();
+}
+
+/// The chat remembers which edits Undo took back: the receipt reads it, a second Undo leaves those files
+/// alone, going back passes them by, and Put back makes them count again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undone_edit_stays_undone_until_it_is_put_back() {
+    use crate::tools::checkpoints::{go_back_for_test, removed, undo_edits};
+    let scene = Scene::new().await;
+    let edit = |old: &str, new: &str| json!({ "path": "notes.txt", "old_string": old, "new_string": new });
+    let _sim = Sim::install(vec![
+        works(&scene, &[("edit_file", edit("first line", "one")), ("write_file", json!({ "path": "new/made.txt", "content": "made" }))], None, "First."),
+        works(&scene, &[("write_file", json!({ "path": "new/made.txt", "content": "made again" }))], None, "Second."),
+        works(&scene, &[("edit_file", edit("first line", "three"))], None, "Third."),
+    ]);
+    let chat = scene.send(None, "Begin", Permission::FullAccess).await;
+    let chat = scene.send(Some(&chat.id), "Go on", Permission::FullAccess).await;
+    let (id, first, second) = (chat.id.clone(), chat.messages[1].id.clone(), chat.messages[3].id.clone());
+    let marks = || store::chat(&id).unwrap().messages.iter().filter(|m| m.role == "gemini")
+        .map(|m| m.undone.iter().map(|(path, by)| format!("{path} {}", if *by == first { 1 } else { 2 })).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let statuses = |files: &[crate::tools::checkpoints::UndoFile]| files.iter().map(|f| f.status).collect::<Vec<_>>();
+    let (notes, made) = (scene.root.join("notes.txt"), scene.root.join("new/made.txt"));
+
+    // The first reply's new file was changed since by the second: only its other edit goes.
+    assert_eq!(statuses(&undo_edits(id.clone(), first.clone(), None).await.unwrap()), ["restored", "conflict"]);
+    assert_eq!(marks(), [vec!["notes.txt 1"], vec!["notes.txt 1"]]);
+    // A forced Undo takes the second reply's change to that file with it.
+    let these = |path: &str| Some(vec![std::path::PathBuf::from(path)]);
+    assert!(undo_edits(id.clone(), first.clone(), these("other.txt")).await.unwrap().is_empty(), "only a file that was named");
+    let files = undo_edits(id.clone(), first.clone(), these("new/made.txt")).await.unwrap();
+    assert_eq!(statuses(&files), ["removed"], "the file undone before is left alone");
+    let all = vec!["new/made.txt 1", "notes.txt 1"];
+    // It is in the chat's file, so a restart knows it too.
+    store::load(scene._dir.path().join("chats.json")).unwrap();
+    assert_eq!(marks(), [all.clone(), all.clone()]);
+    assert!(!made.exists() && undo_edits(id.clone(), second, None).await.unwrap().is_empty());
+    // A later edit of the same file is its own: Undo of the first reply cannot touch it any more.
+    scene.send(Some(&id), "Again", Permission::FullAccess).await;
+    assert!(undo_edits(id.clone(), first.clone(), these("notes.txt")).await.unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "three\n");
+    assert_eq!(marks(), [all.clone(), all, vec![]]);
+    // Put back: the file is there as both replies left it, so their changes count again.
+    removed::put_back(id.clone(), files[0].kept.clone().unwrap()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&made).unwrap(), "made again");
+    assert_eq!(marks(), [vec!["notes.txt 1"], vec!["notes.txt 1"], vec![]]);
+    // Going back to before all of it: the undone edit does not count as a change from outside.
+    go_back_for_test(&id, &first);
+    assert_eq!((std::fs::read_to_string(&notes).unwrap().as_str(), made.exists()), ("first line\n", false));
 }
 
 /// Work in the background, a mode made stricter on the way, going back in the chat, and the bin.

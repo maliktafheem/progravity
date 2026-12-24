@@ -150,7 +150,6 @@ it('binds approvals, mode changes and the end of a reply to the acknowledged tur
   await store.send(); // a second send while the first waits is ignored
   expect(calls.get('chat_send')).toBe(1);
   expect(useApp.getState().sending).toBe(true);
-  expect(store.composerActivity(useApp.getState())).toBe('Sending');
 
   // An event that arrives before chat_send answers is queued, then applied to that turn.
   emit('chat-approval', { turn: 8, ask: { id: 1, kind: 'card', tool: 'write file', args: {} } });
@@ -158,20 +157,13 @@ it('binds approvals, mode changes and the end of a reply to the acknowledged tur
   pending.chat_send.resolve({ chat: 'c', turn: 8 });
   await sending;
   expect(useApp.getState().live?.ask?.id).toBe(1);
-  const state = useApp.getState();
-  expect(store.composerActivity(state)).toBeNull();
-  const active = { ...state, live: { ...state.live!, ask: undefined } };
-  expect(store.composerActivity(active)).toBe('Working');
   const blocks = [{ t: 'p', c: [{ s: 'Partial' }] }];
   emit('chat', { turn: 8, done: false, blocks });
   const heard = useApp.getState().live?.heard;
   emit('chat', { turn: 8, done: false, reconnecting: true });
   expect(useApp.getState().live).toMatchObject({ blocks, heard, reconnecting: true });
-  expect(store.composerActivity({ ...active, live: { ...active.live, reconnecting: true } })).toBe('Reconnecting');
   emit('chat', { turn: 8, done: false, reconnecting: false });
   expect(useApp.getState().live).toMatchObject({ blocks, heard, reconnecting: false });
-  expect(store.composerActivity({ ...active, chat: 'other' })).toBeNull();
-  expect(store.composerActivity({ ...active, running: null })).toBeNull();
   expect(useApp.getState().draft).toBe('');
 
   await store.send();
@@ -687,7 +679,7 @@ it('expands a saved command sent while Gemini works, and keeps /rewind for after
   useApp.setState({ draft: '/rewind' });
   await store.sendWhileRunning('steer');
   expect(calls.get('chat_steer')).toBe(steers + 1);
-  expect(useApp.getState().notice).toBe('Rewind this chat once Gemini has finished this reply.');
+  expect(useApp.getState().notice).toBe('You can go back to an earlier point once Gemini has finished this reply.');
   expect(useApp.getState().draft).toBe('/rewind');
   useApp.setState({ draft: '!npm test' });
   await store.sendWhileRunning('steer');
@@ -1534,10 +1526,12 @@ it('Resume on two interrupted chats before Gemini is connected resumes both', as
   // Neither counts as resumed until its message was accepted.
   expect(useApp.getState().chats.map(c => c.interrupted)).toEqual([true, true]);
   expect(useApp.getState().held.map(h => h.chat)).toEqual(['c', 'c2']);
+  // The user makes the first one stricter before Gemini is there.
+  useApp.setState(s => ({ chats: s.chats.map(c => (c.id === 'c' ? { ...c, permission: 'plan' as const } : c)) }));
   listeners.get('connection')!({ payload: 'connected' });
   await flush();
   expect(calls.get('chat_send')).toBe(sends + 1);
-  expect(args.get('chat_send')).toMatchObject({ chat: 'c', text: 'Continue where you stopped.' });
+  expect(args.get('chat_send')).toMatchObject({ chat: 'c', text: 'Continue where you stopped.', permission: 'plan' });
   chats = chats.map(c => ({ ...c, interrupted: c.id !== 'c' }));
   pending.chat_send.resolve({ chat: 'c', turn: 95, reply: 'r95' });
   await flush();

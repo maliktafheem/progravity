@@ -411,6 +411,11 @@ pub async fn chat_restore_removed(
     id: String,
 ) -> Result<PathBuf, String> {
     crate::attach::main_only(&webview)?;
+    put_back(chat, id).await
+}
+
+/// The command above, without its window check.
+pub(crate) async fn put_back(chat: String, id: String) -> Result<PathBuf, String> {
     if store::chat_harness(&chat).is_some() {
         return Err("That chat no longer exists.".into());
     }
@@ -429,9 +434,18 @@ pub async fn chat_restore_removed(
                 let _lock = lock();
                 let root = crate::files::workspace_root(&project, Some(&chat))?;
                 let (_, owner) = store::workspace(&project, Some(&chat))?;
-                restore(&store::data_dir()?, &chat, &id, &root, || {
+                let data = store::data_dir()?;
+                let file = list(&data, &chat)?.into_iter().find(|file| file.id == id);
+                let there = |file: &RemovedFile| root.join(&file.path).exists();
+                let was_gone = file.as_ref().is_some_and(|file| !there(file));
+                let restored = restore(&data, &chat, &id, &root, || {
                     crate::checks::invalidate_workspace(&project, owner.as_deref())
-                })
+                });
+                // Also when only the copy could not be cleared away: the file itself is back.
+                if let Some(file) = file.filter(|file| was_gone && there(file)) {
+                    super::unmark_undone(&chat, &file.path, &file.reply);
+                }
+                restored
             },
         )?
     })

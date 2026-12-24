@@ -45,25 +45,46 @@ function Caption({ glyph, label, onClick, close, state, btnRef }: {
     <button ref={btnRef} type="button" aria-label={label} onClick={onClick} tabIndex={-1}
       data-hover={state?.hover || undefined} data-pressed={state?.pressed || undefined}
       className={cx('caption flex h-full w-[46px] items-center justify-center text-text-2 transition-colors duration-100',
-        close ? 'caption-close' : 'hover:bg-fill hover:text-text data-hover:bg-fill data-hover:text-text active:bg-raised data-pressed:bg-raised')}>
+        close ? 'caption-close' : 'hover:bg-fill hover:text-text data-hover:bg-fill data-hover:text-text active:bg-nav data-pressed:bg-nav')}>
       <svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" strokeWidth="1" aria-hidden="true">{GLYPH[glyph]}</svg>
     </button>
   );
 }
 
-/** The window's top bar: brand over the sidebar column, `children` over the work area, our caption
- *  buttons at the right. Pressing anywhere else drags the window; a double press maximizes. */
-export function TitleBar({ children }: { children?: ReactNode }) {
+/** Pressing on a bar drags the window; a double press maximizes it. */
+const drag = (e: React.MouseEvent) => {
+  if (e.button !== 0 || (e.target as Element).closest('button, a, input, [data-no-drag]')) return;
+  if (e.detail === 2) bridge.win.toggleMaximize(); else bridge.win.startDragging();
+};
+
+/** The strip at the top of each column (sidebar, conversation, panel). Together they are the window's title
+ *  bar. `last`: the window buttons lie over its right end, so it leaves them their room. */
+export function Bar({ last, as: As = 'div', className, children }: { last?: boolean; as?: 'div' | 'header'; className?: string; children?: ReactNode }) {
+  return <As data-bar onMouseDown={drag} className={cx('titlebar flex h-11 shrink-0 items-center gap-1 select-none', className, last && 'pr-[146px]')}>{children}</As>;
+}
+
+export const Brand = () => (
+  <span className="flex min-w-0 items-center gap-2 font-display text-base font-semibold tracking-[-0.01em]"><Mark size={20} className="shrink-0" /><span className="truncate">Progravity</span></span>
+);
+
+/** Shows and hides the sidebar: in the sidebar's own bar while it is there, else in the conversation's. */
+export function SidebarToggle() {
+  const compact = useCompact();
+  const shown = useApp(s => (compact ? s.navOpen : s.sidebar));
+  return (
+    <IconButton data-sidebar-toggle aria-expanded={compact ? shown : undefined} label={shown ? 'Hide the sidebar (Ctrl+B)' : 'Show the sidebar (Ctrl+B)'} tipSide="bottom" onClick={toggleSidebar}>
+      <PanelLeft size={16} />
+    </IconButton>
+  );
+}
+
+/** Our caption buttons, at the window's top right over whichever column is last. */
+export function Captions() {
   const { max, active } = useWindowState();
   const [snap, setSnap] = useState({ hover: false, pressed: false });
   const maxBtn = useRef<HTMLButtonElement>(null);
-  const compact = useCompact();
-  // The brand sits over the sidebar column when there is one; in a compact window the chat sidebar folds away.
-  const sidebar = useApp(s => s.view === 'settings' || (s.sidebar && !compact));
-  const shown = useApp(s => (compact ? s.navOpen : s.sidebar));
-  // Not over the start or first-run privacy screen, which has no sidebar.
-  const toggles = useApp(s => s.view === 'chat' && s.launched && !s.startup?.fatal && !s.startup?.steps.some(x => x.status === 'needs_user') && s.core != null && s.core.settings.privacyAccepted === true);
   const zoom = useApp(s => s.zoom);
+  useEffect(() => { document.documentElement.toggleAttribute('data-inactive', !active); }, [active]);
   useEffect(() => { bridge.listen('chrome-snap', setSnap); }, []);
   // Tell the core where the maximize button is, so its overlay brings up Windows' Snap Layouts there.
   // The core scales by the display only, so the text size (page zoom) is applied here.
@@ -77,28 +98,11 @@ export function TitleBar({ children }: { children?: ReactNode }) {
     return () => { window.removeEventListener('resize', place); bridge.invoke('chrome_snap', { rect: null }).catch(() => {}); };
   }, [max, zoom]);
   return (
-    <header data-inactive={!active || undefined}
-      className="titlebar flex h-9 shrink-0 items-stretch bg-frame select-none"
-      onMouseDown={e => {
-        if (e.button !== 0 || (e.target as Element).closest('button, a, input, [data-no-drag]')) return;
-        if (e.detail === 2) bridge.win.toggleMaximize(); else bridge.win.startDragging();
-      }}>
-      {/* Below 560 px (400 % zoom) the name gives way, so the bar still fits in 320 px. */}
-      <div className={cx('flex shrink-0 items-center gap-2.5 pl-[18px] max-[559px]:pl-3', sidebar ? 'w-[var(--sidebar-now,264px)] pr-2 max-[719px]:w-[184px] max-[559px]:w-auto' : 'pr-1')}>
-        <Mark size={16} />
-        <span className="font-display text-[13px] font-semibold tracking-tight max-[559px]:sr-only">Progravity</span>
-        {toggles && (
-          <IconButton data-sidebar-toggle aria-expanded={compact ? shown : undefined} label={shown ? 'Hide the sidebar (Ctrl+B)' : 'Show the sidebar (Ctrl+B)'} tipSide="bottom" onClick={toggleSidebar}
-            className={cx('size-7', sidebar && 'ml-auto')}><PanelLeft size={15} /></IconButton>
-        )}
-      </div>
-      <div className="flex min-w-0 flex-1 items-center gap-2 pr-3 pl-[21px] text-[13px] max-[559px]:pr-1 max-[559px]:pl-2">{children}</div>
-      <div className="flex shrink-0" role="group" aria-label="Window">
-        <Caption glyph="min" label="Minimize" onClick={bridge.win.minimize} />
-        <Caption glyph={max ? 'restore' : 'max'} label={max ? 'Restore' : 'Maximize'} onClick={bridge.win.toggleMaximize} state={snap} btnRef={maxBtn} />
-        <Caption glyph="close" label="Close" onClick={bridge.win.close} close />
-      </div>
-    </header>
+    <div className="absolute top-0 right-0 z-40 flex h-11 select-none" role="group" aria-label="Window">
+      <Caption glyph="min" label="Minimize" onClick={bridge.win.minimize} />
+      <Caption glyph={max ? 'restore' : 'max'} label={max ? 'Restore' : 'Maximize'} onClick={bridge.win.toggleMaximize} state={snap} btnRef={maxBtn} />
+      <Caption glyph="close" label="Close" onClick={bridge.win.close} close />
+    </div>
   );
 }
 
@@ -189,11 +193,11 @@ export function ContextMenuHost() {
     <Menu.Root key={req.id} open modal={false} onOpenChange={open => { if (!open) answer(req, null); }}>
       <Menu.Portal>
         <Menu.Positioner anchor={at} side="bottom" align="start" sideOffset={2} collisionPadding={6} className="z-[60] outline-none">
-          <Menu.Popup aria-label="Edit" className="pop min-w-[200px] max-w-[300px] py-1">
+          <Menu.Popup aria-label="Edit" className="pop min-w-[200px] max-w-[300px] py-1.5">
             {rows.map((r, i) => r === 'sep' ? <Menu.Separator key={`sep${i}`} className="mx-2 my-1 h-px bg-line" />
               : (
                 <Menu.Item key={r.key} disabled={r.disabled} closeOnClick={false} onClick={r.run}
-                  className="mx-1 flex h-[30px] items-center gap-2.5 rounded-md px-2.5 text-sm outline-none select-none data-disabled:opacity-45 data-highlighted:bg-raised">
+                  className="mx-1.5 flex h-8 items-center gap-2.5 rounded-lg px-2.5 text-sm outline-none select-none data-disabled:opacity-45 data-highlighted:bg-nav">
                   {icons && <span className="flex size-4 shrink-0 items-center justify-center text-text-2">{r.icon}</span>}
                   <span className={cx('min-w-0 truncate', r.strong && 'font-semibold')}>{r.label}</span>
                   {r.keys && <span className="ml-auto shrink-0 pl-6 text-xs text-muted">{r.keys}</span>}

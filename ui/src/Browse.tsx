@@ -9,7 +9,7 @@ import { ArrowUp, Download, File, FileImage, FileText, Folder, FolderGit2, Folde
 import { bridge, type BrowseEntry, type Listing, type Place } from './tauri';
 import { age, fileSize } from './logic';
 import { prefs } from './store';
-import { Button, cx } from './ui';
+import { Button, cx, FIELD } from './ui';
 
 type Mode = 'folder' | 'context' | 'files' | 'moved' | 'export' | 'import';
 // closeNaming: set while the New folder field is open, so Escape closes the field, not the picker.
@@ -35,7 +35,7 @@ const TEXT = {
   export: { title: 'Choose a folder for the export', act: 'Export here', last: 'progravity.browse.export' },
   import: { title: 'Choose an export', act: 'Open', last: 'progravity.browse.export' },
   folder: { title: 'Choose a project folder', act: 'Add project', last: 'progravity.browse.folder' },
-  context: { title: 'Attach a read-only context folder', act: 'Attach read-only', last: 'progravity.browse.context' },
+  context: { title: 'Choose a folder for Gemini to read', act: 'Attach read-only', last: 'progravity.browse.context' },
   files: { title: 'Attach files', act: 'Attach', last: 'progravity.browse.files' },
 };
 const PLACE_ICON = { home: House, desktop: Monitor, documents: FileText, downloads: Download, pictures: Image, project: FolderGit2, drive: HardDrive };
@@ -55,7 +55,7 @@ export function BrowseDialog() {
       if (!o) finish([]);
     }}>
       <Dialog.Portal>
-        <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/35" />
+        <Dialog.Backdrop className="scrim" />
         <Dialog.Popup initialFocus={() => document.querySelector<HTMLElement>('[data-browse-list]')} className="pop fixed top-1/2 left-1/2 z-50 flex h-[min(560px,calc(100vh-64px))] w-[min(780px,calc(100vw-48px))] max-[559px]:h-[calc(100vh-16px)] max-[559px]:w-[calc(100vw-16px)] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden">
           {mode && <Browser mode={mode} onDone={finish} />}
         </Dialog.Popup>
@@ -186,34 +186,34 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
 
   return (
     <>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 pt-3.5 pb-3 max-[559px]:px-3">
-        <Dialog.Title className="shrink-0 font-display text-[15px] font-semibold tracking-tight">{t.title}</Dialog.Title>
-        <form className="flex min-w-0 flex-1 basis-48 items-center gap-1.5 max-[559px]:order-last max-[559px]:basis-full" onSubmit={e => { e.preventDefault(); if (typed.trim()) go(typed.trim()); }}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2.5 border-b border-line px-4 pt-3 pb-3 max-[559px]:px-3">
+        <Dialog.Title className="shrink-0 font-display text-md font-semibold tracking-tight">{t.title}</Dialog.Title>
+        <form className="order-last flex min-w-0 basis-full items-center gap-1.5" onSubmit={e => { e.preventDefault(); if (typed.trim()) go(typed.trim()); }}>
           <button type="button" aria-label="Up one folder" disabled={!list?.parent} onClick={() => list?.parent && go(list.parent)}
             className="flex size-8 shrink-0 items-center justify-center rounded-lg text-text-2 hover:bg-fill hover:text-text disabled:opacity-35"><ArrowUp size={15} /></button>
           <input ref={pathBox} value={typed} onChange={e => setTyped(e.target.value)} aria-label="Folder path" spellCheck={false}
-            className="h-8 min-w-0 flex-1 rounded-lg border border-line-2 bg-panel px-2.5 font-mono text-[12.5px] outline-none focus:border-accent" />
+            className={cx(FIELD, 'min-w-0 flex-1 font-mono text-[12.5px]')} />
         </form>
         {(mode === 'folder' || mode === 'export') && (
-          <Button onClick={() => { setNaming(''); setNameError(''); }} disabled={!list || !!error || naming !== null} className="shrink-0 px-2.5">
-            <FolderPlus size={15} />New folder
+          <Button onClick={() => { setNaming(''); setNameError(''); }} disabled={!list || !!error || naming !== null} className="ml-auto shrink-0">
+            <FolderPlus size={15} aria-hidden="true" />New folder
           </Button>
         )}
-        <Dialog.Close aria-label="Close" className="ml-auto flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-fill hover:text-text"><X size={16} /></Dialog.Close>
+        <Dialog.Close aria-label="Close" className={cx('flex size-8 shrink-0 items-center justify-center rounded-lg text-muted hover:bg-fill hover:text-text', mode !== 'folder' && mode !== 'export' && 'ml-auto')}><X size={16} /></Dialog.Close>
       </div>
 
-      {/* Below 560 px (400 % zoom) the places go above the list, in a short strip of their own. */}
+      {/* Below 560 px (400 % zoom) the places go above the list, in one row that scrolls sideways. */}
       <div className="flex min-h-0 flex-1 max-[559px]:flex-col">
-        <nav aria-label="Places" className="quiet-scroll flex w-[200px] shrink-0 flex-col gap-px overflow-y-auto border-r border-line bg-frame/50 p-2 max-[559px]:max-h-24 max-[559px]:w-auto max-[559px]:border-r-0 max-[559px]:border-b">
+        <nav aria-label="Places" className="quiet-scroll flex w-[200px] shrink-0 flex-col gap-px overflow-y-auto border-r border-line bg-frame p-2 max-[559px]:w-auto max-[559px]:flex-row max-[559px]:overflow-x-auto max-[559px]:border-r-0 max-[559px]:border-b">
           {places.map((p, i) => {
             const Icon = PLACE_ICON[p.kind] ?? Folder;
             const here = !!list && list.path.toLowerCase() === p.path.replace(/\\$/, p.kind === 'drive' ? '\\' : '').toLowerCase();
             const first = i > 0 && places[i - 1].kind !== p.kind && (p.kind === 'project' || p.kind === 'drive');
             return (
               <button key={p.path} type="button" onClick={() => go(p.path)} aria-current={here ? 'true' : undefined}
-                className={cx('flex h-8 items-center gap-2.5 rounded-lg px-2 text-left text-sm transition-colors', first && 'mt-2',
+                className={cx('flex h-8 shrink-0 items-center gap-2.5 rounded-lg px-2 text-left text-sm transition-colors', first && 'mt-2 max-[559px]:mt-0 max-[559px]:ml-2',
                   here ? 'bg-nav text-text' : 'text-text-2 hover:bg-fill hover:text-text')}>
-                <Icon size={15} className="shrink-0" /><span className="truncate">{p.name}</span>
+                <Icon size={15} className="shrink-0" /><span className="truncate max-[559px]:max-w-40">{p.name}</span>
               </button>
             );
           })}
@@ -226,22 +226,22 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
           {naming !== null && (
             <form className="border-b border-line px-3 py-2" onSubmit={e => { e.preventDefault(); void makeFolder(); }}>
               <div className="flex items-center gap-2">
-                <FolderPlus size={15} className="ml-1 shrink-0 text-accent" aria-hidden="true" />
+                <FolderPlus size={15} className="ml-1 shrink-0 text-text-2" aria-hidden="true" />
                 <input ref={nameBox} autoFocus value={naming} spellCheck={false} placeholder="Name of the new folder" aria-label="Name of the new folder"
                   aria-invalid={!!nameError || undefined} aria-describedby={nameError ? 'browse-name-error' : undefined}
                   onChange={e => { setNaming(e.target.value); setNameError(''); }}
-                  className={cx('h-8 min-w-0 flex-1 rounded-lg border bg-panel px-2.5 text-sm outline-none', nameError ? 'border-bad' : 'border-line-2 focus:border-accent')} />
+                  className={cx(FIELD, 'min-w-0 flex-1', nameError && 'border-bad')} />
                 <Button type="button" onClick={closeNaming}>Cancel</Button>
                 <Button type="submit" variant="primary" disabled={!naming.trim() || making}>Create</Button>
               </div>
-              {nameError && <p id="browse-name-error" role="alert" className="mt-1.5 ml-7 text-xs text-bad">{nameError}</p>}
+              {nameError && <p id="browse-name-error" role="alert" className="mt-1.5 ml-7 text-sm text-bad">{nameError}</p>}
             </form>
           )}
           <div ref={rows} role="listbox" tabIndex={0} data-browse-list aria-label={list?.path ?? 'Folder'} aria-multiselectable={several || undefined}
             aria-activedescendant={entries.length ? `browse-${cursor}` : undefined} onKeyDown={onKey}
             className="group quiet-scroll min-h-0 flex-1 overflow-y-auto py-1 outline-none">
             {error ? <p className="px-4 py-6 text-sm text-bad">{error}</p>
-              : !list ? <p className="px-4 py-6 text-sm text-muted">Opening</p>
+              : !list ? <p className="px-4 py-6 text-sm text-muted">Opening…</p>
               : !entries.length ? <p className="px-4 py-6 text-sm text-muted">{!isFolder ? 'This folder is empty.' : mode === 'export' ? 'No folders here. Use this one, or go up.' : 'No folders here. Add this one, or go up.'}</p>
               : entries.map((e, i) => {
                 const Icon = e.dir ? Folder : isImage(e.name) ? FileImage : File;
@@ -250,9 +250,9 @@ function Browser({ mode, onDone }: { mode: Mode; onDone: (paths: string[]) => vo
                   <div key={e.name} id={`browse-${i}`} data-i={i} role="option" aria-selected={on}
                     onClick={ev => select(i, { ctrl: ev.ctrlKey, shift: ev.shiftKey })} onDoubleClick={() => enter(e)}
                     className={cx('mx-1.5 grid cursor-default grid-cols-[1fr_88px_80px] items-center gap-3 rounded-md px-2.5 py-[5px] text-sm max-[559px]:grid-cols-[1fr_64px]',
-                      on ? 'bg-accent/14 text-text' : 'hover:bg-fill', i === cursor && 'group-focus-visible:ring-1 group-focus-visible:ring-accent group-focus-visible:ring-inset')}>
+                      on ? 'bg-nav text-text' : 'hover:bg-fill', i === cursor && 'group-focus-visible:ring-1 group-focus-visible:ring-accent group-focus-visible:ring-inset')}>
                     <span className="flex min-w-0 items-center gap-2.5">
-                      <Icon size={15} className={cx('shrink-0', e.dir ? 'text-accent' : 'text-muted')} />
+                      <Icon size={15} className={cx('shrink-0', e.dir ? 'text-text-2' : 'text-muted')} />
                       <span className="truncate">{e.name}</span>
                     </span>
                     {/* On the selected row muted text drops below 4.5:1 in dark mode, so it uses text-2. */}

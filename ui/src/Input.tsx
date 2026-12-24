@@ -4,13 +4,13 @@ import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type 
 import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
-import { ArrowDown, ArrowUp, Check, Clock, ChevronDown, ChevronRight, Copy, CornerDownRight, FileText, Hand, Image as ImageIcon, ListChecks, MessageCircleQuestion, Pause, Pencil, Play, Send, Square, Telescope, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Clock, ChevronDown, ChevronRight, Copy, CornerDownRight, FileText, Image as ImageIcon, Pencil, Play, Send, Square, X } from 'lucide-react';
 import type { InputRequest, Perm, Queued, Question, QuestionAnswer, StepRequest, ToolEvent } from './tauri';
-import { appendDraft, hasUsage, heldText, PERM_ICON, PERM_TONE, PERMS, planSteps, queueMove, researchPlan, showUnseen, typesText, type QueueKey, type ResearchStep } from './logic';
-import { answerQuestion, decidePlan, decideStep, dismissRequest, editQueued, keep, moveQueued, openFile, researchCancel, researchChange, researchStart, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
+import { afterLimit, appendDraft, hasUsage, heldText, PERM_ICON, PERMS, planSteps, queueMove, researchPlan, showUnseen, typesText, type QueueKey, type ResearchStep } from './logic';
+import { answerQuestion, decideAgents, decidePlan, decideStep, dismissRequest, editQueued, keep, moveQueued, openFile, researchCancel, researchChange, researchStart, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
 import { waitText } from './beside';
 import { PauseAction, usePause } from './QueuePause';
-import { Button, cx, focusLost, keepFocus, onTabKeys, Tip, useKept } from './ui';
+import { BarRow, Button, cx, focusLost, keepFocus, onTabKeys, StatusMark, Tip, useKept } from './ui';
 
 /** `code` spans of a plan step, the rest as text. */
 function StepText({ text }: { text: string }) {
@@ -37,7 +37,8 @@ const onType = (start: (key: string) => void) => (e: KeyboardEvent) => {
   start(e.key);
 };
 
-function Need({ tone, icon, title, extra, children, label, onKeyDown }: { tone: 'ask' | 'plan'; icon: ReactNode; title: string; extra?: ReactNode; children: ReactNode; label: string; onKeyDown?: (e: KeyboardEvent) => void }) {
+/** What Gemini waits for you to answer. `sent`: you did, and Gemini reads it now. */
+function Need({ title, extra, children, label, sent, onKeyDown }: { sent?: boolean; title: string; extra?: ReactNode; children: ReactNode; label: string; onKeyDown?: (e: KeyboardEvent) => void }) {
   const card = useRef<HTMLElement>(null);
   // The control in the card that last had focus. When an answer, Skip or a decision disables it or
   // takes it away (the card turns to "Answer sent"), focus goes to the message box, not to nowhere.
@@ -58,10 +59,10 @@ function Need({ tone, icon, title, extra, children, label, onKeyDown }: { tone: 
     <section ref={card} data-ask aria-label={label} onKeyDown={onKeyDown}
       onFocus={e => { held.current = e.target; }}
       onBlur={e => { if (e.relatedTarget && !card.current?.contains(e.relatedTarget)) held.current = null; }}
-      className={cx('my-3 flex flex-col gap-2.5 rounded-xl border px-4 py-3', tone === 'plan' ? 'border-plan/35 bg-plan/[0.06]' : 'border-auto/35 bg-auto/[0.06]')}>
-      <div className="flex min-h-6 items-center gap-2.5 font-semibold">
-        <span className={tone === 'plan' ? 'text-plan' : 'text-auto'}>{icon}</span>
-        <h3 className="text-sm">{title}</h3>
+      className={cx('my-4 flex flex-col gap-3 rounded-[14px] border px-5 py-4 text-sm', sent ? 'border-line-2' : 'ask')}>
+      <div className="flex min-h-6 flex-wrap items-center gap-x-3 gap-y-1.5">
+        {sent && <StatusMark status="ok" />}
+        <h3 className={sent ? 'text-sm font-semibold' : 'font-display text-md font-semibold tracking-[-0.01em]'}>{title}</h3>
         {extra && <span className="ml-auto">{extra}</span>}
       </div>
       {children}
@@ -69,7 +70,7 @@ function Need({ tone, icon, title, extra, children, label, onKeyDown }: { tone: 
   );
 }
 
-const WAITS = 'Gemini waits until you answer, however long';
+const WAITS = 'Gemini waits until you answer';
 
 interface Draft { options: number[]; other: string; otherOn: boolean }
 const ready = (d: Draft) => d.options.length > 0 || (d.otherOn && !!d.other.trim());
@@ -79,22 +80,22 @@ function QuestionBody({ q, d, onChange, name, focusOther }: { q: Question; d: Dr
   const toggle = (i: number) => onChange(multi
     ? { ...d, options: d.options.includes(i) ? d.options.filter(x => x !== i) : [...d.options, i].sort((a, b) => a - b) }
     : { ...d, options: [i], otherOn: false });
-  const row = 'flex cursor-pointer items-start gap-2.5 rounded-lg px-2 py-1.5 -mx-2 hover:bg-surface/60 has-checked:bg-surface/70';
-  const box = 'mt-[3px] size-3.5 shrink-0 accent-[var(--text)]';
+  const row = 'flex cursor-pointer items-start gap-3 rounded-[10px] border border-line-2 bg-panel px-3.5 py-2.5 hover:bg-raised has-checked:border-accent has-checked:bg-raised';
+  const box = 'mt-[3px]';
   return (
-    <fieldset className="flex flex-col gap-0.5">
-      <legend className="mb-1.5 text-[14px] leading-snug text-text">{q.question}</legend>
+    <fieldset className="flex flex-col gap-1.5">
+      <legend className="mb-2.5 text-base text-text">{q.question}</legend>
       {q.options.map((o, i) => (
         <label key={i} className={row}>
           <input type={multi ? 'checkbox' : 'radio'} name={name} className={box} checked={d.options.includes(i)} onChange={() => toggle(i)} />
-          <span className="min-w-0 text-sm">
-            {o.label}
-            {o.description && <span className="mt-0.5 block text-xs leading-snug text-muted">{o.description}</span>}
+          <span className="min-w-0">
+            <span className="font-semibold">{o.label}</span>
+            {o.description && <span className="mt-0.5 block text-text-2">{o.description}</span>}
           </span>
         </label>
       ))}
       <label className={row}>
-        <input type={multi ? 'checkbox' : 'radio'} name={name} className={box} checked={d.otherOn}
+        <input type={multi ? 'checkbox' : 'radio'} name={name} className={box} checked={d.otherOn} aria-label="Something else"
           onChange={() => onChange(multi ? { ...d, otherOn: !d.otherOn } : { ...d, options: [], otherOn: true })} />
         <span className="min-w-0 flex-1 text-sm">
           {d.otherOn ? (
@@ -106,8 +107,8 @@ function QuestionBody({ q, d, onChange, name, focusOther }: { q: Question; d: Dr
                 toComposer(d.other);
                 onChange({ ...d, other: '', otherOn: false });
               }}
-              aria-label="Your own answer" aria-description="Esc moves what you typed to the message box" className="h-7 w-full rounded-md border border-line-2 bg-surface px-2 text-sm outline-none focus:border-accent" />
-          ) : <span className="text-muted">Other: type your own answer</span>}
+              aria-label="Your own answer" aria-description="Esc moves what you typed to the message box" className="-my-1 h-7 w-full rounded-md border border-line-2 bg-surface px-2 text-sm outline-none focus:border-accent" />
+          ) : <span className="text-text-2">Something else</span>}
         </span>
       </label>
     </fieldset>
@@ -144,18 +145,17 @@ function QuestionCard({ req }: { req: Extract<InputRequest, { kind: 'question' }
     <span className="flex flex-wrap gap-1.5" role="tablist" aria-label="Questions" onKeyDown={e => onTabKeys(e, at, req.questions.length, setAt)}>
       {req.questions.map((q, i) => (
         <button key={i} type="button" role="tab" aria-selected={i === at} tabIndex={i === at ? 0 : -1} onClick={() => setAt(i)}
-          className={cx('rounded-full border px-2.5 py-0.5 text-xs font-normal',
-            i === at ? 'border-text-2 text-text' : 'border-line bg-surface text-muted hover:text-text', ready(drafts[i]) && i !== at && 'text-text-2')}>
-          {q.header}
+          className={cx('flex h-7 items-center gap-1.5 rounded-lg px-2.5 text-sm', i === at ? 'bg-nav font-semibold text-text' : 'text-text-2 hover:bg-fill hover:text-text')}>
+          {q.header}{ready(drafts[i]) && <Check size={13} className="text-ok" aria-label="answered" />}
         </button>
       ))}
     </span>
   );
   if (staged) {
-    return <Need tone="ask" label="Your answer" icon={<MessageCircleQuestion size={15} />} title="Answer sent"><p className="text-sm text-text-2">Gemini is receiving your answer.</p></Need>;
+    return <Need sent label="Your answer" title="Answer sent"><p className="text-text-2">Gemini is receiving your answer.</p></Need>;
   }
   return (
-    <Need tone="ask" label="Gemini asks" icon={<MessageCircleQuestion size={15} />} title={req.questions.length > 1 ? 'Gemini asks' : req.questions[0].header || 'Gemini asks'} extra={nav}
+    <Need label="Gemini asks" title={req.questions.length > 1 ? 'Gemini asks' : req.questions[0].header || 'Gemini asks'} extra={nav}
       onKeyDown={onType(key => {
         // Typing on an option is the user's own answer ("Other"); a single choice gives up its picked option.
         const d = drafts[at];
@@ -170,12 +170,12 @@ function QuestionCard({ req }: { req: Extract<InputRequest, { kind: 'question' }
       </div>
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
         {last ? (
-          <Button variant="primary" disabled={busy || !drafts.every(ready)} onClick={() => void submit()}><Send size={13} />Send answer</Button>
+          <Button variant="you" disabled={busy || !drafts.every(ready)} onClick={() => void submit()}><Send size={13} />Send answer</Button>
         ) : (
-          <Button variant="primary" disabled={!ready(drafts[at])} onClick={next}>Next</Button>
+          <Button variant="you" disabled={!ready(drafts[at])} onClick={next}>Next</Button>
         )}
         <Button variant="ghost" disabled={busy} onClick={() => void dismissRequest(req.id)}>Skip</Button>
-        <span className="ml-auto text-xs text-muted">{WAITS}</span>
+        <span className="ml-auto text-sm text-muted">{WAITS}</span>
       </div>
     </Need>
   );
@@ -200,18 +200,18 @@ function PlanCard({ req }: { req: Extract<InputRequest, { kind: 'plan' }> }) {
     try { await decidePlan(req.id, permission, permission ? null : feedback.trim() || null); } finally { setBusy(false); }
   };
   if (req.staged != null) {
-    return <Need tone="plan" label="Plan decision" icon={<ListChecks size={15} />} title="Decision sent"><p className="text-sm text-text-2">Gemini is receiving your decision.</p></Need>;
+    return <Need sent label="Plan decision" title="Decision sent"><p className="text-text-2">Gemini is receiving your decision.</p></Need>;
   }
   return (
-    <Need tone="plan" label="Plan ready for approval" icon={<ListChecks size={15} />} title="Plan ready for approval"
+    <Need label="Plan ready for approval" title="Plan ready for approval"
       onKeyDown={keep ? undefined : onType(key => { setFeedback(f => f + key); setKeep(true); })}>
-      <ol className="flex list-decimal flex-col gap-1 pl-5 text-[13.5px] leading-snug marker:text-muted">
+      <ol className="flex list-decimal flex-col gap-1.5 pl-6 text-base marker:text-muted">
         {steps.map((s, i) => <li key={i} className="pl-1"><StepText text={s} /></li>)}
       </ol>
       {keep ? (
         <div ref={keepForm} className="flex flex-col gap-2">
-          <label htmlFor={`fb-${req.id}`} className="text-xs text-muted">What should change? (optional)</label>
-          <textarea id={`fb-${req.id}`} autoFocus={touched.current} rows={2} maxLength={4000} value={feedback} onChange={e => { const text = e.target.value; setFeedback(() => text); }} onFocus={caretAtEnd}
+          <label htmlFor={`fb-${req.id}`} className="font-medium">What should change?</label>
+          <textarea id={`fb-${req.id}`} autoFocus={touched.current} rows={3} maxLength={4000} value={feedback} onChange={e => { const text = e.target.value; setFeedback(() => text); }} onFocus={caretAtEnd}
             aria-description="Esc moves what you typed to the message box"
             onKeyDown={e => {
               if (e.key !== 'Escape') return;
@@ -221,27 +221,27 @@ function PlanCard({ req }: { req: Extract<InputRequest, { kind: 'plan' }> }) {
             }}
             className="resize-y rounded-lg border border-line-2 bg-surface px-2.5 py-1.5 text-sm outline-none focus:border-accent" />
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="primary" disabled={busy} onClick={() => void decide(null)}>Keep planning</Button>
+            <Button variant="you" disabled={busy} onClick={() => void decide(null)}>Send, and keep planning</Button>
             <Button variant="ghost" disabled={busy} onClick={() => setKeep(false)}>Back</Button>
           </div>
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           <span className="inline-flex">
-            <Button variant="primary" disabled={busy} className="rounded-r-none" onClick={() => void decide('ask')}>Approve and continue in Ask first</Button>
+            <Button variant="you" disabled={busy} className="rounded-r-none" onClick={() => void decide('ask')}>Approve and continue in Ask first</Button>
             <Menu.Root>
               <Menu.Trigger disabled={busy} aria-label="Other ways to approve"
-                className="inline-flex h-8 items-center rounded-r-lg border-l border-on-primary/25 bg-primary px-1.5 text-on-primary hover:opacity-90 disabled:opacity-50">
+                className="inline-flex h-8 items-center rounded-r-lg border-l border-white/25 bg-you px-1.5 text-white hover:bg-[color-mix(in_srgb,var(--you)_88%,#000)] disabled:opacity-45">
                 <ChevronDown size={14} />
               </Menu.Trigger>
               <Menu.Portal>
-                <Menu.Positioner side="bottom" align="end" sideOffset={6} className="z-50 outline-none">
-                  <Menu.Popup className="pop w-[340px] max-w-[calc(100vw-16px)] py-1.5" finalFocus={() => (chosen.current ? document.getElementById('prompt') : true)}>
+                <Menu.Positioner side="bottom" align="end" alignOffset={-120} sideOffset={6} className="z-50 outline-none">
+                  <Menu.Popup className="pop w-[360px] max-w-[calc(100vw-16px)] py-1.5" finalFocus={() => (chosen.current ? document.getElementById('prompt') : true)}>
                     {(['accept_edits', 'auto', 'full_access'] as const).map(p => {
                       const I = PERM_ICON[p];
                       return (
                         <Menu.Item key={p} className="menu-item items-start" style={{ gridTemplateColumns: '22px 1fr' }} onClick={() => { chosen.current = true; void decide(p); }}>
-                          <I size={14} className={cx('mt-0.5', PERM_TONE[p])} />
+                          <I size={14} className={cx('mt-0.5', p === 'full_access' ? 'text-bad' : 'text-text-2')} />
                           <span className="text-sm">Approve and continue in {PERMS[p].label}<span className="mt-0.5 block text-xs text-muted">{PERMS[p].text}</span></span>
                         </Menu.Item>
                       );
@@ -251,10 +251,61 @@ function PlanCard({ req }: { req: Extract<InputRequest, { kind: 'plan' }> }) {
               </Menu.Portal>
             </Menu.Root>
           </span>
-          <Button disabled={busy} onClick={() => setKeep(true)}>Keep planning</Button>
-          <span className="ml-auto text-xs text-muted">Gemini waits until you decide</span>
+          <Button disabled={busy} onClick={() => setKeep(true)}>Ask for changes</Button>
+          <span className="ml-auto text-sm text-muted">Gemini waits until you decide</span>
         </div>
       )}
+    </Need>
+  );
+}
+
+/** The subagents Gemini proposes for a big job. The user leaves some out and starts the rest. */
+function AgentsCard({ req }: { req: Extract<InputRequest, { kind: 'agents' }> }) {
+  const [{ out }, change] = useAnswer(req.id, { out: [] as number[] });
+  const [busy, setBusy] = useState(false);
+  const atOnce = useApp(s => s.core?.settings.subagents ?? 1);
+  const list = req.agents;
+  const keep = list.flatMap((_, i) => (out.includes(i) ? [] : [i]));
+  const decide = async (keep: number[] | null) => {
+    setBusy(true);
+    try { await decideAgents(req.id, keep); } finally { setBusy(false); }
+  };
+  return (
+    <Need label="Subagents to start" title={list.length === 1 ? 'Start this subagent?' : `Start these ${list.length} subagents?`}
+      onKeyDown={onType(key => toComposer(key))}>
+      <ol className="flex flex-col divide-y divide-line rounded-[10px] border border-line-2 bg-panel">
+        {list.map((a, i) => {
+          const waits = (a.after ?? []).filter(b => keep.includes(b)).map(b => list[b].name);
+          const without = (a.after ?? []).filter(b => !keep.includes(b)).map(b => list[b].name);
+          const model = [a.model, a.level].filter(Boolean).join(' ');
+          const on = keep.includes(i);
+          return (
+            <li key={i} className="flex items-start gap-3 px-3.5 py-2.5">
+              <input id={`${req.id}-${i}`} type="checkbox" checked={on} disabled={busy} onChange={() => change(now => ({ out: on ? [...now.out, i] : now.out.filter(x => x !== i) }))} className="mt-px" />
+              <div className="min-w-0 flex-1">
+                <p className="flex flex-wrap items-baseline gap-x-2 text-sm">
+                  <label htmlFor={`${req.id}-${i}`} className={cx('font-semibold', on ? 'text-text' : 'text-muted line-through')}>{a.name}</label>
+                  {on && waits.length > 0 && <span className="text-xs text-muted">after {waits.join(' and ')}</span>}
+                  {on && without.length > 0 && <span className="text-xs text-text-2">without {without.join(' and ')}</span>}
+                </p>
+                <details className="group mt-0.5 text-text-2">
+                  <summary className="flex cursor-pointer list-none items-start gap-1 hover:text-text">
+                    <ChevronRight size={12} aria-hidden="true" className="mt-[3px] shrink-0 transition-transform group-open:rotate-90" />
+                    <span className="min-w-0 truncate group-open:hidden">{a.brief.split('\n')[0]}</span><span className="hidden group-open:inline">What it is told</span>
+                  </summary>
+                  <p className="mt-1 max-h-60 overflow-y-auto pl-4 whitespace-pre-wrap break-words text-text-2">{a.brief}</p>
+                  {model && <p className="mt-1 pl-4">{model}</p>}
+                </details>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+        <Button variant="you" disabled={busy || !keep.length} onClick={() => void decide(keep)}><Play size={13} />{list.length === 1 ? 'Start' : keep.length === list.length ? `Start all ${list.length}` : `Start ${keep.length || ''}`.trim()}</Button>
+        <Button variant="ghost" disabled={busy} onClick={() => void decide(null)}>Not now</Button>
+        <span className="ml-auto text-sm text-muted">{keep.length > atOnce ? `${atOnce === 1 ? 'One works' : `${atOnce} work`} at a time` : 'Nothing runs before you press Start'}</span>
+      </div>
     </Need>
   );
 }
@@ -267,30 +318,30 @@ export function StepCard({ req }: { req: StepRequest }) {
   const copy = () => navigator.clipboard.writeText(command).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
   const decide = async (d: 'done' | 'skip') => { setBusy(true); try { await decideStep(req.id, d); } finally { setBusy(false); } };
   if (req.staged != null) {
-    return <Need tone="ask" label="Your step" icon={<Hand size={15} />} title="Answer sent"><p className="text-sm text-text-2">Gemini is receiving your answer.</p></Need>;
+    return <Need sent label="Your step" title="Answer sent"><p className="text-text-2">Gemini is receiving your answer.</p></Need>;
   }
   return (
-    <Need tone="ask" label="A step for you" icon={<Hand size={15} />} title="A step for you to do">
-      <p className="text-[13.5px] leading-snug text-text-2">Run this yourself, then tell Gemini. Progravity never runs it.</p>
-      <div className="overflow-hidden rounded-lg border border-line bg-code">
-        <div className="flex h-8 items-center justify-between gap-3 border-b border-line pr-1 pl-3 text-xs text-muted">
+    <Need label="A step for you" title="A step for you to do">
+      <p className="text-base">Run this yourself, then tell Gemini. Progravity never runs it.</p>
+      <div className="overflow-hidden rounded-[10px] border border-line bg-code">
+        <div className="flex h-9 items-center justify-between gap-3 border-b border-line pr-1.5 pl-3.5 text-sm text-text-2">
           <Tip label={workdir && workdir !== '.' ? `${req.folder}\\${workdir}` : req.folder}><span className="min-w-0 truncate">in {workdir && workdir !== '.' ? <span className="font-mono">{workdir}</span> : 'the project folder'}</span></Tip>
-          <button type="button" onClick={() => void copy()} className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-2 hover:bg-raised hover:text-text">
+          <button type="button" onClick={() => void copy()} className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 hover:bg-fill hover:text-text">
             {copied ? <Check size={13} /> : <Copy size={13} />}{copied ? 'Copied' : 'Copy'}
           </button>
         </div>
-        <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[12.5px] leading-[1.55] whitespace-pre-wrap break-all">{showUnseen(command)}</pre>
+        <pre className="overflow-x-auto px-3.5 py-2.5 font-mono text-[12.5px] leading-5 whitespace-pre-wrap break-all">{showUnseen(command)}</pre>
       </div>
       {files.length > 0 && (
-        <div className="text-xs text-text-2">
-          <p className="text-muted">Afterwards these should exist:</p>
-          <ul className="mt-1 flex flex-col gap-0.5 font-mono">{files.map(f => <li key={f} className="break-all">{f}</li>)}</ul>
+        <div className="text-text-2">
+          <p>Afterwards these should exist:</p>
+          <ul className="mt-1 flex flex-col gap-0.5 font-mono text-[12.5px]">{files.map(f => <li key={f} className="break-all">{f}</li>)}</ul>
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
-        <Button variant="primary" disabled={busy} onClick={() => void decide('done')}><Check size={13} />Mark as done</Button>
+        <Button variant="you" disabled={busy} onClick={() => void decide('done')}><Check size={13} />Mark as done</Button>
         <Button variant="ghost" disabled={busy} onClick={() => void decide('skip')}>Skip</Button>
-        <span className="ml-auto text-xs text-muted">{WAITS}</span>
+        <span className="ml-auto text-sm text-muted">{WAITS}</span>
       </div>
     </Need>
   );
@@ -299,7 +350,7 @@ export function StepCard({ req }: { req: StepRequest }) {
 /** Gemini's words in a plan step, with its `names` set as code. */
 function PlanText({ text }: { text: string }) {
   return <>{text.split(/(`[^`]+`)/).map((p, i) => p.startsWith('`') && p.endsWith('`') && p.length > 2
-    ? <code key={i} className="rounded bg-fill px-1 font-mono text-[0.92em]">{p.slice(1, -1)}</code> : p)}</>;
+    ? <code key={i} className="rounded bg-fill px-1 font-mono text-[12.5px]">{p.slice(1, -1)}</code> : p)}</>;
 }
 
 /** A research plan's numbered steps, each with its lettered sub-steps under it. */
@@ -337,27 +388,27 @@ export function ResearchCard({ reply, ev }: { reply: string; ev: ToolEvent }) {
       if (text) void act(async () => { if (await researchChange(reply, r.id, text)) setChange(''); });
     };
     return (
-      <Need tone="plan" label="Research plan" icon={<Telescope size={15} />} title={changing ? 'Changing the research plan' : 'Research plan'}>
-        {title && <p className="-mt-1 text-[13.5px] font-medium text-text">{title}</p>}
-        <PlanList steps={steps} className={cx('gap-1.5 text-[13.5px]', changing && 'opacity-60')} />
-        {!!r.files?.length && <p className="text-xs text-muted">It also reads {r.files.map((f, i) => <span key={f}>{i > 0 && ', '}<span className="font-mono">{f}</span></span>)}.</p>}
-        {!!r.changes?.length && <p className="text-xs text-muted">Changed: {r.changes.map(c => `“${c}”`).join(', then ')}</p>}
+      <Need label="Research plan" title={changing ? 'Changing the research plan' : 'Research plan'}>
+        {title && <p className="-mt-1 text-base font-medium">{title}</p>}
+        <PlanList steps={steps} className={cx('gap-1.5 text-base', changing && 'opacity-60')} />
+        {!!r.files?.length && <p className="text-text-2">It also reads {r.files.map((f, i) => <span key={f}>{i > 0 && ', '}<span className="font-mono">{f}</span></span>)}.</p>}
+        {!!r.changes?.length && <p className="text-text-2">Changed: {r.changes.map(c => `“${c}”`).join(', then ')}</p>}
         {r.question && (
-          <details className="group text-xs">
-            <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-muted hover:text-text"><ChevronRight size={12} aria-hidden="true" className="transition-transform group-open:rotate-90" />What the research was told</summary>
+          <details className="group">
+            <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-text-2 hover:text-text"><ChevronRight size={12} aria-hidden="true" className="transition-transform group-open:rotate-90" />What the research was told</summary>
             <p className="mt-1.5 rounded-lg bg-fill px-2.5 py-1.5 leading-relaxed whitespace-pre-wrap text-text-2">{r.question}</p>
           </details>
         )}
-        {r.error && <p className="text-xs text-bad">{r.error}</p>}
+        {r.error && <p role="alert" className="text-bad">{r.error}</p>}
         <form className="flex items-center gap-2" onSubmit={e => { e.preventDefault(); send(); }}>
           <label htmlFor={`change-${r.id}`} className="sr-only">Change the plan</label>
           <input id={`change-${r.id}`} value={change} maxLength={4000} disabled={busy || changing} onChange={e => setChange(e.target.value)}
             placeholder={changing ? 'Gemini is rewriting the plan…' : 'Change something, such as “also cover Linux, skip pricing”'}
-            className="h-8 min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-2.5 text-sm outline-none placeholder:text-muted focus:border-accent disabled:opacity-60" />
+            className="h-9 min-w-0 flex-1 rounded-lg border border-line-2 bg-surface px-3 text-sm outline-none placeholder:text-muted focus:border-accent disabled:opacity-60" />
           {change.trim() && <Button type="submit" disabled={busy || changing}><CornerDownRight size={13} />Change</Button>}
         </form>
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
-          <Button variant="primary" disabled={busy || changing} onClick={() => void act(() => researchStart(reply, r.id))}><Play size={13} />Start research</Button>
+          <Button variant="you" disabled={busy || changing} onClick={() => void act(() => researchStart(reply, r.id))}><Play size={13} />Start research</Button>
           <Button variant="ghost" disabled={busy} onClick={() => void act(() => researchCancel(reply, r.id))}>Cancel</Button>
           <span className="ml-auto text-xs text-muted tabular-nums">{r.eta ? `${r.eta.replace(/\.$/, '')}.` : 'Runs 5 to 60 minutes.'} Counts toward your usage.{used}</span>
         </div>
@@ -367,24 +418,24 @@ export function ResearchCard({ reply, ev }: { reply: string; ev: ToolEvent }) {
   const working = r.state === 'planning' || r.state === 'starting' || r.state === 'running';
   const text = r.state === 'cancelled' ? 'Cancelled' : ev.summary || (r.state === 'planning' ? 'Writing a research plan' : 'Researching');
   return (
-    <div data-research={r.state} className="my-3 flex flex-col gap-1.5 rounded-xl border border-line px-3.5 py-2.5">
+    <div data-research={r.state} className="card-surface my-4 flex flex-col gap-1.5 rounded-xl px-4 py-2.5">
       <div className={cx('flex min-h-7 gap-2.5 text-sm', r.state === 'failed' ? 'items-start' : 'items-center')}>
-        <Telescope size={15} aria-hidden="true" className={cx('shrink-0', r.state === 'done' ? 'text-ok' : 'text-muted', r.state === 'failed' && 'mt-[3px]')} />
+        <StatusMark status={working ? 'work' : r.state === 'done' ? 'ok' : r.state === 'failed' ? 'bad' : 'hold'} className={cx(r.state === 'failed' && 'mt-0.5')} />
         {/* A failure says what to do next, so it wraps instead of being cut off. */}
         <span className={cx('min-w-0 flex-1', r.state === 'failed' ? 'break-words' : 'truncate')}>
           <span className="font-medium">Deep research</span>{' '}
-          <span className={cx(working ? 'gem-text' : r.state === 'failed' ? 'text-bad' : 'text-muted')}>{text}</span>
+          <span className={cx(working ? 'text-work' : r.state === 'failed' ? 'text-bad' : 'text-muted')}>{text}</span>
         </span>
-        {r.state === 'done' && ev.saved && <Button className="h-7 px-2.5 text-xs" onClick={() => void openFile(ev.saved!)}><FileText size={13} />Open report</Button>}
+        {r.state === 'done' && ev.saved && <Button className="btn-sm" onClick={() => void openFile(ev.saved!)}><FileText size={13} />Open report</Button>}
         {working && r.state !== 'planning' && (stopping
           ? <span className="flex items-center gap-1.5">
-              <Button className="h-7 px-2.5 text-xs text-bad" disabled={busy} onClick={() => void act(() => researchCancel(reply, r.id))}>Stop it</Button>
-              <Button variant="ghost" className="h-7 px-2 text-xs" onClick={() => setStopping(false)}>Keep</Button>
+              <Button className="btn-sm text-bad" disabled={busy} onClick={() => void act(() => researchCancel(reply, r.id))}>Stop it</Button>
+              <Button variant="ghost" className="btn-sm" onClick={() => setStopping(false)}>Keep</Button>
             </span>
-          : <Tip label="Stops the research and deletes its Gemini chat"><Button variant="ghost" className="h-7 px-2 text-xs" onClick={() => setStopping(true)}><Square size={11} />Stop</Button></Tip>)}
+          : <Tip label="Stops the research and deletes its Gemini chat"><Button variant="ghost" className="btn-sm" onClick={() => setStopping(true)}><Square size={11} />Stop</Button></Tip>)}
       </div>
       {steps.length > 0 && r.state !== 'cancelled' && (
-        <details className="group pl-[25px] text-xs">
+        <details className="group pl-[26px]">
           <summary className="flex w-fit cursor-pointer list-none items-center gap-1 text-muted hover:text-text"><ChevronRight size={12} aria-hidden="true" className="transition-transform group-open:rotate-90" />Plan{title ? `: ${title}` : ''}</summary>
           <PlanList steps={steps} className="mt-1.5 gap-1 text-text-2" />
         </details>
@@ -393,14 +444,17 @@ export function ResearchCard({ reply, ev }: { reply: string; ev: ToolEvent }) {
   );
 }
 
-/** The open chat's question or plan. Keyed by request, so a new card starts with fresh choices. */
+/** The open chat's question, plan or list of subagents. Keyed by request, so a new card starts with fresh choices. */
 export function RequestCard({ req }: { req: InputRequest }) {
+  if (req.kind === 'agents') return <AgentsCard key={req.id} req={req} />;
   return req.kind === 'plan' ? <PlanCard key={req.id} req={req} /> : <QuestionCard key={req.id} req={req} />;
 }
 
-const KIND_LABEL: Record<Queued['kind'], string> = { message: 'Queued', steer: 'Steering', answer: 'Your answer', media: 'Gemini asked to see' };
+/** What a waiting message is; an ordinary one goes out when the reply ends. */
+const KIND_LABEL: Record<Queued['kind'], string> = { message: 'Next', steer: 'With the next step', answer: 'Your answer', media: 'Gemini asked to see' };
 
-const act = 'rounded px-1 text-xs text-muted hover:text-text';
+const act = 'inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-fill hover:text-text disabled:pointer-events-none disabled:opacity-40';
+const queueRow = 'group flex min-h-9 min-w-0 flex-wrap items-center gap-x-2.5 border-t border-line py-1 pr-1.5 pl-3.5 text-sm text-text-2 first:border-t-0';
 
 /** Files Gemini asked to see (view_media). Gemini's page takes nothing during a reply, so they go
  *  with the next message by themselves; the user can take them into their own message instead. */
@@ -411,18 +465,20 @@ function MediaRow({ q, running, paused }: { q: Queued; running: boolean; paused:
   // The row goes once its files are taken or dropped: focus goes to the message box.
   const take = async () => { keepFocus(row.current); setTaking(true); try { await takeMedia(q.id); } finally { setTaking(false); } };
   return (
-    <li ref={row} className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[13px] text-text-2">
-      <ImageIcon size={13} className="shrink-0 text-muted" />
-      <span className="shrink-0 font-medium text-text">{KIND_LABEL.media}</span>
-      <Tip label={files.join('\n')}><span className="min-w-0 truncate">{files.join(', ')}</span></Tip>
-      <span className="ml-auto flex flex-wrap items-center gap-1.5 pl-2">
-        {running && <span className="text-xs text-muted">Sends when this reply ends</span>}
-        {paused && <button type="button" className={act} onClick={() => void resumeQueue()}>Send now</button>}
+    <li ref={row} className={queueRow}>
+      <span className="flex min-w-0 flex-[1_1_14rem] items-center gap-2.5">
+        <ImageIcon size={14} className="mx-px shrink-0 text-muted" />
+        <span className="shrink-0 text-muted">{KIND_LABEL.media}</span>
+        <Tip label={files.join('\n')}><span className="min-w-0 truncate text-text">{files.join(', ')}</span></Tip>
+      </span>
+      <span className="ml-auto flex max-w-full items-center gap-0.5">
+        {running && <span className="px-1.5 text-xs text-muted">Sent when this reply ends</span>}
+        {paused && <Button variant="ghost" className="btn-sm" onClick={() => void resumeQueue()}>Send now</Button>}
         <Tip label={running ? 'Keep them for a message you write; send it when Gemini has finished' : 'Keep them for a message you write'}>
-          <button type="button" className={act} disabled={taking} onClick={() => void take()}>Add to my message</button>
+          <Button variant="ghost" className="btn-sm" disabled={taking} onClick={() => void take()}>Add to my message</Button>
         </Tip>
         <Tip label="Don't send these files">
-          <button type="button" className={act} aria-label="Don't send these files" onClick={() => { keepFocus(row.current); void editQueued(q.id, null); }}><X size={13} /></button>
+          <button type="button" className={act} aria-label="Don't send these files" onClick={() => { keepFocus(row.current); void editQueued(q.id, null); }}><X size={14} /></button>
         </Tip>
       </span>
     </li>
@@ -482,7 +538,7 @@ export function MoveButtons({ k, mover, className, wrap }: { k: QueueKey; mover:
   );
 }
 
-function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: boolean; running: boolean; chat: string; mover: ReturnType<typeof useQueueMove> }) {
+function QueuedRow({ q, first, canEdit, running, chat, mover }: { q: Queued; first?: boolean; canEdit: boolean; running: boolean; chat: string; mover: ReturnType<typeof useQueueMove> }) {
   const [editing, setEditing] = useState(false);
   const [text, setText] = useState(q.text);
   // The app's own message about background work: the user can move or remove it, not reword it.
@@ -496,7 +552,7 @@ function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: b
   };
   if (editing) {
     return (
-      <li ref={row} className="flex items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5">
+      <li ref={row} className={queueRow}>
         <input autoFocus value={text} onChange={e => setText(e.target.value)} aria-label="Queued message"
           onKeyDown={e => {
             // preventDefault: otherwise the same Enter presses the Edit button that now has focus, and the edit reopens.
@@ -504,9 +560,9 @@ function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: b
             // Esc here cancels the edit only, not a dialog or a rewind behind it.
             if (e.key === 'Escape') { e.preventDefault(); done(false); }
           }}
-          className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-surface px-2 text-[13px] outline-none focus:border-accent" />
-        <button type="button" className={act} disabled={!text.trim()} onClick={() => done(true)}>Save</button>
-        <button type="button" className={act} onClick={() => done(false)}>Cancel</button>
+          className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-surface px-2 text-sm text-text outline-none focus:border-accent" />
+        <Button className="btn-sm" disabled={!text.trim()} onClick={() => done(true)}>Save</Button>
+        <Button variant="ghost" className="btn-sm" onClick={() => done(false)}>Cancel</Button>
       </li>
     );
   }
@@ -514,20 +570,20 @@ function QueuedRow({ q, canEdit, running, chat, mover }: { q: Queued; canEdit: b
   const away = (go: () => unknown) => { keepFocus(row.current); void go(); };
   return (
     <li ref={row} data-queue-id={q.id} onKeyDown={canEdit ? mover.onKeyDown({ chat, id: q.id }) : undefined}
-      className="group flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-raised px-2.5 py-1.5 text-[13px] text-text-2">
+      className={queueRow}>
       {/* The text shares its label's line and is cut there; only its buttons may wrap, and only when 14 rem do not fit beside them. */}
-      <span className="flex min-w-0 flex-[1_1_14rem] items-center gap-2">
-        <CornerDownRight size={13} className="shrink-0 text-muted" />
-        <span className="shrink-0 font-medium text-text">{news ? 'Background work' : KIND_LABEL[q.kind]}</span>
-        <Tip label={news ?? q.text}><span data-queued-text className="min-w-0 truncate">{news ?? q.text}</span></Tip>
+      <span className="flex min-w-0 flex-[1_1_14rem] items-center gap-2.5">
+        <CornerDownRight size={14} className="mx-px shrink-0 text-muted" />
+        <span className="shrink-0 text-muted">{afterLimit(q) ? 'After the limit' : news ? 'Background work' : q.kind === 'message' && !first ? 'Then' : KIND_LABEL[q.kind]}</span>
+        <Tip label={news ?? q.text}><span data-queued-text className="min-w-0 truncate text-text">{news ?? q.text}</span></Tip>
       </span>
       {canEdit && (
-        <span className="ml-auto flex shrink-0 gap-1.5 pl-2">
-          {q.kind === 'message' && !news && running && <button type="button" className={act} onClick={() => away(() => steerQueued(q.id))}>Steer now</button>}
+        <span className="ml-auto flex max-w-full items-center">
           {/* The arrows show while the pointer or focus is on the row, so a waiting message stays calm to read. */}
-          <MoveButtons k={{ chat, id: q.id }} mover={mover} wrap="hidden group-focus-within:contents group-hover:contents" className={cx(act, 'disabled:opacity-40 disabled:hover:text-muted')} />
-          {q.kind === 'message' && !news && <button type="button" data-edit data-qf="edit" className={act} aria-label="Edit queued message" onClick={() => { setText(q.text); setEditing(true); }}><Pencil size={12} /></button>}
-          <button type="button" data-qf="remove" className={act} aria-label="Remove from the queue" onClick={() => away(() => editQueued(q.id, null))}><X size={13} /></button>
+          <MoveButtons k={{ chat, id: q.id }} mover={mover} wrap="hidden group-focus-within:contents group-hover:contents" className={act} />
+          {q.kind === 'message' && !news && running && <Button variant="ghost" className="btn-sm" onClick={() => away(() => steerQueued(q.id))}>Tell Gemini now</Button>}
+          {q.kind === 'message' && !news && <button type="button" data-edit data-qf="edit" className={act} aria-label="Edit queued message" onClick={() => { setText(q.text); setEditing(true); }}><Pencil size={13} /></button>}
+          <button type="button" data-qf="remove" className={act} aria-label="Remove from the queue" onClick={() => away(() => editQueued(q.id, null))}><X size={14} /></button>
         </span>
       )}
     </li>
@@ -539,30 +595,20 @@ export function QueueList() {
   const { input, running, chat, held, waits } = useApp(useShallow(s => ({ input: s.input, running: s.running, chat: s.chat, held: s.queue?.held_until ?? null, waits: s.running ? null : waitText(s.queue, s.chat) })));
   const mover = useQueueMove(true);
   const paused = usePause(input?.paused);
-  if (!input || !chat || (!input.queue.length && !input.steering.length)) return null;
+  // The reply that goes on after the usage limit says so itself (Thread.tsx), as long as nothing else waits here.
+  if (!input || !chat || (input.queue.every(q => afterLimit(q) && !paused) && !input.steering.length)) return null;
   const here = running != null && running === chat;
   return (
-    <div className="flex flex-col gap-1.5 px-3 pt-3">
-      {(held || waits) && !paused && input.queue.length > 0 && (
-        <div data-held className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[13px]">
-          <Clock size={13} className="shrink-0 text-auto" aria-hidden="true" />
-          <span className="min-w-0 flex-1 text-text-2">{held ? heldText(held) : waits}.</span>
-        </div>
-      )}
-      {paused && (
-        <div className="flex items-center gap-2 rounded-lg border border-auto/30 bg-auto/[0.06] px-2.5 py-1.5 text-[13px]">
-          <Pause size={13} className="shrink-0 text-auto" />
-          <span className="min-w-0 flex-1 text-text-2">Queue paused. {paused.why}</span>
-          <PauseAction pause={paused} />
-        </div>
-      )}
-      <ul aria-label="Waiting messages" className="flex flex-col gap-1">
+    <section aria-label="Waiting messages" className="border-t border-line first:border-t-0">
+      {(held || waits) && !paused && input.queue.length > 0 && <BarRow data-held mark={<Clock size={14} />}>{held ? heldText(held) : waits}.</BarRow>}
+      {paused && <BarRow mark={<StatusMark status="hold" />} actions={<PauseAction pause={paused} />}>Waiting messages are paused. {paused.why}</BarRow>}
+      <ul className="border-t border-line first:border-t-0">
         {input.steering.map(q => <QueuedRow key={q.id} q={q} canEdit={false} running={here} chat={chat} mover={mover} />)}
         {input.queue.map((q, i) => q.kind === 'media'
           ? <MediaRow key={q.id} q={q} running={here} paused={!here && !!paused && i === 0} />
-          : <QueuedRow key={q.id} q={q} canEdit running={here} chat={chat} mover={mover} />)}
+          : <QueuedRow key={q.id} q={q} first={i === 0} canEdit running={here} chat={chat} mover={mover} />)}
       </ul>
       {mover.status}
-    </div>
+    </section>
   );
 }

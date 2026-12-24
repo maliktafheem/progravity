@@ -276,7 +276,7 @@ pub(crate) fn check_dispatch(id: &str, chat: &str, queued: &str, permission: Per
             && schedule.history.iter().any(|run| run.status == "queued" && run.tracks(chat, queued))
     }));
     if allowed { Ok(()) }
-    else { Err("A scheduled message was not sent because its schedule was paused, deleted or changed. Remove it from the queue, or check Settings → Schedules.".into()) }
+    else { Err("A scheduled message was not sent because its schedule was paused, deleted or changed. Remove it from the queue, or check Settings, Schedules.".into()) }
 }
 
 fn validate_input(input: &ScheduleInput) -> Result<(), String> {

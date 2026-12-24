@@ -237,7 +237,7 @@ async fn execute(
     deadline: Instant,
 ) -> Result<HookOutput, String> {
     if matches!(event, Event::PreToolUse) && configs.iter().any(|config| config.invalid) {
-        return Err("A hook configuration could not be loaded. Check Settings → Instructions.".into());
+        return Err("A hook configuration could not be loaded. Check Settings, Instructions.".into());
     }
     let mut result = HookOutput { ran: false, feedback: String::new() };
     for (config, source) in configs.iter().zip(["Global", "Project"]) {
@@ -371,7 +371,7 @@ mod tests {
         ]}).to_string();
         fs::write(&project, &body).unwrap();
         let mut saved = store::Project { id: "p".into(), name: "p".into(), path: String::new(),
-            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false };
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, approved_configs: Default::default(), plain: false };
         let config = |saved: &store::Project| agent_files::project_config(saved, fixture.path(), "hooks.json");
 
         // A file the owner never approved (e.g. shipped by a cloned repository) never runs.
@@ -418,7 +418,7 @@ mod tests {
         fs::create_dir(file.parent().unwrap()).unwrap();
         let write = |command: &str| fs::write(&file, json!({ "PreToolUse": [{ "command": command }] }).to_string()).unwrap();
         let mut project = store::Project { id: "paused-notice".into(), name: "p".into(), path: String::new(),
-            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false };
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, approved_configs: Default::default(), plain: false };
         let approve = |project: &mut store::Project| {
             let ProjectConfig::Pending { sha256, .. } = agent_files::project_config(project, fixture.path(), "hooks.json").unwrap() else { panic!() };
             project.approved_configs.insert("hooks.json".into(), sha256);

@@ -47,18 +47,18 @@ describe('moving queued messages', () => {
 });
 
 describe('the queue and the message box in a narrow window', () => {
-  it('keeps a long queued text on its label\'s line, and Stop in one group with Queue and Steer', async () => {
+  it('keeps a long queued text on its label\'s line, and Stop in one group with the two ways to send', async () => {
     await open('?s=queue');
     await settle(500);
-    expect(document.querySelector('form')!.textContent).toContain('Queue paused. The reply ended with an error.Resume');
+    expect(document.querySelector('[aria-label="Waiting messages"]')!.textContent).toMatch(/^Waiting messages are paused\. The reply ended with an error\.Continue/);
     // jsdom has no layout: what may wrap is read from which controls share a group.
     const text = document.querySelector('[data-queue-id="m2"] [data-queued-text]')!;
-    expect(text.parentElement!.textContent).toMatch(/^QueuedAnd bump the minor version/);
+    expect(text.parentElement!.textContent).toMatch(/^ThenAnd bump the minor version/);
     expect(text.parentElement!.className).not.toContain('flex-wrap');
     expect(text.parentElement!.querySelector('button')).toBeNull();
     const group = document.querySelector('[data-send-group]')!;
     const names = [...group.querySelectorAll('button')].map(b => b.getAttribute('aria-label') ?? b.textContent);
-    expect(names).toEqual(expect.arrayContaining(['Stop', expect.stringMatching(/Queue/), expect.stringMatching(/Steer/)]));
+    expect(names).toEqual(expect.arrayContaining(['Send when this reply ends', 'Stop', 'Tell Gemini now']));
     expect(group.className).not.toContain('flex-wrap');
   }, 20_000);
 
@@ -68,8 +68,8 @@ describe('the queue and the message box in a narrow window', () => {
     await settle(300);
     r.store.useApp.setState({ sending: true, draft: 'Add a test' });
     await settle(50);
-    const word = document.querySelector('[data-activity] > span')!;
+    const word = document.querySelector('[data-activity]')!;
     expect(word.textContent).toBe('Sending');
-    expect(word.className).toBe('');
+    expect(word.className).not.toContain('sr-only');
   }, 20_000);
 });

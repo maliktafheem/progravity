@@ -28,8 +28,39 @@ describe('design rules in the source', () => {
     expect(offenders(src => [...tailwind(src), ...declared(src)])).toEqual([]);
   });
 
-  it('tells status dots apart by shape in contrast themes: a new reply is a ring', () => {
-    expect(css).toMatch(/\[data-dot="unread"\] \{[^}]*border: 1\.5px solid CanvasText/);
+  it('tells states apart by shape, not by colour alone', () => {
+    const shapes = [...sources['./ui.tsx'].matchAll(/\{status === '(\w+)' && (.*)\}\n/g)];
+    expect(shapes.map(m => m[1])).toEqual(['work', 'you', 'ok', 'bad', 'hold', 'todo', 'new']);
+    expect(new Set(shapes.map(m => m[2])).size).toBe(7);
+  });
+
+  it('uses the sizes of the scale: 12, 13, 14, 16, 20 and 30 px, and 12.5 px for monospace', () => {
+    expect(offenders(matches(/\btext-\[(?!12\.5px)[\d.]+(?:px|rem|em)\]|\btext-(?:2xl|3xl|4xl|5xl)\b/g))).toEqual([]);
+  });
+
+  it('keeps every text readable on every surface, in both themes', () => {
+    const tokens = Object.fromEntries([...css.matchAll(/--([\w-]+): light-dark\((#[0-9a-f]+), (#[0-9a-f]+)\)/g)].map(m => [m[1], [m[2], m[3]]]));
+    const rgba = (h: string) => [1, 3, 5, 7].map(i => (i < h.length ? parseInt(h.slice(i, i + 2), 16) / 255 : 1));
+    const over = (f: number[], b: number[]) => [0, 1, 2].map(i => f[i] * f[3] + b[i] * (1 - f[3]));
+    const light = (c: number[]) => c.slice(0, 3).map(x => (x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4)).reduce((a, x, i) => a + x * [0.2126, 0.7152, 0.0722][i], 0);
+    const contrast = (a: number[], b: number[]) => { const [x, y] = [light(a), light(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+    const low: string[] = [];
+    for (const theme of [0, 1]) {
+      const c = (name: string, alpha?: number) => { const v = rgba(tokens[name][theme]); if (alpha != null) v[3] = alpha; return v; };
+      // The tints as the stylesheet mixes them: a changed line, and the card that waits for an answer.
+      const layers: [string, number[] | null][] = [['', null], ['fill', c('fill')], ['nav', c('nav')], ['added', c('ok', 0.13)], ['removed', c('bad', 0.13)], ['ask', c('you', 0.07)]];
+      for (const surface of ['frame', 'panel', 'surface', 'raised', 'pop', 'code']) for (const [layer, tint] of layers) {
+        const back = tint ? over(tint, c(surface)) : c(surface).slice(0, 3);
+        for (const t of ['text', 'text-2', 'muted', 'work', 'accent', 'ok', 'bad', ...(surface === 'code' ? ['hl-key', 'hl-fn', 'hl-str', 'hl-num', 'hl-com'] : [])]) {
+          const r = contrast(c(t), back);
+          if (r < 4.5) low.push(`${theme ? 'dark' : 'light'} ${t} on ${surface} ${layer}: ${r.toFixed(2)}`);
+        }
+        if (contrast(c('control'), back) < 3 && !layer) low.push(`${theme ? 'dark' : 'light'} control on ${surface}`);
+      }
+      if (contrast(c('on-primary'), c('primary')) < 4.5) low.push('on-primary');
+      if (contrast([1, 1, 1, 1], c('you')) < 4.5) low.push(`white on you ${theme}`);
+    }
+    expect(low).toEqual([]);
   });
 
   it('keeps one unclipped focus ring in contrast themes for the conversation and the fold row', () => {

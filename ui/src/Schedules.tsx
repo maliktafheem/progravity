@@ -1,16 +1,17 @@
 // Settings -> Schedules: in-app recurring project tasks (schedules.rs — no background daemon).
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
-import { ChevronDown, ChevronRight, Clock, FlaskConical, Pencil, Play, Plus, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { Perm, Schedule, ScheduleCadence, ScheduleInput, ScheduleKind } from './tauri';
-import { PERM_ICON, PERM_TONE, PERMS } from './logic';
+import { moment, PERM_ICON, permTone, PERMS, upper } from './logic';
 import { closeSettings, deleteSchedule, keep, kept, loadSchedules, runScheduleNow, saveSchedule, selectChat, selectProject, toggleSchedule, useApp } from './store';
 import { Choice, MenuPopup } from './Composer';
-import { Group } from './Settings';
-import { Button, cx, IconButton, Segmented, Tip, Toggle } from './ui';
+import { Group, Line } from './Settings';
+import { Button, cx, FIELD, IconButton, Segmented, StatusMark, Toggle, type Status } from './ui';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const DAY = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 const SCHEDULE_PERMS: Perm[] = ['plan', 'ask', 'accept_edits', 'auto'];
 
 function pad2(n: number) { return String(n).padStart(2, '0'); }
@@ -21,17 +22,16 @@ function describeCadence(c: ScheduleCadence): string {
       const h = c.minutes / 60;
       return h === 1 ? 'Every hour' : `Every ${h} hours`;
     }
-    return `Every ${c.minutes} min`;
+    return `Every ${c.minutes} minutes`;
   }
   const time = `${pad2(c.hour)}:${pad2(c.minute)}`;
-  if (c.type === 'daily') return `Daily at ${time}`;
-  return `Weekly on ${DAYS[c.weekday] ?? 'Sun'} at ${time}`;
+  return `${c.type === 'daily' ? 'Every day' : `Every ${DAY[c.weekday] ?? 'Sunday'}`} at ${time}`;
 }
 
-function formatTime(ms: number | null): string {
-  if (!ms) return 'Not scheduled';
-  return new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
+/** How a run ended, as its mark and in a word. */
+const RUN: Record<string, { mark: Status; word: string }> = {
+  finished: { mark: 'ok', word: 'done' }, stopped: { mark: 'hold', word: 'stopped by you' }, failed: { mark: 'bad', word: 'failed' }, skipped: { mark: 'hold', word: 'skipped' }, started: { mark: 'work', word: 'started' }, running: { mark: 'work', word: 'running' }, queued: { mark: 'todo', word: 'waiting its turn' }, cancelled: { mark: 'hold', word: 'taken out of the queue' }, interrupted: { mark: 'bad', word: 'cut off' }, blocked: { mark: 'bad', word: 'turned off, because its mode is not allowed' },
+};
 
 const FORM = 'settings:schedule';
 
@@ -164,256 +164,113 @@ export function SchedulesSettings() {
     void selectChat(chatId);
   };
 
+  const project = form && (projectMap.get(form.project) ?? 'Choose a project');
+  const field = (label: string, control: ReactNode, id?: string) => (
+    <div className="flex min-w-0 flex-col items-start gap-1.5">{id ? <label htmlFor={id} className="text-text-2">{label}</label> : <span className="text-text-2">{label}</span>}{control}</div>
+  );
   return (
-    <>
-      <Group
-        title="Scheduled tasks"
-        note="Schedules run only while Progravity is open. A daily or weekly run missed while it was closed is skipped, not made up later. A schedule that repeats after some time runs once when Progravity is open and ready again, however many runs it missed. Each run waits its turn in the queue like any message, in the schedule's mode and under your rules and hooks."
-      >
-        <div className="flex items-center justify-between gap-4 px-4 py-3">
-          <div className="flex items-center gap-2.5 text-sm">
-            <Clock size={15} className="text-muted" aria-hidden="true" />
-            <span>{schedules ? `${schedules.length} ${schedules.length === 1 ? 'schedule' : 'schedules'}` : 'Loading schedules…'}</span>
+    <Group title="Your schedules" name="Schedules" note="They run only while Progravity is open. A daily or weekly run missed while it was closed is skipped. Each run waits its turn like any message, in its own mode and under your rules."
+      action={!form && <Button disabled={!projects.length} onClick={openNew}><Plus size={14} aria-hidden="true" />New schedule</Button>}>
+      {form && (
+        <form onSubmit={e => void submit(e)} className="flex flex-col gap-4 px-4 py-4 text-sm" aria-label={form.id ? `Edit ${form.name}` : 'New schedule'}>
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-3 max-[719px]:grid-cols-1">
+            {field('Name', <input id="sched-name" required maxLength={80} value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} placeholder="For example Morning test sweep" className={cx(FIELD, 'w-full')} />, 'sched-name')}
+            {field('Project', (
+              <Menu.Root>
+                <Menu.Trigger aria-label={`Project: ${project}`} className="btn btn-secondary font-normal">{project}<ChevronDown size={13} className="text-muted" aria-hidden="true" /></Menu.Trigger>
+                <MenuPopup label="Project" side="bottom">
+                  <Menu.RadioGroup value={form.project} onValueChange={v => setForm({ ...form, project: v })}>
+                    {projects.map(p => <Choice key={p.id} value={p.id} label={projectMap.get(p.id) ?? p.name} />)}
+                  </Menu.RadioGroup>
+                </MenuPopup>
+              </Menu.Root>
+            ))}
           </div>
-          <Button variant="primary" disabled={!projects.length || !!form} onClick={openNew}>
-            <Plus size={13} />New schedule
-          </Button>
-        </div>
+          {/* Harness² runs are the team's own tool (developer mode only). */}
+          {developer && <Segmented<ScheduleKind> label="What the schedule starts" value={form.kind} onChange={kind => setForm({ ...form, kind })}
+            items={[{ value: 'turn', label: 'A message to Gemini' }, { value: 'harness', label: 'A harness run' }]} />}
+          {form.kind === 'harness' && (
+            <p className="text-muted">
+              Each run tunes this project's harness with the task below, in a sandboxed copy, and waits for your review. It takes 4 to 9 replies of the model you chose for runs, pauses at the usage limits you set for them, and is skipped while another run is going.
+            </p>
+          )}
+          {field(form.kind === 'harness' ? 'Task' : 'What Gemini should do each time', <>
+            <textarea id="sched-prompt" required rows={4} maxLength={4096} value={form.prompt} onChange={e => setForm({ ...form, prompt: e.target.value })}
+              placeholder="For example: run the tests, and tell me what broke since yesterday" aria-describedby={promptTooLong ? 'sched-prompt-long' : undefined} className={cx(FIELD, 'h-auto w-full resize-y py-2 text-base')} />
+            {/* The app saves at most 4,096 bytes; letters outside English can take 2 to 4 bytes each. */}
+            {promptTooLong && <p id="sched-prompt-long" className="text-bad">This is too long to save. Shorten it a little.</p>}
+          </>, 'sched-prompt')}
+          <div className="flex flex-wrap items-start gap-x-6 gap-y-3.5">
+            {field('How often', <Segmented<ScheduleCadence['type']> label="How often" value={form.cadenceType} onChange={cadenceType => setForm({ ...form, cadenceType })}
+              items={[{ value: 'interval', label: 'Every so often' }, { value: 'daily', label: 'Every day' }, { value: 'weekly', label: 'Every week' }]} />)}
+            {form.cadenceType === 'interval' ? field('Minutes between runs, 15 to 10080', <input id="sched-minutes" type="number" min={15} max={10080} value={form.minutes}
+              onChange={e => setForm({ ...form, minutes: Number(e.target.value) })} className={cx(FIELD, 'w-28 tabular-nums')} />, 'sched-minutes') : <>
+              {form.cadenceType === 'weekly' && field('Day', <Segmented<string> label="Day" value={String(form.weekday)} onChange={v => setForm({ ...form, weekday: Number(v) })} items={DAYS.map((d, i) => ({ value: String(i), label: d }))} />)}
+              {field('At', <input id="sched-time" type="time" required value={`${pad2(form.hour)}:${pad2(form.minute)}`}
+                onChange={e => { const [hour, minute] = e.target.value.split(':').map(Number); if (e.target.value) setForm({ ...form, hour, minute }); }} className={cx(FIELD, 'tabular-nums')} />, 'sched-time')}
+            </>}
+          </div>
+          {form.kind !== 'harness' && field('What Gemini may do', <Segmented<Perm> label="What Gemini may do" value={form.permission} onChange={permission => setForm({ ...form, permission })}
+            items={SCHEDULE_PERMS.map(p => { const I = PERM_ICON[p]; return { value: p, label: PERMS[p].label, icon: <I size={14} className={permTone(p)} /> }; })} />)}
+          {error && <p role="alert" className="text-bad">{error}</p>}
+          <div className="flex items-center gap-2">
+            <Button type="submit" variant="primary" disabled={busy || !form.name.trim() || !form.prompt.trim() || promptTooLong}>{busy ? 'Saving' : form.id ? 'Save changes' : 'Create the schedule'}</Button>
+            <Button variant="ghost" disabled={busy} onClick={() => { setForm(null); setError(''); }}>Cancel</Button>
+          </div>
+        </form>
+      )}
 
-        {form && (
-          <form onSubmit={e => void submit(e)} className="flex flex-col gap-3 bg-fill/50 px-4 py-3.5">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex flex-col gap-1">
-                <span className="text-xs font-medium text-text-2">Project</span>
-                <Menu.Root>
-                  <Menu.Trigger className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-2 bg-panel px-2.5 text-xs text-text hover:bg-raised">
-                    {projectMap.get(form.project) ?? 'Choose project'}
-                    <ChevronDown size={13} className="text-muted" />
-                  </Menu.Trigger>
-                  <MenuPopup label="Project" side="bottom">
-                    <Menu.RadioGroup value={form.project} onValueChange={v => setForm({ ...form, project: v })}>
-                      {projects.map(p => (
-                        <Choice key={p.id} value={p.id} label={projectMap.get(p.id) ?? p.name} />
-                      ))}
-                    </Menu.RadioGroup>
-                  </MenuPopup>
-                </Menu.Root>
-              </div>
-              <div className="min-w-[200px] flex-1">
-                <label htmlFor="sched-name" className="block text-xs font-medium text-text-2">Name</label>
-                <input
-                  id="sched-name"
-                  required
-                  maxLength={80}
-                  value={form.name}
-                  onChange={e => setForm({ ...form, name: e.target.value })}
-                  placeholder="For example: Morning test sweep"
-                  className="mt-1 h-8 w-full rounded-lg border border-line-2 bg-panel px-2.5 text-sm text-text outline-none focus:border-accent"
-                />
-              </div>
-            </div>
+      {!schedules && !form && <Line>Reading</Line>}
+      {schedules && schedules.length === 0 && !form && <Line>{projects.length ? 'No schedules yet. One can check the project every morning, for example.' : 'A schedule works in a project. Add one in the sidebar first.'}</Line>}
 
-            {/* Harness² runs are the team's own tool (developer mode only). */}
-            {developer && <Segmented<ScheduleKind>
-              label="What the schedule starts"
-              value={form.kind}
-              onChange={kind => setForm({ ...form, kind })}
-              items={[{ value: 'turn', label: 'A message to Gemini' }, { value: 'harness', label: 'A harness run' }]}
-            />}
-            {form.kind === 'harness' && (
-              <p className="text-xs leading-relaxed text-muted">
-                Each run tunes this project's harness with the task below, in a sandboxed copy, and waits for your review. It takes 4 to 9 Neon High turns, pauses at your Harness runs usage limits, and is skipped while another run is going.
+      {(schedules ?? []).map(s => (
+        <div key={s.id} className="px-4 py-3.5 text-sm">
+          <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
+            <div className="min-w-0 flex-[1_1_260px]">
+              <p className="font-medium [overflow-wrap:anywhere]">{s.name}</p>
+              <p className="text-muted">
+                {/* Facts as short sentences, never joined by middle dots. */}
+                {describeCadence(s.cadence)}, {projectMap.get(s.project) ?? s.project}, {s.kind === 'harness' ? 'a harness run' : PERMS[s.permission].label}.
+                {s.enabled && s.next_run_at ? s.next_run_at <= Date.now() ? ' Runs as soon as Gemini is ready.' : ` Next run ${moment(s.next_run_at)}.` : ' Paused.'}
               </p>
+            </div>
+            {confirmDelete === s.id ? (
+              <span role="group" aria-label={`Delete ${s.name}?`} className="flex items-center gap-1" onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); setConfirmDelete(null); } }}>
+                <span className="mr-1">Delete this schedule?</span>
+                <Button autoFocus className="btn-sm text-bad" onClick={() => void onDelete(s.id)}>Delete</Button>
+                <Button variant="ghost" className="btn-sm" onClick={() => setConfirmDelete(null)}>Cancel</Button>
+              </span>
+            ) : (
+              <span className="flex shrink-0 items-center gap-1">
+                <Button className="btn-sm mr-1" disabled={!s.enabled || runningId === s.id} onClick={() => void onRunNow(s)}>{runningId === s.id ? 'Starting' : 'Run now'}</Button>
+                <IconButton label={`Edit ${s.name}`} onClick={() => { setError(''); keep(FORM); showForm(fromSchedule(s)); }}><Pencil size={14} aria-hidden="true" /></IconButton>
+                <IconButton label={`Delete ${s.name}`} onClick={() => setConfirmDelete(s.id)}><Trash2 size={14} aria-hidden="true" /></IconButton>
+                <span className="ml-1.5 flex"><Toggle label={`Enable ${s.name}`} checked={s.enabled} onChange={v => void onToggle(s.id, v)} /></span>
+              </span>
             )}
-
-            <div>
-              <label htmlFor="sched-prompt" className="block text-xs font-medium text-text-2">{form.kind === 'harness' ? 'Task' : 'Prompt'}</label>
-              <textarea
-                id="sched-prompt"
-                required
-                rows={3}
-                maxLength={4096}
-                value={form.prompt}
-                onChange={e => setForm({ ...form, prompt: e.target.value })}
-                placeholder="What should Gemini check or do on each run?"
-                aria-describedby={promptTooLong ? 'sched-prompt-long' : undefined}
-                className="mt-1 w-full resize-y rounded-lg border border-line-2 bg-panel p-2.5 text-sm text-text outline-none focus:border-accent"
-              />
-              {/* The app saves at most 4,096 bytes; letters outside English can take 2 to 4 bytes each. */}
-              {promptTooLong && <p id="sched-prompt-long" className="mt-1 text-xs text-bad">This prompt is too long to save. Shorten it a little.</p>}
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              {form.kind !== 'harness' && <Segmented<Perm>
-                label="Permission mode"
-                value={form.permission}
-                onChange={permission => setForm({ ...form, permission })}
-                items={SCHEDULE_PERMS.map(p => {
-                  const I = PERM_ICON[p];
-                  return { value: p, label: PERMS[p].label, icon: <I size={12} className={PERM_TONE[p]} /> };
-                })}
-              />}
-              <Segmented<ScheduleCadence['type']>
-                label="Cadence"
-                value={form.cadenceType}
-                onChange={cadenceType => setForm({ ...form, cadenceType })}
-                items={[
-                  { value: 'interval', label: 'Interval' },
-                  { value: 'daily', label: 'Daily' },
-                  { value: 'weekly', label: 'Weekly' },
-                ]}
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3 text-xs text-text-2">
-              {form.cadenceType === 'interval' ? (
-                <label className="flex items-center gap-2">
-                  Every
-                  <input
-                    type="number"
-                    min={15}
-                    max={10080}
-                    value={form.minutes}
-                    onChange={e => setForm({ ...form, minutes: Number(e.target.value) })}
-                    className="h-7 w-20 rounded-md border border-line-2 bg-panel px-2 font-mono text-text outline-none focus:border-accent"
-                  />
-                  minutes (15–10080)
-                </label>
-              ) : (
-                <>
-                  {form.cadenceType === 'weekly' && (
-                    <Segmented<string>
-                      label="Day of week"
-                      value={String(form.weekday)}
-                      onChange={v => setForm({ ...form, weekday: Number(v) })}
-                      items={DAYS.map((d, idx) => ({ value: String(idx), label: d }))}
-                    />
-                  )}
-                  <label className="flex items-center gap-1.5">
-                    Local time
-                    <input
-                      type="number"
-                      min={0}
-                      max={23}
-                      aria-label="Hour"
-                      value={form.hour}
-                      onChange={e => setForm({ ...form, hour: Number(e.target.value) })}
-                      className="h-7 w-14 rounded-md border border-line-2 bg-panel px-2 font-mono text-text outline-none focus:border-accent"
-                    />
-                    :
-                    <input
-                      type="number"
-                      min={0}
-                      max={59}
-                      aria-label="Minute"
-                      value={form.minute}
-                      onChange={e => setForm({ ...form, minute: Number(e.target.value) })}
-                      className="h-7 w-14 rounded-md border border-line-2 bg-panel px-2 font-mono text-text outline-none focus:border-accent"
-                    />
-                  </label>
-                </>
-              )}
-            </div>
-
-            {error && <p role="alert" className="text-xs text-bad">{error}</p>}
-
-            <div className="flex items-center justify-end gap-2">
-              <Button variant="ghost" disabled={busy} onClick={() => { setForm(null); setError(''); }}>Cancel</Button>
-              <Button type="submit" variant="primary" disabled={busy || !form.name.trim() || !form.prompt.trim() || promptTooLong}>
-                {busy ? 'Saving…' : form.id ? 'Save changes' : 'Create schedule'}
-              </Button>
-            </div>
-          </form>
-        )}
-
-        {schedules && schedules.length === 0 && !form && (
-          <p className="px-4 py-3.5 text-xs text-muted">
-            {projects.length ? 'No schedules yet. Create one for recurring repo health checks or reviews.' : 'Add a project first to create a schedule.'}
-          </p>
-        )}
-
-        {(schedules ?? []).map(s => {
-          const PermIcon = PERM_ICON[s.permission];
-          return (
-            <div key={s.id} className="flex flex-col gap-2 px-4 py-3">
-              <div className="flex items-start gap-3">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-medium text-text">{s.name}</span>
-                    <span className="rounded border border-line bg-fill px-1.5 py-0.5 text-[11px] text-text-2">
-                      {projectMap.get(s.project) ?? s.project}
-                    </span>
-                    {s.kind === 'harness' ? (
-                      <span className="inline-flex items-center gap-1 text-xs text-text-2"><FlaskConical size={11} aria-hidden="true" />Harness run</span>
-                    ) : (
-                      <span className={cx('inline-flex items-center gap-1 text-xs', PERM_TONE[s.permission])}>
-                        <PermIcon size={11} aria-hidden="true" />{PERMS[s.permission].label}
-                      </span>
-                    )}
-                  </div>
-                  <p className="mt-1 line-clamp-2 text-xs text-text-2">{s.prompt}</p>
-                  <p className="mt-1 text-xs text-muted">
-                    {/* Facts as short sentences, never joined by middle dots. */}
-                    {describeCadence(s.cadence)}.
-                    {s.enabled && s.next_run_at ? s.next_run_at <= Date.now() ? ' Runs as soon as Gemini is ready.' : ` Next run ${formatTime(s.next_run_at)}.` : ' Paused.'}
-                    {s.last_status ? ` Last run: ${s.last_status}.` : ''}
-                  </p>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Tip label={s.enabled ? 'Run this schedule now' : 'Enable this schedule before running it'}>
-                    <span>
-                      <Button disabled={!s.enabled || runningId === s.id} onClick={() => void onRunNow(s)}>
-                        <Play size={12} />{runningId === s.id ? 'Starting…' : 'Run now'}
-                      </Button>
-                    </span>
-                  </Tip>
-                  <IconButton label={`Edit ${s.name}`} onClick={() => { setError(''); keep(FORM); showForm(fromSchedule(s)); }}>
-                    <Pencil size={13} />
-                  </IconButton>
-                  {confirmDelete === s.id ? (
-                    <div className="flex items-center gap-1">
-                      <Button onClick={() => void onDelete(s.id)} className="text-bad">Delete</Button>
-                      <Button variant="ghost" onClick={() => setConfirmDelete(null)}>Cancel</Button>
-                    </div>
-                  ) : (
-                    <IconButton label={`Delete ${s.name}`} onClick={() => setConfirmDelete(s.id)}>
-                      <Trash2 size={13} />
-                    </IconButton>
-                  )}
-                  <Toggle
-                    label={`Enable ${s.name}`}
-                    checked={s.enabled}
-                    onChange={v => void onToggle(s.id, v)}
-                  />
-                </div>
-              </div>
-              {s.history.length > 0 && (
-                <details className="group text-xs text-muted">
-                  <summary className="flex w-fit list-none items-center gap-1 hover:text-text [&::-webkit-details-marker]:hidden">
-                    <ChevronRight size={12} className="transition-transform group-open:rotate-90" />
-                    Recent runs ({s.history.length})
-                  </summary>
-                  <ul className="mt-1.5 flex flex-col gap-1 pl-4">
-                    {[...s.history].reverse().slice(0, 6).map((r, i) => (
-                      <li key={i} className="flex flex-wrap items-center gap-2">
-                        <span className="tabular-nums">{formatTime(r.at)}</span>
-                        <span className={cx('font-medium', r.status === 'done' ? 'text-ok' : r.status === 'skipped' || r.status === 'failed' ? 'text-bad' : 'text-text-2')}>{r.status}</span>
-                        {r.chat && (
-                          <button type="button" onClick={() => openRunChat(s.project, r.chat!)} className="text-accent underline underline-offset-2">
-                            Open chat
-                          </button>
-                        )}
-                        {r.error && <span className="text-bad">{r.error}</span>}
-                      </li>
-                    ))}
-                  </ul>
-                </details>
-              )}
-            </div>
-          );
-        })}
-        {error && !form && <p role="alert" className="px-4 py-2 text-xs text-bad">{error}</p>}
-      </Group>
-    </>
+          </div>
+          <p className="mt-1.5 line-clamp-2 text-text-2 [overflow-wrap:anywhere]">{s.prompt}</p>
+          {s.history.length > 0 && (
+            <details className="group mt-1.5">
+              <summary className="flex w-fit list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
+                <ChevronRight size={14} className="text-muted transition-transform group-open:rotate-90" aria-hidden="true" />
+                Last {s.history.length === 1 ? 'run' : `${Math.min(s.history.length, 6)} runs,`}{s.last_status && <span className="text-muted">{s.history.length === 1 ? '' : 'the newest '}{RUN[s.last_status]?.word ?? s.last_status}</span>}
+              </summary>
+              <ul className="mt-1.5 flex flex-col gap-1.5 pl-[18px]">
+                {[...s.history].reverse().slice(0, 6).map((r, i) => (
+                  <li key={i} className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                    <StatusMark status={RUN[r.status]?.mark ?? 'hold'} size={14} />
+                    <span>{upper(moment(r.at))}, {RUN[r.status]?.word ?? r.status}</span>
+                    {r.chat && <button type="button" onClick={() => openRunChat(s.project, r.chat!)} className="btn-text text-accent hover:underline">Open the chat</button>}
+                    {r.error && <span className="basis-full pl-6 text-text-2">{r.error}</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+        </div>
+      ))}
+      {error && !form && <Line bad>{error}</Line>}
+    </Group>
   );
 }

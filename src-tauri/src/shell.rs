@@ -329,7 +329,7 @@ impl Session {
     fn keep(&self) {
         let mut what = summary(&action_scrub(&self.project), &self.command, 160);
         if let Some(watch) = &self.state.lock().unwrap().watch { what.push_str(&format!(" (watched for {})", watch.shown())); }
-        wake::keep(&self.owner, wake::Kept { id: self.recall_id.clone(), what, since: self.started_at, ended: None, exit: None });
+        wake::keep(&self.owner, wake::Kept { id: self.recall_id.clone(), what, since: self.started_at, ended: None, exit: None, asked: false });
     }
 
     /// What the watch found, or that it is over, is news for the chat: with what still waits to be told, one notice.
@@ -348,7 +348,7 @@ impl Session {
             if !crate::store::chat_exists(&self.owner) { return; }
             let told = match registry.take_watched(self) { Some(mut waits) => { waits.join(told); waits } None => told };
             let mut c = Completion { owner: self.owner.clone(), since: self.started_at, project: self.project.clone(), id: self.watch_id(), text: String::new(),
-                session: Arc::downgrade(self), turn, news: None, asked: self.asked.lock().unwrap().iter().cloned().chain(reply).collect(), watched: Some(told) };
+                session: Arc::downgrade(self), turn, news: None, asked: self.asked.lock().unwrap().iter().cloned().chain(reply).collect(), watched: Some(told), after: None };
             c.say(self);
             registry.completions.push(c);
         }
@@ -402,6 +402,8 @@ struct Completion {
     asked: Vec<Config>,
     /// What a watch found, while the command goes on. `text` and `news` say it.
     watched: Option<watch::Told>,
+    /// It sends no message before this time: more news of the same kind may come.
+    after: Option<tokio::time::Instant>,
 }
 
 impl Completion {
@@ -427,9 +429,12 @@ impl Completions {
 
     pub(crate) fn text(&self) -> Option<String> {
         let text = self.items.iter().filter(|c| self.direct.as_deref() != Some(&c.id))
-            .map(|c| c.text.as_str()).collect::<Vec<_>>().join("\n\n");
+            .map(|c| c.text.as_str()).filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n\n");
         (!text.is_empty()).then_some(text)
     }
+
+    /// When the oldest of them began.
+    pub(crate) fn since(&self) -> Option<u64> { self.items.iter().map(|c| c.since).min() }
 
     pub(crate) fn delivered(&mut self) { self.told = true; }
 
@@ -443,12 +448,14 @@ impl Drop for Completions {
             let mut registry = COMMANDS.lock().unwrap();
             self.items.retain(|c| crate::store::chat_exists(&c.owner));
             registry.completions.append(&mut self.items);
+        } else if self.told {
+            crate::agents::heard(self.items.iter().map(|c| c.id.as_str()));
         }
     }
 }
 
-pub(crate) fn completions(owner: &str, project: &Path, direct: Option<&str>) -> Completions {
-    COMMANDS.lock().unwrap().take_completions(owner, project, direct)
+pub(crate) fn completions(owner: &str, project: &Path, direct: Option<&str>, mode: crate::chat::Permission) -> Completions {
+    COMMANDS.lock().unwrap().take_completions(owner, project, direct, mode)
 }
 
 impl Registry {
@@ -469,9 +476,13 @@ impl Registry {
         if c.watched.as_mut().is_some_and(|told| told.read_to(seen)) { c.say(s); } else { self.completions.remove(at); }
     }
 
-    fn take_completions(&mut self, owner: &str, project: &Path, direct: Option<&str>) -> Completions {
+    fn take_completions(&mut self, owner: &str, project: &Path, direct: Option<&str>, mode: crate::chat::Permission) -> Completions {
         let items = self.completions.extract_if(.., |item| {
-            item.owner == owner && item.project == project && (direct == Some(&item.id) || item.unread())
+            // A PR watch may wake a stricter turn, but must never inject automatic
+            // fix instructions or remote logs into a more permissive one.
+            let allowed = !item.id.starts_with("checks-") || item.asked.iter().all(|c|
+                mode.rank() <= c.permission.unwrap_or(crate::chat::Permission::Ask).rank().min(crate::chat::Permission::Auto.rank()));
+            allowed && item.owner == owner && item.project == project && (direct == Some(&item.id) || item.unread())
         }).collect();
         // A direct result replaces its own notice unless the tool response is canceled.
         Completions { items, direct: direct.map(str::to_owned), told: false }
@@ -510,6 +521,10 @@ pub(crate) struct Due {
     pub asked: Vec<Config>,
     /// A command ended. Without that, only a watch has something to say.
     pub ended: bool,
+    /// The usage limit cut a reply off, and this goes on with it.
+    pub limit: bool,
+    /// Nothing of it goes out by itself before this time. None: it can go now.
+    pub after: Option<tokio::time::Instant>,
 }
 
 pub(crate) fn news() -> BTreeMap<String, Due> {
@@ -518,25 +533,64 @@ pub(crate) fn news() -> BTreeMap<String, Due> {
     for c in registry.completions.iter().filter(|c| c.unread()) {
         let Some(news) = &c.news else { continue };
         let due = all.entry(c.owner.clone()).or_default();
+        due.after = if due.news.is_empty() { c.after } else { due.after.min(c.after) };
         due.news.push(news.clone());
         due.asked.extend(c.asked.iter().cloned());
         due.ended |= c.watched.is_none();
+        due.limit |= news.limit;
     }
     all
 }
 
 /// The chats a wake can still come for. A server that only stays up does not count, unless it is watched.
 pub(crate) fn background_chats() -> BTreeSet<String> {
-    COMMANDS.lock().unwrap().running.iter().filter(|s| s.background() && !s.keep_running || s.is_watched()).map(|s| s.owner.clone()).collect()
+    let mut chats = crate::git::prs::watch::chats();
+    // Nor does a goal go on past a step that waits for the user.
+    chats.append(&mut crate::chat::late::chats());
+    chats.append(&mut crate::agents::parents());
+    chats.extend(COMMANDS.lock().unwrap().running.iter().filter(|s| s.background() && !s.keep_running || s.is_watched()).map(|s| s.owner.clone()));
+    chats
 }
+
+/// What no command says: the checks of a pull request (git/prs/watch.rs), a step the user answered late (chat/late.rs).
+/// It takes the place of an older one. Without `news` it waits for the next message.
+pub(crate) fn tell(owner: &str, project: &Path, id: &str, text: String, news: Option<News>, asked: Config) {
+    tell_after(owner, project, id, text, news, asked, None);
+}
+
+/// The same, but it sends no message of its own before `after`. [`tell_now`] ends the wait.
+pub(crate) fn tell_after(owner: &str, project: &Path, id: &str, text: String, news: Option<News>, asked: Config, after: Option<tokio::time::Instant>) {
+    let mut registry = COMMANDS.lock().unwrap();
+    registry.completions.retain(|c| c.owner != owner || c.id != id);
+    if !crate::store::chat_exists(owner) { return; }
+    registry.completions.push(Completion { owner: owner.into(), since: crate::store::now(), project: project.into(), id: id.into(), text,
+        session: Weak::new(), turn: None, news, asked: vec![asked], watched: None, after });
+}
+
+pub(crate) fn tell_now(owner: &str) {
+    COMMANDS.lock().unwrap().completions.iter_mut().filter(|c| c.owner == owner).for_each(|c| c.after = None);
+}
+
+/// Gemini has not read it yet.
+pub(crate) fn untold(owner: &str, id: &str) -> bool {
+    COMMANDS.lock().unwrap().completions.iter().any(|c| c.owner == owner && c.id == id)
+}
+
+/// Such news is old before Gemini has read it.
+pub(crate) fn untell(owner: &str, id: &str) {
+    COMMANDS.lock().unwrap().completions.retain(|c| c.owner != owner || c.id != id);
+}
+
+pub(crate) fn untell_all(id: &str) { COMMANDS.lock().unwrap().completions.retain(|c| c.id != id); }
 
 /// The chat's news sends no message any more. It goes with the next one.
 pub(crate) fn hush(owner: &str) {
     COMMANDS.lock().unwrap().completions.iter_mut().filter(|c| c.owner == owner).for_each(|c| c.news = None);
 }
 
-/// The chat works in another folder now, and hears of its commands there.
+/// The chat works in another folder now, and hears of its commands there. Checks of a pull request are about the old one.
 pub(crate) fn moved(owner: &str, project: &Path) {
+    crate::git::prs::watch::forget(owner);
     COMMANDS.lock().unwrap().completions.iter_mut().filter(|c| c.owner == owner).for_each(|c| c.project = project.to_path_buf());
 }
 
@@ -544,7 +598,8 @@ pub(crate) fn moved(owner: &str, project: &Path) {
 pub(crate) fn open_work(owner: &str) -> Vec<String> {
     let registry = COMMANDS.lock().unwrap();
     registry.running.iter().filter(|s| s.owner == owner).map(|s| s.recall_id.clone())
-        .chain(registry.completions.iter().filter(|c| c.owner == owner).map(|c| c.id.clone())).collect()
+        .chain(registry.completions.iter().filter(|c| c.owner == owner).map(|c| c.id.clone()))
+        .chain(crate::chat::late::open(owner)).collect()
 }
 
 /// For a chat that goes on in a new Gemini conversation, which does not know what still runs.
@@ -618,7 +673,8 @@ pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yie
         return Err("Use a command of up to 32 KiB without NUL characters.".into());
     }
     let admitted = TURN.try_with(|turn| *turn).ok();
-    let turn = admitted.or_else(|| crate::chat::running_turn(owner));
+    let late = crate::chat::late::LATE.try_with(Clone::clone).ok();
+    let turn = admitted.or(late.as_ref().map(|late| late.turn)).or_else(|| crate::chat::running_turn(owner));
     let watch = options.watch.as_ref().map(watch::Asked::note);
     let start = |harness: bool| {
         let options = RuntimeOptions { keep_running: options.keep_running && !harness, ..options };
@@ -647,6 +703,8 @@ pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yie
         if crate::store::chat_harness(owner).is_some() { return Err("A harness run must admit the command.".into()); }
         start(false)?
     };
+    // Its reply has ended, or will not say for this one how it went.
+    if let Some(late) = late { *session.asked.lock().unwrap() = Some(late.asked); }
     if turn.is_some() && (session.background() || session.keep_running) { session.keep(); }
     let cursor = session.cursor.clone().lock_owned().await;
     if !session.background() && watch.is_none() { return wait(&session, cursor, yield_ms.unwrap_or(30_000)).await; }
@@ -749,7 +807,7 @@ fn end_watches(pick: impl Fn(&Session, &watch::Watch) -> bool, why: &str) {
     for (s, w) in &over {
         let text = format!("The watch of command {} ({}) for {} ended because {why}. The command goes on.", s.id, summary(&action_scrub(&s.project), &s.command, 80), w.shown());
         registry.completions.push(Completion { owner: s.owner.clone(), since: s.started_at, project: s.project.clone(), id: s.watch_id(), text,
-            session: Arc::downgrade(s), turn: None, news: None, asked: Vec::new(), watched: None });
+            session: Arc::downgrade(s), turn: None, news: None, asked: Vec::new(), watched: None, after: None });
     }
     drop(registry);
     for (s, _) in over { s.keep(); s.event("updated"); }
@@ -1006,7 +1064,7 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
         });
         let text = format!("Command {} ended [command-{id}] ({elapsed} s): {what}\n{status}{found}{tail}{recall}", session.id);
         Some(Completion { owner: session.owner.clone(), since: session.started_at, project: session.project.clone(), id: session.recall_id.clone(), text,
-            session: Arc::downgrade(&session), turn, news, asked: asked.into_iter().collect(), watched: None })
+            session: Arc::downgrade(&session), turn, news, asked: asked.into_iter().collect(), watched: None, after: None })
     } else {
         None
     };
@@ -1032,8 +1090,10 @@ fn summary(scrub: &Scrub, command: &str, max: usize) -> String {
     line.chars().take(max - 1).chain(['…']).collect()
 }
 
+pub(crate) fn one_line(project: &Path, text: &str, max: usize) -> String { summary(&action_scrub(project), text, max) }
+
 /// "45 s", "4 min", "1 h 5 min".
-fn ran(time: Duration) -> String {
+pub(crate) fn ran(time: Duration) -> String {
     let minutes = time.as_secs() / 60;
     match (minutes / 60, minutes % 60) {
         (0, 0) => format!("{} s", time.as_secs()),
@@ -1052,7 +1112,7 @@ fn ended_news(what: &str, took: Duration, exit: Option<i32>, stopped: Option<Sto
         (None, Some(code)) => format!("{what} ended after {}, exit code {code}.", ran(took)),
         (None, None) => format!("{what} ended after {}.", ran(took)),
     };
-    Some(News { text, output: output.to_owned() })
+    Some(News { text, output: output.to_owned(), ask: String::new(), limit: false })
 }
 
 pub async fn write_stdin(id: u64, owner: &str, project: &Path, chars: &str, kill: bool, yield_ms: Option<u64>) -> Result<Value, String> {
@@ -1099,6 +1159,7 @@ pub(crate) fn stop_owned(owner: &str) {
 pub(crate) fn forget_owned(owner: &str) {
     stop_owned(owner);
     wake::forget(owner);
+    crate::chat::late::forget(owner);
     COMMANDS.lock().unwrap().completions.retain(|c| c.owner != owner);
 }
 
@@ -1118,6 +1179,7 @@ pub(crate) fn stop_background(owner: &str, since: u64) {
 /// their commands have to tell reaches the chat any more. What is older says it with the user's next message.
 pub(crate) fn taken_back(owner: &str, since: u64) {
     let own = |s: &Session| s.owner == owner && s.started_at >= since;
+    crate::chat::late::forget(owner);
     {
         let mut registry = COMMANDS.lock().unwrap();
         registry.completions.retain(|c| c.owner != owner || c.since < since);
@@ -1284,6 +1346,9 @@ pub(crate) fn private_output(project: &Path) -> impl Fn(&str) -> String {
     move |text| scrub.private_text(text)
 }
 
+/// A line of a program's output as plain text, without colours and cursor moves.
+pub(crate) fn plain_line(line: &str) -> String { scrub::strip_controls(line) }
+
 pub(crate) struct ScriptOutput {
     pub exit_code: Option<i32>,
     pub stdout: String,
@@ -1396,7 +1461,7 @@ pub(crate) async fn run_bang(command: &str, root: &Path) -> Result<crate::store:
     Ok(crate::store::BangEntry {
         id: crate::store::new_id(), command: private_output(root)(command), exit_code: result.exit_code,
         output, truncated, duration_ms: started.elapsed().as_millis() as u64,
-        time: crate::store::now(), included: true,
+        time: crate::store::now(), included: true, page: None,
     })
 }
 
@@ -1540,19 +1605,19 @@ mod output_tests {
         let chat = crate::store::start_turn(None, &[], None, &registered.id, "Prompt", Default::default(), None).unwrap();
         let other = crate::store::start_turn(None, &[], None, &registered.id, "Other", Default::default(), None).unwrap();
         let item = |id: &str| Completion { owner: chat.clone(), since: 0, project: project.clone(),
-            id: id.into(), text: id.into(), session: Weak::new(), turn: None, news: None, asked: vec![], watched: None };
+            id: id.into(), text: id.into(), session: Weak::new(), turn: None, news: None, asked: vec![], watched: None, after: None };
         COMMANDS.lock().unwrap().completions.extend([item("final-read"), item("unseen")]);
-        assert!(completions(&other, project, None).text().is_none());
-        assert!(completions(&chat, &project.join("another-project"), None).text().is_none());
+        assert!(completions(&other, project, None, crate::chat::Permission::Ask).text().is_none());
+        assert!(completions(&chat, &project.join("another-project"), None, crate::chat::Permission::Ask).text().is_none());
         {
-            let batch = completions(&chat, project, Some("final-read"));
+            let batch = completions(&chat, project, Some("final-read"), crate::chat::Permission::Ask);
             assert_eq!(batch.text().as_deref(), Some("unseen"));
-            assert!(completions(&chat, project, None).text().is_none(), "a pending send reserves its notices");
+            assert!(completions(&chat, project, None, crate::chat::Permission::Ask).text().is_none(), "a pending send reserves its notices");
         }
-        let mut retry = completions(&chat, project, Some("final-read"));
+        let mut retry = completions(&chat, project, Some("final-read"), crate::chat::Permission::Ask);
         assert_eq!(retry.text().as_deref(), Some("unseen"), "a failed send releases its reservation");
         retry.delivered();
-        assert!(completions(&chat, project, None).text().is_none());
+        assert!(completions(&chat, project, None, crate::chat::Permission::Ask).text().is_none());
 
         crate::chat::recall::save_output(&chat, "unseen", "last output").unwrap();
         let lookup = json!({ "id": "command-unseen" });

@@ -8,7 +8,7 @@ import { cleanStorage, clearUndoHistory, loadStorage, openDataFolder, useApp } f
 import { DeletedChats } from './Bin';
 import { ExportImport } from './Portable';
 import { Group, Row } from './Settings';
-import { Button } from './ui';
+import { Button, IconButton } from './ui';
 
 export function StorageSettings() {
   const report = useApp(s => s.storage);
@@ -22,34 +22,28 @@ export function StorageSettings() {
       <DeletedChats />
       <ExportImport />
       <Group
-        title={report ? `${fileSize(report.total)}${report.partial ? ' or more' : ''} in the app data folder` : 'The app data folder'}
-        note={<>Everything lives in <span className="font-mono">%USERPROFILE%\.progravity</span>. Your project folders are not counted.</>}
+        title="Space on this computer"
+        note={<>{report ? `${fileSize(report.total)}${report.partial ? ' or more' : ''}` : 'All of it'} in <span className="font-mono text-[12.5px]">%USERPROFILE%\.progravity</span>. Your project folders are not counted. Uninstalling with “Delete the application data” ticked removes this folder and leaves your projects alone.</>}
+        action={<span className="flex items-center gap-1">
+          <IconButton label="Measure again" disabled={busy} onClick={() => void run(loadStorage)}><RefreshCw size={14} aria-hidden="true" /></IconButton>
+          <Button className="btn-sm" onClick={() => void openDataFolder()}><FolderOpen size={13} aria-hidden="true" />Open the folder</Button>
+        </span>}
       >
-        {!report && <p className="px-4 py-3.5 text-sm text-muted">Measuring…</p>}
+        {!report && <p className="px-4 py-3.5 text-sm text-muted">Measuring</p>}
         {report && storageRows(report).map(p => (
-          <div key={p.id} data-storage-part={p.id} className="px-4 py-3">
-            <div className="flex items-baseline gap-3">
-              <span className="min-w-0 flex-1 truncate text-sm font-medium text-text">{p.label}</span>
-              <span className="shrink-0 text-sm tabular-nums text-text-2">{fileSize(p.bytes)}</span>
-            </div>
-            <div data-meter className="mt-1.5 h-1 overflow-hidden rounded-full bg-fill" aria-hidden="true">
-              <div data-meter-fill className="h-full rounded-full bg-accent/60" style={{ width: `${Math.max(p.share, 1)}%` }} />
-            </div>
-            <p className="mt-1.5 text-xs leading-relaxed text-muted">{p.text}</p>
+          <div key={p.id} data-storage-part={p.id} className="flex items-baseline gap-6 px-4 py-2.5 text-sm">
+            <div className="min-w-0 flex-1"><p>{p.label}</p><p className="text-muted">{p.text}</p></div>
+            <span className="shrink-0 tabular-nums text-text-2">{fileSize(p.bytes)}</span>
           </div>
         ))}
-        <div className="flex flex-wrap items-center justify-end gap-2 px-4 py-2.5">
-          <Button variant="ghost" className="h-7 px-2.5 text-xs" disabled={busy} onClick={() => void run(loadStorage)}><RefreshCw size={12} aria-hidden="true" />Measure again</Button>
-          <Button variant="ghost" className="h-7 px-2.5 text-xs" onClick={() => void openDataFolder()}><FolderOpen size={12} aria-hidden="true" />Open folder</Button>
-        </div>
       </Group>
       <Group title="Free up space">
         <Row label="Remove leftovers"
-          text={<>Previews, undo history and recall notes of chats that are gone for good, files an undo removed more than 30 days ago, and check results of removed projects. Nothing you can still open is removed.{report && report.leftovers > 0 ? <> Check results of removed projects take {fileSize(report.leftovers)} now.</> : null}</>}>
+          text={`What chats and projects that are gone for good left behind. Nothing you can still open is removed.${report && report.leftovers > 0 ? ` Results of removed projects take ${fileSize(report.leftovers)}.` : ''}`}>
           <Button disabled={busy} onClick={() => void run(cleanStorage)}>Remove leftovers</Button>
         </Row>
         <Row label="Clear undo history"
-          text={confirmUndo ? 'Earlier file edits can no longer be undone. Files an undo removed stay until their 30 days are up.' : `Undo file edits stops working for every earlier reply.${undo ? ` The undo history takes ${fileSize(undo)}.` : ''}`}>
+          text={confirmUndo ? 'You can then no longer undo what earlier replies changed. Files an undo removed stay until their 30 days are up.' : `Undo stops working for every earlier reply.${undo ? ` It takes ${fileSize(undo)} now.` : ''}`}>
           {confirmUndo ? (
             <div className="flex gap-2">
               <Button variant="ghost" onClick={() => setConfirmUndo(false)}>Cancel</Button>

@@ -539,7 +539,7 @@ mod tests {
         fs::write(&global, br#"{"mcpServers":{"Build":{"command":"node","args":["global.js"]}}}"#).unwrap();
         fs::write(&local, br#"{"mcpServers":{"build":{"command":"node","args":["local.js"],"env":{"KEY":"owner-secret"}}}}"#).unwrap();
         let mut saved = store::Project { id: "p".into(), name: "p".into(), path: String::new(),
-            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], approved_configs: Default::default(), plain: false };
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, approved_configs: Default::default(), plain: false };
         let config = |saved: &store::Project| agent_files::project_config(saved, fixture.path(), "mcp.json");
         let review = |found: &Discovery| serde_json::to_value(&found.project_trust).unwrap();
 

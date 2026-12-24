@@ -12,21 +12,30 @@ use crate::{chat::{self, NewTurn, Outcome, Permission, Pick, Refused, Worker}, l
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 
+pub(crate) mod order;
+pub(crate) mod proposal;
+
 /// The tools the parent chat uses. Allowed in every mode: a subagent works in the parent's mode,
 /// so starting one gains nothing the parent does not have.
-pub const TOOLS: [&str; 4] = ["start_agent", "wait_agent", "cancel_agent", "list_agents"];
+pub const TOOLS: [&str; 5] = ["start_agent", "propose_agents", "wait_agent", "cancel_agent", "list_agents"];
 
 const MAX_BRIEF: usize = 20_000;
 const MAX_KEY: usize = 100;
 /// Queued or running at once per parent chat (any number can be requested over time).
 const MAX_ACTIVE: usize = 10;
+/// How long a finished subagent's news waits for the others of the same reply, and for an answer of the user, so that
+/// one message brings it all.
+const WAIT_FOR_OTHERS: Duration = if cfg!(test) { Duration::from_millis(1500) } else { Duration::from_secs(180) };
+/// The part of an answer that the news brings along; `wait_agent` has the whole.
+const MAX_NEWS: usize = 12_000;
+const MAX_NAME: usize = 60;
 /// Jobs kept in agents.json; the oldest finished ones go first.
 const MAX_JOBS: usize = 200;
 /// A result longer than this is cut, with a note (read_file's limit is 256 KB).
@@ -71,6 +80,9 @@ pub struct Job {
     pub project: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// What the user knows it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub brief: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     definition: Option<SelectedAgent>,
@@ -96,8 +108,23 @@ pub struct Job {
     #[serde(default)]
     pub recent: Vec<String>,
     pub created: u64,
+    /// When its (last) turn started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
     #[serde(default)]
     pub finished: Option<u64>,
+    /// Subagents of the same chat, by handle, that are done before it starts (order.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    after: Vec<String>,
+    /// The user paused it: it goes on with the others.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    paused: bool,
+    /// The user opened its answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    looked: bool,
+    /// How the reply was asked for that started it: its news goes to the parent chat the same way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<chat::interaction::Config>,
     /// A prompt of it was given to Gemini, so it may have reached Gemini: never sent again.
     #[serde(default)]
     pub sent: bool,
@@ -118,6 +145,15 @@ pub struct Job {
     /// Why it is still queued.
     #[serde(skip)]
     waiting: Option<String>,
+    /// The user lets it go on after an interruption.
+    #[serde(skip)]
+    again: bool,
+    /// How often it went on by itself after the usage limit since the app started.
+    #[serde(skip)]
+    limits: u32,
+    /// Its chat is paused.
+    #[serde(skip)]
+    held: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -139,6 +175,8 @@ struct Jobs {
     list: Vec<Job>,
     /// The next handle number per parent chat, kept so an evicted job's handle is never reused.
     next: BTreeMap<String, u32>,
+    /// The chats whose subagents the user paused.
+    held: BTreeSet<String>,
 }
 
 /// agents.json.
@@ -146,9 +184,64 @@ struct Jobs {
 struct Saved {
     jobs: Vec<Job>,
     next: BTreeMap<String, u32>,
+    #[serde(default)]
+    held: BTreeSet<String>,
 }
 
-static JOBS: Mutex<Jobs> = Mutex::new(Jobs { path: None, list: vec![], next: BTreeMap::new() });
+const NOT_SET_UP: &str = "Subagents need the stable address with its subagent entries. Set it up in Settings, Connection. Nothing was started.";
+
+impl Job {
+    /// A new one that waits for its turn.
+    fn queued(handle: String, parent: &str, project: &str, brief: String, permission: Permission) -> Self {
+        Self { id: store::new_id(), handle, parent: parent.into(), project: project.into(), key: None, name: None, brief, definition: None, permission,
+            mode: None, level: None, seen: None, status: Status::Queued, chat: None, result: None, error: None, steps: 0, recent: vec![],
+            created: store::now(), started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false,
+            restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limits: 0, held: false }
+    }
+}
+
+impl Jobs {
+    /// The number of the next handle in chat `parent`.
+    fn next_number(&self, parent: &str) -> u32 {
+        self.next.get(parent).copied().unwrap_or_else(|| self.list.iter().filter(|j| j.parent == parent)
+            .filter_map(|j| j.handle.strip_prefix("agent-")?.parse().ok()).max().unwrap_or(0) + 1)
+    }
+
+    /// Add new jobs of one chat, numbered from [`Jobs::next_number`]. On disk before Gemini or the user hears of
+    /// them, so they survive a restart. When that fails, nothing has changed.
+    fn add(&mut self, jobs: Vec<Job>) -> Result<(), String> {
+        let Some(parent) = jobs.first().map(|j| j.parent.clone()) else { return Ok(()) };
+        let next = self.next_number(&parent) + jobs.len() as u32;
+        let mut gone = vec![];
+        let mut room = Ok(());
+        while room.is_ok() && self.list.len() + jobs.len() > MAX_JOBS {
+            let Some(i) = self.list.iter().position(|j| !j.status.active() && !j.paused
+                // One that another still builds on is not lost: that one would start without it.
+                && !self.list.iter().chain(&jobs).any(|later| later.parent == j.parent && (later.status.active() || later.paused) && later.after.contains(&j.handle))) else { room = Err("The subagent queue is full.".into()); break };
+            let old = &self.list[i];
+            room = store::with_recall_folder(&old.parent, |root| crate::chat::recall::archive_job(root, old)).transpose().map(|_| ());
+            if room.is_ok() { gone.push((i, self.list.remove(i))); }
+        }
+        let (count, before) = (jobs.len(), self.next.get(&parent).copied());
+        let saved = room.and_then(|()| {
+            self.list.extend(jobs);
+            self.next.insert(parent.clone(), next);
+            save(self).inspect_err(|_| self.list.truncate(self.list.len() - count))
+        });
+        if saved.is_err() {
+            for (i, old) in gone.into_iter().rev() { self.list.insert(i, old); }
+            match before { Some(b) => self.next.insert(parent, b), None => self.next.remove(&parent) };
+        }
+        saved
+    }
+}
+
+/// A saved definition as a job keeps it.
+fn selected(project: &str, name: &str) -> Result<SelectedAgent, String> {
+    crate::agent_files::definition(project, name).map(|d| SelectedAgent { name: name.into(), body: d.body, tools: d.tools })
+}
+
+static JOBS: Mutex<Jobs> = Mutex::new(Jobs { path: None, list: vec![], next: BTreeMap::new(), held: BTreeSet::new() });
 static WAKE: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 /// A job or a parent's run changed: waits look again.
 static CHANGED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
@@ -163,15 +256,17 @@ pub fn definitions() -> Value {
         {
             "name": "start_agent",
             "title": "Start subagent",
-            "description": "Only when the user asks for subagents or for parallel work: start a subagent chat for the brief in this project. Start at most three in one step; start more in a later step. Optional agent names a saved definition with instructions, defaults and a tool allowlist. The subagent does not see this chat. Use wait_agent for results. Explicit model and level override the definition's defaults. Optional key makes a repeated call return the same subagent.",
+            "description": "Only when the user asks for subagents or parallel work, or when a message says that this is the project's main conversation: start a subagent chat for the brief in this project. Work with independent parts is no such request: do it yourself. For more than three tasks or lengthy work, use propose_agents first. Give each a name of a few words that the user sees, such as Fix checkout. For a task that changes the same files as another subagent's or needs its result, set after to that one's handle: it starts when that one is done and gets its answer. Optional agent names a saved definition with instructions, defaults and a tool allowlist. The subagent does not see this chat. The result says how its answer reaches you. Explicit model and level override the definition's defaults. Optional key makes a repeated call return the same subagent.",
             "inputSchema": { "type": "object", "required": ["brief"], "properties": {
-                "brief": { "type": "string" }, "agent": { "type": "string" }, "model": { "type": "string" }, "level": { "type": "string" }, "key": { "type": "string" } } },
+                "brief": { "type": "string" }, "name": { "type": "string" }, "agent": { "type": "string" }, "model": { "type": "string" }, "level": { "type": "string" }, "key": { "type": "string" },
+                "after": { "type": "array", "items": { "type": "string" } } } },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
+        proposal::definition(),
         {
             "name": "wait_agent",
             "title": "Wait for subagents",
-            "description": "Wait for subagents of this chat (handles; default: all running or unread) up to timeout_ms (default 30000, maximum 50000). Returns the moment one finishes, with its answer in result; others show status and recent steps. Call it again while any is still running. Pass the returned cursor to see only newer steps.",
+            "description": "Wait for subagents of this chat (handles; default: all running or unread) up to timeout_ms (default 30000, maximum 50000). Returns the moment one finishes, with its answer in result; others show status and recent steps. Wait again only if this reply needs another result. Pass the returned cursor to see only newer steps.",
             "inputSchema": { "type": "object", "properties": {
                 "handles": { "type": "array", "items": { "type": "string" } }, "timeout_ms": { "type": "integer" }, "cursor": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } } } },
             "annotations": looks
@@ -206,11 +301,11 @@ pub fn enabled() -> bool {
 /// Load agents.json before the UI and tools start. Work that ran when the app closed is marked
 /// interrupted (its prompt may have reached Gemini); queued work is kept for the owner to restart.
 pub fn load(path: PathBuf) -> Result<(), String> {
-    let Saved { jobs: mut list, next } = store::load_history(&path, u64::MAX)?
-        .unwrap_or_else(|| Saved { jobs: vec![], next: BTreeMap::new() });
+    let Saved { jobs: mut list, next, held } = store::load_history(&path, u64::MAX)?
+        .unwrap_or_else(|| Saved { jobs: vec![], next: BTreeMap::new(), held: BTreeSet::new() });
     let interrupted = list.iter().any(|j| j.status.active());
-    interrupt(&mut list);
-    let jobs = Jobs { path: Some(path), list, next };
+    interrupt(&mut list, &held);
+    let jobs = Jobs { path: Some(path), list, next, held };
     if interrupted { save(&jobs)?; }
     *JOBS.lock().unwrap() = jobs;
     Ok(())
@@ -239,16 +334,17 @@ pub(crate) fn limit_over() {
     wake();
 }
 
-fn interrupt(list: &mut [Job]) {
+fn interrupt(list: &mut [Job], held: &BTreeSet<String>) {
     for j in list.iter_mut().filter(|j| j.status.active()) {
         // A running job's prompt may have reached Gemini, whatever was recorded.
         j.restartable = j.status == Status::Queued;
         j.sent |= j.status == Status::Running;
         j.error = Some(if j.status == Status::Running {
-            "The app closed while this subagent ran. Its prompt may have reached Gemini, so it was not sent again; its chat shows how far it got.".into()
+            "The app closed while this subagent worked, so it stopped there. It goes on after the user pressed Continue.".into()
         } else {
-            "The app closed before this subagent started. Call start_agent again with the same brief (and key) to run it.".into()
+            "The app closed before this subagent started. It starts after the user pressed Continue. Or call start_agent again with the same brief (and key).".into()
         });
+        if held.contains(&j.parent) { j.paused = true; j.error = Some(order::PAUSED_BY_USER.into()); }
         j.status = Status::Interrupted;
         j.finished = Some(store::now());
     }
@@ -256,8 +352,8 @@ fn interrupt(list: &mut [Job]) {
 
 fn to_bytes(g: &Jobs) -> Result<Vec<u8>, String> {
     #[derive(Serialize)]
-    struct Out<'a> { jobs: &'a [Job], next: &'a BTreeMap<String, u32> }
-    serde_json::to_vec(&Out { jobs: &g.list, next: &g.next }).map_err(|e| e.to_string())
+    struct Out<'a> { jobs: &'a [Job], next: &'a BTreeMap<String, u32>, #[serde(skip_serializing_if = "BTreeSet::is_empty")] held: &'a BTreeSet<String> }
+    serde_json::to_vec(&Out { jobs: &g.list, next: &g.next, held: &g.held }).map_err(|e| e.to_string())
 }
 
 fn save(g: &Jobs) -> Result<(), String> {
@@ -275,7 +371,9 @@ pub(crate) fn wake() {
 
 /// Whether a job waits for a page.
 pub fn queued() -> bool {
-    JOBS.lock().unwrap().list.iter().any(|j| j.status == Status::Queued)
+    let g = JOBS.lock().unwrap();
+    // One that waits for another, or for the user's Continue, needs none yet.
+    g.list.iter().any(|j| j.status == Status::Queued && order::turn_of(&g, j) == order::Turn::Now)
 }
 
 /// How many subagents of `parent` run and wait.
@@ -318,6 +416,8 @@ fn model_label(j: &Job) -> Option<String> {
 fn describe(j: &Job, full: bool) -> Value {
     let status = if j.cancel && j.status.active() { json!("stopping") } else { json!(j.status) };
     let mut v = json!({ "handle": j.handle, "status": status, "task": title(&j.brief), "steps": j.steps });
+    if let Some(name) = &j.name { v["name"] = json!(name); }
+    if let Some((from, to)) = j.started.zip(j.finished) { v["ms"] = json!(to.saturating_sub(from)); }
     if let Some(m) = model_label(j) { v["model"] = json!(m); }
     if !j.recent.is_empty() && j.status.active() {
         v["recent_steps"] = json!(j.recent);
@@ -325,6 +425,8 @@ fn describe(j: &Job, full: bool) -> Value {
     }
     if let Some(w) = j.waiting.as_ref().filter(|_| j.status == Status::Queued) { v["waiting"] = json!(w); }
     if let Some(e) = &j.error { v["error"] = json!(e); }
+    if j.paused || (j.held && j.status.active()) { v["paused"] = json!(true); }
+    if j.looked { v["looked"] = json!(true); }
     if full {
         if let Some(r) = &j.result { v["result"] = json!(r); }
     }
@@ -346,6 +448,10 @@ pub async fn call(turn: u64, deadline: Instant, tool: &str, args: &Value) -> Res
     if tool == "start_agent" {
         return chat::with_run_info(turn, |r| start(&parent_of(r)?, turn, args))
             .ok_or("This reply has ended, so the call was not run.")?;
+    }
+    if tool == "propose_agents" {
+        let info = parent_of(chat::run_info(turn).ok_or("This reply has ended, so the call was not run.")?)?;
+        return proposal::propose(&info, turn, args);
     }
     let info = parent_of(chat::run_info(turn).ok_or("This reply has ended, so the call was not run.")?)?;
     match tool {
@@ -429,6 +535,7 @@ fn start(info: &chat::RunInfo, turn: u64, args: &Value) -> Result<Value, String>
     if brief.chars().count() > MAX_BRIEF { return Err(format!("The brief is longer than {MAX_BRIEF} characters. Shorten it.")); }
     let key = text_arg(args, "key")?.map(str::to_string);
     if key.as_ref().is_some_and(|k| k.chars().count() > MAX_KEY) { return Err(format!("key is longer than {MAX_KEY} characters.")); }
+    let called = text_arg(args, "name")?.map(|n| one_line(n, MAX_NAME));
     let name = text_arg(args, "agent")?;
     let definition = name.map(|name| crate::agent_files::definition(&info.project_id, name)).transpose()?;
     let mode = text_arg(args, "model")?.or_else(|| definition.as_ref().and_then(|d| d.model.as_deref()));
@@ -436,6 +543,7 @@ fn start(info: &chat::RunInfo, turn: u64, args: &Value) -> Result<Value, String>
     let (mode, level) = job_model(&chat::models(), info.choice.as_ref(), mode, level)?;
     let same_definition = |j: &Job| j.definition.as_ref().map(|d| d.name.as_str()) == name;
     let configured = worker_relay_configured();
+    let proposed = store::read_chat(&info.chat, |c| c.input.proposes_agents()) == Some(true);
     let mut g = JOBS.lock().unwrap();
     // The same call again (Gemini retries, or the model repeats itself) is the same job.
     let same = g.list.iter().position(|j| j.parent == info.chat && match (&key, &j.key) {
@@ -446,13 +554,15 @@ fn start(info: &chat::RunInfo, turn: u64, args: &Value) -> Result<Value, String>
     if let Some(i) = same {
         let j = &g.list[i];
         if j.brief != brief || !same_definition(j) { return Err(format!("key \"{}\" was used for another brief or definition in this chat. Use a new key.", key.unwrap_or_default())); }
-        if j.status != Status::Interrupted || !j.restartable || j.sent {
+        // A paused one goes on when the user says so, not when Gemini asks again.
+        if j.status != Status::Interrupted || !j.restartable || j.sent || j.paused {
             return Ok(json!({ "agent": describe(j, true), "summary": format!("{} (already started)", j.handle) }));
         }
     }
     if !configured {
-        return Err("Subagents need the stable address with its subagent entries (Settings → Connection → Set up). They are not set up, so nothing was started.".into());
+        return Err(NOT_SET_UP.into());
     }
+    if proposed { return Err("The list of subagents you proposed waits for the user, and no other starts before they answered it. End your reply now, or propose a new list in its place.".into()); }
     if g.list.iter().filter(|j| j.parent == info.chat && j.status.active()).count() >= MAX_ACTIVE {
         return Err(format!("This chat already has {MAX_ACTIVE} subagents queued or running. Wait for some to finish (wait_agent)."));
     }
@@ -464,6 +574,7 @@ fn start(info: &chat::RunInfo, turn: u64, args: &Value) -> Result<Value, String>
         j.permission = info.permission;
         j.status = Status::Queued;
         (j.error, j.finished, j.told, j.noted, j.turn, j.mode, j.level) = (None, None, false, false, turn, mode, level);
+        j.asked = Some(info.config.clone());
         let out = json!({ "agent": describe(j, false), "summary": format!("{} queued again", j.handle) });
         if let Err(e) = save(&g) {
             g.list[i] = before;
@@ -473,38 +584,21 @@ fn start(info: &chat::RunInfo, turn: u64, args: &Value) -> Result<Value, String>
         wake();
         return Ok(out);
     }
-    if g.list.len() >= MAX_JOBS && g.list.iter().all(|j| j.status.active()) {
-        return Err("The subagent queue is full.".into());
-    }
-    let n = g.next.get(&info.chat).copied()
-        .unwrap_or_else(|| g.list.iter().filter(|j| j.parent == info.chat).filter_map(|j| j.handle.strip_prefix("agent-")?.parse().ok()).max().unwrap_or(0) + 1);
+    let after = order::after_arg(args, &g, &info.chat)?;
     let definition = name.zip(definition).map(|(name, d)| SelectedAgent { name: name.into(), body: d.body, tools: d.tools });
-    let job = Job { handle: format!("agent-{n}"), id: store::new_id(), parent: info.chat.clone(), project: info.project_id.clone(), key, brief, definition,
-                    permission: info.permission, mode, level, seen: None, status: Status::Queued, chat: None, result: None, error: None,
-                    steps: 0, recent: vec![], created: store::now(), finished: None, sent: false, restartable: false, told: false, noted: false, turn, cancel: false, waiting: None };
+    let job = Job { key, name: called, definition, mode, level, after, held: g.held.contains(&info.chat), turn, asked: Some(info.config.clone()),
+                    ..Job::queued(format!("agent-{}", g.next_number(&info.chat)), &info.chat, &info.project_id, brief, info.permission) };
     let ahead = g.list.iter().filter(|j| j.status == Status::Queued).count();
-    let evicted = if g.list.len() >= MAX_JOBS {
-        let i = g.list.iter().position(|j| !j.status.active()).unwrap();
-        let old = &g.list[i];
-        store::with_recall_folder(&old.parent, |root| crate::chat::recall::archive_job(root, old)).transpose()?;
-        Some((i, g.list.remove(i)))
-    } else { None };
-    g.list.push(job.clone());
-    // Durable before it is acknowledged: a job Gemini was told about survives a restart.
-    let before = g.next.insert(info.chat.clone(), n + 1);
-    if let Err(e) = save(&g) {
-        g.list.pop();
-        if let Some((i, old)) = evicted { g.list.insert(i, old); }
-        match before { Some(b) => g.next.insert(info.chat.clone(), b), None => g.next.remove(&info.chat) };
-        return Err(e);
-    }
+    g.add(vec![job.clone()])?;
     drop(g);
     log::add(format!("agents: {} queued for chat {}", job.handle, job.parent));
     emit(&job);
     wake();
     let summary = format!("{} queued", job.handle);
     Ok(json!({ "agent": describe(&job, false), "queued_before_it": ahead, "summary": summary,
-               "next": "It runs in its own Gemini chat. Call wait_agent with its handle for progress and its answer." }))
+               "next": if crate::api::settings().wake_chats {
+                   "It runs in its own Gemini chat. When you have nothing else to do now, end your reply: the app sends you its answer when it is done, and the user can go on writing here. Only when this reply needs the answer, and it takes a minute or two, call wait_agent."
+               } else { "It runs in its own Gemini chat. Call wait_agent with its handle for progress and its answer." } }))
 }
 
 /// A provisioned entry can be linked when a queued job first needs it.
@@ -601,6 +695,7 @@ fn wait_result(parent: &str, handles: &[String], cursor: Option<&serde_json::Map
             v["result"] = json!(result);
         }
         if !j.status.active() && !j.told { j.told = true; changed = true; }
+        if j.told { crate::shell::untell(parent, &news_id(&j.id)); }
         let since = cursor.and_then(|c| c.get(&j.handle)).and_then(Value::as_u64).unwrap_or(0);
         let oldest = u64::from(j.steps).saturating_sub(j.recent.len() as u64);
         if v.get("recent_steps").is_some() {
@@ -630,12 +725,23 @@ pub fn cancel(parent: &str, handle: &str) -> Result<Value, String> {
                 j.status = Status::Cancelled;
                 j.finished = Some(store::now());
                 let out = json!({ "agent": describe(j, false), "summary": format!("{handle} cancelled") });
+                order::let_go(&mut g, parent);
                 let saved = save(&g);
                 emit(&g.list[i]);
                 saved?;
                 return Ok(out);
             }
             Status::Running => { j.cancel = true; j.id.clone() }
+            // Paused by the user, it still waits to go on.
+            Status::Interrupted if j.paused => {
+                (j.status, j.paused, j.error) = (Status::Cancelled, false, None);
+                let out = json!({ "agent": describe(j, false), "summary": format!("{handle} cancelled") });
+                order::let_go(&mut g, parent);
+                let saved = save(&g);
+                emit(&g.list[i]);
+                saved?;
+                return Ok(out);
+            }
             _ => return Ok(json!({ "agent": describe(j, true), "summary": format!("{handle} already finished") })),
         }
     };
@@ -647,7 +753,7 @@ pub fn cancel(parent: &str, handle: &str) -> Result<Value, String> {
 #[tauri::command]
 pub fn agents_cancel(chat: String, handle: Option<String>) -> Result<(), String> {
     let handles: Vec<String> = JOBS.lock().unwrap().list.iter()
-        .filter(|j| j.parent == chat && j.status.active() && handle.as_ref().is_none_or(|h| *h == j.handle))
+        .filter(|j| j.parent == chat && (j.status.active() || j.paused) && handle.as_ref().is_none_or(|h| *h == j.handle))
         .map(|j| j.handle.clone()).collect();
     for h in handles { cancel(&chat, &h)?; }
     Ok(())
@@ -671,7 +777,7 @@ pub fn forget(pred: impl Fn(&Job) -> bool) {
     let n = g.list.len();
     let gone: Vec<String> = g.list.iter().filter(|j| pred(j)).map(|j| j.parent.clone()).collect();
     g.list.retain(|j| !pred(j));
-    for p in &gone { g.next.remove(p); }
+    for p in &gone { g.next.remove(p); g.held.remove(p); }
     if g.list.len() != n { let _ = save(&g); }
 }
 
@@ -707,7 +813,7 @@ pub(crate) fn kept(parents: &[String]) -> Vec<(String, Kept)> {
 pub(crate) fn put_back(parent: &str, project: &str, kept: &Kept) {
     let mut g = JOBS.lock().unwrap();
     let mut jobs: Vec<Job> = kept.jobs.iter().filter(|j| j.parent == parent).cloned().map(|j| Job { project: project.into(), ..j }).collect();
-    interrupt(&mut jobs);
+    interrupt(&mut jobs, &BTreeSet::new());
     if jobs.is_empty() && kept.next.is_none() { return; }
     g.list.retain(|j| !jobs.iter().any(|new| new.id == j.id));
     // They are older than what runs now, so they are the first to make room again.
@@ -733,9 +839,108 @@ pub fn progress(job: &str, ev: &Value) {
     emit(j);
 }
 
+fn one_line(text: &str, most: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= most { line } else { line.chars().take(most - 1).chain(['…']).collect() }
+}
+
+/// The name of a job's news in the chat's list of what Gemini has not read (shell.rs `tell`).
+const NEWS: &str = "subagent-";
+fn news_id(job: &str) -> String { format!("{NEWS}{job}") }
+
+/// Tell the parent chat that `j` finished: a reply that runs there hears of it with its next step, and otherwise
+/// it starts the chat's next message (chat/wake.rs). One that somebody stopped has no news.
+fn report(j: &mut Job, root: Option<&std::path::Path>, others_work: bool) {
+    let (Some(root), Status::Done | Status::Failed) = (root, j.status) else { return };
+    let name = j.name.clone().unwrap_or_else(|| one_line(&title(&j.brief), MAX_NAME));
+    let took = crate::shell::ran(Duration::from_millis(j.finished.unwrap_or(0).saturating_sub(j.started.unwrap_or(j.created))));
+    let result = j.result.as_deref().unwrap_or("");
+    let long = result.chars().count() > MAX_NEWS;
+    let (line, ended) = if j.status == Status::Done { (format!("{name} is done after {took}."), "finished".into()) }
+        else { (format!("{name} failed after {took}."), format!("failed: {}", j.error.as_deref().unwrap_or("unknown reason"))) };
+    let mut text = format!("Subagent {} ({name}) {ended}", j.handle);
+    if !result.is_empty() {
+        text.push_str(&format!("\nIts answer:\n{}", result.chars().take(MAX_NEWS).collect::<String>()));
+        if long { text.push_str(&format!("\n[Cut here. wait_agent with {} has the whole answer.]", j.handle)); }
+    }
+    let news = chat::wake::News { text: line, ask: "Tell the user in a line or two what the subagents found or changed.".into(), ..Default::default() };
+    let after = others_work.then(|| tokio::time::Instant::now() + WAIT_FOR_OTHERS);
+    if !others_work { crate::shell::tell_now(&j.parent); }
+    crate::shell::tell_after(&j.parent, root, &news_id(&j.id), text, Some(news), j.asked.clone().unwrap_or_default(), after);
+}
+
+/// Gemini read this news (`shell::Completions`).
+pub(crate) fn heard<'a>(ids: impl Iterator<Item = &'a str>) {
+    let ids: Vec<&str> = ids.filter_map(|id| id.strip_prefix(NEWS)).collect();
+    if ids.is_empty() { return; }
+    let mut g = JOBS.lock().unwrap();
+    for j in g.list.iter_mut().filter(|j| ids.contains(&j.id.as_str())) {
+        j.noted = true;
+        j.told |= j.result.as_ref().is_none_or(|r| r.chars().count() <= MAX_NEWS);
+    }
+    let _ = save(&g); // only keeps the news from being repeated after a restart
+}
+
+/// The chats that still wait for a subagent, also for one that is paused.
+pub(crate) fn parents() -> std::collections::BTreeSet<String> {
+    JOBS.lock().unwrap().list.iter().filter(|j| j.status.active() || j.paused).map(|j| j.parent.clone()).collect()
+}
+
+/// Queue `j` again, to go on in its own chat. `now`: the parent chat's mode.
+fn again(j: &mut Job, now: Option<Permission>) {
+    // As the chat is set now, and never with more than it had.
+    j.permission = [Some(j.permission), now].into_iter().flatten().min_by_key(|p| p.rank()).unwrap_or(Permission::Ask);
+    (j.status, j.error, j.result, j.finished, j.told, j.noted) = (Status::Queued, None, None, None, false, false);
+    (j.turn, j.cancel, j.restartable, j.again, j.paused, j.held, j.looked) = (0, false, false, true, false, false, false);
+    // One from before the app kept how its chat was asked.
+    if j.asked.is_none() { j.asked = Some(chat::interaction::Config::of(j.mode.clone(), j.level.clone(), now)); }
+}
+
+/// Go on with a subagent that the app's end or an error interrupted: in its own chat, which knows what it did.
+/// Only the user does this, so its prompt is never sent again by the app itself.
+fn go_on(parent: &str, handle: &str) -> Result<(), String> {
+    if !worker_relay_configured() { return Err("Subagents need the stable address with its subagent entries. Set it up in Settings, Connection.".into()); }
+    let now = store::chat(parent).ok_or("That chat no longer exists.")?.permission;
+    let mut g = JOBS.lock().unwrap();
+    if g.list.iter().filter(|j| j.parent == parent && j.status.active()).count() >= MAX_ACTIVE {
+        return Err(format!("This chat already has {MAX_ACTIVE} subagents queued or running. Wait for some to finish."));
+    }
+    let i = g.list.iter().position(|j| j.parent == parent && j.handle == handle).ok_or_else(|| format!("No subagent {handle} in this chat."))?;
+    let before = g.list[i].clone();
+    if !matches!(before.status, Status::Interrupted | Status::Failed) { return Err("This subagent does not wait to go on.".into()); }
+    again(&mut g.list[i], now);
+    if let Err(e) = save(&g) { g.list[i] = before; return Err(e); }
+    crate::shell::untell(parent, &news_id(&before.id));
+    emit(&g.list[i]);
+    wake();
+    Ok(())
+}
+
+/// The user switched off going on after the usage limit: those that wait for the reset end now, as they would have
+/// with the switch off.
+pub(crate) fn limit_off() {
+    let waiting: Vec<String> = JOBS.lock().unwrap().list.iter().filter(|j| j.status == Status::Queued && j.again && j.limits > 0).map(|j| j.id.clone()).collect();
+    for id in waiting {
+        finished(&id, Outcome { blocks: Value::Null, error: Some(format!("{}it cut this subagent off.", chat::USAGE_LIMIT)), stopped: false, sent: true, seen: None });
+    }
+}
+
+#[tauri::command(async)]
+pub fn agents_go_on(webview: tauri::Webview, chat: String, handle: String) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    go_on(&chat, &handle)
+}
+
 /// A subagent's turn ended: save its result before anyone can read that it finished.
 pub fn finished(job: &str, o: Outcome) {
     let mut deleted_chat = None;
+    let place = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).map(|j| (j.project.clone(), j.parent.clone()));
+    let own = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).and_then(|j| j.chat.clone());
+    let goes_on = o.error.as_deref().is_some_and(|e| e.starts_with(chat::USAGE_LIMIT)) && crate::api::settings().go_on_after_limit
+        && own.and_then(|c| store::chat(&c)).is_some_and(|c| chat::can_go_on(&c));
+    // A step of it may still wait for the user, whose answer is news of the same chat.
+    let asks = place.as_ref().is_some_and(|(_, parent)| chat::late::chats().contains(parent));
+    let root = place.and_then(|(project, parent)| crate::files::workspace_root(&project, Some(&parent)).ok());
     {
         let mut g = JOBS.lock().unwrap();
         let Some(i) = g.list.iter().position(|j| j.id == job) else { return }; // forgotten meanwhile
@@ -743,6 +948,8 @@ pub fn finished(job: &str, o: Outcome) {
         if o.seen.is_some() { j.seen = o.seen; }
         j.sent |= o.sent;
         let text = blocks_text(&o.blocks);
+        let held = g.held.contains(&g.list[i].parent);
+        let j = &mut g.list[i];
         match o.error {
             // Gemini refused it at the usage limit before any step ran: wait for the reset and try
             // again then, in a fresh chat (the refused one did nothing).
@@ -753,6 +960,19 @@ pub fn finished(job: &str, o: Outcome) {
                 j.status = Status::Queued;
                 j.waiting = Some(AT_LIMIT.into());
                 deleted_chat = j.chat.take();
+            }
+            // The limit cut it off at work: it goes on after the reset in its own chat, as a chat's own reply does
+            // (wake::after_limit). Only where Gemini has all it did and no message of it is unclear.
+            Some(e) if !j.cancel && !o.stopped && goes_on && j.limits < chat::wake::AFTER_LIMIT && e.starts_with(chat::USAGE_LIMIT) => {
+                let model = j.mode.clone().unwrap_or_default();
+                log::add(format!("agents: {} goes on after {model}'s usage limit", j.handle));
+                PAUSED.lock().unwrap().insert(model, Instant::now() + QUOTA_PAUSE);
+                (j.status, j.again, j.waiting, j.limits) = (Status::Queued, true, Some(AT_LIMIT.into()), j.limits + 1);
+            }
+            // The user paused it, and it stopped before its next step.
+            _ if o.stopped && !j.cancel && held => {
+                (j.status, j.paused, j.error) = (Status::Interrupted, true, Some(order::PAUSED_BY_USER.into()));
+                j.result = (!text.is_empty()).then(|| cut(text));
             }
             error if o.stopped || j.cancel => {
                 // Nobody continues a stopped subagent's chat: end the commands it left running.
@@ -772,11 +992,16 @@ pub fn finished(job: &str, o: Outcome) {
             }
         }
         if !j.status.active() { j.finished = Some(store::now()); }
-        log::add(format!("agents: {} {:?}", j.handle, j.status));
+        log::add(format!("agents: {} {:?}{}", j.handle, j.status, if j.paused { " (paused)" } else { "" }));
+        let parent = j.parent.clone();
+        order::let_go(&mut g, &parent);
         if let Err(e) = save(&g) {
             g.list[i].status = Status::Failed;
             g.list[i].error = Some(e);
         }
+        let turn = g.list[i].turn;
+        let others = asks || g.list.iter().any(|j| j.parent == parent && j.turn == turn && j.status.active());
+        report(&mut g.list[i], root.as_deref(), others);
         emit(&g.list[i]);
     }
     if let Some(c) = deleted_chat {
@@ -841,12 +1066,18 @@ pub fn blocks_text(blocks: &Value) -> String {
 /// What Gemini in `parent` should know at the start of the user's next message: subagents that
 /// finished unread, and those still queued or running. A fresh conversation also needs the status of workers already reported.
 pub fn note_for(parent: &str, handoff: bool) -> (Option<String>, Vec<String>) {
+    let proposed = store::chat(parent).is_some_and(|c| c.input.proposes_agents());
     let g = JOBS.lock().unwrap();
     let mut finished = vec![];
     let mut parts = vec![];
+    if proposed { parts.push("the list you proposed still waits for the user's Start, and nothing of it runs".into()); }
     for j in g.list.iter().filter(|j| j.parent == parent) {
         if j.status.active() {
-            parts.push(format!("{} is still {}", j.handle, if j.status == Status::Queued { "queued" } else { "running" }));
+            parts.push(format!("{} is still {}", j.handle, if j.held { "paused by the user" } else if j.status == Status::Queued { "queued" } else { "running" }));
+        } else if j.paused {
+            parts.push(format!("{} is paused by the user, who lets it go on", j.handle));
+        } else if crate::shell::untold(parent, &news_id(&j.id)) {
+            // Its news goes along with this message by itself.
         } else if handoff || (!j.told && !j.noted) {
             finished.push(j.id.clone());
             parts.push(format!("{} {}", j.handle, match j.status { Status::Done => "finished", Status::Failed => "failed",
@@ -880,6 +1111,10 @@ You cannot start subagents or reach the user yourself: ask_user, step_for_you an
 Run commands in the foreground and poll session_id with write_stdin. Leave background, watch, deep_research and media attachment to the parent. \
 Settle ordinary choices from context and return a decision that is not yours to make as an open question. \
 End with the files you changed, the checks you ran with their results, and what is unfinished.)";
+
+const GO_ON: &str = "Go on with your task from where it stopped. Check first what is already done.";
+/// For a subagent that starts over in a new chat.
+const TRIED: &str = "\n(An earlier try of this task was interrupted, and its chat cannot go on. Check which steps it already did before you repeat one.)";
 
 fn worker_instructions(definition: Option<&SelectedAgent>) -> String {
     let mut note = PREAMBLE.to_owned();
@@ -925,6 +1160,12 @@ fn dispatch(app: &AppHandle) {
     let n = crate::api::subagents();
     let queued: Vec<Job> = JOBS.lock().unwrap().list.iter().filter(|j| j.status == Status::Queued).cloned().collect();
     for job in queued {
+        let turn = order::turn_of(&JOBS.lock().unwrap(), &job);
+        match turn {
+            order::Turn::Now => {}
+            order::Turn::Waits(why) => { set_waiting(&job.id, why); continue; }
+            order::Turn::Never(why) => { drop_queued(&job.id, why); continue; }
+        }
         let model = job.mode.clone().unwrap_or_default();
         let paused = {
             let mut p = PAUSED.lock().unwrap();
@@ -945,34 +1186,33 @@ fn dispatch(app: &AppHandle) {
         }
         let worker = Worker { job: job.id.clone(), handle: job.handle.clone(), parent: job.parent.clone(),
             tools: job.definition.as_ref().and_then(|definition| definition.tools.clone()) };
-        let t = NewTurn { chat: None, project: job.project.clone(), text: job.brief.clone(), files: vec![], media: vec![], mode: job.mode.clone(),
+        // An interrupted one goes on in its own chat, unless nobody knows whether its message arrived there.
+        let own = job.chat.as_deref().filter(|_| job.again).and_then(store::chat).filter(chat::can_go_on).map(|c| c.id);
+        let text = if own.is_some() { GO_ON.into() } else { job.brief.clone() };
+        let t = NewTurn { chat: own.clone(), project: job.project.clone(), text, files: vec![], media: vec![], mode: job.mode.clone(),
                           level: job.level.clone(), permission: job.permission, worker: Some(worker), confirmed_media: None, resend: None };
         match chat::start_turn(app, t, Pick::Worker(n)) {
             Ok(started) => {
-                let note = worker_instructions(job.definition.as_ref());
+                let mut note = worker_instructions(job.definition.as_ref());
+                if job.again && own.is_none() && job.sent { note.push_str(TRIED); }
+                if own.is_none() { note.push_str(&order::earlier(&job).unwrap_or_default()); }
                 tauri::async_runtime::spawn(chat::drive(app.clone(), started, Some(note)));
                 // The message box shows whether a message can go out beside the subagents that work now.
                 chat::interaction::queue_changed(app);
             }
             Err(Refused::Wait(why)) => set_waiting(&job.id, why),
-            Err(Refused::Fail(e)) => {
-                let mut g = JOBS.lock().unwrap();
-                if let Some(i) = g.list.iter().position(|j| j.id == job.id && j.status == Status::Queued) {
-                    let j = &mut g.list[i];
-                    j.status = Status::Failed;
-                    j.error = Some(e);
-                    j.finished = Some(store::now());
-                    if let Err(e) = save(&g) { g.list[i].error = Some(e); }
-                    emit(&g.list[i]);
-                }
-            }
+            // Its parent chat hears of it as of any that failed.
+            Err(Refused::Fail(e)) => if JOBS.lock().unwrap().list.iter().any(|j| j.id == job.id && j.status == Status::Queued) {
+                finished(&job.id, Outcome { blocks: Value::Null, error: Some(e), stopped: false, sent: false, seen: None });
+            },
         }
     }
 }
 
-/// A dispatcher snapshot may precede a change to the parent's permission.
+/// A dispatcher snapshot may precede a change to the parent's permission, or the user's Pause.
 pub fn queued_with(id: &str, permission: Permission) -> bool {
-    JOBS.lock().unwrap().list.iter().any(|j| j.id == id && j.status == Status::Queued && j.permission == permission)
+    let g = JOBS.lock().unwrap();
+    g.list.iter().any(|j| j.id == id && j.status == Status::Queued && j.permission == permission && !g.held.contains(&j.parent))
 }
 
 /// Never restore a worker's former authority just because its parent finished first.
@@ -991,18 +1231,31 @@ pub fn claim<T>(id: &str, create: impl FnOnce() -> Result<(String, T), String>) 
     let i = g.list.iter().position(|j| j.id == id && j.status == Status::Queued)
         .ok_or("This subagent is no longer queued.")?;
     let (chat, files) = create()?;
+    let before = g.list[i].chat.replace(chat.clone());
     g.list[i].status = Status::Running;
-    g.list[i].chat = Some(chat.clone());
+    g.list[i].started = Some(store::now());
     g.list[i].waiting = None;
     if let Err(e) = save(&g) {
         g.list[i].status = Status::Queued;
-        g.list[i].chat = None;
+        let new = before.as_ref() != Some(&chat);
+        g.list[i].chat = before;
         // On a full disk this fails too: the empty chat then stays, and the app goes on.
+        if !new { return Err(e); }
         if let Err(left) = store::delete_chat(&chat) { log::add(format!("agents: could not delete chat ({left})")); }
         return Err(e);
     }
     emit(&g.list[i]);
     Ok((chat, files))
+}
+
+/// A queued job that has nothing left to build on.
+fn drop_queued(id: &str, why: String) {
+    let mut g = JOBS.lock().unwrap();
+    let Some(i) = g.list.iter().position(|j| j.id == id && j.status == Status::Queued) else { return };
+    let j = &mut g.list[i];
+    (j.status, j.error, j.finished, j.waiting) = (Status::Cancelled, Some(why), Some(store::now()), None);
+    let _ = save(&g); // the same comes out after a restart
+    emit(&g.list[i]);
 }
 
 fn set_waiting(id: &str, why: String) {
@@ -1022,11 +1275,11 @@ pub(crate) fn test_start(app: &AppHandle, parent: &str, project: &str, brief: &s
     let id = format!("{parent}/agent-1");
     {
         let mut g = JOBS.lock().unwrap();
-        *g = Jobs { path: None, list: vec![], next: BTreeMap::new() };
-        g.list.push(Job { id: id.clone(), handle: "agent-1".into(), parent: parent.into(), project: project.into(), key: None,
+        *g = Jobs { path: None, list: vec![], next: BTreeMap::new(), held: BTreeSet::new() };
+        g.list.push(Job { id: id.clone(), handle: "agent-1".into(), parent: parent.into(), project: project.into(), key: None, name: None,
             brief: brief.into(), definition: None, permission, mode: Some(mode.into()), level: None, seen: None,
             status: Status::Queued, chat: None, result: None, error: None, steps: 0, recent: vec![], created: store::now(),
-            finished: None, sent: false, restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None });
+            started: None, finished: None, after: vec![], paused: false, looked: false, asked: Some(chat::interaction::Config::of(Some(mode.into()), None, Some(permission))), sent: false, restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limits: 0, held: false });
     }
     dispatch(app);
     id
@@ -1041,6 +1294,46 @@ pub(crate) fn test_add(like: &str, handle: &str, brief: &str) -> String {
     g.list.push(Job { id: id.clone(), handle: handle.into(), brief: brief.into(), status: Status::Queued, chat: None, waiting: None, ..first });
     id
 }
+
+/// Tests only: the same, to start after `like`.
+#[cfg(test)]
+pub(crate) fn test_after(like: &str, handle: &str, brief: &str) -> String {
+    let id = test_add(like, handle, brief);
+    let mut g = JOBS.lock().unwrap();
+    let before = g.list.iter().find(|j| j.id == like).unwrap().handle.clone();
+    g.list.iter_mut().find(|j| j.id == id).unwrap().after = vec![before];
+    drop(g);
+    wake();
+    id
+}
+
+/// Tests only: queue `id` again.
+#[cfg(test)]
+pub(crate) fn test_requeue(id: &str) {
+    let mut g = JOBS.lock().unwrap();
+    again(g.list.iter_mut().find(|j| j.id == id).unwrap(), None);
+    drop(g);
+    wake();
+}
+
+/// Tests only: the app closes while `id` works, and starts again.
+#[cfg(test)]
+pub(crate) fn test_interrupt(id: &str) {
+    let mut g = JOBS.lock().unwrap();
+    let held = g.held.clone();
+    interrupt(&mut g.list, &held);
+    drop(g);
+    chat::stop_worker(id);
+}
+
+#[cfg(test)]
+pub(crate) fn test_go_on(parent: &str, handle: &str) -> Result<(), String> { go_on(parent, handle) }
+
+#[cfg(test)]
+pub(crate) fn test_hold(parent: &str, paused: bool) -> Result<(), String> { order::hold(parent, paused) }
+
+#[cfg(test)]
+pub(crate) fn test_look(parent: &str, handle: &str) { order::look(parent, handle).unwrap() }
 
 /// Tests only: a job as it stands now.
 #[cfg(test)]
@@ -1057,7 +1350,7 @@ pub(crate) fn test_waiting(id: &str) -> Option<String> {
 /// Tests only: forget every job.
 #[cfg(test)]
 pub(crate) fn test_clear() {
-    *JOBS.lock().unwrap() = Jobs { path: None, list: vec![], next: BTreeMap::new() };
+    *JOBS.lock().unwrap() = Jobs { path: None, list: vec![], next: BTreeMap::new(), held: BTreeSet::new() };
 }
 
 #[cfg(test)]
@@ -1077,9 +1370,12 @@ mod tests {
         assert!(enabled());
         let offered = crate::tools::advertised();
         let names: Vec<&str> = offered.as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        for tool in ["start_agent", "wait_agent", "cancel_agent", "list_agents"] {
+        for tool in TOOLS {
             assert!(names.contains(&tool), "{tool} is offered");
         }
+        // Gemini reads this on every turn. Without the condition first, an ordinary chat started three (live 2026-12-24).
+        let start = offered.as_array().unwrap().iter().find(|t| t["name"] == "start_agent").unwrap();
+        assert!(start["description"].as_str().unwrap().starts_with("Only when the user asks for subagents"));
     }
 
     #[test]
@@ -1127,16 +1423,19 @@ mod tests {
     }
 
     fn job(parent: &str, handle: &str, status: Status) -> Job {
-        Job { id: format!("{parent}/{handle}"), handle: handle.into(), parent: parent.into(), project: "p".into(), key: None, brief: "b".into(), definition: None,
+        Job { id: format!("{parent}/{handle}"), handle: handle.into(), parent: parent.into(), project: "p".into(), key: None, name: None, brief: "b".into(), definition: None,
               permission: Permission::Ask, mode: None, level: None, seen: None, status, chat: None, result: None, error: None, steps: 0,
-              recent: vec![], created: 0, finished: None, sent: false, restartable: false, told: false, noted: false, turn: 1, cancel: false, waiting: None }
+              recent: vec![], created: 0, started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false, restartable: false, told: false, noted: false, turn: 1, cancel: false, waiting: None, again: false, limits: 0, held: false }
     }
 
     #[test]
     fn history_round_trips() {
-        let g = Jobs { path: None, list: vec![job("c", "agent-4", Status::Done)], next: BTreeMap::from([("c".into(), 5)]) };
+        let g = Jobs { path: None, list: vec![job("c", "agent-4", Status::Done)], next: BTreeMap::from([("c".into(), 5)]), held: BTreeSet::from(["c".into()]) };
         let saved: Saved = serde_json::from_slice(&to_bytes(&g).unwrap()).unwrap();
-        assert_eq!((saved.jobs[0].handle.as_str(), saved.next["c"]), ("agent-4", 5));
+        assert_eq!((saved.jobs[0].handle.as_str(), saved.next["c"], saved.held.contains("c")), ("agent-4", 5, true));
+        // One from before Pause has none.
+        let old: Saved = serde_json::from_value(json!({ "jobs": [], "next": {} })).unwrap();
+        assert!(old.held.is_empty());
     }
 
     // Serialize the tests that use the process-wide job queue.
@@ -1156,7 +1455,7 @@ mod tests {
         let id = queued.id.clone();
         // The journal's parent is an ordinary file. The chat save succeeds, the running marker fails.
         std::fs::write(dir.join("ordinary"), "").unwrap();
-        *JOBS.lock().unwrap() = Jobs { path: Some(dir.join("ordinary/agents.json")), list: vec![queued], next: BTreeMap::new() };
+        *JOBS.lock().unwrap() = Jobs { path: Some(dir.join("ordinary/agents.json")), list: vec![queued], next: BTreeMap::new(), held: BTreeSet::new() };
         let mut child = None;
         let dispatch = claim(&id, || {
             let chat = store::start_turn(None, &[], Some(&parent), &project.id, "child", messages(), None)?;
@@ -1174,14 +1473,14 @@ mod tests {
         });
         assert!(dispatch.unwrap_err().contains("agents.json"));
         assert!(queued_with(&id, Permission::Ask));
-        *JOBS.lock().unwrap() = Jobs { path: None, list: vec![], next: BTreeMap::new() };
+        *JOBS.lock().unwrap() = Jobs { path: None, list: vec![], next: BTreeMap::new(), held: BTreeSet::new() };
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
     fn concurrent_starts_restart_and_stop() {
         let _serial = JOB_TEST.lock().unwrap();
-        let mut info = chat::RunInfo { chat: "test-parent".into(), project_id: "p".into(), permission: Permission::Auto,
+        let mut info = chat::RunInfo { chat: "test-parent".into(), project_id: "p".into(), permission: Permission::Auto, config: Default::default(),
             choice: Some(json!({ "mode": "4 Neon" })), stop: false, worker: None };
         let args = json!({ "brief": "review", "key": "task" });
         let handle = std::thread::scope(|scope| {
@@ -1198,7 +1497,7 @@ mod tests {
         assert_eq!(g.list.len(), 2);
         let id = g.list[0].id.clone();
         g.list[1].status = Status::Running;
-        interrupt(&mut g.list);
+        interrupt(&mut g.list, &BTreeSet::new());
         assert!(g.list[1].sent && !g.list[1].restartable);
         drop(g);
         info.permission = Permission::Plan;
@@ -1230,7 +1529,7 @@ mod tests {
         assert_eq!(wait_deadline(now + Duration::from_secs(20), deadline, 50_000), deadline - Duration::from_secs(2));
         let _serial = JOB_TEST.lock().unwrap();
         JOBS.lock().unwrap().list = vec![job("ended", "mine", Status::Done), job("other", "foreign", Status::Running)];
-        let info = chat::RunInfo { chat: "ended".into(), project_id: "p".into(), permission: Permission::Plan,
+        let info = chat::RunInfo { chat: "ended".into(), project_id: "p".into(), permission: Permission::Plan, config: Default::default(),
             choice: None, worker: None, stop: true };
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
             assert!(wait(&info, u64::MAX, deadline, &json!({"handles":["foreign"]})).await.unwrap_err().contains("No subagent"));
@@ -1291,7 +1590,9 @@ mod tests {
         assert!(note_for("nobody", false).0.is_none());
         assert!(note_for("t1", true).0.unwrap().contains("agent-1 failed"));
         // Cancel: queued at once, finished stays, unknown and foreign handles refused.
+        JOBS.lock().unwrap().held.insert("t1".into());
         assert_eq!(cancel("t1", "agent-2").unwrap()["summary"], "agent-2 cancelled");
+        assert!(!JOBS.lock().unwrap().held.contains("t1"), "the last cancellation clears the pause");
         assert_eq!(cancel("t1", "agent-2").unwrap()["summary"], "agent-2 already finished");
         assert!(cancel("t1", "agent-9").is_err());
         assert!(cancel("t3", "agent-1").is_err(), "another chat's handle");

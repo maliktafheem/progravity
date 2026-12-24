@@ -377,6 +377,10 @@ pub async fn open(app: &AppHandle) -> Result<(), String> {
     if super::sim::active() {
         return Ok(());
     }
+    // A read after a reply can outlive its test. A window it asks for then would never come, because no test runs the
+    // window loop, and it would hold a worker of the runtime that all tests share.
+    #[cfg(test)]
+    if true { return Err("No Gemini simulator is installed.".into()); }
     let _guard = OPEN_LOCK.lock().await;
     let account_id = crate::accounts::active_id(app);
     let crashed = HOLLOW_CRASHED.swap(false, Ordering::SeqCst);

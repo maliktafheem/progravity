@@ -45,7 +45,7 @@ fn main() {
 }
 
 #[cfg(windows)]
-const UNAVAILABLE: &str = "Open Progravity and enable Settings → Local Agent Bridge.";
+const UNAVAILABLE: &str = "Open Progravity and turn on Let other programs connect in Settings, Connection.";
 #[cfg(windows)]
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 

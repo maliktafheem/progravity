@@ -222,7 +222,8 @@ export function snapshotCommit(repo, main, version) {
 }
 
 function publishRelease(root, git, version, createRelease) {
-  const sha = snapshotCommit(ghJson(root, `repos/${repository}`), ghJson(root, `repos/${repository}/commits/main`), version);
+  // Large commit diffs can overflow the CLI buffer. Only the commit metadata is needed here.
+  const sha = snapshotCommit(ghJson(root, `repos/${repository}`), ghJson(root, `repos/${repository}/commits/main?per_page=1`), version);
   checkSnapshotFiles(git, ghJson(root, `repos/${repository}/git/trees/${sha}?recursive=1`));
   execFileSync('gh', [...createRelease, '--target', sha], { cwd: root, env: ghEnv(), stdio: 'inherit' });
 }

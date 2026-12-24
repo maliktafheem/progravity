@@ -3,10 +3,13 @@
 // then shows in the composer). A step that needs the user takes the whole window with one action.
 import { useShallow } from 'zustand/react/shallow';
 import { useState } from 'react';
-import { Check, ChevronRight, CircleAlert, Copy, LogIn, ShieldAlert, Wrench } from 'lucide-react';
+import { Check, ChevronRight, Copy } from 'lucide-react';
 import { bridge, type StartupState, type StartupStep, type StartupStepId } from './tauri';
-import { cancelHeld, openSettings, showGemini, showNotice, useApp } from './store';
-import { Button, cx, Mark, SetupSteps } from './ui';
+import { cancelHeld, helpConnection, openSettings, showGemini, showNotice, useApp } from './store';
+import { Start, StartTitle } from './Start';
+import { useCompact } from './Chrome';
+import { CONN_MARK, connView } from './logic';
+import { BarRow, Button, cx, StatusMark, type Status } from './ui';
 
 export const STEP_LABEL: Record<StartupStep['id'], { doing: string; done: string }> = {
   connection: { doing: 'Connecting to Cloudflare', done: 'Connected to Cloudflare' },
@@ -16,18 +19,13 @@ export const STEP_LABEL: Record<StartupStep['id'], { doing: string; done: string
   models: { doing: "Reading Gemini's models", done: "Gemini's models read" },
 };
 
-function StepIcon({ s }: { s: StartupStep['status'] }) {
-  if (s === 'done') return <Check size={14} className="text-ok" strokeWidth={2.5} aria-hidden="true" />;
-  if (s === 'running') return <span className="size-3 rounded-full border-2 border-run/25 border-t-run spin" aria-hidden="true" />;
-  if (s === 'failed' || s === 'needs_user') return <CircleAlert size={14} className={s === 'failed' ? 'text-bad' : 'text-auto'} aria-hidden="true" />;
-  return <span className="size-2.5 rounded-full border-[1.5px] border-line-2" aria-hidden="true" />;
-}
+const STEP_MARK: Record<StartupStep['status'], Status> = { done: 'ok', running: 'work', failed: 'bad', needs_user: 'you', waiting: 'todo' };
 
 type FailedAction = 'show_gemini' | 'retry' | 'restart';
 const FAILED: Record<FailedAction, { label: string; act: (step: StartupStepId) => Promise<unknown> }> = {
   show_gemini: { label: 'Show Gemini', act: async () => showGemini() },
-  // The core's sentences end "so retry now", so the button uses the same word.
-  retry: { label: 'Retry', act: step => bridge.invoke('startup_retry', { step }) },
+  // The core's sentences say "Press Try again", so the button has that name.
+  retry: { label: 'Try again', act: step => bridge.invoke('startup_retry', { step }) },
   restart: { label: 'Restart Progravity', act: () => bridge.invoke('startup_restart', {}) },
 };
 
@@ -42,13 +40,12 @@ function StepAction({ step, action, compact }: { step: StartupStepId; action: Fa
     a.act(step).catch(e => (compact ? showNotice : setError)(String(e))).finally(() => setBusy(false));
   };
   if (compact) {
-    return <button type="button" disabled={busy} onClick={run}
-      className="-mr-1.5 shrink-0 rounded-full px-2 py-0.5 font-medium text-text hover:bg-fill disabled:opacity-50">{a.label}</button>;
+    return <Button className="btn-sm" disabled={busy} onClick={run}>{a.label}</Button>;
   }
   return (
-    <span className="mt-2 flex flex-col items-start gap-1">
-      <Button className="text-xs" disabled={busy} onClick={run}>{a.label}</Button>
-      {error && <span role="alert" className="text-xs text-bad">{error}</span>}
+    <span className="mt-2.5 flex flex-col items-start gap-1.5">
+      <Button disabled={busy} onClick={run}>{a.label}</Button>
+      {error && <span role="alert" className="text-sm text-bad">{error}</span>}
     </span>
   );
 }
@@ -83,9 +80,9 @@ export function ReportProblem() {
 }
 
 const NEED = {
-  sign_in: { icon: LogIn, title: 'Sign in to Google', text: "Gemini's page opens in its own window. Sign in there; this screen moves on by itself.", button: 'Open Gemini', act: showGemini },
-  robot_check: { icon: ShieldAlert, title: 'Google wants to check you are not a robot', text: "Gemini's page opens in its own window. Answer the check there; this screen moves on by itself.", button: 'Open Gemini', act: showGemini },
-  setup: { icon: Wrench, title: 'Set up the stable address', text: 'Gemini reaches your project tools through an address on the internet. Set it up once in Settings, Connection.', button: 'Open Connection settings', act: () => openSettings('connection') },
+  sign_in: { title: 'Sign in to Google', text: "Gemini's page opens in its own window. Sign in there; this screen moves on by itself. Your password goes to Google only, and the sign-in stays in the app's own browser on this computer.", button: 'Open Gemini', act: showGemini },
+  robot_check: { title: 'Google wants to check you are not a robot', text: "Gemini's page opens in its own window. Answer the check there; this screen moves on by itself.", button: 'Open Gemini', act: showGemini },
+  setup: { title: 'Set up the stable address', text: 'Gemini reaches your project tools through an address on the internet. Set it up once in Settings, Connection.', button: 'Open Connection settings', act: () => openSettings('connection') },
 } as const;
 
 export const REPORT_NOTE = 'A short report about this app, Windows and the connection, made on this computer. It holds no chats, files, folder names or account details. Read it, then copy it into your message.';
@@ -105,14 +102,14 @@ function FatalActions({ f }: { f: FatalStart }) {
   };
   return (
     <>
-      {f.file && <p className="mt-4 text-sm leading-relaxed text-text-2">Or start without {f.file}. {WITHOUT[f.file]} The damaged file is kept in the data folder.</p>}
+      {f.file && <p className="mt-5 text-sm leading-relaxed text-text-2">You can also start without {f.file}. {WITHOUT[f.file]} The damaged file is kept in the data folder.</p>}
       <div className="mt-6 flex flex-wrap gap-2">
         <Button variant="primary" autoFocus className="h-9 px-4" onClick={run('startup_restart')}>Restart Progravity</Button>
         {f.file && <Button className="h-9 px-4" onClick={run('startup_without_file')}>Start without it</Button>}
         {f.reason.startsWith('saved_state_') && <Button className="h-9 px-4" onClick={run('data_folder_open')}>Open data folder</Button>}
         <Button className="h-9 px-4" onClick={run('startup_quit')}>Quit Progravity</Button>
       </div>
-      {error && <p role="alert" className="mt-2 text-xs text-bad">{error}</p>}
+      {error && <p role="alert" className="mt-3 text-sm text-bad">{error}</p>}
     </>
   );
 }
@@ -121,37 +118,23 @@ function FatalActions({ f }: { f: FatalStart }) {
  *  and for a data file its folder and, where nothing of the chats is lost, a start without it.
  *  Nothing else works in this state. */
 function Fatal({ f }: { f: FatalStart }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => { void navigator.clipboard.writeText(`${f.title}.\n\n${f.detail}`).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }); };
   return (
-    <main className="flex h-full items-center justify-center bg-frame px-6">
-      <div className="flex w-full max-w-[480px] flex-col">
-        <span className="mb-5 flex size-12 items-center justify-center rounded-full bg-bad/12 text-bad" aria-hidden="true"><CircleAlert size={22} /></span>
-        {/* Only the title and sentence are the alert: the report loaded below must not be read out. */}
-        <div role="alert">
-          <h1 className="font-display text-lg font-semibold tracking-tight">{f.title}</h1>
-          <p className="mt-2 text-sm leading-relaxed text-text-2">Progravity stopped before it was ready. Fix what the details below name, then restart Progravity.</p>
-        </div>
-        <div className="mt-4 overflow-hidden rounded-lg border border-line bg-code">
-          <div className="flex h-8 items-center justify-between border-b border-line pr-1 pl-3 text-xs text-muted">
-            Details
-            <button type="button" onClick={copy} className="inline-flex h-6 items-center gap-1 rounded-md px-2 hover:bg-raised hover:text-text">
-              {copied ? <Check size={13} /> : <Copy size={13} />}{copied ? 'Copied' : 'Copy'}
-            </button>
-          </div>
-          <pre className="max-h-48 overflow-auto px-3 py-2.5 font-mono text-[12.5px] leading-snug break-words whitespace-pre-wrap text-text">{f.detail}</pre>
-        </div>
-        <FatalActions f={f} />
-        <details className="group mt-6 text-sm">
-          <summary className="flex w-fit cursor-default list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
-            Report a problem
-            <ChevronRight size={14} className="shrink-0 transition-transform group-open:rotate-90" aria-hidden="true" />
-          </summary>
-          <p className="mt-2 mb-3 text-xs leading-relaxed text-muted">{REPORT_NOTE}</p>
-          <ReportProblem />
-        </details>
+    <Start>
+      <StatusMark status="bad" size={28} className="mb-4" />
+      {/* Only the title and sentence are the alert: the report loaded below must not be read out. */}
+      <div role="alert">
+        <StartTitle text={f.detail}>{f.title}</StartTitle>
       </div>
-    </main>
+      <FatalActions f={f} />
+      <details className="group mt-6 text-sm">
+        <summary className="flex w-fit cursor-default list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
+          <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" aria-hidden="true" />
+          Report a problem
+        </summary>
+        <p className="mt-2 mb-3 max-w-[80ch] text-sm leading-relaxed text-muted">{REPORT_NOTE}</p>
+        <ReportProblem />
+      </details>
+    </Start>
   );
 }
 
@@ -165,61 +148,56 @@ export function Launch() {
   if (need?.action) {
     const n = NEED[need.action];
     return (
-      <main className="flex h-full items-center justify-center bg-frame px-6">
-        <div className="flex max-w-[420px] flex-col items-center text-center">
-          {firstRun && <div className="mb-8"><SetupSteps at={2} /></div>}
-          <span className="mb-5 flex size-12 items-center justify-center rounded-full bg-auto/12 text-auto" aria-hidden="true"><n.icon size={22} /></span>
-          <h1 className="font-display text-lg font-semibold tracking-tight">{n.title}</h1>
-          <p className="mt-2 text-sm leading-relaxed text-text-2">{need.detail && need.detail !== n.title ? `${/[.!?]$/.test(need.detail) ? need.detail : `${need.detail}.`} ` : ''}{n.text}</p>
-          <Button variant="primary" autoFocus className="mt-6 h-9 px-4" onClick={n.act}>{n.button}</Button>
-        </div>
-      </main>
+      <Start step={firstRun && 2}>
+        {!firstRun && <StatusMark status="you" size={28} className="mb-4" />}
+        <StartTitle text={need.action === 'setup' && need.detail ? need.detail : n.text}>{n.title}</StartTitle>
+        <Button variant="primary" autoFocus className="mt-7 h-9 px-5" onClick={n.act}>{n.button}</Button>
+      </Start>
     );
   }
   return (
-    <main className="flex h-full items-center justify-center bg-frame px-6" aria-busy={!steps.some(s => s.status === 'failed')}>
-      <div className={cx('flex flex-col', firstRun || relinking ? 'w-[340px]' : 'w-[300px]')}>
-        {firstRun && <div className="mb-8"><SetupSteps at={2} /></div>}
-        <div className="mb-7 flex items-center gap-2.5">
-          <Mark size={22} />
-          <h1 className="font-display text-md font-semibold tracking-tight">{firstRun ? 'Getting Gemini ready' : relinking ? 'Linking Gemini at the stable address' : 'Progravity'}</h1>
-        </div>
-        {(firstRun || relinking) && <p className="-mt-4 mb-6 text-sm leading-relaxed text-text-2">{firstRun ? 'The first time takes a minute or two.' : 'This takes about a minute, once.'} Progravity opens by itself once everything works.</p>}
-        <ol className="flex flex-col gap-2.5" aria-label="Starting">
-          {steps.map(s => (
-            <li key={s.id} className="flex items-start gap-3 text-sm">
-              <span className="mt-0.5 flex size-4 shrink-0 items-center justify-center"><StepIcon s={s.status} /></span>
-              <span className="min-w-0">
-                <span className={cx(s.status === 'done' ? 'text-text-2' : s.status === 'waiting' ? 'text-muted' : 'text-text')}>
-                  {s.status === 'done' ? STEP_LABEL[s.id].done : STEP_LABEL[s.id].doing}
-                </span>
-                {s.status === 'failed' && <span role="alert" className="mt-0.5 block text-xs text-bad">{s.detail}</span>}
-                {s.status === 'failed' && <StepAction step={s.id} action={s.action} />}
-                {/* A running step can say what it waits for ("Waiting for the network"). */}
-                {s.detail && s.status === 'running' && <span className="mt-0.5 block text-xs text-auto">{s.detail}</span>}
+    <Start step={firstRun && 2} waits={false} aria-busy={!steps.some(s => s.status === 'failed')}>
+      <StartTitle text={(firstRun || relinking) && `${firstRun ? 'The first time takes a minute or two.' : 'This takes about a minute, once.'} Progravity opens by itself once everything works.`}>
+        {firstRun ? 'Getting Gemini ready' : relinking ? 'Linking Gemini at the stable address' : 'Starting Progravity'}
+      </StartTitle>
+      <ol className="mt-6 flex flex-col gap-3.5" aria-label="Starting">
+        {steps.map(s => (
+          <li key={s.id} className="flex items-start gap-3 text-base">
+            <StatusMark status={STEP_MARK[s.status]} className="mt-[3px]" />
+            <span className="min-w-0">
+              <span className={cx(s.status === 'done' ? 'text-text-2' : s.status === 'waiting' ? 'text-muted' : 'text-text')}>
+                {s.status === 'done' ? STEP_LABEL[s.id].done : STEP_LABEL[s.id].doing}
               </span>
-            </li>
-          ))}
-        </ol>
-      </div>
-    </main>
+              {s.status === 'failed' && <span role="alert" className="mt-1 block text-sm text-bad">{s.detail}</span>}
+              {s.status === 'failed' && <StepAction step={s.id} action={s.action} />}
+              {/* A running step can say what it waits for ("Waiting for the network"). */}
+              {s.detail && s.status === 'running' && <span className="mt-0.5 block text-sm text-text-2">{s.detail}</span>}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </Start>
   );
 }
 
-/** After launch, the step still running and a message waiting to go, in one line above the message box. */
+/** Above the message box: the start step still running, a message waiting to go, and Gemini's connection while the
+ *  sidebar, which shows it otherwise, is folded away. */
 export function StartupLine() {
-  const { startup, held } = useApp(useShallow(s => ({ startup: s.startup, held: s.held.length })));
+  const compact = useCompact();
+  const { startup, held, conn } = useApp(useShallow(s => ({ startup: s.startup, held: s.held.length, conn: !(compact ? s.navOpen : s.sidebar) && s.startup?.ready !== false && s.conn ? s.conn : 'connected' })));
   const now = startup && !startup.ready ? startup.steps.find(s => s.status !== 'done') : undefined;
-  if (!now && !held) return null;
+  const cv = connView(conn);
+  if (!now && !held && cv.state === 'ok') return null;
+  const help = !now && cv.action;
   return (
-    <div role="status" className="pointer-events-auto mx-auto flex h-8 max-w-full items-center gap-2 rounded-full border border-line bg-surface px-3.5 text-xs text-text-2 shadow-[var(--pop-shadow)]">
-      {now && <StepIcon s={now.status} />}
-      <span className="truncate">
-        {now ? (now.status === 'running' && now.detail ? now.detail : STEP_LABEL[now.id].doing + (now.status === 'failed' && now.detail ? `: ${now.detail}` : '')) : 'Waiting for Gemini to connect'}
-        {held > 0 && <span className="text-muted">{now ? `. ${held > 1 ? `Your ${held} messages go` : 'Your message goes'} out once Gemini is ready` : `: ${held > 1 ? `your ${held} messages go` : 'your message goes'} out once it connects`}</span>}
-      </span>
-      {now?.status === 'failed' && <StepAction step={now.id} action={now.action} compact />}
-      {held > 0 && <button type="button" onClick={cancelHeld} className="-mr-1.5 shrink-0 rounded-full px-2 py-0.5 font-medium text-text hover:bg-fill">{held > 1 ? 'Cancel all' : 'Cancel'}</button>}
-    </div>
+    <BarRow role="status" mark={<StatusMark status={now ? STEP_MARK[now.status] : cv.state === 'ok' ? 'hold' : CONN_MARK[cv.state]} />}
+      actions={(now?.status === 'failed' || help || held > 0) && <>
+        {now?.status === 'failed' && <StepAction step={now.id} action={now.action} compact />}
+        {help && <Button className="btn-sm" onClick={() => helpConnection(help)}>{help}</Button>}
+        {held > 0 && <Button variant="ghost" className="btn-sm" onClick={cancelHeld}>{held > 1 ? 'Take them back' : 'Take it back'}</Button>}
+      </>}>
+      {now ? (now.status === 'running' && now.detail ? now.detail : STEP_LABEL[now.id].doing + (now.status === 'failed' && now.detail ? `: ${now.detail}` : '')) : cv.state === 'ok' ? 'Waiting for Gemini to connect' : cv.text}
+      {held > 0 && <span className="text-muted">{now ? `. ${held > 1 ? `Your ${held} messages go` : 'Your message goes'} out once Gemini is ready` : `: ${held > 1 ? `your ${held} messages go` : 'your message goes'} out once it connects`}</span>}
+    </BarRow>
   );
 }

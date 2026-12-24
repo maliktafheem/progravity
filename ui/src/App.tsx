@@ -1,11 +1,12 @@
-import { type RefObject, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Tooltip } from '@base-ui/react/tooltip';
-import { ArrowDownToLine, Hand, PanelRight, SquareTerminal } from 'lucide-react';
-import { announcement, CHAT_MIN, columnMax, COLUMNS, findChat, PLAIN, inputWaits, isTextEntry, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
+import { ArrowDownToLine, PanelRight, SquarePen, SquareTerminal } from 'lucide-react';
+import { announcement, CHAT_MIN, columnMax, COLUMNS, findChat, PLAIN, isTextEntry, panelHasWork, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
 import { bridge } from './tauri';
-import { answerQuit, chatIsEmpty, closeHandoffDialog, closeHarnessStart, closeRewindDialog, closeSettings, closeWorktreeDialog, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, NARROW_QUERY, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp } from './store';
+import { answerQuit, chatIsEmpty, deleteChat, closeHandoffDialog, closeHarnessStart, closeRewindDialog, closeSettings, closeWorktreeDialog, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, NARROW_QUERY, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp, wideView } from './store';
+import { ProjectGoal } from './MainChat';
 import { Composer } from './Composer';
 import { Thread } from './Thread';
 import { NewChat } from './NewChat';
@@ -13,8 +14,7 @@ import { Panel } from './Panel';
 import { Launch } from './Launch';
 import { PrivacyGate, SettingsLoadError } from './Privacy';
 import { ConnectionStep } from './FirstRun';
-import { Sidebar } from './Sidebar';
-import { useCompact } from './Chrome';
+import { ChatMenu, Confirm, RenameRow, Sidebar } from './Sidebar';
 import { SettingsNav, SettingsPage, ShortcutSheet } from './Settings';
 import { CommandPalette } from './Palette';
 import { HandoffDialog } from './HandoffDialog';
@@ -23,8 +23,8 @@ import { WorktreeDialog } from './WorktreeDialog';
 import { QuitDialog } from './QuitDialog';
 import { HarnessStartDialog, IfDeveloper } from './HarnessViews';
 import { TerminalPane } from './TerminalPane';
-import { ContextMenuHost, TitleBar } from './Chrome';
-import { cx, IconButton, Resizer, Safe, Tip } from './ui';
+import { Bar, Captions, ContextMenuHost, SidebarToggle, useCompact } from './Chrome';
+import { IconButton, Resizer, Safe, StatusMark, Tip } from './ui';
 import { BrowseDialog, cancelBrowse } from './Browse';
 
 /** Settings chooses the theme; "system" leaves it to Windows (CSS media query). */
@@ -52,28 +52,21 @@ function Announcer() {
   return <p role="status" className="sr-only">{say}</p>;
 }
 
-/** Gemini waits for the user in the open chat (an approval, a question). How long it has worked is said
- *  once, in the reply's own line, not here as well. */
-function Waiting() {
-  const waits = useApp(s => inputWaits(s.input) || (!!s.chat && waitingChats(s.chats, s.running, s.live, s.asks).includes(s.chat)));
-  // Below 800 px the words give way to the hand: they pushed the chat's title away, and at 560 px the
-  // panel button over the window buttons. Screen readers still hear them.
-  return waits ? <span className="flex shrink-0 items-center gap-1.5 text-xs font-medium whitespace-nowrap text-auto"><Hand size={13} aria-hidden="true" /><span className="max-[799px]:sr-only">Waiting for you</span></span> : null;
-}
-
-/** Other chats that wait for the user's decision; a click opens the first of them. */
+/** Other chats that wait for the user's decision, while the sidebar that lists them is not on screen; a click opens the first. */
 function WaitingElsewhere() {
   const others = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks).filter(id => id !== s.chat)
     .map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
-  if (!others.length) return null;
   const first = others[0];
-  const label = others.length === 1 ? `Waiting in ${first.title || 'Untitled chat'}` : `${others.length} chats waiting`;
+  // A main chat goes by its project's name.
+  const place = useApp(s => { const p = s.projects.find(p => first && p.id === first.project); return p?.main_chat === first?.id ? p?.name : undefined; });
+  if (!others.length) return null;
+  const label = others.length === 1 ? `Waiting in ${place || first.title || 'Untitled chat'}` : `${others.length} chats waiting`;
   return (
-    <Tip label={others.length === 1 ? 'Open that chat' : `Opens ${first.title || 'Untitled chat'} first`}>
+    <Tip label={others.length === 1 ? 'Open that chat' : `Opens ${place || first.title || 'Untitled chat'} first`}>
       <button type="button" onClick={() => { selectProject(first.project); void selectChat(first.id); }}
-        className="flex max-w-[260px] min-w-0 items-center gap-1.5 rounded-md border border-auto/35 bg-auto/[0.08] px-2 py-0.5 text-xs font-medium text-auto hover:bg-auto/15">
-        {/* In a narrow window the chat's title needs the room: the hand and the count stay. */}
-        <Hand size={13} className="shrink-0" /><span className="truncate max-[999px]:sr-only">{label}</span>
+        className="flex h-[30px] max-w-[260px] min-w-0 items-center gap-1.5 rounded-[7px] px-2 text-xs font-semibold text-accent hover:bg-fill">
+        {/* In a narrow window the chat's title needs the room: the mark and the count stay. */}
+        <StatusMark status="you" /><span className="truncate max-[999px]:sr-only">{label}</span>
         <span className="hidden tabular-nums max-[999px]:inline" aria-hidden="true">{others.length}</span>
       </button>
     </Tip>
@@ -104,42 +97,55 @@ function useCloseWhenFocusLeaves(box: RefObject<HTMLElement | null>, close: () =
 /** The sidebar's drag edge, on its border with the chat (ui.tsx Resizer). */
 function SidebarEdge() {
   const widths = useApp(s => s.widths);
-  const wide = useApp(s => !!(s.panelFile || s.panelDiff || s.panelAgent || s.panelCommand || s.panelCheck || s.panelHarness));
-  const project = useApp(s => !!s.project);
+  const wide = useApp(s => wideView(s));
   // What the panel takes beside the chat: nothing when it opens over the chat or there is none.
-  const narrow = useNarrow();
-  const panel = narrow || !project ? 0 : wide ? widths.view : widths.panel;
+  const panel = !usePanelColumn() ? 0 : wide ? widths.view : widths.panel;
   return <Resizer label="Resize the sidebar" value={widths.sidebar} min={COLUMNS.sidebar.min} reset={COLUMNS.sidebar.reset} grow={1}
-    max={() => columnMax('sidebar', window.innerWidth, panel + 24)}
+    max={() => columnMax('sidebar', window.innerWidth, panel)}
     target={() => document.querySelector<HTMLElement>('[data-region="sidebar"]')} onChange={x => setWidth('sidebar', x)} />;
 }
 
-/** The panel's drag edge, in the gap between the chat and the panel. Its lists and its wide views
+/** The panel's drag edge, on its border with the chat. Its lists and its wide views
  *  (a file, a diff, a subagent) keep a width each. */
 function PanelEdge() {
-  const project = useApp(s => s.project);
-  const wide = useApp(s => !!(s.panelFile || s.panelDiff || s.panelAgent || s.panelCommand || s.panelCheck || s.panelHarness));
+  const wide = useApp(wideView);
   const widths = useApp(s => s.widths);
   const sidebar = useApp(s => s.sidebar);
-  if (!project) return null;
   const c = wide ? 'view' : 'panel';
-  return <Resizer gap label={wide ? 'Resize the panel view' : 'Resize the panel'} value={widths[c]} min={COLUMNS[c].min} reset={COLUMNS[c].reset} grow={-1}
-    max={() => columnMax(c, window.innerWidth, (sidebar ? widths.sidebar : 8) + 24)}
+  return <Resizer label={wide ? 'Resize the panel view' : 'Resize the panel'} value={widths[c]} min={COLUMNS[c].min} reset={COLUMNS[c].reset} grow={-1}
+    max={() => columnMax(c, window.innerWidth, sidebar ? widths.sidebar : 0)}
     target={() => document.querySelector<HTMLElement>('[data-region="panel"]')} onChange={x => setWidth(c, x)} />;
 }
 
 const closePanel = () => setPanelOpen(false);
 const closeNav = () => setNavOpen(false);
 
-/** In a narrow window: opens and closes the folded panel. */
-function PanelToggle() {
-  const open = useApp(s => s.panelOpen);
+const NO_TOOLS: never[] = [];
+/** Whether the panel stands beside the chat. The user's word in this chat counts; without one it is there once
+ *  the chat has something to show in it. In a narrow window it only ever opens over the chat. */
+function usePanelColumn() {
   const narrow = useNarrow();
+  const { messages, tools, agents, choice, on } = useApp(useShallow(s => ({
+    messages: s.messages, tools: s.live && s.running === s.chat ? s.live.tools : NO_TOOLS, agents: s.agents.length,
+    choice: s.panelChoice[s.chat ?? ''] as boolean | undefined, on: s.view === 'chat' && !!s.project,
+  })));
+  const work = useMemo(() => panelHasWork(messages, tools, agents), [messages, tools, agents]);
+  return on && !narrow && (choice ?? work);
+}
+function PanelColumn() {
+  return usePanelColumn() ? <><PanelEdge /><Panel /></> : null;
+}
+
+/** Opens and closes the panel: beside the chat, or over it in a narrow window. */
+function PanelToggle() {
+  const over = useApp(s => s.panelOpen);
+  const narrow = useNarrow(), column = usePanelColumn();
   const project = useApp(s => s.project);
-  if (!narrow || !project) return null;
+  if (!project) return null;
+  const open = narrow ? over : column;
   return (
-    <IconButton data-panel-toggle label={open ? 'Hide the panel' : 'Show the panel: plan, changes, files and Git'} tipSide="bottom" aria-expanded={open}
-      onClick={() => setPanelOpen(!open)} className={cx('size-7 shrink-0', open && 'bg-fill text-text')}><PanelRight size={15} /></IconButton>
+    <IconButton data-panel-toggle label={open ? 'Hide the panel' : 'Show the panel: plan, changes and files'} tipSide="bottom" aria-expanded={open} aria-pressed={open}
+      onClick={() => setPanelOpen(!open)}><PanelRight size={16} aria-hidden="true" /></IconButton>
   );
 }
 
@@ -151,11 +157,11 @@ function PanelOverlay() {
   useEffect(() => {
     const el = box.current;
     // A wide view opened from the thread lands on its Back button, as in a wide window.
-    const frame = requestAnimationFrame(() => (el?.querySelector<HTMLElement>('[aria-label="Back to the panel"]') ?? el?.querySelector<HTMLElement>('aside'))?.focus());
+    const frame = requestAnimationFrame(() => (el?.querySelector<HTMLElement>('[data-back], [data-diff="open"]') ?? el?.querySelector<HTMLElement>('aside'))?.focus());
     return () => cancelAnimationFrame(frame);
   }, []);
   return (
-    <div ref={box} className="absolute inset-y-0 right-0 z-30 flex max-w-full pl-6"
+    <div ref={box} className="absolute inset-y-0 right-0 z-30 flex max-w-full bg-panel shadow-[var(--pop-shadow)]"
       onKeyDown={e => {
         if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('[data-popup-open]')) return;
         setPanelOpen(false);
@@ -179,7 +185,7 @@ function NavOverlay() {
     return () => cancelAnimationFrame(frame);
   }, []);
   return (
-    <div ref={box} className="absolute inset-y-0 left-0 z-30 flex rounded-r-[14px] bg-frame shadow-[var(--pop-shadow)]"
+    <div ref={box} className="absolute inset-y-0 left-0 z-50 flex shadow-[var(--pop-shadow)]"
       onKeyDown={e => {
         if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('[data-popup-open]')) return;
         setNavOpen(false);
@@ -197,8 +203,8 @@ function UpdatePill() {
   return (
     <Tip label={`Version ${version} is ready to install`}>
       <button type="button" onClick={() => openSettings('about')}
-        className="flex shrink-0 items-center gap-1.5 rounded-md border border-accent/35 bg-accent/[0.08] px-2 py-0.5 text-xs font-medium text-accent hover:bg-accent/15">
-        <ArrowDownToLine size={13} />Update
+        className="flex h-[30px] shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-xs font-semibold text-accent hover:bg-fill">
+        <ArrowDownToLine size={14} />Update
       </button>
     </Tip>
   );
@@ -210,28 +216,52 @@ function TerminalToggle() {
   if (!project) return null;
   return (
     <IconButton label={open ? 'Hide terminal (Ctrl+`)' : project === PLAIN ? 'Show terminal (Ctrl+`)' : 'Show project terminal (Ctrl+`)'} tipSide="bottom" aria-pressed={open}
-      onClick={toggleTerminal} className={cx('size-7 shrink-0', open && 'bg-fill text-text')}>
-      <SquareTerminal size={15} aria-hidden="true" />
+      onClick={toggleTerminal}>
+      <SquareTerminal size={16} aria-hidden="true" />
     </IconButton>
   );
 }
 
-/** What the title bar says over the work area: the project and chat, and whether Gemini works. */
-function Title() {
-  const view = useApp(s => s.view);
+/** The open chat's title, its project and its menu. */
+function ChatTitle() {
   const p = useApp(s => s.projects.find(x => x.id === s.project));
-  const chat = useApp(s => s.chat);
   const c = useApp(s => findChat(s, s.chat));
-  if (view === 'settings' || !p) return <span className="ml-auto flex items-center gap-3"><WaitingElsewhere /><UpdatePill /></span>;
+  const { main, running } = useApp(useShallow(s => ({ main: !!c && p?.main_chat === c.id, running: !!c && s.running === c.id })));
+  const [mode, setMode] = useState<'' | 'confirm' | 'rename'>('');
+  const box = useRef<HTMLSpanElement>(null);
+  useEffect(() => setMode(''), [c?.id]);
+  const back = () => { setMode(''); requestAnimationFrame(() => box.current?.querySelector('button')?.focus()); };
+  if (!c) return <span className="min-w-0 flex-1" />;
+  if (mode === 'rename') return <span className="flex min-w-0 flex-1 items-center"><RenameRow c={c} done={back} className="max-w-[420px]" /></span>;
   return (
-    <>
-      {/* Below 440 px (the smallest window at 200 % text) the chat's title takes the project's room too. */}
-      <span className="max-w-[35%] shrink-0 truncate text-muted max-[439px]:sr-only">{p.name}</span>
-      <span className="text-line-2 max-[439px]:hidden" aria-hidden="true">/</span>
-      {/* Grows from zero, so a narrow bar shortens the title before the buttons at its right. */}
-      <span className="min-w-0 flex-1 truncate font-medium">{chat ? c && (c.title || 'Untitled chat') : 'New chat'}</span>
-      <span className="ml-auto flex min-w-0 items-center gap-2 pl-4"><Waiting /><WaitingElsewhere /><UpdatePill /><TerminalToggle /><PanelToggle /></span>
-    </>
+    // Grows from zero, so a narrow bar shortens the title before the buttons at its right.
+    <span ref={box} className="relative flex min-w-0 flex-1 items-center text-sm">
+      <span className="min-w-0 truncate font-semibold">{c.title || 'Untitled chat'}</span>
+      {p && !p.plain && <span className="ml-2.5 max-w-[35%] shrink-0 truncate text-muted max-[559px]:sr-only">{p.name}</span>}
+      <ChatMenu c={c} main={main} running={running} onRename={() => setMode('rename')} onDelete={() => setMode('confirm')} className="ml-1" />
+      {mode === 'confirm' && (
+        <span className="pop absolute top-9 left-0 z-50 w-[320px] max-w-[calc(100vw-32px)]">
+          <Confirm className="border-0 bg-transparent p-4" text="Delete here and in Gemini?" note={c.worktree ? 'You can bring the chat back here for 30 days, without its worktree.' : 'You can bring it back here for 30 days.'} action="Delete"
+            onDo={() => { setMode(''); void deleteChat(c.id); }} onCancel={back} />
+        </span>
+      )}
+    </span>
+  );
+}
+
+/** The bar over the conversation, or over a Settings page. */
+function MainBar() {
+  const settings = useApp(s => s.view === 'settings');
+  const folded = useApp(s => !s.sidebar);
+  const compact = useCompact(), beside = usePanelColumn();
+  if (settings) return <Bar as="header" last className="justify-end pl-4"><WaitingElsewhere /><UpdatePill /></Bar>;
+  const alone = folded || compact;
+  return (
+    <Bar as="header" last={!beside} className={alone ? 'pr-2 pl-2.5' : 'pr-2 pl-6 max-[559px]:pl-4'}>
+      {alone && <span className="mr-1.5 flex shrink-0"><SidebarToggle /><IconButton label="New chat (Ctrl+N)" tipSide="bottom" onClick={() => void newChat()} className="max-[439px]:hidden"><SquarePen size={16} /></IconButton></span>}
+      <ChatTitle />
+      {alone && <WaitingElsewhere />}<UpdatePill /><TerminalToggle /><PanelToggle />
+    </Bar>
   );
 }
 
@@ -400,13 +430,12 @@ export function App() {
   // Widening the window puts the sidebar back in its column; the overlay is for compact windows only.
   useEffect(() => { if (!compact) setNavOpen(false); }, [compact]);
   // A chat without messages shows its message box in the middle (NewChat); with its first one, the box moves down.
-  const newChat = useApp(s => s.projects.length > 0 && (!s.chat || chatIsEmpty(s)));
+  const empty = useApp(s => s.projects.length > 0 && (!s.chat || chatIsEmpty(s)));
   return (
     <Tooltip.Provider delay={450}>
-      <div className="flex h-full flex-col">
-        <TitleBar>{!gating && <Safe what="title"><Title /></Safe>}</TitleBar>
+      <div className="relative flex h-full">
         {gating ? (
-          <div className="min-h-0 flex-1">
+          <div className="flex min-w-0 flex-1 flex-col">
             <Safe what="screen">
               {fatal || (!coreLoaded && !coreError) ? <Launch />
                 : coreError ? <SettingsLoadError message={coreError} />
@@ -416,23 +445,25 @@ export function App() {
             </Safe>
           </div>
         ) : (
-          <div className="relative flex min-h-0 flex-1">
-            {view === 'settings' ? <Safe what="list of sections"><SettingsNav /></Safe> : sidebar && !compact ? <><Safe what="sidebar"><Sidebar /></Safe><SidebarEdge /></> : <div className="w-2 shrink-0" />}
-            <main style={{ minWidth: compact ? 0 : CHAT_MIN }} className="panel-surface mr-2 mb-2 flex flex-1 flex-col overflow-hidden rounded-[14px]">
+          <>
+            {view === 'settings' ? <Safe what="list of sections"><SettingsNav /></Safe> : sidebar && !compact && <><Safe what="sidebar"><Sidebar /></Safe><SidebarEdge /></>}
+            <main style={{ minWidth: compact ? 0 : CHAT_MIN }} className="relative flex flex-1 flex-col overflow-hidden bg-panel">
+              <Safe what="title"><MainBar /></Safe>
               {view === 'settings' ? <SettingsPage /> : <>
-                {newChat ? <Safe what="new chat"><NewChat /></Safe> : <><OpenChat /><Safe what="message box"><Composer /></Safe></>}
+                {empty ? <Safe what="new chat"><NewChat /></Safe> : <><Safe what="project goal"><ProjectGoal /></Safe><OpenChat /><Safe what="message box"><Composer /></Safe></>}
                 <Safe what="terminal"><TerminalPane /></Safe><Announcer />
               </>}
             </main>
             {view === 'chat' && compact && navOpen && <Safe what="sidebar"><NavOverlay /></Safe>}
-            {view === 'chat' && <Safe what="activity panel">{!narrow ? <><PanelEdge /><Panel /></> : panelOpen && <PanelOverlay />}</Safe>}
-          </div>
+            {view === 'chat' && <Safe what="panel">{!narrow ? <PanelColumn /> : panelOpen && <PanelOverlay />}</Safe>}
+          </>
         )}
+        <Captions />
       </div>
       <Safe what="menu" onClose={() => {}}><ContextMenuHost /></Safe>
       <Safe what="folder dialog" onClose={cancelBrowse}><BrowseDialog /></Safe>
       {!gating && <>
-        <Safe what="command palette" onClose={() => setPalette(false)}><CommandPalette /></Safe>
+        <Safe what="search" onClose={() => setPalette(false)}><CommandPalette /></Safe>
         <Safe what="dialog" onClose={closeHandoffDialog}><HandoffDialog /></Safe>
         <Safe what="dialog" onClose={closeRewindDialog}><RewindDialog /></Safe>
         <Safe what="dialog" onClose={closeWorktreeDialog}><WorktreeDialog /></Safe>

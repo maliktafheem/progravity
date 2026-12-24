@@ -147,11 +147,13 @@ pub enum Event<'a> {
     ResearchPlan,
     /// Background work has news, and Gemini goes on only when the user says so (chat/wake.rs).
     Waits,
+    /// Every check of a pull request passed that Gemini was to fix (git/prs/watch.rs).
+    Checks,
 }
 
 fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, viewed: bool) -> bool {
     match event {
-        Event::Finished | Event::Failed(_) | Event::Research(_) => match settings.replies {
+        Event::Finished | Event::Failed(_) | Event::Research(_) | Event::Checks => match settings.replies {
             ReplyNotifications::Never => false,
             ReplyNotifications::Background => !foreground,
             ReplyNotifications::Always => !foreground || !viewed,
@@ -164,7 +166,7 @@ fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, view
 
 fn attention(event: &Event<'_>) -> UserAttentionType {
     match event {
-        Event::Finished | Event::Failed(_) | Event::Research(_) => UserAttentionType::Informational,
+        Event::Finished | Event::Failed(_) | Event::Research(_) | Event::Checks => UserAttentionType::Informational,
         _ => UserAttentionType::Critical,
     }
 }
@@ -201,6 +203,7 @@ fn body(event: Event<'_>) -> Option<&'static str> {
         Event::Research(false) => "Deep research ended without a report.",
         Event::ResearchPlan => "Your research plan is ready. Start it or change it.",
         Event::Waits => "Background work ended. Its result waits for you.",
+        Event::Checks => "All checks of the pull request passed.",
         Event::AccountLimit => return None,
     })
 }
@@ -224,6 +227,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
             Event::Research(done) => Event::Research(done),
             Event::ResearchPlan => Event::ResearchPlan,
             Event::Waits => Event::Waits,
+            Event::Checks => Event::Checks,
         };
         let handle = app.clone();
         let chat = chat.to_owned();
@@ -251,7 +255,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
             if !should_show(event_kind, crate::api::settings().notifications, foreground, viewed_chat(&chat)) {
                 return;
             }
-            let Some(title) = crate::store::chat_title(&chat) else {
+            let Some(title) = crate::store::title_alone(&chat) else {
                 return;
             };
             if valid_id(&chat) {

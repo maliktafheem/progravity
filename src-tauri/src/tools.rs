@@ -35,6 +35,7 @@ tokio::task_local! {
     /// deep_research's finished report, handed to save_report (empty: only check the path).
     static REPORT: Vec<u8>;
     static REPLY: String;
+    pub(crate) static PENDING_WRITE: Option<FileVersion>;
 }
 
 pub async fn call_admitted(mut a: crate::chat::Admit, name: &str, args: &Value) -> Result<Value, String> {
@@ -54,7 +55,13 @@ pub async fn call_admitted(mut a: crate::chat::Admit, name: &str, args: &Value) 
             crate::shell::run_action(prepared, approval, a, wait).await
         }).await;
     }
-    REPLY.scope(a.dest.msg, call_in(a.dest.chat, a.project, a.deadline, name, args)).await
+    let run = REPLY.scope(a.dest.msg, call_in(a.dest.chat, a.project, a.deadline, name, args));
+    match a.replaces { Some(version) => PENDING_WRITE.scope(version, run).await, None => run.await }
+}
+
+/// Run a tool for the reply that asked for it, also after that reply has ended (chat/late.rs).
+pub(crate) async fn call_for(dest: &crate::chat::Dest, root: PathBuf, deadline: std::time::Instant, name: &str, args: &Value) -> Result<Value, String> {
+    REPLY.scope(dest.msg.clone(), call_in(dest.chat.clone(), root, deadline, name, args)).await
 }
 
 /// Run a tool for `owner` in its canonical project folder, answering before `deadline`.
@@ -122,8 +129,8 @@ fn budget(asked: Option<u64>, default: u64) -> Result<Option<u64>, String> {
 
 /// Each chat's fully read or written files, with the modification time it saw.
 const MAX_SEEN: usize = 1024;
-#[derive(PartialEq, Eq)]
-struct FileVersion {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileVersion {
     modified: SystemTime,
     sha256: [u8; 32],
 }
@@ -213,7 +220,14 @@ fn mark_seen(f: &Path, version: Option<FileVersion>) {
     }
 }
 
+/// Freeze the read that authorized a pending replacement. A later read cannot extend it.
+pub(crate) fn pending_version(owner: &str, root: &Path, args: &Value) -> Option<FileVersion> {
+    let path = resolve_at(root, Path::new(args["path"].as_str()?), false).ok()?;
+    SEEN.lock().unwrap().iter().find(|((id, file), _)| id == owner && *file == path).map(|(_, version)| *version)
+}
+
 fn seen_version(f: &Path, version: Option<FileVersion>) -> bool {
+    if PENDING_WRITE.try_with(|expected| *expected != version).unwrap_or(false) { return false; }
     let owner = OWNER.with(String::clone);
     version.is_some_and(|version| SEEN.lock().unwrap().iter().any(|((id, path), seen)| {
         id == &owner && path == f && *seen == version
@@ -625,7 +639,7 @@ fn decode_text(bytes: Vec<u8>) -> Result<String, String> {
     utf8_text(bytes)
 }
 
-const BINARY: &str = "File contains binary data.";
+pub(crate) const BINARY: &str = "File contains binary data.";
 
 fn utf16(bytes: &[u8]) -> Option<fn([u8; 2]) -> u16> {
     match bytes {
@@ -959,8 +973,10 @@ pub fn list() -> Value {
     let write = json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false });
     let shell = json!({ "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true });
     // Tool descriptions reach the model on every turn; the MCP server instructions do not (prompt.rs).
-    let exec = format!("Run {} in workdir relative to the project root. Waits up to yield_ms (default 30000, max 50000). expected_runtime_ms (default 120000, max 600000) ends the wait while the command keeps running. Use write_stdin with the running session_id. Do not start a second copy. Only the main chat can use background or watch. Subagents poll with write_stdin. For a long build, test or deploy in the main chat set background: true. Follow the returned delivery instructions instead of polling. To hear of a line in a log or a server's output, set watch: plain text (any case) or /regex/, for example {} with watch: \"error\"; the app sends you the lines that match while you do nothing. watch_minutes (default 10, max 30) ends the watch, not the command. Set keep_running: true for servers or watchers. Other commands expire 60 min after their start, and those without background 10 min after the turn. Never print secrets. Commit or push only when asked. Auto asks before commands that may delete or overwrite files, discard Git changes, push, publish or deploy, install software, change Windows or Git settings, touch .env, keys, cloud logins, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects, and once before a program that is new to the project. If a script or program does any of these, call ask_user first. Subagents must report the risk to the parent instead of running it.",
+    let exec = format!("Run {} in workdir relative to the project root. Waits up to yield_ms (default 30000, max 50000). expected_runtime_ms (default 120000, max 600000) ends the wait while the command keeps running. Use write_stdin with the running session_id. Do not start a second copy. Only user chats can use background or watch. Subagents poll with write_stdin. For a long build, test or deploy in a user chat set background: true. Follow the returned delivery instructions instead of polling. To hear of a line in a log or a server's output, set watch: plain text (any case) or /regex/, for example {} with watch: \"error\"; the app sends you the lines that match while you do nothing. watch_minutes (default 10, max 30) ends the watch, not the command. Set keep_running: true for servers or watchers. Other commands expire 60 min after their start, and those without background 10 min after the turn. Never print secrets. Commit or push only when asked. Auto asks before commands that may delete or overwrite files, discard Git changes, push, publish or deploy, install software, change Windows or Git settings, touch .env, keys, cloud logins, .git, .progravity, hooks, MCP settings or .agents/ignore, or have unclear effects, and once before a program that is new to the project. If a script or program does any of these, call ask_user first. Subagents must report the risk to the parent instead of running it.",
         exec_shell(), if cfg!(windows) { "Get-Content app.log -Wait -Tail 0" } else { "tail -n 0 -F app.log" });
+    // The approval shows it above the exact call (ui `askFields`). Nothing is decided by it.
+    let purpose = json!({ "type": "string", "description": "Always give it. One short sentence for the user in their language and in everyday words: what this does and why, without the command itself. They read it when they are asked to allow it." });
     let mut list = json!([
         {
             "name": "list_files",
@@ -1121,16 +1137,16 @@ pub fn list() -> Value {
             "inputSchema": { "type": "object", "required": ["cmd"], "properties": {
                 "cmd": { "type": "string" }, "workdir": { "type": "string" }, "yield_ms": { "type": "integer" },
                 "expected_runtime_ms": { "type": "integer" }, "keep_running": { "type": "boolean" }, "background": { "type": "boolean" },
-                "watch": { "type": "string" }, "watch_minutes": { "type": "integer" } } },
+                "watch": { "type": "string" }, "watch_minutes": { "type": "integer" }, "purpose": purpose } },
             "annotations": shell
         },
         {
             "name": "write_stdin",
             "title": "Command input",
-            "description": "Poll session_id with empty chars, send input, or stop with kill: true. Input requires approval in Auto. Waits up to yield_ms (default 5000, max 50000). In the main chat only, watch (as in exec_command) follows the lines that a running command prints from now on; an empty watch ends it.",
+            "description": "Poll session_id with empty chars, send input, or stop with kill: true. Input requires approval in Auto. Waits up to yield_ms (default 5000, max 50000). In user chats only, watch (as in exec_command) follows the lines that a running command prints from now on; an empty watch ends it.",
             "inputSchema": { "type": "object", "required": ["session_id"], "properties": {
                 "session_id": { "type": "integer" }, "chars": { "type": "string" }, "kill": { "type": "boolean" },
-                "yield_ms": { "type": "integer" }, "watch": { "type": "string" }, "watch_minutes": { "type": "integer" } } },
+                "yield_ms": { "type": "integer" }, "watch": { "type": "string" }, "watch_minutes": { "type": "integer" }, "purpose": purpose } },
             "annotations": shell
         },
         {
@@ -1206,7 +1222,7 @@ pub fn list() -> Value {
             "title": "Call a local MCP tool",
             "description": "Invoke a tool from a configured local MCP server. Read the tool's input schema with mcp_list_tools first.",
             "inputSchema": { "type": "object", "required": ["server", "tool"], "properties": {
-                "server": { "type": "string" }, "tool": { "type": "string" }, "arguments": { "type": "object" }
+                "server": { "type": "string" }, "tool": { "type": "string" }, "arguments": { "type": "object" }, "purpose": purpose
             } },
             "annotations": shell
         }),
@@ -1454,6 +1470,9 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
                 return Err("That path is a folder.".into());
             }
             let existed = f.exists();
+            if !existed && PENDING_WRITE.try_with(Option::is_some).unwrap_or(false) {
+                return Err("The file was removed while this write waited for approval.".into());
+            }
             let mut content = std::borrow::Cow::Borrowed(content);
             let old = if existed {
                 let (guard, text, modified) = open_text(&f, MAX_EDIT_BYTES as u64, SHARE_EDIT).await?;
