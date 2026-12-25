@@ -7,7 +7,7 @@ import { fileSize, storageRows } from './logic';
 import { cleanStorage, clearUndoHistory, loadStorage, openDataFolder, useApp } from './store';
 import { DeletedChats } from './Bin';
 import { ExportImport } from './Portable';
-import { Group, Row } from './Settings';
+import { Group, Row } from './settingsUi';
 import { Button, IconButton } from './ui';
 
 export function StorageSettings() {

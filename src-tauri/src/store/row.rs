@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// A deep research step of a chat (research.rs): its state, and Gemini's conversation while it is open.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ResearchStep {
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -38,6 +38,8 @@ pub struct Row {
     pub worktree: Option<ChatWorktree>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<crate::chat::Permission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,7 +104,7 @@ impl Row {
         Self {
             id: c.id.clone(), project: c.project.clone(), title: c.title.clone(), updated: c.updated, account_id: c.account_id.clone(),
             pinned: c.pinned, archived: c.archived, parent: c.parent.clone(), harness_run: c.harness_run.clone(), worktree: c.worktree.clone(),
-            permission: c.permission, url: c.url.clone(), previous_urls: c.previous_urls.clone(), notebook: c.notebook.clone(),
+            permission: c.permission, style: c.style.clone(), url: c.url.clone(), previous_urls: c.previous_urls.clone(), notebook: c.notebook.clone(),
             input: c.input.clone(), unread: c.unread(), messages: c.messages.len(), recall_archived: c.recall_archived,
             broke: c.messages.iter().rfind(|m| m.role == "gemini").and_then(|m| m.error.as_deref())
                 .map(|e| if e == crate::chat::STOPPED { Broke::Stopped } else { Broke::Failed }),
@@ -113,8 +115,27 @@ impl Row {
 
     /// Whether a list shows both the same way. The time of the last change alone makes no difference here.
     pub(super) fn lists_as(&self, other: &Self) -> bool {
-        let shown = |r: &Self| serde_json::to_string(&Self { updated: 0, messages: 0, stamp: None, ..r.clone() }).ok();
-        shown(self) == shown(other)
+        self.id == other.id
+            && self.project == other.project
+            && self.title == other.title
+            && self.account_id == other.account_id
+            && self.pinned == other.pinned
+            && self.archived == other.archived
+            && self.parent == other.parent
+            && self.harness_run == other.harness_run
+            && self.worktree == other.worktree
+            && self.permission == other.permission
+            && self.url == other.url
+            && self.previous_urls == other.previous_urls
+            && self.notebook == other.notebook
+            && self.unread == other.unread
+            && self.recall_archived == other.recall_archived
+            && self.unresolved == other.unresolved
+            && self.research == other.research
+            && self.tried == other.tried
+            && self.broke == other.broke
+            && self.open == other.open
+            && serde_json::to_vec(&self.input).ok() == serde_json::to_vec(&other.input).ok()
     }
 
     /// Not in the sidebar: a subagent's chat, or a harness run's.
@@ -129,8 +150,9 @@ impl Row {
         ChatSummary {
             id: self.id.clone(), project: self.project.clone(), title: self.title.clone(), updated: self.updated,
             account_id: self.account_id.clone(), pinned: self.pinned, archived: self.archived,
-            waiting: self.input.waits() || crate::chat::wake::waits(&self.id), unread: self.unread, worktree: self.worktree.clone(),
-            interrupted: self.interrupted.is_some(), permission: self.permission, unread_file: self.unread_file.clone(),
+            waiting: self.input.waits() || crate::chat::wake::waits(&self.id), unread: self.unread, worktree: self.worktree.clone().filter(|w| !w.is_copy()),
+            copy: super::copy_of(self).map(|copy| super::CopyOf { settles: copy.clashed.clone(), why: crate::chat::apart::why(&self.id) }),
+            interrupted: self.interrupted.is_some(), permission: self.permission, style: self.style.clone(), unread_file: self.unread_file.clone(),
         }
     }
 }

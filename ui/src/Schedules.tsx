@@ -7,7 +7,7 @@ import type { Perm, Schedule, ScheduleCadence, ScheduleInput, ScheduleKind } fro
 import { moment, PERM_ICON, permTone, PERMS, upper } from './logic';
 import { closeSettings, deleteSchedule, keep, kept, loadSchedules, runScheduleNow, saveSchedule, selectChat, selectProject, toggleSchedule, useApp } from './store';
 import { Choice, MenuPopup } from './Composer';
-import { Group, Line } from './Settings';
+import { Group, Line } from './settingsUi';
 import { Button, cx, FIELD, IconButton, Segmented, StatusMark, Toggle, type Status } from './ui';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];

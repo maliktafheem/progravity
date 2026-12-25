@@ -48,7 +48,7 @@ tokio::task_local! { pub(crate) static LATE: Late; }
 /// is meant for its moment.
 fn can_wait(tool: &str, args: &Value) -> bool {
     match tool {
-        "exec_command" | "write_file" | "edit_file" | "remember" | "mcp_call" => true,
+        "exec_command" | "write_file" | "edit_file" | "edit_many_files" | "delete_file" | "move_file" | "remember" | "mcp_call" => true,
         // A question about a PDF is answered on a page of its own, for a running reply.
         "web_fetch" => args.get("question").is_none(),
         _ => false,
@@ -159,7 +159,14 @@ impl Waiting {
         let text = match self.tool.as_str() {
             "exec_command" => field("cmd").into(),
             "write_file" => format!("Write {}", field("path")),
-            "edit_file" => format!("Edit {}", field("path")),
+            "edit_file" => format!("Edit {}", tools::changes::names(&self.args)),
+            "edit_many_files" => {
+                let paths: Vec<_> = self.args["files"].as_array().into_iter().flatten()
+                    .filter_map(|f| f["path"].as_str()).take(3).collect();
+                format!("Edit {}", paths.join(", "))
+            }
+            "delete_file" => format!("Delete {}", field("path")),
+            "move_file" => format!("Move {} to {}", field("from"), field("to")),
             "web_fetch" => format!("Read {}", field("url")),
             "remember" => "Remember a note".into(),
             _ => format!("Use {} of {}", field("tool"), field("server")),
@@ -189,7 +196,7 @@ impl Waiting {
         crate::hooks::pre(&self.scope, &self.tool, &self.args, deadline).await?;
         // The hook took its time. The chat may be stricter now, or work in another folder.
         self.refused()?;
-        let mut result = match self.tool.as_str() {
+        let ran = async { Ok::<_, String>(match self.tool.as_str() {
             "exec_command" => {
                 let mut args = self.args.clone();
                 // Its end is news then, however long it takes. What stays up says at once that it runs.
@@ -202,8 +209,16 @@ impl Waiting {
                 tools::call_for(&self.dest, self.scope.root.clone(), deadline, &self.tool, &self.args)).await?,
             // Undo counts it to the reply that asked for it.
             _ => tools::call_for(&self.dest, self.scope.root.clone(), deadline, &self.tool, &self.args).await?,
+        }) }.await;
+        let mut result = match ran {
+            Ok(result) => result,
+            Err(mut error) => {
+                crate::hooks::failed(&self.scope, &self.tool, &self.args, deadline, &mut error).await;
+                return Err(error);
+            }
         };
         if self.tool != "mcp_call" || result["isError"] != true {
+            crate::type_errors::after(&self.scope, deadline, &mut result).await;
             crate::hooks::post(&self.scope, &self.tool, &self.args, deadline, &mut result).await;
         }
         Ok(result)
@@ -250,6 +265,7 @@ impl Waiting {
             if let Some(id) = &told.recall_output { t["recall_output"] = id.clone(); }
             if let Some(id) = &told.check { t["check"] = id.clone(); }
             if self.tool == "write_file" && told.result["created"] == true { t["created"] = json!(true); }
+            if !told.files.is_null() { t["files"] = told.files.clone(); }
         }).await;
         if self.tool == "exec_command" && !told.failed && (told.ended || self.args["keep_running"] != true) {
             // The command says itself how it ended (shell.rs). Until then the chat remembers it as any other.
@@ -267,9 +283,17 @@ impl Waiting {
 
 /// A call's arguments without the text of a file, which Gemini wrote itself.
 fn brief(args: &Value) -> String {
+    if args.get("files").is_some() { return tools::changes::without_text(args).to_string(); }
     let mut args = args.clone();
     for name in ["content", "edits", "old_string", "new_string"] {
         if let Some(value) = args.get_mut(name) { *value = json!("[as you sent it]"); }
+    }
+    if let Some(files) = args.get_mut("files").and_then(Value::as_array_mut) {
+        for entry in files {
+            for name in ["edits", "old_string", "new_string"] {
+                if let Some(value) = entry.get_mut(name) { *value = json!("[as you sent it]"); }
+            }
+        }
     }
     args.to_string()
 }

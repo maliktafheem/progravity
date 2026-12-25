@@ -106,8 +106,12 @@ export class Relay extends DurableObject {
       if (!this.env.SECRET || !equal(authorization || '', `Bearer ${this.env.SECRET}`)) {
         return this.limited(address) || this.failed(address, new Response('Forbidden.', { status: 403 }));
       }
-      // One app at a time: a new connection replaces the old one.
-      for (const old of this.ctx.getWebSockets()) old.close(1000, 'replaced');
+      // One app at a time: a new connection replaces the old one. Drop in-flight requests first
+      // so replaced sockets never strand callers for 120 s.
+      for (const old of this.ctx.getWebSockets()) {
+        this.drop(old);
+        old.close(1000, 'replaced');
+      }
       const { 0: client, 1: server } = new WebSocketPair();
       this.ctx.acceptWebSocket(server);
       server.serializeAttachment({ conn: crypto.randomUUID() });

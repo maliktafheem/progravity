@@ -39,6 +39,7 @@ pub(crate) async fn worktree(
         path,
         branch: String::new(),
         base: snapshot.commit.clone(),
+        ..Default::default()
     };
     store::create_managed_chat(chat, project, title, account, tree, Some(run.into()))?;
     Ok((root, snapshot, source_git))

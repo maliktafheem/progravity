@@ -16,7 +16,8 @@ use std::{
 
 const LEAD: Duration = Duration::from_secs(25);
 pub(crate) const LAG: Duration = Duration::from_millis(2500);
-const MAX_ANNOUNCEMENTS: usize = 128;
+const MAX_ANNOUNCEMENTS: usize = 1024;
+const MAX_SEEN_ANNOUNCEMENTS: usize = 4096;
 /// How long an entry takes no call after a turn on it ended before its reply finished, with an
 /// announced call that never arrived. Gemini sets no known limit on how late such a call can
 /// come; this is a trial bound to measure live, with a call held across Stop.
@@ -78,6 +79,8 @@ static SLOTS: Mutex<[Slot; PAGES]> = Mutex::new(
 /// Per entry: until when it takes no call, because a turn on it ended unfinished with an
 /// announced call still unaccounted for. Locked after `SLOTS` and `HOLLOW_SLOTS`.
 static OWED: Mutex<[Option<Instant>; server::ENTRIES]> = Mutex::new([None; server::ENTRIES]);
+/// Wakes single-turn `lookup()` calls immediately when a new announcement is recorded instead of polling every 50 ms.
+static ANNOUNCED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
 /// Forget every owed entry. Test-only: a scenario that stops a turn mid-call leaves its entry
 /// owed for `OWED_FOR`, and the next scenario on that entry must not inherit it.
@@ -371,7 +374,7 @@ impl Slot {
         if attempt.seen.contains(&key) {
             return;
         }
-        if attempt.seen.len() == MAX_ANNOUNCEMENTS {
+        if attempt.seen.len() == MAX_SEEN_ANNOUNCEMENTS {
             // A replay of a forgotten announcement could count again.
             attempt.gap = true;
             attempt.seen.remove(0);
@@ -381,14 +384,18 @@ impl Slot {
             .announcements
             .retain(|a| at.saturating_duration_since(a.at) <= LEAD + LAG);
         if attempt.announcements.len() == MAX_ANNOUNCEMENTS {
-            attempt.gap = true;
-            attempt.announcements.pop_front();
+            if let Some(evicted) = attempt.announcements.pop_front() {
+                if !evicted.spent {
+                    attempt.gap = true;
+                }
+            }
         }
         attempt.announcements.push_back(Announcement {
             at,
             entry,
             spent: false,
         });
+        ANNOUNCED.notify_waiters();
     }
 }
 
@@ -590,6 +597,9 @@ async fn lookup(
         tokio::time::sleep_until(until.into()).await;
     }
     loop {
+        let woken = ANNOUNCED.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
         let now = Instant::now();
         let result = {
             let mut page_slots = SLOTS.lock().unwrap();
@@ -611,10 +621,10 @@ async fn lookup(
             select(&mut cands, missing, owed_until, entry, arrived, now, claim)
         };
         if result == Err(Refusal::NoEvidence) && now < until {
-            tokio::time::sleep_until(
-                (Instant::now() + Duration::from_millis(50)).min(until).into(),
-            )
-            .await;
+            tokio::select! {
+                _ = &mut woken => {}
+                _ = tokio::time::sleep_until(until.into()) => {}
+            }
             continue;
         }
         let waited = arrived.elapsed().as_millis();

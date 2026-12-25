@@ -148,11 +148,102 @@ pub fn markdown_to_blocks(md: &str) -> Value {
     markdown_to_blocks_with_images(md, &[])
 }
 
-/// Gemini's suggested next question, written as `<FollowUp label="..." query="..."/>` on a line of
-/// its own. Gemini's page shows it as a button; here it showed as raw text (live 2026-12-14), and
-/// Progravity offers no follow-up suggestions, so the line is dropped.
-fn is_follow_up(trimmed: &str) -> bool {
-    trimmed.starts_with("<FollowUp") && trimmed.ends_with("/>")
+/// Next messages that Gemini suggests: `<FollowUp label="..." query="..."/>` (live 2026-12-14), and a group of them,
+/// `<ElicitationsGroup message="..."> <Elicitation label="..." query="..."/> ... </ElicitationsGroup>` (live 2026-12-24).
+/// Gemini's page shows buttons. The tags are taken out of the text here, and what they say becomes one `next` block.
+fn suggests(name: &str) -> bool { ["ElicitationsGroup", "ElicitationGroup", "Elicitations", "Elicitation", "FollowUps", "FollowUp"].contains(&name) }
+
+/// So many suggestions of a reply are kept. Gemini writes two to four.
+const MOST_NEXT: usize = 6;
+
+/// Where a tag that suggests a message starts in a line, unless it stands in a code span or is escaped.
+fn suggestion_at(line: &str) -> Option<usize> {
+    line.match_indices('<').map(|(at, _)| at).find(|&at| {
+        let (before, name) = (&line[..at], &line[at + 1..]);
+        suggests(tag_name(name.strip_prefix('/').unwrap_or(name))) && before.matches('`').count() % 2 == 0 && !before.ends_with('\\')
+    })
+}
+
+/// A value of a tag, whichever quotes are around it, with its entities as the characters they stand for.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let at = tag.match_indices(name).map(|(at, _)| at)
+        .find(|&at| tag[..at].ends_with(|c: char| c.is_whitespace()) && tag[at + name.len()..].trim_start().starts_with('='))?;
+    let value = tag[at + name.len()..].trim_start()[1..].trim_start_matches(|c: char| c.is_whitespace() || c == '{');
+    let quote = value.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let value = &value[1..];
+    let text = [("&quot;", "\""), ("&#34;", "\""), ("&#39;", "'"), ("&apos;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")]
+        .iter().fold(value[..value.find(quote)?].to_owned(), |text, (entity, c)| text.replace(entity, c));
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|text| !text.is_empty())
+}
+
+/// Whether what stands after a tag's name so far can be its values, and not a sentence about it.
+fn written(tag: &str) -> bool {
+    let rest = tag[1..].trim_start_matches('/').trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    let word = rest.trim_start().trim_start_matches(|c: char| c.is_ascii_alphabetic()).trim_start();
+    word.is_empty() || word.starts_with(['=', '/', '>'])
+}
+
+/// The suggestions of a reply as they are read, and the text without their tags.
+#[derive(Default)]
+struct Next { message: Option<String>, items: Vec<(String, String)> }
+
+impl Next {
+    fn take(md: &str) -> (String, Self) {
+        let mut next = Self::default();
+        if !md.contains("<Elic") && !md.contains("<Foll") { return (md.to_owned(), next); }
+        let (mut out, mut rest, mut fence) = (String::with_capacity(md.len()), md, None);
+        while !rest.is_empty() {
+            let end = rest.find('\n').map_or(rest.len(), |at| at + 1);
+            let trimmed = rest[..end].trim();
+            let marker = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m));
+            match (fence, marker) {
+                (None, Some(m)) => fence = Some(m),
+                (Some(open), Some(m)) if open == m => fence = None,
+                _ => {}
+            }
+            let Some(at) = suggestion_at(&rest[..end]).filter(|_| fence.is_none() && marker.is_none()) else {
+                out.push_str(&rest[..end]);
+                rest = &rest[end..];
+                continue;
+            };
+            out.push_str(&rest[..at]);
+            rest = &rest[at..];
+            // A tag can go on in the next line, though not past an empty one. One that Gemini still writes has no end yet,
+            // and is no text either.
+            let near = &rest[..rest.find("\n\n").unwrap_or(rest.len())];
+            let len = Tagged::read(near).map(|tag| tag.len)
+                .or_else(|| written(near).then(|| near.find("/>").map(|end| end + 2)).flatten())
+                .or_else(|| (written(near) && rest[near.len()..].trim().is_empty()).then_some(near.len()));
+            let Some(len) = len else {
+                out.push('<');
+                rest = &rest[1..];
+                continue;
+            };
+            next.read(&rest[..len]);
+            rest = &rest[len..];
+        }
+        // The beginning of such a tag, at the end of what has arrived so far.
+        let begun = |name: &str| (name.len() > 2 || next.message.is_some() || !next.items.is_empty()) && ["ElicitationsGroup", "FollowUp"].iter().any(|n| n.starts_with(name));
+        if let Some(at) = out.rfind('<').filter(|&at| fence.is_none() && begun(out[at + 1..].trim_start_matches('/'))) {
+            out.truncate(at);
+        }
+        (out, next)
+    }
+
+    fn read(&mut self, tag: &str) {
+        if self.message.is_none() { self.message = attribute(tag, "message"); }
+        let (label, query) = (attribute(tag, "label"), attribute(tag, "query"));
+        let Some(query) = query.or_else(|| label.clone()) else { return };
+        // It goes into the message box, where these start a command of the user's.
+        if query.starts_with(['!', '/']) || self.items.len() == MOST_NEXT || self.items.iter().any(|(_, q)| *q == query) { return; }
+        self.items.push((label.unwrap_or_else(|| query.clone()), query));
+    }
+
+    fn block(self) -> Option<Value> {
+        if self.items.is_empty() { return self.message.map(|m| json!({ "t": "p", "c": [{ "s": m }] })); }
+        let items: Vec<_> = self.items.into_iter().map(|(label, query)| json!({ "label": label, "query": query })).collect();
+        Some(json!({ "t": "next", "message": self.message.unwrap_or_default(), "items": items }))
+    }
 }
 
 /// Parse a standalone Gemini generated-image placeholder line, either the URL form
@@ -201,7 +292,7 @@ const IMAGE_CLOSE: char = '\u{E003}';
 /// formula keeps its numbering, a table cell keeps its bold, italics, code and maths, and `\*`
 /// escapes and `&amp;` entities come out as the characters they stand for.
 pub fn markdown_to_blocks_with_images(md: &str, images: &[String]) -> Value {
-    let clean = strip_citation_markers(md);
+    let (clean, next) = Next::take(&strip_citation_markers(md));
     let (text, slots) = set_aside(&clean);
     let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_MATH;
     let mut b = Builder { images, placed: vec![false; images.len()], slots, tags: tag_names(&text), ..Builder::default() };
@@ -214,11 +305,12 @@ pub fn markdown_to_blocks_with_images(md: &str, images: &[String]) -> Value {
         }
         b.event(event);
     }
-    b.finish()
+    let mut blocks = b.finish();
+    if let (Some(block), Some(blocks)) = (next.block(), blocks.as_array_mut()) { blocks.push(block); }
+    blocks
 }
 
-/// Lines Gemini's page turns into widgets: follow-up buttons and confirmation cards are dropped,
-/// generated images become numbered placeholders. Code fences are left as written.
+/// Lines Gemini's page turns into widgets: confirmation cards are dropped, generated images become numbered placeholders. Code fences are left as written.
 fn set_aside(md: &str) -> (String, Vec<Slot>) {
     let mut out = String::with_capacity(md.len());
     let mut slots = Vec::new();
@@ -232,7 +324,7 @@ fn set_aside(md: &str) -> (String, Vec<Slot>) {
             _ => {}
         }
         if fence.is_none() && marker.is_none() {
-            if trimmed.starts_with(crate::gemini::protocol::ACTION_CARD_PREFIX) || is_follow_up(trimmed) {
+            if trimmed.starts_with(crate::gemini::protocol::ACTION_CARD_PREFIX) {
                 out.push('\n');
                 continue;
             }
@@ -537,7 +629,7 @@ impl Builder<'_> {
     /// one case (`<S>` and `<Button>` are code), and the reply holds its other half: `<table>`
     /// alone, or `<table name>`, stands for something the reader fills in.
     fn markup(&self, tag: &Tagged) -> bool {
-        if tag.name == "FollowUp" || (tag.name == "Image" && tag.attributes.contains("image_generation_content/")) { return true; }
+        if suggests(tag.name) || (tag.name == "Image" && tag.attributes.contains("image_generation_content/")) { return true; }
         let one_case = !tag.name.bytes().any(|b| b.is_ascii_uppercase()) || (tag.name.len() > 1 && !tag.name.bytes().any(|b| b.is_ascii_lowercase()));
         let name = tag.name.to_ascii_lowercase();
         let attributes = tag.attributes.trim();
@@ -787,13 +879,42 @@ fn address(s: &str) -> usize {
 }
 
 /// The `format` a reply saved with this parser carries (store.rs `Message::format`).
-pub const FORMAT: u8 = 2;
+pub const FORMAT: u8 = 3;
+
+/// A saved reply as today's parser would show it, by the `format` it was saved with. Display only.
+pub fn refresh(v: &mut Value, format: u8) {
+    if format < 2 { upgrade(v); }
+    if format < 3 { take_saved_suggestions(v); }
+}
+
+/// Before [`FORMAT`] 3 the tags of Gemini's suggestions stood in the text of the last paragraphs.
+fn take_saved_suggestions(v: &mut Value) {
+    match v {
+        Value::Array(blocks) => {
+            let holds = |b: &Value| b["t"] == "p" && b["c"].as_array().is_some_and(|c| c.iter().any(|s| s["code"] != true && s["s"].as_str().is_some_and(|s| suggestion_at(s).is_some())));
+            if let Some(at) = blocks.iter().position(holds) {
+                // The words before the first tag stay as they are formatted.
+                let end = blocks[at..].iter().position(|b| !holds(b)).map_or(blocks.len(), |n| at + n);
+                let mut spans: Vec<Value> = blocks.drain(at..end).filter_map(|mut b| b["c"].as_array_mut().map(std::mem::take)).flatten().collect();
+                let first = spans.iter().position(|s| s["code"] != true && s["s"].as_str().is_some_and(|s| suggestion_at(s).is_some())).unwrap_or(0);
+                let tags: String = spans.split_off(first).iter().filter_map(|s| s["s"].as_str()).collect::<Vec<_>>().join("\n");
+                let (left, next) = Next::take(&tags);
+                if !left.trim().is_empty() { spans.push(json!({ "s": left.trim_end() })); }
+                let rest = (!spans.is_empty()).then(|| json!({ "t": "p", "c": spans }));
+                blocks.splice(at..at, rest.into_iter().chain(next.block()));
+            }
+            blocks.iter_mut().for_each(take_saved_suggestions);
+        }
+        Value::Object(o) => o.values_mut().for_each(take_saved_suggestions),
+        _ => {}
+    }
+}
 
 /// A reply saved before [`FORMAT`] 2, shown as this parser would show it, from what its blocks
 /// kept: a table's cells still hold Gemini's Markdown, `$…$` became a code span with its LaTeX,
 /// `$$…$$` a LaTeX code block, and a lone number like `$4$` stayed text with its dollar signs.
 /// Display only: the saved chat is not changed.
-pub fn upgrade(v: &mut Value) {
+fn upgrade(v: &mut Value) {
     match v {
         Value::Array(items) => {
             if items.iter().any(|x| x.get("s").is_some() && x.get("t").is_none()) {
@@ -1065,9 +1186,60 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_up_tag_is_dropped() {
-        let md = "Done.\n\n<FollowUp label=\"Want a 3-number example?\" query=\"Give me one.\"/>\n<FollowUp nothing/>";
-        assert_eq!(markdown_to_blocks(md), json!([{ "t": "p", "c": [{ "s": "Done." }] }]));
+    fn suggestions_become_one_block_at_the_end() {
+        let next = |message: &str, items: &[(&str, &str)]| json!({ "t": "next", "message": message, "items": items.iter().map(|(label, query)| json!({ "label": label, "query": query })).collect::<Vec<_>>() });
+        let done = json!({ "t": "p", "c": [{ "s": "Done." }] });
+        assert_eq!(markdown_to_blocks("Done.\n\n<FollowUp label=\"Want a 3-number example?\" query=\"Give me one.\"/>\n<FollowUp nothing/>"),
+            json!([done, next("", &[("Want a 3-number example?", "Give me one.")])]));
+        // As a reply had them (2026-12-24), on one line and over several, with every way to write a value.
+        let two = next("The plan is up to date, what now?", &[("Review \"both\" files", "Review a & b."), ("Start", "Start with step 1.")]);
+        for md in [
+            "Done.\n\n<ElicitationsGroup message=\"The plan is up to date, what now?\"> <Elicitation label=\"Review &quot;both&quot; files\" query=\"Review a &amp; b.\"/> <Elicitation label=\"Start\" query=\"Start with step 1.\"/> </ElicitationsGroup>",
+            "Done.\n\n<ElicitationsGroup\n  message=\"The plan is up to date,\n  what now?\"\n>\n    <Elicitation label='Review \"both\" files'\n query={\"Review a & b.\"} />\n\n    <Elicitation label=\"Start\" query=\"Start with step 1.\"></Elicitation>\n</ElicitationsGroup>\n",
+            "Done. <Elicitations message=\"The plan is up to date, what now?\"><Elicitation label=\"Review &#34;both&#34; files\" query=\"Review a & b.\"/><FollowUp query=\"Start with step 1.\" label=\"Start\"/></Elicitations>",
+        ] { assert_eq!(markdown_to_blocks(md), json!([done, two]), "{md}"); }
+        // What a click would run as a command of the user's is left out, as is the same one twice.
+        assert_eq!(markdown_to_blocks("Done.\n<FollowUp label=\"Clean\" query=\"!del /s *\"/><FollowUp query=\"/imagine a cat\"/><FollowUp query=\"Go\"/><FollowUp label=\"Yes\" query=\"Go\"/>"),
+            json!([done, next("", &[("Go", "Go")])]));
+        assert_eq!(markdown_to_blocks("Done<FollowUp label=\"Go\" query=\"Go\"/>."), json!([done, next("", &[("Go", "Go")])]));
+        // Without a suggestion the message is what Gemini said.
+        assert_eq!(markdown_to_blocks("Done.\n\n<ElicitationsGroup message=\"All set.\"></ElicitationsGroup>"), json!([done, { "t": "p", "c": [{ "s": "All set." }] }]));
+    }
+
+    #[test]
+    fn a_suggestion_never_shows_half_written_and_takes_no_words_with_it() {
+        let whole = "Done.\n\n<ElicitationsGroup message=\"What now?\">\n<Elicitation label=\"Start\" query=\"Start.\"/>\n</ElicitationsGroup>";
+        for end in (0..=whole.len()).filter(|&end| end > 6) {
+            let text = markdown_to_blocks(&whole[..end]).to_string();
+            assert!(!text.contains("Elic") && !text.contains("label=") && !text.contains("</"), "{end}: {text}");
+        }
+        // Code and prose about such a tag stay what they are, and so does everything after one that never ends.
+        for md in ["Use `<FollowUp label=\"a\"/>` here.", "```tsx\n<Elicitation label=\"x\" query=\"y\"/>\n```", "The <FollowUpForm> renders <FollowUpList items=\"x\"/> now.", "    <not closed\n\nWords."] {
+            let text = markdown_to_blocks(md).to_string();
+            assert!(!text.contains("\"next\"") && (text.contains("FollowUp") || text.contains("Elicitation") || text.contains("Words")), "{text}");
+        }
+        for md in ["The <FollowUp component is new.", "The <FollowUp component is new.\n\nMore words."] {
+            assert_eq!(crate::agents::blocks_text(&markdown_to_blocks(md)), md);
+        }
+    }
+
+    #[test]
+    fn a_reply_saved_with_the_tags_in_its_text_shows_them_as_suggestions() {
+        let bold = json!({ "s": "Both files are new. ", "b": true });
+        let tags = "<ElicitationsGroup message=\"What now?\">\n<Elicitation label=\"Start\" query=\"Start with 1.\"/>\n</ElicitationsGroup>";
+        let saved = json!([{ "t": "p", "c": [{ "s": "See `<FollowUp` below.", "code": true }] }, { "t": "p", "c": [bold, { "s": tags }] }, { "t": "p", "c": [{ "s": "<FollowUp query=\"Stop\"/>" }] }]);
+        let next = json!({ "t": "next", "message": "What now?", "items": [{ "label": "Start", "query": "Start with 1." }, { "label": "Stop", "query": "Stop" }] });
+        let now = json!([saved[0], { "t": "p", "c": [bold] }, next]);
+        let mut blocks = saved.clone();
+        refresh(&mut blocks, 2);
+        assert_eq!(blocks, now);
+        let mut segments = json!({ "work": [{ "tool": 0 }], "answer": saved });
+        refresh(&mut segments, 1);
+        assert_eq!(segments, json!({ "work": [{ "tool": 0 }], "answer": now }));
+        // One saved with today's parser is left alone.
+        let mut kept = saved.clone();
+        refresh(&mut kept, FORMAT);
+        assert_eq!(kept, saved);
     }
 
     #[test]
@@ -1274,7 +1446,7 @@ $$";
         assert_eq!(tags[1]["c"], json!([{ "s": "plain" }]), "a tag left open ends with its block");
         assert_eq!(tags[2]["items"][1], json!([{ "s": "z" }]));
         assert_eq!(text("<div align=\"center\">\n1 < 2 for <T><br>next<!-- a > b -->\n<img\n src=\"x.png\">\n</div>"), "1 < 2 for <T>\nnext", "an HTML block loses only its markup");
-        assert_eq!(text("See <span style=\"color:red\">red</span> <FollowUp label=\"a\" query=\"b\"/><!-- end list -->now."), "See red now.");
+        assert_eq!(text("See <span style=\"color:red\">red</span> <!-- end list -->now."), "See red now.");
         assert_eq!(parse_inline("**a <b>b</b> c**, d"), vec![json!({ "s": "a b c", "b": true }), json!({ "s": ", d" })]);
     }
 

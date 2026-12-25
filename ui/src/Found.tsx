@@ -48,7 +48,7 @@ export function useSearch(query: string): Search {
   const busy = !!words && got.words !== words;
   const note = !words ? '' : got.error && !busy ? got.error : busy ? (hits.length ? '' : 'Searching…') : got.more ? 'Searching older messages…'
     : !hits.length ? 'No messages match.' : got.hits.length >= MOST ? `The newest ${MOST} chats are shown. Add a word to find others.` : '';
-  const count = hits.length === 1 ? '1 chat has a message that matches.' : `${hits.length} chats have a message that matches.`;
+  const what = `${hits.length === 1 ? 'chat has' : 'chats have'} ${hits.some(h => h.words) ? 'these words' : 'a message that matches'}`, count = `${hits.length} ${what}.`;
   return { on: !!words, hits, words: got.words, note, failed: !!got.error && !busy, said: !words || busy || got.more ? '' : hits.length ? count : note };
 }
 

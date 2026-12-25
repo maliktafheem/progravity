@@ -45,6 +45,25 @@ it('shows release notes as text with headings, lists and links, not as raw Markd
   expect(notes.textContent).not.toMatch(/\*\*|###/);
 });
 
+it('says once that a new version is out, and never over a problem', async () => {
+  const { store, emit } = await open('?s=chat');
+  const notice = () => { const { notice, noticeOk } = store.useApp.getState(); return [notice, noticeOk]; };
+  const out = (version: string) => emit('update-status', { state: 'available', version, notes: null, date: null });
+  await act(async () => { store.showNotice('The chat could not be saved.'); });
+  await out('2.0.0');
+  expect(notice()).toEqual(['The chat could not be saved.', false]);
+  await act(async () => { store.showNotice(''); });
+  await out('2.0.0');
+  expect(notice()).toEqual(['Progravity 2.0.0 is out. Press Update at the top to install it.', true]);
+  await act(async () => { store.showNotice(''); });
+  // The next check finds the same one.
+  await out('2.0.0');
+  expect(notice()[0]).toBe('');
+  expect(button('Update')).not.toBeNull();
+  await out('2.1.0');
+  expect(notice()[0]).toContain('2.1.0');
+});
+
 describe('notices in Settings', () => {
   it('show on the page they belong to, good news and problems apart, and are gone in the chat', async () => {
     const { store, core } = await open('?s=chat', 'storage');
@@ -241,11 +260,60 @@ describe('the programs Auto remembers', () => {
 describe('approving a project\'s own hooks', () => {
   it('shows characters that cannot be seen', async () => {
     const { core, store } = await open('?s=chat', 'instructions');
-    const none = { PreToolUse: [], PostToolUse: [], Stop: [] };
+    const none = Object.fromEntries(['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'Stop', 'SubagentStart', 'SubagentStop', 'Notification'].map(key => [key, []]));
     core('hooks_status', () => ({ global_path: '', project_path: 'x', project_enabled: true, errors: [], global: none, project: none,
       project_trust: { state: 'new', sha256: 'a', text: '{ "command": "echo ok \u202E\u200B" }' } }));
     await store.loadHooksStatus();
     await settle();
     expect(document.querySelector('[aria-label="Contents of .agents/hooks.json"]')?.textContent).toBe('{ "command": "echo ok ⟨U+202E⟩⟨U+200B⟩" }');
+    core('hooks_status', () => ({ global_path: '', project_path: 'x', project_enabled: true, errors: [], project_trust: { state: 'absent' }, project: none,
+      global: { ...none, Stop: [{ matcher: null, command_label: 'Global hooks.json #1', timeout_ms: 5000 }] } }));
+    await store.loadHooksStatus();
+    await settle();
+    expect(document.body.textContent).toContain('1 hook');
+    expect([...document.querySelectorAll('li')].some(li => li.textContent === 'When a reply endsGlobal hooks.json #1at most 5 s')).toBe(true);
+  });
+});
+
+describe('signing in to Cloudflare in place of a token', () => {
+  it('is not offered in a version that cannot do it', async () => {
+    await open('?s=chat&norelay', 'connection');
+    expect(button('Sign in with Cloudflare')).toBeNull();
+    expect(document.querySelector('#relay-token')).not.toBeNull();
+  });
+
+  it('waits for the browser, can be cancelled, and says what comes next', async () => {
+    const { core, emit } = await open('?s=chat&norelay&signin', 'connection');
+    await click(button('Sign in with Cloudflare'));
+    await settle();
+    expect(said('status')).toContain('Allow Progravity on the Cloudflare page');
+    expect((button('Sign in with Cloudflare') as HTMLButtonElement).disabled).toBe(true);
+    await click(button('Cancel'));
+    await settle();
+    expect(said('status')).toContain('was cancelled');
+    expect(button('Cancel')).toBeNull();
+
+    let done = () => {};
+    core('relay_sign_in', () => new Promise<void>(yes => { done = yes; }));
+    await click(button('Sign in with Cloudflare'));
+    await emit('relay-signed-in', null);
+    expect(said('status')).toContain('Setting up the relay');
+    expect(button('Cancel')).toBeNull();
+    await act(async () => done());
+    await settle();
+    expect(said('status')).toContain('link Gemini at the stable address');
+  });
+
+  it('keeps the token as the other way, closed until it is asked for', async () => {
+    const { core } = await open('?s=chat&norelay&signin', 'connection');
+    const sent: unknown[] = [];
+    core('relay_setup', a => { sent.push(a); });
+    const other = [...page().querySelectorAll('details')].find(d => d.textContent!.includes('Use a token instead'))!;
+    expect(other.open).toBe(false);
+    await click(other.querySelector('summary')!);
+    await type(document.querySelector<HTMLInputElement>('#relay-token')!, ' tok ');
+    await click(button('Set up'));
+    await settle();
+    expect(sent).toEqual([{ token: 'tok' }]);
   });
 });

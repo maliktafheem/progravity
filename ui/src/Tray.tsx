@@ -1,11 +1,11 @@
 // The tray icon's menu, in the app's own look (the core opens this page in a small frameless window
 // on right-click and destroys it when it loses focus). Nothing else of the app loads here.
 import { useEffect, useRef, useState } from 'react';
-import { AppWindow, Power } from 'lucide-react';
+import { AppWindow, MessageSquarePlus, Power } from 'lucide-react';
 import { bridge, type WaitingChat } from './tauri';
 import { Mark, StatusMark } from './ui';
 
-const act = (action: 'open' | 'quit' | 'close') => { bridge.invoke('tray_action', { action }).catch(() => {}); };
+const act = (action: 'open' | 'quit' | 'close' | 'ask') => { bridge.invoke('tray_action', { action }).catch(() => {}); };
 
 /** The popup stays within the 400 px the core allows it. */
 const MAX_SHOWN = 6;
@@ -14,9 +14,15 @@ const MAX_SHOWN = 6;
 function useWaiting() {
   const [chats, setChats] = useState<WaitingChat[]>([]);
   useEffect(() => {
-    const read = () => { bridge.invoke('tray_waiting').then(setChats, () => {}); };
+    let alive = true;
+    let off: (() => void) | undefined;
+    const read = () => { bridge.invoke('tray_waiting').then(c => { if (alive) setChats(c); }, () => {}); };
     // Subscribed before the first read, so no change falls between them.
-    void Promise.resolve(bridge.listen('tray-waiting-changed', read)).then(read);
+    void Promise.resolve(bridge.listen('tray-waiting-changed', read)).then(u => {
+      if (typeof u === 'function') { if (!alive) (u as () => void)(); else off = u as () => void; }
+      if (alive) read();
+    });
+    return () => { alive = false; off?.(); };
   }, []);
   return [chats, setChats] as const;
 }
@@ -67,6 +73,7 @@ export function Tray() {
         </>
       )}
       <button type="button" role="menuitem" className={item} onClick={() => act('open')}><AppWindow size={15} className="text-text-2" />Open Progravity</button>
+      <button type="button" role="menuitem" className={item} onClick={() => act('ask')}><MessageSquarePlus size={15} className="text-text-2" />Ask Gemini</button>
       <div className="mx-2 my-1 h-px bg-line" role="separator" />
       <button type="button" role="menuitem" className={item} onClick={() => act('quit')}><Power size={15} className="text-text-2" />Quit</button>
     </div>

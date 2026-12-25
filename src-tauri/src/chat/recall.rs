@@ -225,7 +225,7 @@ pub(crate) fn plain(msg: &Message) -> Message {
     for event in &mut msg.tools {
         match event["name"].as_str() {
             Some("edit_file" | "write_file") => {
-                event["args"] = json!({ "path": event["args"]["path"] })
+                event["args"] = crate::tools::changes::without_text(&event["args"])
             }
             Some("write_stdin") => {
                 event["args"] = json!({ "session_id": event["args"]["session_id"] })
@@ -319,6 +319,7 @@ pub(crate) fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn remove(root: &Path, chat: &str) {
+    super::aside::forget(chat);
     let folders = [folder(root, chat), folder_in(root, chat)];
     for path in folders.into_iter().flatten() {
         if let Err(e) = checked_parent(&path, false).and_then(fs::remove_dir_all) {
@@ -429,13 +430,13 @@ fn items(root: &Path, chat: &Chat, index: u64, msg: &Message) -> Vec<Item> {
             }
             "write_file" | "edit_file" => {
                 // Only hunk locations and changed lines from the trace's diff.
-                let changes = detail
-                    .lines()
-                    .skip(2)
-                    .filter(|line| line.starts_with(['+', '-', '@']))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                ("edit", arg("path").into(), changes)
+                let changes = |diff: &str| {
+                    diff.lines().skip(2).filter(|line| line.starts_with(['+', '-', '@'])).collect::<Vec<_>>().join("\n")
+                };
+                let several = event["files"].as_array().map(|_| {
+                    crate::tools::changes::edited(event).iter().map(|f| format!("{}\n{}", f.path, changes(f.detail))).collect::<Vec<_>>().join("\n")
+                });
+                ("edit", crate::tools::changes::names(args), several.unwrap_or_else(|| changes(detail)))
             }
             "update_plan" | "exit_plan_mode" => {
                 ("plan", name.into(), format!("{}\n{detail}", args["plan"]))
@@ -493,12 +494,68 @@ fn items(root: &Path, chat: &Chat, index: u64, msg: &Message) -> Vec<Item> {
     result
 }
 
+/// How many places [`passages`] gives, how long each may be, and how long it may read.
+const PLACES: usize = 8;
+const PLACE_BYTES: usize = 900;
+const READ_FOR: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The places in the whole chat, archived messages included, that say most about `question`, oldest first. The words
+/// that few places have count most, so none has to be told apart as a common one. The newest messages are read first.
+pub(super) fn passages(root: &Path, chat: &Chat, question: &str, scrub: impl Fn(&str) -> String) -> Vec<String> {
+    let mut words: Vec<String> = question.to_lowercase().split(|c: char| !(c.is_alphanumeric() || "_-./\\".contains(c)))
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_owned()).filter(|w| w.chars().count() > 2).collect();
+    words.sort();
+    words.dedup();
+    words.truncate(32);
+    let has = |text: &str| { let text = text.to_lowercase(); words.iter().enumerate().fold(0u32, |set, (i, w)| set | u32::from(text.contains(w.as_str())) << i) };
+    let message = |index: u64| if index < chat.recall_archived { archived(root, chat, index) } else { chat.messages.get((index - chat.recall_archived) as usize).cloned() };
+    let until = std::time::Instant::now() + READ_FOR;
+    let mut found = vec![];
+    let mut read = 0;
+    for index in (0..chat.recall_archived + chat.messages.len() as u64).rev() {
+        if std::time::Instant::now() > until { break; }
+        let Some(msg) = message(index) else { continue };
+        for item in items(root, chat, index, &msg) {
+            read += 1;
+            let set = has(&format!("{}\n{}", item.title, item.text));
+            if set != 0 { found.push((index, item.id, set)); }
+        }
+    }
+    let rare: Vec<f64> = (0..words.len()).map(|i| (read as f64 / found.iter().filter(|f| f.2 >> i & 1 == 1).count().max(1) as f64).ln()).collect();
+    let weight = |set: u32| (0..words.len()).filter(|i| set >> i & 1 == 1).map(|i| rare[i]).sum::<f64>();
+    found.retain(|f| weight(f.2) > 0.0);
+    // The newest first among equals: that is their order already.
+    found.sort_by(|a, b| weight(b.2).total_cmp(&weight(a.2)));
+    found.truncate(PLACES);
+    found.sort_by_key(|f| f.0);
+    found.into_iter().filter_map(|(index, id, _)| {
+        let item = items(root, chat, index, &message(index)?).into_iter().find(|item| item.id == id)?;
+        let text = scrub(item.text.trim());
+        // Around the line that has the most of it.
+        let (mut best, mut at, mut from) = (-1.0, 0, 0);
+        for line in text.split_inclusive('\n') {
+            let w = weight(has(line));
+            if w > best { (best, at) = (w, from); }
+            from += line.len();
+        }
+        let start = text.ceil_char_boundary(if text.len() <= PLACE_BYTES { 0 } else { at.saturating_sub(PLACE_BYTES / 3) });
+        let part = &text[start..text.floor_char_boundary((start + PLACE_BYTES).min(text.len()))];
+        let turn = item.turn.map(|t| format!("Turn {t}, ")).unwrap_or_default();
+        let (before, after) = (if start > 0 { "[…] " } else { "" }, if start + part.len() < text.len() { " […]" } else { "" });
+        Some(format!("[{turn}{}: {}]\n{before}{}{after}", item.kind, excerpt(&scrub(&item.title), 200), part.trim()))
+    }).collect()
+}
+
 pub(crate) fn call(
     owner: &str,
     project: &Path,
     args: &Value,
     deadline: std::time::Instant,
 ) -> Result<Value, String> {
+    if args.get("chat").is_some() || args["scope"] == "project" { return elsewhere(owner, project, args, deadline); }
+    let mut args = args.clone();
+    if let Some(fields) = args.as_object_mut() { fields.remove("scope"); }
+    let args = &args;
     let chat = store::chat(owner).ok_or("The current chat is gone.")?;
     let root =
         store::with_recall_folder(owner, Path::to_path_buf).ok_or("The current chat is gone.")?;
@@ -511,6 +568,63 @@ pub(crate) fn call(
         crate::shell::history_scrubber(project),
         deadline,
     )
+}
+
+/// The other chats of the project, as far as the user lets Gemini look there: which of them says something, how one went,
+/// and everything [`retrieve`] finds in one.
+fn elsewhere(owner: &str, folder: &Path, args: &Value, deadline: std::time::Instant) -> Result<Value, String> {
+    if !crate::api::settings().look_in_chats {
+        return Err("The user switched this off: Settings, General, \"Look in other chats\". Ask them for what you need.".into());
+    }
+    let project = store::chat_project(owner).ok_or("The current chat is gone.")?;
+    if project == store::PLAIN || store::chat_harness(owner).is_some() { return Err("This chat has no project, so there are no other chats to look in.".into()); }
+    let scrub = crate::shell::history_scrubber(folder);
+    let mut rest = args.as_object().cloned().unwrap_or_default();
+    rest.remove("scope");
+    let Some(id) = rest.remove("chat") else {
+        let query = args["query"].as_str().filter(|q| q.len() <= 256).ok_or("Send a query with scope project.")?;
+        let limit = args.get("limit").map_or(Some(8), Value::as_u64).filter(|n| (1..=20).contains(n)).ok_or("limit must be between 1 and 20.")?;
+        let until = deadline - std::time::Duration::from_secs(2);
+        let (places, more) = super::search::in_project(&project, owner, query, limit as usize, until, &scrub)?;
+        let found: Vec<_> = places.iter().map(|p| {
+            let mut found = json!({ "chat": p.id, "title": p.title, "time": p.time, "excerpt": p.excerpt });
+            if let Some(message) = p.message { found["id"] = json!(format!("m{message}")); }
+            found
+        }).collect();
+        let (n, s) = (found.len(), if found.len() == 1 { "" } else { "s" });
+        let mut result = json!({ "chats": found, "summary": format!("{n} chat{s}") });
+        if more { result["more"] = json!("Older messages were left out for want of time. Search again to include them."); }
+        return Ok(result);
+    };
+    let id = id.as_str().unwrap_or_default().to_owned();
+    let chat = store::glance(&id, |c| (c.project == project && c.parent.is_none() && c.harness_run.is_none()).then(|| c.clone())).flatten()
+        .ok_or("No such chat in this project. Search with scope project for the ids.")?;
+    let root = store::with_recall_folder(&id, Path::to_path_buf).ok_or("That chat is gone.")?;
+    let title = scrub(&chat.title);
+    let mut result = if rest.is_empty() { overview(&root, &chat, scrub) } else {
+        retrieve(&root, &chat, crate::agents::recall_results(&id), &Value::Object(rest), scrub, deadline)?
+    };
+    result["chat"] = json!({ "id": id, "title": title, "updated": chat.updated });
+    result["summary"] = json!(title);
+    Ok(result)
+}
+
+/// How a chat went: its newest messages, each as far as it says what it is about, and the last answer longer.
+fn overview(root: &Path, chat: &Chat, scrub: impl Fn(&str) -> String) -> Value {
+    const NEWEST: u64 = 16;
+    let all = chat.recall_archived + chat.messages.len() as u64;
+    let from = all.saturating_sub(NEWEST);
+    let said: Vec<_> = (from..all).filter_map(|i| Some((i, if i < chat.recall_archived { archived(root, chat, i)? } else { chat.messages.get((i - chat.recall_archived) as usize)?.clone() })))
+        .flat_map(|(i, m)| items(root, chat, i, &m).into_iter().filter(|item| matches!(item.kind, "user" | "reply")).collect::<Vec<_>>()).collect();
+    let last = said.len().saturating_sub(1);
+    let items: Vec<_> = said.iter().enumerate().map(|(at, item)| {
+        let (mut shown, text) = (item.metadata(), scrub(&item.text));
+        let part = excerpt(&text, if at == last { 4000 } else { 600 });
+        shown["text"] = json!(part);
+        if part.len() < text.len() { shown["cut"] = json!(true); }
+        shown
+    }).collect();
+    json!({ "items": items, "earlier_messages": from })
 }
 
 fn retrieve(
@@ -717,6 +831,27 @@ mod tests {
     }
 
     #[test]
+    fn a_question_finds_the_places_with_its_rare_words_also_far_back() {
+        let root = std::env::temp_dir().join(format!("progravity-recall-{}", store::new_id()));
+        fs::create_dir(&root).unwrap();
+        let said = |role: &str, text: String| Message { role: role.into(), text, ..Default::default() };
+        let mut long = "The parser reads the lines one by one.\n".repeat(80);
+        long.push_str("Its limits stand in quota.toml, KEY=hidden\n");
+        long.push_str(&"The parser is done with the file.\n".repeat(80));
+        archive(&root, "c", 0, &said("user", "Where does the parser read its limits?".into())).unwrap();
+        archive(&root, "c", 1, &said("gemini", long)).unwrap();
+        let mut c = chat("c");
+        c.recall_archived = 2;
+        c.messages = (0..30).flat_map(|i| [said("user", format!("The parser again, part {i}")), said("gemini", format!("The parser does part {i} of the file now."))]).collect();
+        let ask = |question: &str| passages(&root, &c, question, |t| t.replace("hidden", "[secret]"));
+        let places = ask("What was the name of the TOML file with the limits of the parser?");
+        assert!(places.len() <= PLACES && places[1].starts_with("[Turn 1, reply: Gemini reply]\n[…] "), "{places:#?}");
+        assert!(places[1].contains("quota.toml, KEY=[secret]") && places[1].len() < PLACE_BYTES + 80);
+        assert!(ask("Und warum?").is_empty() && ask("").is_empty() && ask("🙂 ?!").is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn search_reads_prior_segments_and_pages_a_single_chat() {
         let root = std::env::temp_dir().join(format!("progravity-recall-{}", store::new_id()));
         fs::create_dir(&root).unwrap();
@@ -726,9 +861,11 @@ mod tests {
         let event = json!({"name":"run_action","args":{"name":"hello"},"summary":"exit 0","recall_output":"run1","time":123});
         let edit = json!({"name":"edit_file","args":{"path":"example.txt","old_string":"never saved"},
             "summary":"+1 −1","detail":"--- example.txt\n+++ example.txt\n@@ -1 +1 @@\n-obsolete\n+changed\n unchanged context"});
+        let several = json!({"name":"edit_file","ok":true,"args":{"files":[{"path":"one.rs","old_string":"never saved","new_string":"x"},{"path":"two.rs"}]},"summary":"+2 −1",
+            "files":[{"path":"one.rs","summary":"+1 −1","detail":"--- one.rs\n+++ one.rs\n@@ -1 +1 @@\n-before\n+after"},{"path":"two.rs","summary":"+1 −0","detail":"--- two.rs\n+++ two.rs\n@@ -0,0 +1 @@\n+fresh"}]});
         let old = Message {
             role: "gemini".into(),
-            tools: vec![event, edit],
+            tools: vec![event, edit, several],
             ..Default::default()
         };
         archive(&root, "first", 1, &old).unwrap();
@@ -776,6 +913,8 @@ mod tests {
         let diff = edit["text"].as_str().unwrap();
         assert!(diff.contains("+changed") && diff.contains("-obsolete"));
         assert!(!diff.contains("unchanged context") && !diff.contains("never saved"));
+        let several = lookup(&first, json!({"id":"m1.t2"})).unwrap()["text"].as_str().unwrap().to_owned();
+        assert!(several.contains("one.rs\n@@ -1 +1 @@\n-before\n+after\ntwo.rs\n@@ -0,0 +1 @@\n+fresh") && !several.contains("never saved"), "{several}");
         assert!(lookup(&first, json!({"id":id,"offset":u64::MAX})).is_err());
         assert!(lookup(&first, json!({"query":"hello","limit":21})).is_err());
         assert_eq!(

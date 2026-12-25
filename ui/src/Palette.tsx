@@ -3,26 +3,26 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObjec
 import { useShallow } from 'zustand/react/shallow';
 import { Dialog } from '@base-ui/react/dialog';
 import {
-  House, Archive, FileSearch2, FlaskConical, Folder, FolderOpen, FolderPlus, GitBranch, GitFork, Globe, Hand, History, Keyboard, MessageSquare, MessageSquareText, Monitor, Moon,
+  House, Archive, FileSearch2, FileText, FlaskConical, Folder, FolderOpen, FolderPlus, GitBranch, GitFork, Globe, Hand, History, Keyboard, MessageCircleQuestion, MessageSquare, MessageSquareText, Monitor, Moon,
   PanelLeft, Search, Settings, Shrink, SquarePen, SquareTerminal, Sun, Target, UnfoldVertical,
 } from 'lucide-react';
 import type { ChatSummary, FoundMessage } from './tauri';
 import { Excerpt, useSearch } from './Found';
 import { age, dayText, fileCount, filesText, orderedChats, PLAIN, rankPalette, waitingChats, type PaletteMatchable } from './logic';
 import {
-  openMain,
+  openAside, openMain, findFiles, openFile,
   addContextFolder, jumpToChat, jumpToNextWaiting, MAX_CONTEXT_FOLDERS, newChat, openDataFolder, openGoalSetup, openHandoffDialog, openFound, openHarnessStart, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, reviewChanges,
-  setPalette, setTheme, showGemini, switchProject, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp,
+  setPalette, setTheme, showGemini, switchProject, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp, workingChats,
 } from './store';
-import { SECTIONS, SETTINGS } from './Settings';
+import { SECTIONS, SETTINGS } from './settingsMeta';
 import { cx, StatusMark, type Status } from './ui';
 
 const EMPTY_ARCHIVED: ChatSummary[] = [];
-const MESSAGES = 'In messages';
+const MESSAGES = 'In messages', SPREAD = 'In different messages of a chat';
 
 interface PaletteItem extends PaletteMatchable {
   id: string;
-  group: 'Chats' | 'What you can do' | 'Projects' | 'Settings' | typeof MESSAGES;
+  group: 'Chats' | 'Files' | 'What you can do' | 'Projects' | 'Settings' | typeof MESSAGES | typeof SPREAD;
   /** Only listed once something is typed. */
   quiet?: boolean;
   icon: typeof Search;
@@ -64,12 +64,13 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
   // The chosen row by its id: results that come in later do not move the choice.
   const [picked, setPicked] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const waitingIds = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks)));
+  const workIds = useApp(useShallow(workingChats));
+  const waitingIds = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks, s.others)));
 
   const items = useMemo<PaletteItem[]>(() => {
     const now = Date.now();
     const projectName = new Map(projects.map(p => [p.id, p.plain ? 'Without a project' : p.name]));
-    const waiting = new Set(waitingIds);
+    const waiting = new Set(waitingIds), works = new Set(workIds);
     const close = () => setPalette(false);
 
     const currentChat = chat ? (chats.find(c => c.id === chat) ?? archived.find(c => c.id === chat)) : undefined;
@@ -122,6 +123,10 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
         run: () => { close(); toggleTerminal(); },
       }] : []),
       ...(chat ? [{
+        id: 'act-aside', group: 'What you can do' as const, icon: MessageCircleQuestion, title: 'Ask a side question',
+        subtitle: 'Also while Gemini works. Not added to the chat', keywords: '/btw /side question beside aside quick ask',
+        run: () => { close(); void openAside(); },
+      }, {
         id: 'act-find', group: 'What you can do' as const, icon: Search, title: 'Find in this chat',
         shortcut: 'Ctrl F', keywords: 'search text message',
         run: () => {
@@ -212,8 +217,8 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
         title: c.title || 'Untitled chat',
         subtitle: c.worktree ? `${projectName.get(c.project) ?? 'Project'}, worktree ${c.worktree.branch}` : projectName.get(c.project),
         keywords: `${projectName.get(c.project) ?? ''} ${c.pinned ? 'pinned' : ''} ${c.worktree ? `worktree ${c.worktree.branch}` : ''}`,
-        badge: waiting.has(c.id) ? 'Waits for you' : running === c.id ? 'Working' : age(c.updated, now),
-        mark: waiting.has(c.id) ? 'you' as const : running === c.id ? 'work' as const : undefined,
+        badge: waiting.has(c.id) ? 'Waits for you' : works.has(c.id) ? 'Working' : age(c.updated, now),
+        mark: waiting.has(c.id) ? 'you' as const : works.has(c.id) ? 'work' as const : undefined,
         run: () => { close(); void jumpToChat(c); },
       })),
       ...archived.map(c => ({
@@ -234,9 +239,22 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
     }));
 
     return [...chatItems, ...actions, ...projectItems, ...settings];
-  }, [projects, chats, archived, chat, project, running, waitingIds, expandedWork, sidebar, git, terminalOpen, developer]);
+  }, [projects, chats, archived, chat, project, running, waitingIds, workIds, expandedWork, sidebar, git, terminalOpen, developer]);
 
   const search = useSearch(query);
+  // Search files in the open project (debounced) so Ctrl+K opens project files directly in the panel.
+  const [matchedFiles, setMatchedFiles] = useState<string[]>([]);
+  const canSearchFiles = !!project && project !== PLAIN;
+  useEffect(() => {
+    const q = query.trim();
+    if (!canSearchFiles || !q) { setMatchedFiles([]); return; }
+    let stale = false;
+    const id = setTimeout(() => {
+      void findFiles(q).then(list => { if (!stale) setMatchedFiles((list ?? []).slice(0, 8)); }).catch(() => {});
+    }, 90);
+    return () => { stale = true; clearTimeout(id); };
+  }, [query, canSearchFiles]);
+
   const named = useMemo(() => {
     if (!query.trim()) {
       // The latest chats first, then what can be done here; the rest comes with the first letter.
@@ -247,14 +265,28 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
     const groups = [...new Set(ranked.map(i => i.group))];
     return groups.flatMap(g => ranked.filter(i => i.group === g));
   }, [items, query]);
+  const fileItems: PaletteItem[] = useMemo(() => matchedFiles.map(path => {
+    const norm = path.replace(/\\/g, '/');
+    const slash = norm.lastIndexOf('/');
+    const title = slash >= 0 ? norm.slice(slash + 1) : norm;
+    const subtitle = slash >= 0 ? norm.slice(0, slash) : undefined;
+    return {
+      id: `file-${path}`,
+      group: 'Files',
+      icon: FileText,
+      title,
+      subtitle,
+      run: () => { setPalette(false); void openFile(path); },
+    };
+  }), [matchedFiles]);
   // The chats with a message that matches come under those that match by their title, or last.
   const found = search.hits.map((h): PaletteItem => ({
-    id: `found-${h.chat.id}`, group: MESSAGES, icon: h.chat.archived ? Archive : MessageSquareText, title: h.chat.title || 'Untitled chat',
+    id: `found-${h.chat.id}`, group: h.words ? SPREAD : MESSAGES, icon: h.chat.archived ? Archive : MessageSquareText, title: h.chat.title || 'Untitled chat',
     excerpt: h.excerpt, badge: `${h.chat.archived ? 'Archived, ' : ''}${dayText(h.time, Date.now())}`,
-    run: () => { setPalette(false); void openFound(h, search.words); },
+    run: () => { setPalette(false); void openFound(h, h.words ?? search.words); },
   }));
   const chatsEnd = named.findLastIndex(i => i.group === 'Chats') + 1 || named.length;
-  const filtered = [...named.slice(0, chatsEnd), ...found, ...named.slice(chatsEnd)];
+  const filtered = [...named.slice(0, chatsEnd), ...found, ...fileItems, ...named.slice(chatsEnd)];
 
   const clamped = filtered.length ? Math.max(0, filtered.findIndex(i => i.id === picked)) : -1;
   const active = clamped >= 0 ? filtered[clamped] : null;

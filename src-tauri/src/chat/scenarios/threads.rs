@@ -163,10 +163,10 @@ async fn a_subagent_that_never_reached_gemini_goes_on_with_its_task() {
     let second = agents::test_add(&d.jobs[0], "agent-2", "Second task");
     agents::wake();
     until("its message was refused", || d.sim.sends().len() == 3 && agents::test_job(&second).unwrap().status == Status::Queued).await;
-    // Its own page rests after the failure, so it goes on on the other one.
+    // Its own page rests after the failure, so it goes on on the other one, as soon as that is free.
+    d.sim.push(answer(TWO, "Two."));
     d.sim.open("one");
     until("the first one ended", || d.status(0) == Status::Done).await;
-    d.sim.push(answer(TWO, "Two."));
     agents::wake();
     until("it is done", || agents::test_job(&second).unwrap().status == Status::Done).await;
     let sent = d.sim.sends().last().unwrap().clone();
@@ -447,5 +447,39 @@ async fn a_subagent_the_limit_cut_off_goes_on_after_the_reset() {
     wake::limit_off();
     assert_eq!(d.status(0), Status::Failed);
     interaction::clear_hold(&d.scene.app);
+    d.end().await;
+}
+
+/// Every subagent the app allows and the chat itself look at a picture at the same time. No page is free then, and none
+/// is needed: a few looks run at once, the others wait in line, and each answer reaches the reply that asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_subagents_and_the_chat_look_at_pictures_at_once() {
+    fn looks(scene: &Scene, entry: usize, conversation: &str, gate: &'static str) -> Reply {
+        let (title, mut down, base) = (entry_title(scene, entry), Downlink::new(), Frame::of(conversation, REPLY2));
+        let mut events = vec![down.chunk(&[base.clone().model(sim::MODEL)]), Ev::Gate(gate)];
+        events.extend(tool_call(&mut down, &base, entry, &title, "view_media", json!({ "path": "shot.png", "question": format!("What does {gate} see?") })));
+        events.push(down.chunk(&[base.text("I saw it.").token("t2").done()]));
+        Reply::Stream(events)
+    }
+    let d = Delegated::with(Permission::Auto, false, |s| vec![looks(s, 1, ONE, "one"), looks(s, 2, TWO, "two"), looks(s, 3, "5c0ffeea", "three")]).await;
+    attach::init(std::path::PathBuf::from(crate::test_dir::home()).join("sim-attachments"));
+    std::fs::write(d.scene.root.join("shot.png"), b"\x89PNG\r\n\x1a\nnot really").unwrap();
+    d.sim.push(looks(&d.scene, 0, CONV, "main"));
+    d.message(Some(&d.chat), "Look too", Permission::Auto, false);
+    until("the chat's reply runs beside them", || d.sim.waiting_at("main")).await;
+    for _ in 0..4 { d.sim.push(gated("5c0ffef0", REPLY, "look", "A red square.")); }
+    let before = d.sim.sends().len();
+    for gate in ["one", "two", "three", "main"] { d.sim.open(gate); }
+    until("three of them look", || d.sim.sends().len() == before + 3).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((d.sim.sends().len(), beside::running()), (before + 3, true), "the fourth waits in line");
+    d.sim.open("look");
+    d.replied(4).await;
+    until("the subagents are done", || (0..3).all(|i| d.status(i) == Status::Done)).await;
+    let calls: Vec<_> = d.sim.calls().into_iter().filter(|(tool, _)| tool == "view_media").map(|(_, result)| result["result"]["structuredContent"]["answer"].clone()).collect();
+    assert_eq!(calls, vec![json!("A red square."); 4]);
+    let asked: std::collections::BTreeSet<_> = d.sim.sends()[before..].iter().map(|s| (s.prompt.clone(), s.tool_mentions)).collect();
+    assert!(asked.len() == 4 && asked.iter().all(|(prompt, tools)| prompt.starts_with("What does") && *tools == 0), "{asked:?}");
+    assert!(!beside::running());
     d.end().await;
 }

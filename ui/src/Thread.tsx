@@ -4,15 +4,16 @@ import { flushSync } from 'react-dom';
 import { createContext, createElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
-  ArchiveRestore, Check, ChevronRight, Clock, Copy, FilePen, FilePlus, FileText, Folder, FolderTree, Image as ImageIcon, Keyboard, ListTodo,
-  SquareTerminal, Wrench, BookOpen, FolderSearch, TextSearch, Files, Globe, MessageCircleQuestion, ListChecks, Bot, GitPullRequest, Hourglass,
-  OctagonX, CircleAlert, CircleSlash, History, Users, Puzzle, BookmarkPlus, ScreenShare, Pencil, Play, RotateCcw, WrapText, ChevronUp, ChevronDown, Search, X, MessageSquareText, Square, CornerDownRight, Info, TriangleAlert, type LucideIcon, Film, Music, Telescope, UserCheck
+  ArchiveRestore, ArrowRightLeft, Check, ChevronRight, Clock, Copy, FilePen, FilePlus, FileText, Folder, FolderTree, Image as ImageIcon, Keyboard, ListTodo,
+  SquareTerminal, Trash2, Wrench, BookOpen, FolderSearch, TextSearch, Files, Globe, MessageCircleQuestion, ListChecks, Bot, GitPullRequest, Hourglass,
+  OctagonX, Braces, CircleAlert, CircleSlash, History, Users, Puzzle, BookmarkPlus, ScreenShare, Pencil, Play, RotateCcw, WrapText, ChevronUp, ChevronDown, Search, X, MessageSquareText, Square, CornerDownRight, Info, TriangleAlert, type LucideIcon, Film, Music, Telescope, UserCheck
 } from 'lucide-react';
 import { LimitCard } from './Accounts';
 import type { BangBlock, CheckSummary, Detached, TurnReceipt, Block, Handoff, WebSource, HookRunEvent, Inline, InputRequest, StepRequest, MathNode, Message, Token, ToolEvent } from './tauri';
 import { RequestCard, ResearchCard, StepCard } from './Input';
 import { DeliveryCard, UNCERTAIN } from './Recover';
 import { Lined, Receipt } from './Receipt';
+import { highlightCode } from './highlight';
 import { WakeLine } from './Wakes';
 import { GeneratedImage, LookStrip } from './Looks';
 import { Earlier } from './Earlier';
@@ -20,20 +21,20 @@ import { ReplyThreads } from './Threads';
 import { FindingCards } from './Findings';
 import { besideText } from './beside';
 import { extractFindings } from './review';
-import { agentsLeft, answerText, askView, showUnseen, moment, ruleCoverage, ruleLabel, blocksMarkdown, mdLink, changedFiles, checkView, clock, deniedStep, stepLines, elapsed, filePath, fileSize, findChat, findQuery, firstUse, foldHolds, foldText, plainPlaces, plainText, PERMS, PLAIN, receiptLines, replyFiles, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, tokenCount, workBrief, workTitle, afterLimit, resetTime, STOPPED_BY_USER, stoppedStep, failureText, nextAction, stepSummary, typedText, mathStyle, type Line, type NextAction } from './logic';
-import { approve, cancelAfterLimit, CONTINUE, openFile, openLink, openRewindDialog, organizeChat, pauseAgents, send, setDraft, showNotice, stopAgents, toggleBangEntry, toggleWrap, useApp, writeWhy, type Live, type ShownAsk, boxPerm } from './store';
+import { agentsLeft, answerText, apartText, asProgress, goingOn, wentOn, askView, showUnseen, moment, ruleCoverage, ruleLabel, blocksMarkdown, mdLink, changedFiles, checkView, clock, deniedStep, stepLines, elapsed, filePath, fileSize, findChat, findQuery, firstUse, foldHolds, foldText, plainPlaces, plainText, PERMS, PLAIN, QUIET_AFTER, receiptLines, scriptCode, scriptResult, scriptView, type ScriptRun, replyFiles, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, perFile, tokenCount, workBrief, workTitle, withSuggestion, afterLimit, resetTime, STOPPED_BY_USER, stoppedStep, failureText, nextAction, stepSummary, typedText, typeErrors, mathStyle, noticedText, offeredNote, type Line, type NextAction } from './logic';
+import { answerNote, approve, cancelAfterLimit, CONTINUE, openFile, openLink, openRewindDialog, organizeChat, pauseAgents, send, setDraft, showNotice, stopAgents, toggleBangEntry, toggleWrap, useApp, writeWhy, type Live, type ShownAsk, boxPerm } from './store';
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
 const stopTurn = () => { const s = useApp.getState(); if (s.running && s.running === s.chat) void send(); };
 import { Button, IconButton, Link, Safe, StatusMark, Tip, Trouble, cx, DiffText } from './ui';
 
 const TOOL_ICONS: Record<string, typeof FileText> = {
-  list_context_folders: FolderTree, list_files: FolderTree, read_file: FileText, view_media: ImageIcon, edit_file: FilePen, write_file: FilePlus,
+  list_context_folders: FolderTree, list_files: FolderTree, read_file: FileText, view_media: ImageIcon, edit_file: FilePen, edit_many_files: FilePen, write_file: FilePlus, delete_file: Trash2, move_file: ArrowRightLeft,
   exec_command: SquareTerminal, write_stdin: Keyboard, update_plan: ListTodo,
   glob: FolderSearch, grep_search: TextSearch, read_many_files: Files, web_fetch: Globe, screenshot: ScreenShare,
   ask_user: MessageCircleQuestion, exit_plan_mode: ListChecks, use_skill: Puzzle, remember: BookmarkPlus,
   start_agent: Bot, propose_agents: Users, wait_agent: Hourglass, cancel_agent: OctagonX, list_agents: Users,
-  mcp_list_tools: Wrench, mcp_call: Wrench, run_action: SquareTerminal, list_actions: SquareTerminal, recall: History, step_for_you: UserCheck,
+  mcp_list_tools: Wrench, mcp_call: Wrench, run_action: SquareTerminal, run_script: Braces, list_actions: SquareTerminal, recall: History, step_for_you: UserCheck,
   generate_image: ImageIcon, save_image: ImageIcon, generate_video: Film, generate_music: Music, deep_research: Telescope,
 };
 
@@ -172,10 +173,10 @@ export function CheckIcon({ c, size = 14 }: { c: CheckSummary; size?: number }) 
   return <Icon size={size} className={tone === 'ok' ? 'text-ok' : tone === 'bad' ? 'text-bad' : 'text-muted'} aria-hidden="true" />;
 }
 
-/** Copy, with a short check mark as confirmation. */
-function CopyAction({ text, label }: { text: string; label: string }) {
+/** Copy, with a short check mark as confirmation. Accepts a lazy getter so markdown formatting runs only on click. */
+function CopyAction({ text, label }: { text: string | (() => string); label: string }) {
   const [copied, setCopied] = useState(false);
-  const copy = () => navigator.clipboard.writeText(text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
+  const copy = () => navigator.clipboard.writeText(typeof text === 'function' ? text() : text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
   return <IconButton label={copied ? 'Copied' : label} onClick={() => void copy()}>{copied ? <Check size={14} /> : <Copy size={14} />}</IconButton>;
 }
 
@@ -216,6 +217,7 @@ const HOVER_ACTIONS = 'flex gap-0.5 opacity-0 transition-opacity group-hover/msg
 function CodeBlock({ lang, s, tok }: { lang?: string; s: string; tok?: Token[] }) {
   const wrap = useApp(st => st.wrap);
   const [copied, setCopied] = useState(false);
+  const hl = useMemo(() => (tok ? null : highlightCode(s, lang)), [tok, s, lang]);
   const copy = () => navigator.clipboard.writeText(s).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
   return (
     <div className="overflow-hidden rounded-xl border border-line bg-code">
@@ -230,7 +232,9 @@ function CodeBlock({ lang, s, tok }: { lang?: string; s: string; tok?: Token[] }
         </span>
       </div>
       <pre className={cx('overflow-x-auto px-3.5 py-3 font-mono text-[12.5px] leading-[1.6]', wrap && 'whitespace-pre-wrap [overflow-wrap:anywhere]')}>
-        <code>{tok ? tok.map((t, i) => (t.k && TOKEN[t.k] ? <span key={i} className={TOKEN[t.k]}>{t.s}</span> : t.s)) : s}</code>
+        <code>{tok ? tok.map((t, i) => (t.k && TOKEN[t.k] ? <span key={i} className={TOKEN[t.k]}>{t.s}</span> : t.s))
+          : hl ? hl.map((t, i) => (t.c ? <span key={i} className={t.c}>{t.s}</span> : t.s))
+          : s}</code>
       </pre>
     </div>
   );
@@ -276,9 +280,62 @@ const OneBlock = memo(function OneBlock({ b }: { b: Block }): ReactNode {
     case 'code': return <CodeBlock lang={b.lang} s={b.s} tok={b.tok} />;
     case 'math': return <Tip label={b.s}><div className="math-block"><MathView node={b.m} /></div></Tip>;
     case 'img': return <GeneratedImage id={b.id} alt={b.alt} />;
+    case 'next': return <Suggested message={b.message} items={b.items} />;
     default: return null;
   }
 });
+
+/** Whether the reply is the chat's last one and nothing runs: only then its suggestions are of use. */
+const Suggests = createContext(false);
+
+/** Next messages that Gemini suggests. A click puts one in the message box, where the user reads it before it goes out. */
+function Suggested({ message, items }: Omit<Extract<Block, { t: 'next' }>, 't'>) {
+  if (!useContext(Suggests)) return null;
+  const choose = (query: string) => {
+    const { draft } = useApp.getState();
+    if (/^[!/]/.test(query.trimStart()) || /^[!/]/.test(draft.trimStart())) {
+      showNotice('Clear the command before choosing a suggested message.');
+      return;
+    }
+    setDraft(withSuggestion(draft, query, items.map(i => i.query)));
+    const box = document.getElementById('prompt') as HTMLTextAreaElement | null;
+    box?.focus();
+    requestAnimationFrame(() => box?.setSelectionRange(box.value.length, box.value.length));
+  };
+  return (
+    <div data-suggested role="group" aria-label={message || 'Suggested next messages'} className="mt-4 text-sm">
+      {message && <p className="mb-2! text-text-2">{message}</p>}
+      <div className="flex flex-wrap gap-2">
+        {items.map(({ label, query }) => (
+          <Tip key={query} label={query === label ? 'Put it in the message box' : query}>
+            <button type="button" onClick={() => choose(query)} className="btn btn-secondary h-auto! min-h-8 max-w-full py-1.5 text-left whitespace-normal!">{label}</button>
+          </Tip>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** A note Gemini offers for later chats. Only Keep saves it. */
+function OfferedNote({ m }: { m: Message }) {
+  const [busy, setBusy] = useState(false);
+  const note = offeredNote(m);
+  if (!note) return null;
+  const answer = async (keep: boolean) => {
+    setBusy(true);
+    if (await answerNote(m.id!, keep)) document.getElementById('prompt')?.focus(); else setBusy(false);
+  };
+  return (
+    <section data-offered-note aria-label="Remember this?" className="mt-4 rounded-xl border border-line-2 bg-surface px-3.5 py-3 text-sm">
+      <p className="font-medium">Remember this {note.everywhere ? 'in every project' : 'for this project'}?</p>
+      <p dir="auto" className="mt-1 whitespace-pre-wrap text-text-2 [overflow-wrap:anywhere]">{note.text}</p>
+      <div className="mt-2.5 flex gap-2">
+        <Button className="btn-sm" disabled={busy} onClick={() => void answer(true)}>Keep</Button>
+        <Button variant="ghost" className="btn-sm" disabled={busy} onClick={() => void answer(false)}>No</Button>
+      </div>
+    </section>
+  );
+}
 
 /** Lines of a diff, command or call; long lines follow the app-wide Wrap choice. */
 export function Lines({ lines, className, wrap: forceWrap }: { lines: Line[]; className?: string; wrap?: boolean }) {
@@ -302,20 +359,40 @@ export function PlanList({ plan, live }: { plan: NonNullable<ToolEvent['args']>[
 /** Exit codes other than 0, in the step's result. */
 const FAILED_EXIT = /^exit (?!0$)/;
 
+/** What one edit did to each of its files. */
+const StepFiles = ({ t }: { t: ToolEvent }) => (
+  <ul className="flex flex-col gap-2.5">
+    {perFile(t).map((f, i) => {
+      const lined = /^\+(\d+) [−-](\d+)$/.exec(f.summary ?? '');
+      return (
+        <li key={i}>
+          <p className="mb-1 flex items-baseline gap-2.5 pr-2 text-xs">
+            <span className="min-w-0 truncate font-mono text-[12.5px] text-text-2">{stepArg(f)}</span>
+            {f.created && <span className="shrink-0 text-muted">new file</span>}
+            {lined && <span className="ml-auto shrink-0 tabular-nums"><Lined add={+lined[1]} del={+lined[2]} /></span>}
+          </p>
+          {f.detail && <Lines lines={stepLines(f)} className="max-h-60" />}
+        </li>
+      );
+    })}
+  </ul>
+);
+
 const Step = memo(function Step({ t, at }: { t: ToolEvent; at?: number }) {
   const Icon = TOOL_ICONS[t.name] ?? Wrench;
   const plan = t.name === 'update_plan' && Array.isArray(t.args?.plan) ? t.args.plan : null;
-  const openable = !!t.detail || !!plan;
+  const openable = !!t.detail || !!plan || !!t.files || !!t.args?.code;
   const diff = /^\+(\d+) [−-](\d+)$/.exec(t.summary ?? '');
   const open = useApp(s => !!t.waits && Object.values(s.asks).some(list => list.some(a => a.waits === t.waits)));
   const allowed = useApp(s => !!t.waits && s.allowed.includes(t.waits));
+  const errors = typeErrors(t);
   const bad = !t.ok && !t.waits && !stoppedStep(t) && !deniedStep(t);
   const head = (
     <span className="flex h-[30px] min-w-0 items-center gap-2.5 text-sm">
       <span className="flex w-4 shrink-0 justify-center"><Icon size={14} className={bad ? 'text-bad' : 'text-muted'} /></span>
       <span className={cx('shrink-0 font-medium', bad ? 'text-bad' : t.ok ? 'text-text' : 'text-text-2')}>{stepVerb(t)}</span>
-      <span className={cx('min-w-0 truncate text-text-2', t.name !== 'update_plan' && 'font-mono text-[12.5px]')}>{stepArg(t)}</span>
-      <span className={cx('ml-auto shrink-0 pl-3 text-xs tabular-nums', t.waits && open ? 'font-medium text-accent' : t.ok && FAILED_EXIT.test(t.summary ?? '') ? 'text-bad' : 'text-muted')}>{t.ok && diff ? <Lined add={+diff[1]} del={+diff[2]} /> : stepSummary(t, open, allowed)}</span>
+      <span className={cx('min-w-0 truncate text-text-2', t.name !== 'update_plan' && t.name !== 'run_script' && 'font-mono text-[12.5px]')}>{stepArg(t)}</span>
+      <span className={cx('ml-auto shrink-0 pl-3 text-xs tabular-nums', t.waits && open ? 'font-medium text-accent' : t.ok && FAILED_EXIT.test(t.summary ?? '') ? 'text-bad' : 'text-muted')}>{errors && <span className="mr-2.5 text-bad">{errors.count} type error{errors.count === 1 ? '' : 's'}</span>}{t.ok && diff ? <Lined add={+diff[1]} del={+diff[2]} /> : stepSummary(t, open, allowed)}</span>
       {openable ? <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" /> : <span className="w-3.5 shrink-0" />}
     </span>
   );
@@ -327,7 +404,9 @@ const Step = memo(function Step({ t, at }: { t: ToolEvent; at?: number }) {
       <details className="group">
         <summary className="list-none rounded-lg px-2 hover:bg-fill [&::-webkit-details-marker]:hidden">{head}</summary>
         <div className="mt-1 mb-2 pl-[34px]">
-          {plan ? <PlanList plan={plan} /> : <Lines lines={stepLines(t)} className="max-h-90" />}
+          {plan ? <PlanList plan={plan} /> : t.files ? <StepFiles t={t} /> : <Lines lines={stepLines(t)} className="max-h-90" />}
+          {errors && <p className="mt-1.5 text-xs text-text-2">Gemini was told of {errors.count === 1 ? 'this new type error' : 'these new type errors'}</p>}
+          {errors && <ul className="mt-0.5 font-mono text-[12.5px] text-bad">{errors.lines.map((l, i) => <li key={i} className="[overflow-wrap:anywhere]">{l}</li>)}</ul>}
         </div>
       </details>
       {images && <div className="px-2">{images}</div>}
@@ -356,17 +435,26 @@ function Steered({ t }: { t: ToolEvent }) {
 
 /** Steps that only look at the project. */
 const LOOKS = new Set(['list_files', 'read_file', 'read_many_files', 'glob', 'grep_search', 'list_context_folders']);
-type Piece = { blocks: Block[]; at: number } | { step: number; at: number } | { looks: number[]; at: number };
+type Piece = { blocks: Block[]; at: number } | { step: number; at: number } | { looks: number[]; at: number } | { script: ScriptRun; at: number };
 
-/** Three or more looks in a row become one line, so what Gemini changed and ran stands out. `apart`: none do. */
-function pieces(work: NonNullable<Message['segments']>['work'], tools: ToolEvent[], apart: boolean): Piece[] {
+/** Three or more looks in a row become one line, so what Gemini changed and ran stands out, and a script's calls stand
+ *  in its row. `apart`: nothing gathers. */
+function pieces(work: NonNullable<Message['segments']>['work'], tools: ToolEvent[], apart: boolean, inScript = false): Piece[] {
   const out: Piece[] = [];
   let run: Extract<Piece, { step: number }>[] = [];
   const flush = () => { out.push(...(run.length > 2 && !apart ? [{ looks: run.map(x => x.step), at: run[0].at }] : run)); run = []; };
+  const scripts = new Map<string, ScriptRun>();
   work.forEach((w, at) => {
     if ('blocks' in w) { flush(); out.push({ blocks: w.blocks, at }); return; }
     const t = tools[w.tool];
     if (!t) return;
+    const id = !apart && !inScript && (t.script ?? t.run);
+    if (id) {
+      let script = scripts.get(id);
+      if (!script) { flush(); scripts.set(id, script = { steps: [], own: [] }); out.push({ script, at }); }
+      script[t.script ? 'steps' : 'own'].push(w.tool);
+      return;
+    }
     if (t.ok && LOOKS.has(t.name) && !t.steered?.length) run.push({ step: w.tool, at }); else { flush(); out.push({ step: w.tool, at }); }
   });
   flush();
@@ -396,6 +484,38 @@ function Looked({ steps, tools, live }: { steps: number[]; tools: ToolEvent[]; l
   );
 }
 
+/** A script of Gemini's: its calls, each a step like any other, then its code and what it came to. */
+function Script({ run, tools, live }: { run: ScriptRun; tools: ToolEvent[]; live: boolean }) {
+  const v = scriptView(run, tools, live);
+  return (
+    <li data-script className="-mx-2">
+      <details className="group/script">
+        <summary className="flex h-[30px] min-w-0 list-none items-center gap-2.5 rounded-lg px-2 text-sm hover:bg-fill [&::-webkit-details-marker]:hidden">
+          <span className="flex w-4 shrink-0 justify-center"><Braces size={14} className={v.bad ? 'text-bad' : 'text-muted'} aria-hidden="true" /></span>
+          <span className={cx('shrink-0 font-medium', v.bad && 'text-bad')}>{v.verb}</span>
+          <span className={cx('min-w-0 flex-1 truncate text-text-2', v.mono && 'font-mono text-[12.5px]')}>{v.what}</span>
+          <span className="shrink-0 pl-3 text-xs text-muted tabular-nums">{v.summary}</span>
+          <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open/script:rotate-90" aria-hidden="true" />
+        </summary>
+        <div className="px-2 pb-2 pl-[34px]">
+          <ul><Pieces rows={pieces(run.steps.map(tool => ({ tool })), tools, false, true)} tools={tools} live={live} /></ul>
+          {v.step?.args?.code != null && <Lines lines={scriptCode(v.step)} className="mt-1 max-h-90" />}
+          {v.step?.detail && <><p className="mt-2 mb-1 text-xs text-muted">{v.step.ok ? 'Result' : 'Error'}</p><Lines lines={scriptResult(v.step)} className="max-h-60" /></>}
+          {run.own.map(i => <Steered key={i} t={tools[i]} />)}
+        </div>
+      </details>
+    </li>
+  );
+}
+
+const Pieces = ({ rows, tools, live }: { rows: Piece[]; tools: ToolEvent[]; live: boolean }) => rows.map((p, i) => {
+  const now = live && i === rows.length - 1;
+  return 'blocks' in p ? <li key={p.at} data-between className="py-2.5"><Blocks blocks={p.blocks} /></li>
+    : 'looks' in p ? <Looked key={p.at} steps={p.looks} tools={tools} live={now} />
+    : 'script' in p ? <Script key={p.at} run={p.script} tools={tools} live={live} />
+    : <Step key={p.at} t={tools[p.step]} at={p.step} />;
+});
+
 /** While Gemini works, the newest steps stay in view and older ones gather into one row. */
 const LIVE_TAIL = 3;
 /** A reply's work in order: each step, and what Gemini wrote between them. `all`: nothing gathers (find in chat
@@ -403,7 +523,7 @@ const LIVE_TAIL = 3;
 function Work({ work, tools, live, all }: { work: NonNullable<Message['segments']>['work']; tools: ToolEvent[]; live: boolean; all: boolean }) {
   const [opened, setOpened] = useState(false);
   const rows = pieces(work, tools, all);
-  const count = (p: Piece) => ('looks' in p ? p.looks.length : 'step' in p ? 1 : 0);
+  const count = (p: Piece) => ('looks' in p ? p.looks.length : 'step' in p || 'script' in p ? 1 : 0);
   // The first row shown: the third newest step, with the text that leads to it.
   let from = 0;
   if (live && !all && !opened) {
@@ -421,8 +541,7 @@ function Work({ work, tools, live, all }: { work: NonNullable<Message['segments'
           </button>
         </li>
       )}
-      {rows.slice(from).map(p => ('blocks' in p ? <li key={p.at} data-between className="py-2.5"><Blocks blocks={p.blocks} /></li>
-        : 'looks' in p ? <Looked key={p.at} steps={p.looks} tools={tools} live={live && p === rows.at(-1)} /> : <Step key={p.at} t={tools[p.step]} at={p.step} />))}
+      <Pieces rows={rows.slice(from)} tools={tools} live={live} />
     </ul>
   );
 }
@@ -531,23 +650,11 @@ function useSteady(value: string | null): string | null {
   return value == null ? null : shown;
 }
 
-/** The working line's clock, and under the line, once Gemini has been quiet for 2 minutes, how long and Stop
+/** Under the working line, once Gemini has been quiet for 2 minutes, how long and Stop
  *  (the one useful action: a quiet Gemini page has often lost the turn). Waiting for the user, or for a command
  *  that still runs, is not silence. */
-function useNow(on: boolean) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!on) return;
-    setNow(Date.now());
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [on]);
-  return now;
-}
-
 function QuietLine({ started, heard, waits, onStop }: { started: number; heard: number; waits: boolean; onStop: () => void }) {
   const commandRuns = useApp(s => s.commands.some(c => c.ended_at == null));
-  const now = useNow(!waits && !commandRuns);
   // Time spent on a card waiting for the user, or on a running command, is not Gemini being quiet:
   // the count starts again when that ends (2026-12-14: an 8-minute plan decision showed "Nothing new
   // from Gemini for 8 minutes" the moment it was sent).
@@ -558,6 +665,18 @@ function QuietLine({ started, heard, waits, onStop }: { started: number; heard: 
     if (was.current && !paused) setResumed(Date.now());
     was.current = paused;
   }, [paused]);
+  const since = Math.max(heard, resumed, started);
+  const [now, setNow] = useState(Date.now);
+  // Sleep until QUIET_AFTER elapses (zero timers during normal turns), then refresh every second once stalled.
+  useEffect(() => {
+    if (paused) return;
+    const current = Date.now();
+    setNow(current);
+    const elapsed = Math.max(0, current - since);
+    const wait = elapsed < QUIET_AFTER ? QUIET_AFTER - elapsed + 50 : 1000;
+    const id = setTimeout(() => setNow(Date.now()), wait);
+    return () => clearTimeout(id);
+  }, [paused, since, now]);
   const quiet = quietFor({ started, heard: Math.max(heard, resumed) }, now, waits, commandRuns);
   if (quiet == null) return null;
   return <Quiet quiet={quiet} onStop={onStop} />;
@@ -606,7 +725,8 @@ function Clipped({ open, onOpen, onBelow, children }: { open: boolean; onOpen: (
     onBelow(ended.current ? 0 : n);
   };
   const latest = useRef(measure);
-  useLayoutEffect(() => { latest.current = measure; measure(); });
+  latest.current = measure;
+  useLayoutEffect(() => { measure(); }, [open, children]);
   // A narrower window or panel, or larger text, wraps the lines anew.
   useEffect(() => { const o = new ResizeObserver(() => latest.current()); o.observe(box.current!); return () => o.disconnect(); }, []);
   return (
@@ -713,9 +833,10 @@ function AskCard({ ask }: { ask: ShownAsk }) {
     return true;
   };
   // Guessed for the first drawing, so the key hints on the buttons do not make the card taller after the
-  // thread has scrolled to its end.
+  // thread has scrolled to its end. Re-checks whenever this card answers or another approval arrives/leaves.
+  const askCount = useApp(s => (s.chat && s.asks[s.chat]?.length) || 0);
   const [first, setFirst] = useState(() => !document.querySelector('[data-approval]:not([data-answered])'));
-  useLayoutEffect(() => { setFirst(!answered && document.querySelector('[data-approval]:not([data-answered])') === cardRef.current); });
+  useLayoutEffect(() => { setFirst(!answered && document.querySelector('[data-approval]:not([data-answered])') === cardRef.current); }, [answered, askCount]);
   useEffect(() => {
     if (answered || whyOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -850,7 +971,7 @@ function titled(text: string): { title: string; more: string } {
 
 // Memoised: while a reply streams, only the live turn renders again, not the whole chat.
 // No rail and no box: the turn mark and one summary line; the work opens under it, the answer is always shown.
-export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, prompt, undo, last, onStop, subagent }: {
+export const GeminiTurn = memo(function GeminiTurn({ m: reply, live, request, step, prompt, undo, last, onStop, subagent, progress }: {
   m: Message & Partial<Omit<Live, 'blocks'>> & { blocks?: Block[] | BangBlock }; live: boolean; request?: InputRequest | null; step?: StepRequest | null;
   /** The user's message this reply answers (for Copy message and Send again). */
   prompt?: Message;
@@ -862,7 +983,10 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
   onStop?: () => void;
   /** A subagent's reply: nobody writes in its chat, so an unclear delivery is said and not asked about. */
   subagent?: boolean;
+  /** It ran out of steps and the app goes on with its open plan: its words fold with its steps, and the reply after it has the answer. */
+  progress?: boolean;
 }) {
+  const m = useMemo(() => (progress && !live ? asProgress(reply) : reply), [reply, progress, live]);
   const tools = m.tools ?? [];
   const blocks: Block[] = Array.isArray(m.blocks) ? m.blocks : [];
   // A question or plan waits after its turn ended too (the answer then goes as the next message).
@@ -886,8 +1010,8 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
   const stopped = !live && m.error === STOPPED_BY_USER;
   // The app closed while Gemini worked on it: with the text up to then (`partial`; the core words the error),
   // or with its steps alone.
-  const cutOff = !live && (m.partial ? !!m.error : !blocks.length && !m.error);
-  const open = found || (override ?? (live || !answer.length || (!!m.error && !stopped) || expandedWork));
+  const cutOff = !live && !(progress && !m.error) && (m.partial ? !!m.error : !blocks.length && !m.error);
+  const open = found || (override ?? (live || (!answer.length && (!progress || subagent)) || (!!m.error && !stopped) || expandedWork));
   // Shut: how long it took and what it changed. The model and mode show once the fold is open; while
   // Gemini works the steps are open below, so the line holds only the clock.
   const took = !live && m.time && m.done && m.done >= m.time ? m.done - m.time : undefined;
@@ -921,8 +1045,10 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
   };
   return (
     <CiteSources.Provider value={m.sources ?? []}>
+    <Suggests.Provider value={!!last && !live && !waiting && !progress}>
     <article ref={turn} data-turn data-live={live || undefined} className="group/msg mb-9">
       {m.account_note && <AppNote className="mb-2">{m.account_note}</AppNote>}
+      {!!m.noticed?.length && <AppNote className="mb-2">{noticedText(m.noticed)}</AppNote>}
       {hasWork && (
         // While Gemini works, the line stays at the top of the view: how long, and the way to fold the steps.
         <button type="button" data-fold aria-expanded={open} onClick={() => setOverride(!open)}
@@ -953,6 +1079,8 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
       {/* A deep research's plan, progress and report stay in view under its reply, whatever the fold. */}
       {!live && m.id && tools.filter(t => t.name === 'deep_research' && t.research).map(t => <ResearchCard key={t.research!.id} reply={m.id!} ev={t} />)}
       {(parsedReview.cleanReview || parsedReview.findings.length > 0) && <FindingCards findings={parsedReview.findings} cleanReview={parsedReview.cleanReview} />}
+      {!live && !subagent && m.id && m.note_answer == null && <OfferedNote m={m} />}
+      {!live && m.note_answer && <AppNote className="mt-3">Kept. Gemini reads this note in new chats{offeredNote(m)?.everywhere ? '' : ' of this project'}. You can change it in Settings, under Instructions.</AppNote>}
       {live && m.offer && <LimitCard offer={m.offer} />}
       {live && m.ask ? <Safe key={String(m.ask.id)} what="approval"><AskCard ask={m.ask} /></Safe> : null}
       {live && !m.reconnecting && onStop && m.started != null && <QuietLine started={m.started} heard={m.heard ?? 0} waits={waiting} onStop={onStop} />}
@@ -983,21 +1111,29 @@ export const GeminiTurn = memo(function GeminiTurn({ m, live, request, step, pro
       {uncertain && <DeliveryCard m={m} prompt={typedText(prompt?.text ?? '')} files={prompt?.files?.length ?? 0} />}
       {!live && delivery === 'marked_delivered' && <AppNote className="mt-3">You said that this message arrived.</AppNote>}
       {!live && delivery === 'resent' && <AppNote className="mt-3">You sent this message again. The reply is below.</AppNote>}
-      {!live && <Receipt key={m.id} m={m} undo={!!undo && !!m.id} onStep={showStep} />}
+      {!live && m.apart && apartText(m.apart) && <AppNote className="mt-3">{apartText(m.apart)}</AppNote>}
+      {!live && <Receipt key={m.id} m={m} undo={!!undo && !!m.id} onStep={showStep} here={!subagent} />}
       {/* What Gemini waits for comes last, right above the message box: nothing under it pushes it out of view. */}
       {request && <RequestCard req={request} />}
       {step && <StepCard key={step.id} req={step} />}
       {!live && (answer.length > 0 || m.mode) && (
         <div className={cx('mt-2 -mb-6 -ml-1.5 flex h-[30px] items-center gap-0.5', !last && 'opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100')}>
-          {answer.length > 0 && <CopyAction text={blocksMarkdown(answer) + (m.sources?.length ? `\n\nSources:\n${m.sources.map((x, i) => `${i + 1}. ${mdLink(x.title, x.url)}`).join('\n')}` : '')} label="Copy reply" />}
+          {answer.length > 0 && <CopyAction text={() => blocksMarkdown(answer) + (m.sources?.length ? `\n\nSources:\n${m.sources.map((x, i) => `${i + 1}. ${mdLink(x.title, x.url)}`).join('\n')}` : '')} label="Copy reply" />}
           {m.id && !subagent && <IconButton label="Go back to this point" onClick={() => openRewindDialog(undefined, m.id)}><History size={14} /></IconButton>}
           <span className="ml-1.5 flex min-w-0"><ReplyMeta label={m.mode} receipt={m.receipt} done={m.done} /></span>
         </div>
       )}
     </article>
+    </Suggests.Provider>
     </CiteSources.Provider>
   );
 });
+
+/** What ran beside the reply, under it: each gets its place among the messages with the user's next one. */
+function BesideReply() {
+  const bangs = useApp(useShallow(s => s.pendingBangs.filter(b => b.later)));
+  return bangs.map(b => <Safe key={b.id} what="command"><BangMessage m={{ role: 'bang', text: b.command, time: b.time, blocks: b as BangBlock }} /></Safe>);
+}
 
 const BangMessage = memo(function BangMessage({ m }: { m: Message }) {
   const data = (m.blocks && !Array.isArray(m.blocks) ? m.blocks : null) as BangBlock | null;
@@ -1024,7 +1160,7 @@ const BangMessage = memo(function BangMessage({ m }: { m: Message }) {
           </span>
         )}
         {data && !page && <span className="shrink-0 text-muted tabular-nums">{data.duration_ms < 1000 ? `${data.duration_ms} ms` : elapsed(data.duration_ms)}</span>}
-        {pending && (
+        {pending?.told ? <span className="shrink-0 text-xs text-muted">Gemini has read it</span> : pending && (
           <button
             type="button"
             aria-pressed={pending.included}
@@ -1050,12 +1186,18 @@ const BangMessage = memo(function BangMessage({ m }: { m: Message }) {
 });
 
 const HOOK_STATUS: Record<HookRunEvent['status'], string> = { ok: 'ran', error: 'failed', blocked: 'blocked', timeout: 'timed out' };
-const HOOK_EVENT: Record<HookRunEvent['event'], string> = { PreToolUse: 'before', PostToolUse: 'after', Stop: 'at the end of the reply' };
+const HOOK_EVENT: Record<HookRunEvent['event'], string> = {
+  SessionStart: 'at the start of the chat', UserPromptSubmit: 'before your message', PreToolUse: 'before', PostToolUse: 'after', PostToolUseFailure: 'after a failed',
+  Stop: 'at the end of the reply', SubagentStart: 'before a subagent', SubagentStop: 'after a subagent', Notification: 'with a notification',
+};
+/** How a run ended. What a hook says after the fact stops nothing: it goes to Gemini. */
+const hookEnd = (r: HookRunEvent) => (r.status !== 'blocked' || r.event === 'PreToolUse' || r.event === 'UserPromptSubmit' ? HOOK_STATUS[r.status]
+  : r.event === 'Stop' || r.event === 'SubagentStop' ? 'sent back' : 'had a remark');
 
 /** The user's own hooks that ran in this chat: how many, what went wrong, and each run on a click. */
 function HookRunsStrip({ runs }: { runs: HookRunEvent[] }) {
   if (!runs.length) return null;
-  const trouble = (['blocked', 'error', 'timeout'] as const).flatMap(s => { const n = runs.filter(r => r.status === s).length; return n ? [`${n} ${HOOK_STATUS[s]}`] : []; });
+  const trouble = ['blocked', 'sent back', 'had a remark', 'failed', 'timed out'].flatMap(end => { const n = runs.filter(r => hookEnd(r) === end).length; return n ? [`${n} ${end}`] : []; });
   return (
     <details className="group my-3 rounded-xl border border-line px-4 py-2.5 text-sm">
       <summary className="flex list-none flex-wrap items-center gap-2 text-text-2 [&::-webkit-details-marker]:hidden">
@@ -1067,7 +1209,7 @@ function HookRunsStrip({ runs }: { runs: HookRunEvent[] }) {
         {runs.map((r, idx) => (
           <li key={idx} className="flex flex-col gap-0.5">
             <div className="flex items-center gap-2">
-              <span className={cx('font-medium', r.status === 'ok' ? 'text-ok' : 'text-bad')}>{HOOK_STATUS[r.status]}</span>
+              <span className={cx('font-medium', r.status === 'ok' ? 'text-ok' : 'text-bad')}>{hookEnd(r)}</span>
               <span className="text-text">{HOOK_EVENT[r.event]}{r.tool ? ` ${r.tool}` : ''}</span>
               <span className="text-muted">{r.command_label}</span>
               <span className="ml-auto text-muted tabular-nums">{r.duration_ms} ms</span>
@@ -1288,6 +1430,7 @@ export function Thread() {
     hookRuns: s.chat ? (s.hookRuns[s.chat] ?? NO_HOOK_RUNS) : NO_HOOK_RUNS,
     asks: (s.chat && s.asks[s.chat]) || NO_ASKS,
   })));
+  const goesOn = useApp(s => !!s.chat && goingOn(s.wakes[s.chat]));
   const box = useRef<HTMLDivElement>(null);
   // Room above the first message for the find bar.
   const finding = useApp(s => s.find !== null);
@@ -1317,7 +1460,7 @@ export function Thread() {
     const go = followScroll({ scrollHeight: el.scrollHeight, viewHeight: el.clientHeight, answerTop, margin: useApp.getState().find !== null ? 56 : 16, follow: waits });
     el.scrollTop = go.top;
     if (go.anchor) { stopped.current = el.scrollTop; near.current = false; showUp(!atEnd(el)); }
-  });
+  }, [chat, messages, live, waits, finding]);
   // Jump to the end when asked (chat opened, sent, Jump to latest, a card that waits for the user).
   useLayoutEffect(() => {
     near.current = true;
@@ -1357,21 +1500,22 @@ export function Thread() {
         The padding for scrolling keeps a control that takes the focus clear of the button back to the end. */}
     <div ref={box} onScroll={onScroll} data-region="conversation" tabIndex={0} role="region" aria-label="Conversation"
       className="min-h-0 flex-1 scroll-pb-16 overflow-y-auto outline-none [scrollbar-gutter:stable_both-edges] focus-visible:shadow-[inset_0_0_0_2px_var(--accent)]" id="thread">
-      <div data-thread-body className={cx('mx-auto max-w-[772px] px-[14px] pb-12 max-[559px]:px-1.5', finding ? 'pt-16' : 'pt-5')}>
-        {!!chat && earlier > 0 && <Earlier key={chat} chat={chat} total={earlier} target={foundAt} box={box} row={(m, prompt) => (
-          <Safe what="message">{m.role === 'user' ? <UserMessage m={m} /> : m.role === 'bang' ? <BangMessage m={m} /> : <GeminiTurn m={m} live={false} prompt={prompt} />}</Safe>
+      <div data-thread-body data-finding={finding || undefined} className={cx('mx-auto max-w-[772px] px-[14px] pb-12 max-[559px]:px-1.5', finding ? 'pt-16' : 'pt-5')}>
+        {!!chat && earlier > 0 && <Earlier key={chat} chat={chat} total={earlier} target={foundAt} box={box} row={(m, prompt, next) => (
+          <Safe what="message">{m.role === 'user' ? <UserMessage m={m} /> : m.role === 'bang' ? <BangMessage m={m} /> : <GeminiTurn m={m} live={false} prompt={prompt} progress={wentOn(next)} />}</Safe>
         )} />}
         {messages.map((m, i) => {
-          // Keyed by chat too: an opened diff or step list must not stay open in the next chat.
-          const key = `${chat}:${i}`;
+          // Keyed by chat and stable message id when available: an opened diff or step list never shifts across edits.
+          const key = m.id ? `${chat}:${m.id}` : `${chat}:${i}`;
           const place = { 'data-message': earlier + i, className: 'contents' };
           if (m.role === 'user') return <div key={key} {...place}><Safe what="message"><UserMessage m={m} /></Safe></div>;
           if (m.role === 'bang') return <div key={key} {...place}><Safe what="command"><BangMessage m={m} /></Safe></div>;
           const isLive = running === chat && i === newest && !!live;
           return <div key={key} {...place}><Safe what="reply"><GeminiTurn m={isLive ? { ...m, ...live } : m} live={isLive} request={i === asker ? request : null} step={i === stepAsker ? step : null}
             prompt={i === newest ? messages.findLast(p => p.role === 'user') : messages[i - 1]?.role === 'user' ? messages[i - 1] : undefined} undo={!!m.id && checkpoints.includes(m.id)}
-            last={i === newest && running !== chat} onStop={isLive ? stopTurn : undefined} /></Safe></div>;
+            last={i === newest && running !== chat} progress={i === newest ? running !== chat && goesOn : wentOn(messages[i + 1])} onStop={isLive ? stopTurn : undefined} /></Safe></div>;
         })}
+        <BesideReply />
         <HookRunsStrip runs={hookRuns} />
         <AgentsLeft />
         <ArchivedLine />

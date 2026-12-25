@@ -275,10 +275,14 @@ fn projects(history: &Path) -> Result<Option<Vec<Project>>, String> {
 #[derive(Deserialize)]
 struct Index { version: String, rows: Vec<Row> }
 
-/// The rows as the index holds them. One made by another version of the app may lack what this one reads.
+/// Schema tag for history/index.json: routine app version bumps keep the index valid instead of
+/// forcing a full re-read of every chat file on startup. Bump only when Row's persisted fields change.
+pub(super) const INDEX_SCHEMA: &str = "schema-1";
+
+/// The rows as the index holds them. One made by an incompatible schema is rebuilt from chat files.
 fn index(history: &Path) -> Vec<Row> {
     match load_json::<Index>(&history.join(INDEX), u64::MAX) {
-        Ok(Some(index)) if index.version == VERSION => index.rows,
+        Ok(Some(index)) if index.version == INDEX_SCHEMA || index.version == VERSION => index.rows,
         Ok(_) => vec![],
         Err(e) => { crate::log::add(format!("store: the list of chats is made again from their files ({e})")); vec![] }
     }
@@ -287,7 +291,7 @@ fn index(history: &Path) -> Vec<Row> {
 pub(super) fn encode_index(rows: &[Row]) -> Vec<u8> {
     #[derive(Serialize)]
     struct Of<'a> { version: &'a str, rows: &'a [Row] }
-    serde_json::to_vec(&Of { version: VERSION, rows }).unwrap_or_default()
+    serde_json::to_vec(&Of { version: INDEX_SCHEMA, rows }).unwrap_or_default()
 }
 
 /// Nothing depends on this write.

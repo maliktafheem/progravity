@@ -15,7 +15,7 @@ const PAGE = 50, AFTER = 20;
  *  found, counted from the chat's first one. Give it the chat as its key. */
 export function Earlier({ chat, total, target, box, row }: {
   chat: string; total: number; target: { message: number } | null; box: RefObject<HTMLDivElement | null>;
-  row: (m: Message, prompt: Message | undefined) => ReactNode;
+  row: (m: Message, prompt: Message | undefined, next: Message | undefined) => ReactNode;
 }) {
   const [pages, setPages] = useState<Page[]>([]);
   // The end of what is shown: messages that leave the chat later follow it.
@@ -95,7 +95,7 @@ export function Earlier({ chat, total, target, box, row }: {
         {error && <p ref={problem} role="alert" className="text-xs text-bad">{error}</p>}
       </div>
       {all.map(({ m, at }, i) => (
-        <div key={`${chat}:${at}`} data-message={at} className="contents">{row(m, all[i - 1]?.m.role === 'user' ? all[i - 1].m : undefined)}</div>
+        <div key={`${chat}:${at}`} data-message={at} className="contents">{row(m, all[i - 1]?.m.role === 'user' ? all[i - 1].m : undefined, all[i + 1]?.m)}</div>
       ))}
       {gap && (
         <div className="mb-6 flex justify-center border-y border-line py-2">

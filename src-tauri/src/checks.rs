@@ -553,7 +553,16 @@ pub async fn checks_running(webview: Webview, project: String, chat: Option<Stri
     attach::main_only(&webview)?;
     store::project(&project).ok_or("This project is no longer in the app.")?;
     let chat = store::workspace(&project, chat.as_deref())?.1;
-    update(&project, |data, _| (running_names(data, &chat), false))
+    let mut names = update(&project, |data, _| (running_names(data, &chat), false))?;
+    names.extend(crate::chat::autocheck::starting(&project));
+    Ok(names)
+}
+
+/// The result of this check for the files as they are now, when it passed.
+pub(crate) async fn passed(chat: &str, name: &str) -> Option<String> {
+    let project = store::chat_project(chat)?;
+    refresh(project, Some(chat.into()), None).await.ok()?.into_iter()
+        .find(|run| run["name"] == name && run["state"] == "passed").and_then(|run| run["id"].as_str().map(str::to_owned))
 }
 
 fn running_names(data: &Data, chat: &Option<String>) -> Vec<String> {
@@ -786,6 +795,7 @@ mod tests {
             chat.clone(), &project, "Check worktree", crate::accounts::DEFAULT,
             store::ChatWorktree {
                 root: checkout_path.clone(), path: checkout_path, branch: "worktree".into(), base: String::new(),
+                ..Default::default()
             },
         ).unwrap();
         actions::tests::seed_for(&fixture, &project);
@@ -873,7 +883,7 @@ mod tests {
             fs::create_dir_all(&checkout).unwrap();
             let checkout = checkout.canonicalize().unwrap().to_str().unwrap().to_owned();
             store::create_worktree_chat(chat.clone(), &project, title, crate::accounts::DEFAULT,
-                store::ChatWorktree { root: checkout.clone(), path: checkout, branch: title.into(), base: String::new() },
+                store::ChatWorktree { root: checkout.clone(), path: checkout, branch: title.into(), base: String::new(), ..Default::default() },
             ).unwrap();
             chat
         };

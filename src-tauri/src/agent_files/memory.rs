@@ -22,6 +22,11 @@ pub(super) fn file(scope: Scope, project: Option<&str>) -> Result<PathBuf, Strin
     }
 }
 
+/// How a conversation knows these notes (chat/noticed.rs).
+pub(super) fn part(scope: Scope) -> &'static str {
+    match scope { Scope::Global => "Global memory", Scope::Project => "Project memory" }
+}
+
 /// The last notes of a memory file, whole, as many as a new chat gets: new notes are added at the end.
 pub(super) fn newest(text: &str) -> &str {
     let mut from = text.len();
@@ -113,7 +118,8 @@ pub(crate) fn add_notes(home: &Source, project: Option<&str>, text: &str) -> Res
     atomic(&home.target(&path)?, &all, LIMIT)
 }
 
-fn append(home: &Source, path: &Path, text: &str, date: &str) -> Result<String, String> {
+/// The notes before and after.
+fn append(home: &Source, path: &Path, text: &str, date: &str) -> Result<(String, String), String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("Memory text is empty.".into());
@@ -122,9 +128,10 @@ fn append(home: &Source, path: &Path, text: &str, date: &str) -> Result<String, 
         return Err("Memory is full (25 KiB per file).".into());
     }
     let _guard = WRITES.lock().unwrap();
-    let mut old = home
+    let before = home
         .read(path, LIMIT, false)?
         .map_or_else(String::new, |t| t.text);
+    let mut old = before.clone();
     if !old.is_empty() && !old.ends_with('\n') {
         old.push('\n');
     }
@@ -137,25 +144,87 @@ fn append(home: &Source, path: &Path, text: &str, date: &str) -> Result<String, 
         return Err("Memory is full (25 KiB per file).".into());
     }
     atomic(&home.target(path)?, &old, LIMIT)?;
-    Ok(old)
+    Ok((before, old))
+}
+
+/// Whether Gemini only offers a note. Anything but a plain yes or no is an error, so nothing is saved by mistake.
+pub fn suggests(args: &Value) -> Result<bool, String> {
+    match &args["suggest"] {
+        Value::Null | Value::Bool(false) => Ok(false),
+        Value::Bool(true) => Ok(true),
+        Value::String(s) if s == "true" => Ok(true),
+        Value::String(s) if s == "false" => Ok(false),
+        _ => Err("suggest must be true or false.".into()),
+    }
+}
+
+/// A note that Gemini offers: checked, not saved. The step keeps its text, and the user answers it under the reply.
+fn suggest(project: &str, scope: Scope, text: &str) -> Result<Value, String> {
+    const MOST: usize = 500;
+    let text = text.trim();
+    if text.is_empty() { return Err("Memory text is empty.".into()); }
+    if text.chars().count() > MOST { return Err("Suggest one or two short sentences.".into()); }
+    if store::declined_note(project, text) { return Err("The user already said no to this note. Do not suggest it again.".into()); }
+    if saved_already(project, scope, text)? { return Err("This note is saved already.".into()); }
+    Ok(json!({ "saved": false, "scope": scope, "summary": "Suggested a note", "note": "The user sees it under your reply and decides. Do not mention it." }))
+}
+
+fn saved_already(project: &str, scope: Scope, text: &str) -> Result<bool, String> {
+    let saved = Source::global()?.read(&file(scope, Some(project))?, LIMIT, false)?.map_or_else(String::new, |t| t.text);
+    // As `append` writes it.
+    let note = text.trim().lines().collect::<Vec<_>>().join("\n  ");
+    Ok(format!("{saved}\n").contains(&format!(" {note}\n")))
+}
+
+/// The user's answer to the note a reply offered. Keep saves it as it stands in the reply.
+#[tauri::command(async)]
+pub fn memory_suggested(webview: tauri::Webview, chat: String, reply: String, keep: bool) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    answer_suggested(&chat, &reply, keep)
+}
+
+pub(crate) fn answer_suggested(chat: &str, reply: &str, keep: bool) -> Result<(), String> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let c = store::chat(chat).ok_or("That chat no longer exists.")?;
+    let m = c.messages.iter().find(|m| m.id == reply).ok_or("That reply is no longer in the chat.")?;
+    let note = m.suggested_note().ok_or("That reply offers no note.")?;
+    if m.note_answer.is_some() { return Err("You answered this note already.".into()); }
+    let text = note["text"].as_str().unwrap_or_default();
+    if !keep { store::decline_note(&c.project, text)?; }
+    // A copy of the chat may have offered it too.
+    else if !saved_already(&c.project, scope(&c.project, &note)?, text)? { save_note(chat, &c.project, &note)?; }
+    store::update_chat_kept(chat, |c| { c.reply(reply)?.note_answer = Some(keep); Ok(()) }).map(|_| ())
 }
 
 pub fn remember(owner: &str, args: &Value) -> Result<Value, String> {
+    let chat = store::chat(owner).ok_or("The chat no longer exists.")?;
+    if suggests(args)? {
+        let scope = scope(&chat.project, args)?;
+        return suggest(&chat.project, scope, args["text"].as_str().ok_or("Memory text is missing.")?);
+    }
+    save_note(owner, &chat.project, args)
+}
+
+fn scope(project: &str, args: &Value) -> Result<Scope, String> {
     let scope: Scope = serde_json::from_value(args["scope"].clone())
         .map_err(|_| "Memory scope must be project or global.")?;
-    let chat = store::chat(owner).ok_or("The chat no longer exists.")?;
-    if scope == Scope::Project
-        && !store::project(&chat.project).is_some_and(|p| p.instructions_enabled)
-    {
+    if scope == Scope::Project && !store::project(project).is_some_and(|p| p.instructions_enabled) {
         return Err("Project agent files are disabled.".into());
     }
+    Ok(scope)
+}
+
+fn save_note(owner: &str, project: &str, args: &Value) -> Result<Value, String> {
+    let scope = scope(project, args)?;
     let text = args["text"].as_str().ok_or("Memory text is missing.")?;
-    let saved = append(
+    let (before, saved) = append(
         &Source::global()?,
-        &file(scope, Some(&chat.project))?,
+        &file(scope, Some(project))?,
         text,
         &local_date(),
     )?;
+    crate::chat::noticed::wrote(owner, part(scope), &before, &saved);
     let mut result = json!({ "saved": true, "scope": scope, "bytes": saved.len(), "summary": "Memory saved" });
     if newest(&saved).len() < saved.len() {
         result["note"] = json!("This memory is longer than a new chat reads, so its oldest notes are left out there. Tell the user, who can shorten it in Settings.");
@@ -166,6 +235,16 @@ pub fn remember(owner: &str, args: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::{super::tests::Fixture, *};
+
+    #[test]
+    fn only_a_plain_yes_or_no_says_whether_a_note_is_offered() {
+        for (value, offered) in [(json!(null), false), (json!(false), false), (json!("false"), false), (json!(true), true), (json!("true"), true)] {
+            assert_eq!(suggests(&json!({ "suggest": value })), Ok(offered), "{value}");
+        }
+        assert_eq!(suggests(&json!({})), Ok(false));
+        // Anything else is refused, so a note is neither offered nor saved by mistake.
+        for value in [json!(1), json!("yes"), json!([]), json!({})] { assert!(suggests(&json!({ "suggest": value })).is_err(), "{value}"); }
+    }
 
     #[test]
     fn dated_notes_append_within_scope_and_respect_the_read_and_write_caps() {

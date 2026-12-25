@@ -10,7 +10,7 @@
 //        answer: allow | deny | plan (switch to Plan when the first approval shows)
 //        mode:   plan | ask | accept_edits | auto | full_access (picked before sending)
 //   node scripts/smoke.mjs shot <out.png> [width height]       screenshot the app window
-//   node scripts/smoke.mjs second '<prompt>' <mode>            while a `send` runs: a second new chat in the same project
+//   node scripts/smoke.mjs second '<prompt>' <mode> [project]  while a `send` runs: a second new chat, in the open project or the named one
 //        through the hollow host (debug builds with PROGRAVITY_EXPERIMENT and a spare relay entry).
 //        Waits for its end (PROGRAVITY_CUTOFF, default 300 s) and prints its saved reply and steps.
 // Options for send/follow, as environment variables:
@@ -69,7 +69,7 @@ try {
     { cause: err },
   );
 }
-const main = targets.find(t => t.type === 'page' && /^(?:https?:\/\/tauri\.localhost|tauri:\/\/localhost)(?:\/|$)/.test(t.url) && !/[?&]view=tray(?:&|$)/.test(t.url));
+const main = targets.find(t => t.type === 'page' && /^(?:https?:\/\/tauri\.localhost|tauri:\/\/localhost)(?:\/|$)/.test(t.url) && !/[?&]view=(?:tray|ask)(?:&|$)/.test(t.url));
 if (!main) {
   console.error(`App window not found on DevTools port 127.0.0.1:${PORT} (no tauri.localhost page target). ${devtoolsHint}`);
   process.exit(1);
@@ -100,31 +100,33 @@ async function pickMode(mode) {
 if (cmd === 'eval') console.log(JSON.stringify(await ev(a), null, 1));
 
 if (cmd === 'second') {
-  if (!a?.trim() || !MODES.includes(b)) throw new Error('Usage: second <prompt> <plan|ask|accept_edits|auto|full_access>');
+  if (!a?.trim() || !MODES.includes(b)) throw new Error('Usage: second <prompt> <plan|ask|accept_edits|auto|full_access> [project name]');
   const t0 = Date.now();
   const r = await ev(`new Promise(async (ok, fail) => {
     const s = progravity.state();
-    const project = s.projects.find(p => p.id === s.project)?.id;
-    if (!project) return fail(new Error('No project is open'));
+    const name = ${JSON.stringify(c ?? null)};
+    const project = s.projects.find(p => (name ? p.name === name : p.id === s.project))?.id;
+    if (!project) return fail(new Error(name ? 'No project has that name' : 'No project is open'));
     let turn = null;
     const ended = new Set();
     const timer = setTimeout(() => fail(new Error('No end within ${cutoff / 1000} s')), ${cutoff});
     const done = () => { clearTimeout(timer); unlisten(); ok(turn); };
     const unlisten = await window.__TAURI__.event.listen('chat', e => {
       if (!e.payload.done) return;
-      if (e.payload.turn === turn?.turn) done(); else ended.add(e.payload.turn);
+      // By its chat: in a folder where another chat works it waits for its copy first, and has no turn yet.
+      if (e.payload.chat === turn?.chat) done(); else ended.add(e.payload.chat);
     });
     try {
       turn = await window.__TAURI__.core.invoke('chat_send', { chat: null, project, text: ${JSON.stringify(a)},
         mode: s.choice.mode ?? null, level: s.choice.level ?? null, permission: ${JSON.stringify(b)}, files: null });
     } catch (e) { clearTimeout(timer); unlisten(); return fail(new Error(String(e))); }
-    if (ended.has(turn.turn)) done();
+    if (ended.has(turn.chat)) done();
   })`);
   const chat = await ev(`window.__TAURI__.core.invoke('chat_get', { id: ${JSON.stringify(r.chat)} })`);
   const reply = chat.messages.at(-1);
   console.log(JSON.stringify({ seconds: Math.round((Date.now() - t0) / 1000), url: chat.url,
     steps: (reply.tools ?? []).map(t => `${t.name} | ${t.ok ? 'ok' : 'failed'} | ${t.summary}`),
-    reply: JSON.stringify(reply.blocks ?? reply.text).slice(0, 400), error: reply.error ?? null }, null, 1));
+    reply: JSON.stringify(reply.blocks ?? reply.text).slice(0, 400), apart: reply.apart ?? null, error: reply.error ?? null }, null, 1));
   const blocks = reply.blocks ?? [];
   const plain = blocks.length <= 2 && blocks.every(b => b.t === 'p' && b.c.every(s => !s.code && !s.href));
   if (reply.error || reply.role !== 'gemini' || !blocks.length ||

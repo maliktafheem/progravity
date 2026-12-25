@@ -217,6 +217,7 @@ async fn change_profile(app: &AppHandle, conn: &server::Shared, id: Option<&str>
     let mut guards = Vec::new();
     let _window_change = WINDOW_CHANGE.lock().await;
     for page in gemini::Page::all() { guards.push(chat::engine_lock(page).lock().await); }
+    let _beside = chat::beside::all().await;
     crate::connect::status(app, "switching Google account");
     gemini::close_pages(app).await?;
     let result = conn.lock().unwrap().activate(id, next);

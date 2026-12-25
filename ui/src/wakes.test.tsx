@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // Background work (chat/wake.rs): the strip, the app's line in the thread, a result that waits, the setting, and a goal.
 import { afterEach, describe, expect, it } from 'vitest';
-import { askView, recallLast, spokenOf, stepArg } from './logic';
+import { announcement, askView, recallSent, spokenOf, stepArg, type Spoken } from './logic';
 import { harnessTask } from './harness';
 import type { GoalRun } from './goal';
 import type { Chat, Message, Wakes } from './tauri';
@@ -72,8 +72,41 @@ describe('background work in the chat', () => {
 
   it('is not what the user last wrote', () => {
     const messages: Message[] = [{ role: 'user', text: 'Build it' }, { role: 'gemini' }, { role: 'user', text: 'From the app', wake: [{ text: 'It ended.' }] }];
-    expect(recallLast(messages, '')).toBe('Build it');
+    expect(recallSent(messages, '', 1)).toBe('Build it');
     expect(harnessTask(messages)).toBe('Build it');
+  });
+});
+
+describe('a reply that ran out of steps with its plan open', () => {
+  const p = (s: string) => ({ t: 'p' as const, c: [{ s }] });
+  const said = (id: string, s: string): Message => ({ id, role: 'gemini', time: 1000, done: 61_000, tools: [{ name: 'read_file', args: { path: `${id}.ts` }, ok: true, summary: '3 lines' }], segments: { work: [{ tool: 0 }], answer: [p(s)] }, blocks: [p(s)] });
+  const on: Message = { role: 'user', text: 'x', wake: [{ text: 'The reply ran out of steps with its plan still open.', plan: true }] };
+  const answers = () => [...document.querySelectorAll('#thread [data-answer]')].map(e => e.textContent);
+
+  it('folds with its words once Gemini goes on, and the last reply has the answer', async () => {
+    const { store } = await open('?s=chat');
+    const show = async (messages: Message[], w: Record<string, Wakes>) => { store.useApp.setState({ running: null, live: null, messages: [{ role: 'user', text: 'Do it' }, ...messages], wakes: w }); await settle(); };
+    // The next one is on its way: nothing is finished.
+    await show([said('r1', 'Half is done.')], { c1: wakes({ pending: true, plan: true }) });
+    expect(answers()).toEqual([]);
+    expect(document.querySelector('#thread [data-fold]')!.getAttribute('aria-expanded')).toBe('false');
+    expect(document.getElementById('thread')!.textContent).not.toMatch(/cut off|closed before/i);
+    expect(spokenOf(store.useApp.getState()).goesOn).toBe(true);
+    // It waits for the user: what Gemini said so far shows, with what it waits for.
+    await show([said('r1', 'Half is done.')], { c1: wakes({ pending: true, plan: true, held: 'usage' }) });
+    expect(answers()).toEqual(['Half is done.']);
+    expect(waits()!.textContent).toContain("The rest of Gemini's plan waits until it resets, or for you.");
+    expect(spokenOf(store.useApp.getState()).goesOn).toBe(false);
+    await show([said('r1', 'Half is done.'), on, said('r2', 'All of it is done.')], {});
+    expect(answers()).toEqual(['All of it is done.']);
+    await click(document.querySelector<HTMLElement>('#thread [data-fold]'));
+    expect(document.getElementById('thread')!.textContent).toContain('Half is done.');
+  });
+
+  it('is not announced as finished', () => {
+    const at = (o: Partial<Spoken>): Spoken => ({ chat: 'c1', turn: 1, running: false, asks: 0, waits: false, error: null, ...o });
+    expect(announcement(at({ running: true }), at({ goesOn: true }))).toBeNull();
+    expect(announcement(at({ running: true }), at({}))).toBe('Gemini finished.');
   });
 });
 

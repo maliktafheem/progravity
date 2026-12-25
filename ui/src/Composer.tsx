@@ -4,11 +4,13 @@ import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, typ
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Popover } from '@base-ui/react/popover';
-import { ArchiveRestore, ArrowDown, ArrowUp, AtSign, Check, ChevronDown, GitFork, Info, ListPlus, ListTodo, MessageSquareText, Paperclip, Plus, RotateCcw, Shrink, Square, SquareSlash, SquareTerminal, Target, X } from 'lucide-react';
+import { ClipboardList, FolderGit2, ArchiveRestore, ArrowDown, ArrowUp, AtSign, Check, ChevronDown, GitFork, Info, ListPlus, ListTodo, ChevronRight, MessageCircleQuestion, MessageSquareText, MessageSquareQuote, Paperclip, Plus, RotateCcw, Shrink, Square, SquareSlash, SquareTerminal, Target, X } from 'lucide-react';
 import type { Perm } from './tauri';
-import { elapsed, enterSends, fileKind, fileSize, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, permTone, PERMS, planLine, recallLast, resetText, resetTime, sendChoice, tokenCount, waitingChats } from './logic';
-import { boxPerm, cancelMediaGen, confirmMediaGen, dismissUndoToast, goToRunning, holdsDraft, MAX_FILES, modelMenuOpened, openCommand, openGoalSetup, openHandoffDialog, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, toggleBangEntry, useApp } from './store';
-import { besideAgents } from './beside';
+import { AsideCard } from './Aside';
+import { elapsed, forYou, enterSends, fileKind, fileSize, findChat, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, permTone, PERMS, planLine, recallSent, resetText, resetTime, sendChoice, styleName, tokenCount, waitingChats } from './logic';
+import { boxPerm, chatCopyBack, dropChatCopy, openProjectFolder, worksIn, cancelMediaGen, isAsideCommand, openAside, confirmMediaGen, loadStyles, setStyle, styleOf, dismissUndoToast, goToRunning, holdsDraft, MAX_FILES, modelMenuOpened, openCommand, openGoalSetup, openHandoffDialog, openPaste, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, takePaste, toggleBangEntry, useApp } from './store';
+import { foldsPaste, markAt, marksIn } from './pastes';
+import { besideAgents, waitsForReply } from './beside';
 import { GoalProgressBar, GoalSetupCard } from './GoalBar';
 import { QueueList } from './Input';
 import { PickerList, usePicker } from './Picker';
@@ -19,7 +21,7 @@ import { BarRow, Button, cx, IconButton, StatusMark, Tip } from './ui';
 
 const trigger = 'inline-flex h-[30px] min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2 text-sm text-text-2 transition-colors hover:bg-fill hover:text-text data-popup-open:bg-nav data-popup-open:text-text disabled:opacity-45';
 
-export function MenuPopup({ children, label, side = 'top', align = 'start', finalFocus }: { children: ReactNode; label: string; side?: 'top' | 'bottom'; align?: 'start' | 'end'; finalFocus?: ComponentProps<typeof Menu.Popup>['finalFocus'] }) {
+export function MenuPopup({ children, label, side = 'top', align = 'start', finalFocus }: { children: ReactNode; label: string; side?: 'top' | 'bottom' | 'right'; align?: 'start' | 'end'; finalFocus?: ComponentProps<typeof Menu.Popup>['finalFocus'] }) {
   return (
     <Menu.Portal>
       <Menu.Positioner side={side} align={align} sideOffset={8} className="z-50 outline-none">
@@ -122,10 +124,47 @@ export function Choice({ value, label, hint, icon, disabled, detail, closeOnClic
   );
 }
 
+/** How Gemini answers here. The app's three styles and the user's own. */
+function StyleChoices() {
+  const { style, styles } = useApp(useShallow(s => ({ style: styleOf(s), styles: s.styles })));
+  useEffect(() => { void loadStyles(); }, []);
+  return (
+    <>
+      <Menu.RadioGroup value={style ?? ''} onValueChange={v => void setStyle((v as string) || null)}>
+        <Choice value="" label="Normal" hint="No style" />
+        {styles?.map(s => <Choice key={s.name} value={s.name} label={styleName(s.name)} hint={s.description ?? undefined} />)}
+        {style && styles && !styles.some(s => s.name === style) && <Choice value={style} label={style} hint="Its file is gone, so it does nothing" disabled />}
+      </Menu.RadioGroup>
+      <Menu.Item className="menu-item mt-1 border-t border-line" onClick={() => openSettings('instructions', 'Answer styles')}>
+        <span className="col-start-2 min-w-0">Write your own…</span>
+      </Menu.Item>
+    </>
+  );
+}
+
+/** Stands beside the mode while the chat has a style, so that it is never a surprise. */
+function StyleMenu() {
+  const style = useApp(styleOf);
+  if (!style) return null;
+  return (
+    <Menu.Root>
+      <Tip label={`Answer style: ${styleName(style)}`}>
+        <Menu.Trigger data-style-menu aria-label={`Answer style: ${styleName(style)}`} className={trigger}>
+          <MessageSquareQuote size={14} className="shrink-0" />
+          <span className="max-w-[120px] truncate @max-md:sr-only">{styleName(style)}</span>
+          <ChevronDown size={13} className="text-muted" />
+        </Menu.Trigger>
+      </Tip>
+      <MenuPopup label="How Gemini answers"><StyleChoices /></MenuPopup>
+    </Menu.Root>
+  );
+}
+
 /** What can go into a message, and the ways to write one that are not visible from an empty box. */
 function AddMenu({ box, full, here }: { box: RefObject<HTMLTextAreaElement | null>; full: boolean; here: boolean }) {
+  const style = useApp(styleOf), chat = useApp(s => !!s.chat);
   // A mark goes into the message with the cursor behind it, as if typed: the picker opens by itself.
-  const into = useRef<number | 'goal' | null>(null);
+  const into = useRef<number | 'goal' | 'aside' | null>(null);
   const type = (mark: '@' | '/' | '!') => {
     const text = useApp.getState().draft;
     const next = mark === '@' ? `${text}${text && !/\s$/.test(text) ? ' ' : ''}@` : mark + text;
@@ -140,6 +179,7 @@ function AddMenu({ box, full, here }: { box: RefObject<HTMLTextAreaElement | nul
       <MenuPopup label="Add to the message" finalFocus={() => {
         const at = into.current, el = box.current;
         if (at === 'goal') return document.getElementById('goal-objective');
+        if (at === 'aside') return document.getElementById('aside') ?? false;
         if (at === null || !el) return true;
         requestAnimationFrame(() => el.setSelectionRange(at, at));
         return el;
@@ -163,6 +203,17 @@ function AddMenu({ box, full, here }: { box: RefObject<HTMLTextAreaElement | nul
           <Target size={14} className="mt-0.5 text-muted" />
           <span className="min-w-0">Work toward a goal…<span className="block text-xs text-muted">Gemini goes on by itself until it is met</span></span>
         </Menu.Item>
+        <Menu.Item className="menu-item" disabled={!chat} onClick={() => { into.current = 'aside'; void openAside(); }}>
+          <MessageCircleQuestion size={14} className="mt-0.5 text-muted" />
+          <span className="min-w-0">Ask a side question…<span className="block text-xs text-muted">{chat ? 'Also while Gemini works. Not added to the chat' : 'Once this chat has begun'}</span></span>
+        </Menu.Item>
+        <Menu.SubmenuRoot>
+          <Menu.SubmenuTrigger data-style-choice className="menu-item">
+            <MessageSquareQuote size={14} className="mt-0.5 text-muted" />
+            <span className="flex min-w-0 items-center justify-between gap-3">Answer style<span className="flex items-center gap-1 text-xs text-muted">{style ? styleName(style) : 'Normal'}<ChevronRight size={13} /></span></span>
+          </Menu.SubmenuTrigger>
+          <MenuPopup label="How Gemini answers" side="right"><StyleChoices /></MenuPopup>
+        </Menu.SubmenuRoot>
       </MenuPopup>
     </Menu.Root>
   );
@@ -200,26 +251,36 @@ function ModeMenu() {
  *  scrolled away. */
 function AskPill() {
   const { approval, chat, running, messages, request, asks } = useApp(useShallow(s => ({
-    approval: waitingChats([], s.running, s.live).length > 0, chat: s.chat, running: s.running, messages: s.messages, request: s.input?.request, asks: (s.chat && s.asks[s.chat]?.length) || 0,
+    approval: waitingChats([], s.running, s.live, {}, s.others).length > 0, chat: s.chat, running: s.running, messages: s.messages, request: s.input?.request, asks: (s.chat && s.asks[s.chat]?.length) || 0,
   })));
   const [away, setAway] = useState(false);
   const plan = !!request && request.staged == null;
   const open = plan || asks > 0;
-  // Checked again whenever the thread changes (a chat's messages arrive after it opens) and on any
-  // scroll: the thread element itself is replaced when a chat opens.
+  // Watch whether the waiting card stays inside the thread viewport via IntersectionObserver (zero scroll-event reflows).
   useEffect(() => {
-    const check = () => {
-      if (!approval && !open) return setAway(false);
-      const th = document.getElementById('thread');
-      const card = th?.querySelector('[data-ask]');
-      if (!th || !card || (approval && !open && chat !== running)) return setAway(true);
+    if (!approval && !open) { setAway(false); return; }
+    const th = document.getElementById('thread');
+    const card = th?.querySelector('[data-ask]');
+    if (!th || !card || (approval && !open && chat !== running)) { setAway(true); return; }
+    const measure = () => {
       const t = th.getBoundingClientRect(), c = card.getBoundingClientRect();
       setAway(c.bottom < t.top + 40 || c.top > t.bottom - 40);
     };
-    check();
-    document.addEventListener('scroll', check, { capture: true, passive: true });
-    window.addEventListener('resize', check);
-    return () => { document.removeEventListener('scroll', check, { capture: true }); window.removeEventListener('resize', check); };
+    measure();
+    if (typeof IntersectionObserver === 'function') {
+      const io = new IntersectionObserver(
+        entries => {
+          const e = entries[0];
+          if (e) setAway(!e.isIntersecting);
+        },
+        { root: th, rootMargin: '-40px 0px -40px 0px', threshold: 0 },
+      );
+      io.observe(card);
+      return () => io.disconnect();
+    }
+    th.addEventListener('scroll', measure, { passive: true });
+    window.addEventListener('resize', measure);
+    return () => { th.removeEventListener('scroll', measure); window.removeEventListener('resize', measure); };
   }, [approval, open, asks, chat, running, messages]);
   if (!away) return null;
   const go = async () => {
@@ -279,6 +340,29 @@ function RunningCommands() {
       ))}
       {running.length > shown.length && <p className="pb-2 pl-10 text-xs text-muted">and {running.length - shown.length} more; each has its step in the conversation</p>}
     </section>
+  );
+}
+
+/** The open chat works in a copy of the project, because another chat works in the folder, or its changes are still
+ *  there and wait for the user (chat/apart.rs). */
+function CopyLine() {
+  const { chat, project, copy, works } = useApp(useShallow(s => ({ chat: s.chat, project: s.project, copy: findChat(s, s.chat)?.copy, works: worksIn(s, s.chat) || !!s.input?.queue.length })));
+  const [asks, setAsks] = useState(false);
+  useEffect(() => setAsks(false), [chat, works]);
+  if (!copy || !chat || !project) return null;
+  const files = copy.settles.length > 3 ? `${copy.settles.slice(0, 2).join(', ')} and ${copy.settles.length - 2} more` : copy.settles.join(', ');
+  if (works) return (
+    <BarRow data-copy="works" mark={<FolderGit2 size={14} />}>
+      {files ? `The changes of this chat clash with the project in ${files}. Gemini settles that in its own copy.` : 'This chat works in its own copy of the project, because another one works in the folder. Its changes come back at the end.'}
+    </BarRow>
+  );
+  return (
+    <BarRow data-copy="kept" mark={<StatusMark status="you" />} actions={asks
+      ? <><Button className="btn-sm" onClick={() => { setAsks(false); void dropChatCopy(chat); }}>Delete the copy</Button><Button variant="ghost" className="btn-sm" onClick={() => setAsks(false)}>Keep it</Button></>
+      : <><Button variant="primary" className="btn-sm" onClick={() => void chatCopyBack(chat)}>Bring them back</Button><Button variant="ghost" className="btn-sm" onClick={() => void openProjectFolder(project, chat)}>Open its folder</Button><Button variant="ghost" className="btn-sm" onClick={() => setAsks(true)}>Delete the copy</Button></>}>
+      <span className="text-text">{asks ? 'Delete the copy, with every change in it? This cannot be undone.' : 'The changes of this chat are still in its own copy, not in the project.'}</span>
+      {!asks && copy.why && <span className="block text-muted">{forYou(copy.why)}</span>}
+    </BarRow>
   );
 }
 
@@ -439,7 +523,8 @@ function ContextRing() {
 
 /** Pending inline `!` shell outputs, and text taken over from GitHub, queued to attach to the next prompt. */
 function PendingBangs() {
-  const items = useApp(s => s.pendingBangs);
+  // What Gemini has read waits for nothing: only its card is still under the reply.
+  const items = useApp(useShallow(s => s.pendingBangs.filter(b => !b.told)));
   if (!items.length) return null;
   const includedCount = items.filter(b => b.included).length;
   const pages = items.some(b => b.page);
@@ -478,7 +563,7 @@ function Comments() {
     requestAnimationFrame(() => document.getElementById(next ? `comment-remove-${next.id}` : 'prompt')?.focus());
   };
   return (
-    <section aria-label="Comments on the changes" className="px-3.5 pt-3">
+    <section aria-label={items.some(c => c.file) ? 'Your comments' : 'Comments on the changes'} className="px-3.5 pt-3">
       <p className="mb-1 flex items-center gap-1.5 text-xs text-muted"><MessageSquareText size={12} />{items.length === 1 ? '1 comment goes' : `${items.length} comments go`} with your next message</p>
       <ul className="flex flex-col gap-1">
         {items.map((c, i) => (
@@ -486,6 +571,42 @@ function Comments() {
             <span className="shrink-0 font-mono text-[12.5px] text-text-2">{c.path.split(/[\\/]/).pop()}:{c.line}{c.removed && ' (removed)'}</span>
             <span className="min-w-0 flex-1 truncate">{c.text}</span>
             <IconButton id={`comment-remove-${c.id}`} label="Remove this comment" className="size-7" onClick={() => remove(i)}><X size={13} /></IconButton>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** Writes over the selection as typing does, so Ctrl+Z takes it back. */
+function insertText(el: HTMLTextAreaElement, text: string) {
+  el.focus();
+  if (document.execCommand?.(text ? 'insertText' : 'delete', false, text)) return;
+  const [from, to] = [el.selectionStart, el.selectionEnd];
+  setDraft(el.value.slice(0, from) + text + el.value.slice(to));
+  requestAnimationFrame(() => el.setSelectionRange(from + text.length, from + text.length));
+}
+
+/** The long pastes that stand as marks in the message: each can be read, put into the box in full, or dropped. */
+function Pasted() {
+  const { draft, pastes } = useApp(useShallow(s => ({ draft: s.draft, pastes: s.pastes })));
+  const [open, setOpen] = useState<number | null>(null);
+  const marks = marksIn(draft, pastes);
+  if (!marks.length) return null;
+  return (
+    <section aria-label="Pasted text" className="px-3.5 pt-3">
+      <ul className="flex flex-col gap-1">
+        {marks.map(m => (
+          <li key={m.n} className="rounded-lg bg-fill">
+            <div className="flex h-8 items-center gap-2 pr-0.5 pl-2.5 text-sm">
+              <ClipboardList size={13} className="shrink-0 text-muted" aria-hidden="true" />
+              <span className="min-w-0 shrink-0 text-text-2">{m.mark.slice(1, -1)}</span>
+              <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-muted">{pastes[m.n].trimStart().split('\n')[0].slice(0, 200)}</span>
+              <Button variant="ghost" className="btn-sm" aria-expanded={open === m.n} onClick={() => setOpen(o => (o === m.n ? null : m.n))}>{open === m.n ? 'Hide' : 'Show'}</Button>
+              <Tip label="Put the whole text into the message box"><button type="button" className="btn btn-ghost btn-sm" onClick={() => { openPaste(m.n, true); document.getElementById('prompt')?.focus(); }}>Unfold</button></Tip>
+              <IconButton label={`Remove pasted text ${m.n}`} className="size-7" onClick={() => { openPaste(m.n, false); document.getElementById('prompt')?.focus(); }}><X size={13} /></IconButton>
+            </div>
+            {open === m.n && <pre tabIndex={0} className="max-h-52 overflow-auto border-t border-line px-3 py-2 font-mono text-[12.5px] leading-[1.5] whitespace-pre-wrap [overflow-wrap:anywhere]">{pastes[m.n]}</pre>}
           </li>
         ))}
       </ul>
@@ -530,8 +651,8 @@ function Attachments() {
 const STOP_AFTER = 400;
 
 export function Composer() {
-  const { draft, talked, running, sending, switching, conn, project, projects, perm, enterOn, chat, files, comments, dragging, attaching, waits, queued, bangBusy, beside } = useApp(useShallow(s => ({
-    queued: s.queue?.items.length ?? 0, beside: s.running ? null : besideAgents(s.queue, s.chat, boxPerm(s)),
+  const { draft, talked, running, sending, switching, conn, project, projects, perm, enterOn, chat, files, comments, dragging, attaching, waits, queued, bangBusy, beside, behind } = useApp(useShallow(s => ({
+    queued: s.queue?.items.filter(q => !s.queue!.holds || q.chat === s.chat).length ?? 0, beside: s.running && !(s.queue?.holds && s.running !== s.chat) ? null : besideAgents(s.queue, s.chat, boxPerm(s)), behind: waitsForReply(s, boxPerm(s)),
     draft: s.draft, talked: s.messages.length > 0, running: s.running, sending: s.sending, switching: s.switching, conn: s.conn, project: s.project, waits: holdsDraft(s),
     projects: s.projects, perm: boxPerm(s), enterOn: s.enterSends, chat: s.chat, files: s.attachments.length, comments: s.comments.filter(c => ownComment(c, s)).length, dragging: s.dragging, attaching: s.attaching, bangBusy: s.bangBusy,
   })));
@@ -541,6 +662,9 @@ export function Composer() {
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
+    // Chromium/WebView2 natively sizes the textarea via CSS `field-sizing: content`, avoiding
+    // synchronous `scrollHeight` reflow on every keystroke; keep JS fallback for engines without it.
+    if (typeof CSS !== 'undefined' && CSS.supports?.('field-sizing', 'content')) return;
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 260) + 'px';
   }, [draft]);
@@ -553,33 +677,44 @@ export function Composer() {
   const stopFrom = useRef(0);
   useLayoutEffect(() => { stopFrom.current = here ? performance.now() + STOP_AFTER : 0; }, [here]);
   const typed = !!draft.trim();
-  const bangMode = !here && draft.trimStart().startsWith('!');
+  const bangMode = draft.trimStart().startsWith('!');
   // While Gemini works here, comments alone can steer it or wait in the queue too.
   const steerable = typed || comments > 0;
+  const bangReady = !!draft.trim().slice(1).trim();
   const ready = conn === 'connected';
-  // Gemini works in another chat, messages already wait, or subagents work that this one cannot go beside
-  // (another chat's, or in another mode): it joins the queue.
-  const queues = !bangMode && ((isRunning && !here) || queued > 0 || beside === 'mode' || beside === 'other');
+  // Gemini works in another chat that this one cannot go beside, messages already wait, or subagents work that
+  // it cannot go beside (another chat's, or in another mode): it joins the queue.
+  const queues = !bangMode && (behind || queued > 0 || beside === 'mode' || beside === 'other');
   const hold = useApp(s => (s.queue?.paused ? 'you press Continue' : s.queue?.held_until ? `the usage limit resets, ${resetTime(s.queue.held_until)}` : null));
   const waitsFor = beside === 'mode' ? 'the subagents are done' : beside === 'other' ? 'another chat’s subagents are done' : hold ?? 'Gemini is free';
-  const canSend = !sending && !bangBusy && (here || (!attaching && !switching && !waits && !!project && (bangMode ? !!draft.trim().slice(1).trim() : (!!draft.trim() || files > 0 || comments > 0))));
+  // A message can go into the reply while an own command runs beside it.
+  const canSend = !sending && (here ? !bangMode || (!bangBusy && bangReady)
+    : !bangBusy && !attaching && !switching && !waits && !!project && (bangMode ? bangReady : !!draft.trim() || files > 0 || comments > 0));
   const proj = projects.find(p => p.id === project);
   // Ctrl+Enter always sends; Enter too unless turned off in Settings. While Gemini works, the keys
   // never stop it (only the Stop button does): Enter steers it with the typed message, Tab queues it.
   const onKey = (e: KeyboardEvent) => {
     if (e.nativeEvent.isComposing) return;
     if (picker.onKey(e)) { e.preventDefault(); return; }
-    // Up in an empty box brings back this chat's last sent message (never over a draft).
-    if (e.key === 'ArrowUp' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-      const last = recallLast(useApp.getState().messages, draft);
-      if (last != null) {
+    const plain = !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey, el = box.current;
+    // Up in an empty box brings back this chat's last sent message, and Up again an older one (never over a draft).
+    // Inside a message of several lines the arrows move the cursor first.
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && plain && el && el.selectionStart === el.selectionEnd
+      && (el.selectionStart === 0 || el.selectionStart === draft.length)) {
+      const sent = recallSent(useApp.getState().messages, draft, e.key === 'ArrowUp' ? 1 : -1);
+      if (sent != null) {
         e.preventDefault();
-        setDraft(last);
-        requestAnimationFrame(() => box.current?.setSelectionRange(last.length, last.length));
+        setDraft(sent);
+        requestAnimationFrame(() => box.current?.setSelectionRange(sent.length, sent.length));
         return;
       }
     }
-    if (e.key === 'Tab' && here && typed && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); void sendWhileRunning('queue'); return; }
+    // A folded paste goes as a whole.
+    if ((e.key === 'Backspace' || e.key === 'Delete') && plain && el && el.selectionStart === el.selectionEnd) {
+      const m = markAt(draft, useApp.getState().pastes, el.selectionStart, e.key === 'Backspace');
+      if (m) { e.preventDefault(); el.setSelectionRange(m.from, m.to); insertText(el, ''); return; }
+    }
+    if (e.key === 'Tab' && here && typed && !bangMode && !e.shiftKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); void sendWhileRunning('queue'); return; }
     if (e.key !== 'Enter') return;
     if (enterSends({ ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey }, enterOn)) {
       e.preventDefault();
@@ -588,8 +723,9 @@ export function Composer() {
     }
   };
   const how = enterOn ? 'Enter' : 'Ctrl+Enter';
-  const [label, tip] = here ? ['Tell Gemini now', `Tell Gemini now, with its next step (${how})`]
+  const [label, tip] = isAsideCommand(draft) && chat ? ['Ask at the side', `Ask at the side, not in the chat (${how})`]
     : bangMode ? ['Run local command', bangBusy ? 'The command is running' : `Run it (${how})`]
+    : here ? ['Tell Gemini now', `Tell Gemini now, with its next step (${how})`]
     : queues ? ['Queue', `Goes out when ${waitsFor} (${how})`]
     : ['Send', waits ? 'Goes out once Gemini is ready' : !ready ? 'You can send now: it goes out once Gemini is connected' : `Send (${how})`];
   return (
@@ -612,8 +748,10 @@ export function Composer() {
         <WakeWaits />
         <CompactLine />
         <PlanLine />
+        <CopyLine />
         <QueueList />
         <MediaGenConfirm />
+        <AsideCard />
       </div>
       <form
         data-perm={perm}
@@ -630,11 +768,12 @@ export function Composer() {
         <Attachments />
         <PendingBangs />
         <Comments />
+        <Pasted />
         {bangMode && (
           <div className="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-text-2">
             <SquareTerminal size={14} className="shrink-0 text-accent" aria-hidden="true" />
             <span className="shrink-0 font-medium text-text">Your own shell command</span>
-            <span className="truncate text-muted">It runs in this folder, and Gemini sees its output with your next message.</span>
+            <span className="truncate text-muted">{here ? 'It runs now, beside Gemini. Gemini sees its output with your next message.' : 'It runs in this folder, and Gemini sees its output with your next message.'}</span>
           </div>
         )}
         <label htmlFor="prompt" className="sr-only">Message</label>
@@ -650,7 +789,10 @@ export function Composer() {
           {...picker.field}
           onPaste={e => {
             const pasted = [...e.clipboardData.files];
-            if (pasteAttaches([...e.clipboardData.types], pasted.length)) { e.preventDefault(); void pasteFiles(pasted); }
+            if (pasteAttaches([...e.clipboardData.types], pasted.length)) { e.preventDefault(); void pasteFiles(pasted); return; }
+            const text = e.clipboardData.getData('text/plain');
+            // Your own command runs as it stands.
+            if (!bangMode && foldsPaste(text)) { e.preventDefault(); insertText(e.currentTarget, takePaste(text)); }
           }}
           placeholder={here ? 'Add something while Gemini works' : queues ? `Goes out when ${waitsFor}` : beside === 'now' ? 'Message Gemini now, the subagents work on'
             : talked ? 'Reply, or give the next task' : proj?.plain ? 'Ask anything. Type / for a command' : 'Describe the task. Type @ for a file, / for a command'}
@@ -661,13 +803,14 @@ export function Composer() {
         <div className="flex min-w-0 flex-wrap items-center gap-0.5 px-2 pt-0.5 pb-2">
           <AddMenu box={box} full={files >= MAX_FILES} here={here} />
           <ModeMenu />
+          <StyleMenu />
           {/* One group, so a row that is too short moves it whole and Stop never lands alone at the left. */}
           <span data-send-group className="ml-auto flex min-w-0 items-center gap-0.5">
             {/* The conversation shows nothing of the message yet. */}
             {sending && !isRunning && !queued && <span role="status" data-activity className="flex shrink-0 items-center gap-1.5 px-1.5 text-xs text-text-2"><StatusMark status="work" size={14} />Sending</span>}
             <ModelMenu />
             <ContextRing />
-            {here && steerable && (
+            {here && steerable && !bangMode && (
               <Tip label={typed ? 'Send when this reply ends (Tab)' : 'Send when this reply ends'}>
                 <button type="button" aria-label="Send when this reply ends" onClick={() => void sendWhileRunning('queue')} className={cx(trigger, 'shrink-0')}><ListPlus size={15} /><span className="@max-lg:sr-only">When it ends</span></button>
               </Tip>

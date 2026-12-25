@@ -5,12 +5,47 @@
 use html5ever::tokenizer::{BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer};
 use math_core::{LatexToMathML, MathCoreConfig, MathDisplay};
 use serde_json::{json, Map, Value};
-use std::{cell::RefCell, sync::OnceLock};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::{mpsc, LazyLock, Mutex, OnceLock},
+};
 
 /// Longer formulas stay as their LaTeX source: nobody reads a 16 KB equation, and it bounds the work.
 const MAX_TEX: usize = 16 * 1024;
 const MAX_DEPTH: usize = 40;
 const STACK: usize = 128 << 20;
+const CACHE_CAP: usize = 256;
+
+type MathCacheMap = HashMap<(String, bool), Option<Value>>;
+
+static MATH_CACHE: LazyLock<Mutex<MathCacheMap>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+type MathJob = (String, bool, mpsc::SyncSender<Option<Value>>);
+
+fn deep_worker() -> Option<&'static Mutex<mpsc::Sender<MathJob>>> {
+    static WORKER: OnceLock<Option<Mutex<mpsc::Sender<MathJob>>>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<MathJob>();
+            std::thread::Builder::new()
+                .name("pg-math".into())
+                .stack_size(STACK)
+                .spawn(move || {
+                    while let Ok((latex, block, reply)) = rx.recv() {
+                        let display = if block { MathDisplay::Block } else { MathDisplay::Inline };
+                        let out = converter()
+                            .and_then(|c| c.convert_with_local_state(&latex, display).ok())
+                            .and_then(|res| tree(&res.mathml));
+                        let _ = reply.send(out);
+                    }
+                })
+                .ok()?;
+            Some(Mutex::new(tx))
+        })
+        .as_ref()
+}
 
 fn converter() -> Option<&'static LatexToMathML> {
     static CONVERTER: OnceLock<Option<LatexToMathML>> = OnceLock::new();
@@ -23,6 +58,10 @@ pub fn tex(latex: &str, block: bool) -> Option<Value> {
     let latex = latex.trim();
     if latex.is_empty() || latex.len() > MAX_TEX {
         return None;
+    }
+    let key = (latex.to_owned(), block);
+    if let Some(cached) = MATH_CACHE.lock().unwrap().get(&key).cloned() {
+        return cached;
     }
     // math-core descends recursively before the tokenizer sees its output. Bound both group
     // nesting ({…}, \left…\right, \begin…\end, \sqrt[…]) and chains of commands that take the next
@@ -55,12 +94,24 @@ pub fn tex(latex: &str, block: bool) -> Option<Value> {
         if depth > 24 || chain > 24 { return None; }
     }
     let display = if block { MathDisplay::Block } else { MathDisplay::Inline };
-    let convert = || tree(&converter()?.convert_with_local_state(latex, display).ok()?.mathml);
-    if latex.len() < 256 { return convert(); }
-    // Other forms nest too (\frac1\frac1…, \displaystyle x \displaystyle x …), and a stack that
-    // overflows ends the app. This one holds the deepest formula MAX_TEX allows; only what a formula
-    // uses of it is ever real memory.
-    std::thread::scope(|s| std::thread::Builder::new().stack_size(STACK).spawn_scoped(s, convert).ok()?.join().ok()?)
+    let result = if latex.len() < 256 {
+        converter()
+            .and_then(|c| c.convert_with_local_state(latex, display).ok())
+            .and_then(|res| tree(&res.mathml))
+    } else {
+        // Reuse a single 128 MiB-stack worker thread instead of spawning an OS thread per formula.
+        let worker = deep_worker()?;
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        let sent = worker.lock().unwrap().send((latex.to_owned(), block, rtx)).is_ok();
+        if !sent { return None; }
+        rrx.recv().ok()?
+    };
+    let mut cache = MATH_CACHE.lock().unwrap();
+    if cache.len() >= CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(key, result.clone());
+    result
 }
 
 /// The `<math>` element of math-core's output as nested arrays.

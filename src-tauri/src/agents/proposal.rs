@@ -19,17 +19,19 @@ pub(crate) struct Planned {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_only: bool,
 }
 
 pub(super) fn definition() -> Value {
     json!({
         "name": "propose_agents",
         "title": "Propose subagents",
-        "description": "Show the user the whole list of subagents for a big job before any starts: more than three, or work that takes long. Each has a name of a few words, a self-contained brief, and optionally after (names earlier in the list whose tasks must be done first, because this one needs their result or changes the same files), agent, model and level as in start_agent. The user can leave some out and presses Start, then the app starts them itself. Nothing runs before. End your reply after this call, and do not call start_agent for the same tasks.",
+        "description": "Show the user the whole list of subagents for a big job before any starts: more than three, or work that takes long. Each has a name of a few words, a self-contained brief, and optionally after (names earlier in the list whose tasks must be done first, because this one needs their result or changes the same files), agent, model, level and reads_only as in start_agent. The user can leave some out and presses Start, then the app starts them itself. Nothing runs before. End your reply after this call, and do not call start_agent for the same tasks.",
         "inputSchema": { "type": "object", "required": ["agents"], "properties": { "agents": { "type": "array", "items": {
             "type": "object", "required": ["name", "brief"], "properties": {
                 "name": { "type": "string" }, "brief": { "type": "string" }, "after": { "type": "array", "items": { "type": "string" } },
-                "agent": { "type": "string" }, "model": { "type": "string" }, "level": { "type": "string" } } } } } },
+                "agent": { "type": "string" }, "model": { "type": "string" }, "level": { "type": "string" }, "reads_only": { "type": "boolean" } } } } } },
         "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
     })
 }
@@ -53,7 +55,7 @@ fn parse(info: &chat::RunInfo, args: &Value) -> Result<Vec<Planned>, String> {
         let model = text_arg(item, "model")?.or_else(|| defined.as_ref().and_then(|d| d.model.as_deref()));
         let level = text_arg(item, "level")?.or_else(|| defined.as_ref().and_then(|d| d.level.as_deref()));
         let (model, level) = job_model(&menu, info.choice.as_ref(), model, level)?;
-        list.push(Planned { name, brief, after, agent, model, level });
+        list.push(Planned { name, brief, after, agent, model, level, reads_only: item["reads_only"] == true });
     }
     Ok(list)
 }
@@ -87,7 +89,7 @@ fn start(parent: &str, asked: &Config, mode: Permission, list: &[Planned], keep:
         let p = &list[i];
         // One that was left out is no longer waited for.
         let after = p.after.iter().filter_map(|b| chosen.iter().position(|c| c == b)).map(handle).collect();
-        Job { name: Some(p.name.clone()), definition, mode: p.model.clone(), level: p.level.clone(), after, held, turn, asked: Some(asked.clone()),
+        Job { name: Some(p.name.clone()), definition, mode: p.model.clone(), level: p.level.clone(), after, held, turn, reads_only: p.reads_only, asked: Some(asked.clone()),
             ..Job::queued(handle(at), parent, &project, p.brief.clone(), mode) }
     }).collect();
     let handles: Vec<String> = jobs.iter().map(|j| j.handle.clone()).collect();

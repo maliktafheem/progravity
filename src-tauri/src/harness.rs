@@ -468,6 +468,7 @@ fn read_runs(filter: Option<&str>) -> Result<Vec<Run>, String> {
             if let Some(run) =
                 store::load_critical(&item.path().join("run.json"), |r| valid(r, &pid, &rid))?
             {
+                RUN_PROJECTS.lock().unwrap().insert(run.id.clone(), run.project.clone());
                 runs.push(run);
             }
         }
@@ -476,7 +477,19 @@ fn read_runs(filter: Option<&str>) -> Result<Vec<Run>, String> {
     Ok(runs)
 }
 
+static RUN_PROJECTS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
 fn get(run: &str) -> Result<Run, String> {
+    if let Some(project) = RUN_PROJECTS.lock().unwrap().get(run).cloned() {
+        if id(&project) && id(run) {
+            if let Ok(path) = run_dir(&project, run) {
+                if let Ok(Some(found)) = store::load_critical(&path.join("run.json"), |r| valid(r, &project, run)) {
+                    return Ok(found);
+                }
+            }
+        }
+    }
     read_runs(None)?
         .into_iter()
         .find(|r| r.id == run)
@@ -584,6 +597,7 @@ pub(crate) async fn reserve_account_removal(
 }
 
 fn save(app: &AppHandle, run: &Run) -> Result<(), String> {
+    RUN_PROJECTS.lock().unwrap().insert(run.id.clone(), run.project.clone());
     let path = run_dir(&run.project, &run.id)?.join("run.json");
     let mut run = run.clone();
     run.waiting = None;
@@ -1724,8 +1738,10 @@ pub(crate) fn sandbox_failed(chat: String, error: String) {
         .or_insert_with(|| error.clone());
     tauri::async_runtime::spawn(async move {
         let _guard = CONTROL.lock().await;
+        let mut stop_chats = vec![chat.clone()];
         if let Some(id) = store::chat_harness(&chat) {
             if let Ok(mut run) = get(&id) {
+                stop_chats.extend(run.chats.iter().cloned());
                 if !run.terminal() {
                     run.stage = Stage::Failed { error };
                     if let Err(e) = save(&app, &run) {
@@ -1734,8 +1750,10 @@ pub(crate) fn sandbox_failed(chat: String, error: String) {
                 }
             }
         }
-        if let Some(turn) = chat::running_turn(&chat) {
-            chat::chat_stop(Some(turn));
+        for c in stop_chats {
+            if let Some(turn) = chat::running_turn(&c) {
+                chat::chat_stop(Some(turn));
+            }
         }
     });
 }
@@ -1829,6 +1847,7 @@ fn hidden_attempt_uses_only_its_run_checkout_and_cleanup_preserves_owner_files()
         path,
         branch: String::new(),
         base: run.base.clone(),
+        ..Default::default()
     };
     store::create_managed_chat(
         chat.clone(),

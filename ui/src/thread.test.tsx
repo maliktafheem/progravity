@@ -2,6 +2,8 @@
 // The conversation in the mock. jsdom does no layout, so where the thread scrolls is checked against sizes set here.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
+import { blocksMarkdown } from './logic';
+import type { Block, Message } from './tauri';
 import { button, click, forget, renderApp, settle } from './testing/dom';
 
 let unmount: (() => void) | null = null;
@@ -148,6 +150,9 @@ it('says how many hooks ran and what went wrong, with each run on a click', asyn
   expect(strip().querySelector('summary')!.textContent).toBe('3 hooks ran1 blocked');
   expect([...strip().querySelectorAll('li')].map(li => li.textContent)).toEqual([
     'ranbefore write_filenpm run lint40 ms', 'ranat the end of the replynpm run lint40 ms', 'blockedbefore write_filenpm run lint40 ms']);
+  // One that sent Gemini back to work stopped nothing.
+  await run({ event: 'Stop', tool: null, status: 'blocked' });
+  expect(strip().querySelector('summary')!.textContent).toBe('4 hooks ran1 blocked, 1 sent back');
 });
 
 it('stays at the end when the view gets shorter, and leaves a reader who scrolled away alone', async () => {
@@ -218,4 +223,59 @@ describe('what Gemini is thinking', () => {
     await act(async () => { store.useApp.setState(s => ({ live: { ...s.live!, tools: [{ name: 'generate_image', ok: true, summary: 'still running' }] } })); });
     expect(now()).toBe('Generating image');
   }, 20_000);
+});
+
+describe('next messages that Gemini suggests', () => {
+  const p = (s: string): Block => ({ t: 'p', c: [{ s }] });
+  const said: Message = { id: 'r1', role: 'gemini', blocks: [p('Both files are new.'), { t: 'next', message: 'What now?', items: [{ label: 'Review them', query: 'Review both files for mistakes.' }, { label: 'Write the tests', query: 'Write the tests.' }] }] };
+  const group = () => document.querySelector('[data-suggested]');
+  it('are buttons under the last reply, and a click puts one in the message box without sending it', async () => {
+    const r = await renderApp('?s=chat'); unmount = r.unmount;
+    const sent: unknown[] = [];
+    r.core('chat_start', a => { sent.push(a); });
+    r.store.useApp.setState({ running: null, live: null, draft: '', messages: [{ role: 'user', text: 'Do it' }, said] });
+    await settle();
+    expect(group()!.getAttribute('aria-label')).toBe('What now?');
+    expect([...group()!.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Review them', 'Write the tests']);
+    await click(group()!.querySelector('button'));
+    expect([r.store.useApp.getState().draft, sent]).toEqual(['Review both files for mistakes.', []]);
+    expect(document.activeElement!.id).toBe('prompt');
+    // Another one takes its place, and what the user wrote stays.
+    await click(group()!.querySelectorAll('button')[1]);
+    expect(r.store.useApp.getState().draft).toBe('Write the tests.');
+    r.store.setDraft(' !echo hello');
+    await click(group()!.querySelector('button'));
+    expect(r.store.useApp.getState().draft).toBe(' !echo hello');
+    // Copy has only what Gemini wrote as text.
+    expect(blocksMarkdown(said.blocks as Block[])).toBe('Both files are new.');
+    // Once the chat went on they are of no use.
+    r.store.useApp.setState({ messages: [{ role: 'user', text: 'Do it' }, said, { role: 'user', text: 'Thanks' }, { id: 'r2', role: 'gemini', blocks: [p('Gladly.')] }] });
+    await settle();
+    expect(group()).toBeNull();
+    r.store.useApp.setState({ messages: [{ role: 'user', text: 'Do it' }, said], running: 'c1', turn: 1 });
+    await settle();
+    expect(group()).toBeNull();
+  });
+});
+
+describe('a script of Gemini’s', () => {
+  const row = () => document.querySelector<HTMLElement>('[data-script]')!;
+  it('is one row that opens to its calls, its code and its result', async () => {
+    await open('?s=chat&script');
+    await click([...document.querySelectorAll('[data-fold]')].at(-1)!);
+    expect(row().querySelector('summary')!.textContent).toBe('Ran a scriptDoubles every request timeout and runs the tests6 calls');
+    const steps = [...row().querySelectorAll('ul > li summary')].map(s => s.textContent);
+    expect(steps).toHaveLength(6);
+    expect(steps[1]).toContain('src/api/client.ts');
+    expect(row().textContent).toContain('new_string: \'timeout: 60\'');
+    expect(row().textContent).toContain('Result');
+    expect(document.querySelectorAll('[data-script]')).toHaveLength(1);
+  });
+  it('says so when it did not get to its end', async () => {
+    await open('?s=chat&script=failed');
+    await click([...document.querySelectorAll('[data-fold]')].at(-1)!);
+    expect(row().querySelector('summary')!.textContent).toContain('5 calls, then an error');
+    expect(row().textContent).toContain('You denied this call.');
+    expect(row().textContent).not.toContain('Result');
+  });
 });

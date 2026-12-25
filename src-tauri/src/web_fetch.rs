@@ -210,16 +210,34 @@ fn checked(found: impl Iterator<Item = SocketAddr>) -> Result<Vec<SocketAddr>, S
     Ok(addresses)
 }
 
-/// The first of the checked addresses that takes a connection, since one of a site's addresses can be
-/// dead on some networks. The page is then read from exactly this one (`HttpPage` pins and verifies it).
+/// Happy Eyeballs: race checked addresses concurrently (staggered by 150 ms) so a dead IPv6/IPv4
+/// address never stalls connection setup behind a full sequential timeout.
 async fn reachable(addresses: &[SocketAddr], wait: Duration) -> SocketAddr {
-    let (last, others) = addresses.split_last().expect("a site has an address");
-    for addr in others {
-        if matches!(tokio::time::timeout(wait, tokio::net::TcpStream::connect(addr)).await, Ok(Ok(_))) {
-            return *addr;
+    if addresses.len() == 1 {
+        return addresses[0];
+    }
+    let fallback = *addresses.last().expect("a site has an address");
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, &addr) in addresses.iter().enumerate() {
+        let stagger = Duration::from_millis((idx as u64).saturating_mul(150));
+        set.spawn(async move {
+            if !stagger.is_zero() {
+                tokio::time::sleep(stagger).await;
+            }
+            tokio::time::timeout(wait, tokio::net::TcpStream::connect(addr))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(|_| addr)
+        });
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok(Some(addr)) = res {
+            set.abort_all();
+            return addr;
         }
     }
-    *last // Its own error is the one to report.
+    fallback // Its own error is the one to report.
 }
 
 fn check_address(addr: SocketAddr) -> Result<(), String> {

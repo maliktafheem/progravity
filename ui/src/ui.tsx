@@ -182,15 +182,16 @@ export function Segmented<T extends string>({ value, onChange, items, label }: {
   );
 }
 
-export function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (on: boolean) => void; label: string }) {
+export function Toggle({ checked, onChange, label, disabled }: { checked: boolean; onChange: (on: boolean) => void; label: string; disabled?: boolean }) {
   return (
     <Switch.Root
       data-switch
       checked={checked}
       onCheckedChange={on => onChange(on)}
+      disabled={disabled}
       aria-label={label}
       // Edge and thumb keep 3:1 against the page in both themes (WCAG 1.4.11); on, the track is filled and the thumb is across.
-      className="group relative inline-flex h-5 w-9 shrink-0 before:absolute before:-inset-2 items-center rounded-full border border-control bg-fill px-[3px] transition-colors data-checked:border-you data-checked:bg-you"
+      className="group relative inline-flex h-5 w-9 shrink-0 before:absolute before:-inset-2 items-center rounded-full border border-control bg-fill px-[3px] transition-colors data-checked:border-you data-checked:bg-you data-disabled:opacity-40"
     >
       <Switch.Thumb data-switch-thumb className="size-3 rounded-full bg-control transition-transform data-checked:translate-x-4 data-checked:bg-white" />
     </Switch.Root>
@@ -335,6 +336,11 @@ export function Resizer({ label, value, min, max, reset, grow, target, onChange 
       </span>
     </div>
   );
+}
+
+/** Renders children only in developer mode (`PROGRAVITY_DEVELOPER=1`), without pulling HarnessViews into non-developer bundles. */
+export function IfDeveloper({ children }: { children: ReactNode }) {
+  return useApp(s => s.developer) ? <>{children}</> : null;
 }
 
 /** A line of a diff or of output: a changed one shows its sign in the colour of the change. */

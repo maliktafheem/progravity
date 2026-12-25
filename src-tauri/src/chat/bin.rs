@@ -649,7 +649,7 @@ mod tests {
     #[test]
     fn a_worktree_chat_comes_back_to_the_projects_own_folder() {
         let b = bench();
-        let tree = store::ChatWorktree { root: "r".into(), path: "p".into(), branch: "b".into(), base: "0".into() };
+        let tree = store::ChatWorktree { root: "r".into(), path: "p".into(), branch: "b".into(), base: "0".into(), ..Default::default() };
         store::create_worktree_chat("tree00000000".into(), &b.project, "Isolated", "default", tree).unwrap();
         store::bin_chat("tree00000000").unwrap();
         let back = restore(&["tree00000000".into()]).unwrap();

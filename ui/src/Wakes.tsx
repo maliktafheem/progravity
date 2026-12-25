@@ -31,16 +31,19 @@ export function WakeLine({ news }: { news: WakeNews[] }) {
   );
 }
 
-const HELD: Record<Exclude<NonNullable<Wakes['held']>, 'paused'>, (row: number) => string> = {
-  row: n => `Gemini went on by itself ${n} times. Its next result waits for you.`,
-  usage: () => 'Most of your 5-hour Gemini limit is used. The next background result waits until it resets, or for you.',
-  failed: () => 'The last reply did not finish, so the next background result waits for you.',
-  account: () => 'Another Google account is in use now. Continue takes the background result there, in a new Gemini conversation.',
+const HELD: Record<Exclude<NonNullable<Wakes['held']>, 'paused'>, (what: string, row: number) => string> = {
+  row: (_, n) => `Gemini went on by itself ${n} times. Its next result waits for you.`,
+  usage: what => `Most of your 5-hour Gemini limit is used. The ${what} waits until it resets, or for you.`,
+  failed: what => `The last reply did not finish, so the ${what} waits for you.`,
+  account: what => `Another Google account is in use now. Continue takes the ${what} there, in a new Gemini conversation.`,
 };
 
 /** The open chat's background result waits for the user: why, and Continue. */
 export function WakeWaits() {
-  const { chat, held, row } = useApp(useShallow(s => ({ chat: s.chat, held: s.chat ? s.wakes[s.chat]?.held : null, row: s.chat ? s.wakes[s.chat]?.row ?? 0 : 0 })));
+  const { chat, held, row, what } = useApp(useShallow(s => {
+    const w = s.chat ? s.wakes[s.chat] : undefined;
+    return { chat: s.chat, held: w?.held, row: w?.row ?? 0, what: w?.plan ? 'rest of Gemini\'s plan' : 'next background result' };
+  }));
   const pause = usePause();
   if (!chat || !held) return null;
   // Continue cannot open a paused queue: what does is offered instead.
@@ -48,7 +51,7 @@ export function WakeWaits() {
   return (
     <BarRow role="status" data-wake-waits mark={<StatusMark status="hold" />}
       actions={paused ? <PauseAction pause={paused} /> : <Button className="btn-sm" onClick={() => { document.getElementById('prompt')?.focus(); void letGeminiGoOn(chat); }}><Play size={12} />Continue</Button>}>
-      {paused || held === 'paused' ? `The next background result waits, because the queue is paused. ${paused?.why ?? ''}` : HELD[held](row)}
+      {paused || held === 'paused' ? `The ${what} waits, because the queue is paused. ${paused?.why ?? ''}` : HELD[held](what, row)}
     </BarRow>
   );
 }

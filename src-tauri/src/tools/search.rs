@@ -42,12 +42,20 @@ struct Batch {
     refused: Vec<Value>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputMode {
+    Content,
+    FilesWithMatches,
+    Count,
+}
+
 enum Query {
     Glob(GlobSet),
     Grep {
         pattern: Regex,
         include: Option<GlobSet>,
         context: usize,
+        output_mode: OutputMode,
     },
 }
 
@@ -270,7 +278,7 @@ fn open_plain(path: &Path) -> io::Result<File> {
     open_verified(path, File::options().read(true))
 }
 
-fn read_plain(path: &Path) -> Result<(String, Option<SystemTime>), String> {
+pub(super) fn read_plain(path: &Path) -> Result<(String, Option<SystemTime>), String> {
     let file = open_plain(path).map_err(|_| NOT_OPENED)?;
     read_handle(file)
 }
@@ -414,9 +422,38 @@ fn walk(
                 Query::Glob(_) if super::entry_metadata(path).is_err() => skip(NOT_OPENED.into()),
                 Query::Glob(_) => results.lock().unwrap().push(cap, json!(rel)),
                 Query::Grep {
-                    pattern, context, ..
+                    pattern, context, output_mode, ..
                 } => match read_plain(path) {
-                    Ok((text, _)) => find_lines(pattern, *context, &rel, &text, cap, &results, expired),
+                    Ok((text, _)) => match output_mode {
+                        OutputMode::Content => find_lines(pattern, *context, &rel, &text, cap, &results, expired),
+                        OutputMode::FilesWithMatches => {
+                            for (idx, line) in text.lines().enumerate() {
+                                if idx % 256 == 0 && expired() {
+                                    return WalkState::Quit;
+                                }
+                                if pattern.is_match(line) {
+                                    return results.lock().unwrap().push(cap, json!(rel));
+                                }
+                            }
+                            WalkState::Continue
+                        }
+                        OutputMode::Count => {
+                            let mut count = 0usize;
+                            for (idx, line) in text.lines().enumerate() {
+                                if idx % 256 == 0 && expired() {
+                                    return WalkState::Quit;
+                                }
+                                if pattern.is_match(line) {
+                                    count += 1;
+                                }
+                            }
+                            if count > 0 {
+                                results.lock().unwrap().push(cap, json!({ "path": rel, "count": count }))
+                            } else {
+                                WalkState::Continue
+                            }
+                        }
+                    },
                     Err(reason) => skip(reason),
                 },
             }
@@ -734,28 +771,52 @@ pub(super) async fn run(name: &str, args: &Value) -> Result<Value, String> {
                     .map(|filter| glob(filter, !cfg!(windows)))
                     .transpose()?;
                 let context = bounded(&args, "context", 0, 0, 5)?;
+                let output_mode = match args["output_mode"].as_str() {
+                    None | Some("content") => OutputMode::Content,
+                    Some("files_with_matches") => OutputMode::FilesWithMatches,
+                    Some("count") => OutputMode::Count,
+                    Some(_) => return Err("output_mode must be content, files_with_matches or count.".into()),
+                };
+                let (label, key) = match output_mode {
+                    OutputMode::Content => ("matches", "matches"),
+                    OutputMode::FilesWithMatches => ("files", "files"),
+                    OutputMode::Count => ("files", "counts"),
+                };
                 (
                     Query::Grep {
                         pattern,
                         include,
                         context,
+                        output_mode,
                     },
                     bounded(&args, "total_max_matches", MAX_RESULTS, 1, MAX_RESULTS)?,
-                    "matches",
-                    "matches",
+                    label,
+                    key,
                 )
             }
         };
-        Ok::<_, String>((walk(&root, &scope, &query, cap, until, &stop, agent_ignores)?.finish(label, key), Vec::new()))
+        let mut out = walk(&root, &scope, &query, cap, until, &stop, agent_ignores)?.finish(label, key);
+        if let Query::Grep { output_mode: OutputMode::Count, .. } = query {
+            let (file_count, total) = out["counts"].as_array().map_or((0usize, 0u64), |counts| {
+                (counts.len(), counts.iter().filter_map(|c| c["count"].as_u64()).sum())
+            });
+            let partial = if out["truncated"] == true { " (partial)" } else { "" };
+            out["total_matches"] = json!(total);
+            let matches = if total == 1 { "match" } else { "matches" };
+            let files = if file_count == 1 { "file" } else { "files" };
+            out["summary"] = json!(format!("{total} {matches} in {file_count} {files}{partial}"));
+        }
+        Ok::<_, String>((out, Vec::new()))
     });
     let (value, seen) = tokio::time::timeout_at(deadline.into(), worker)
         .await
         .map_err(|_| TIMEOUT)?
         .map_err(|e| e.to_string())??;
-    if !seen.is_empty() {
+    if !seen.is_empty() && super::may_change_here() {
         let owner = OWNER.with(String::clone);
         let mut cache = SEEN.lock().unwrap();
         for (path, version) in seen {
+            super::touch(&path, Some(version));
             remember(&mut cache, (owner.clone(), path), version);
         }
     }

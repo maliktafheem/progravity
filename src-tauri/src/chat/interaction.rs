@@ -1,6 +1,7 @@
 //! Durable user questions and input that arrives while the engine is busy.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const TOOLS: [&str; 3] = ["ask_user", "exit_plan_mode", "step_for_you"];
 const QUEUE_LIMIT: usize = 20;
@@ -882,9 +883,10 @@ pub async fn chat_plan_decide(
     request_id: String,
     permission: Option<Permission>,
     feedback: Option<String>,
+    steps: Option<Vec<PlanStep>>,
 ) -> Result<Value, String> {
     attach::main_only(&webview)?;
-    let result = plan_result(permission, feedback)?;
+    let result = plan_result(permission, feedback, steps)?;
     let _clicks = lock_card_clicks().await;
     let mut runs = RUN.lock().unwrap();
     let request = open_request(&chat, &request_id)?;
@@ -895,19 +897,50 @@ pub async fn chat_plan_decide(
     Ok(json!({ "delivery": delivery }))
 }
 
-fn plan_result(permission: Option<Permission>, feedback: Option<String>) -> Result<Value, String> {
+/// A step of the plan as the user left it on the card.
+#[derive(Deserialize)]
+pub struct PlanStep {
+    text: String,
+    /// Crossed out.
+    #[serde(default)]
+    out: bool,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// The plan with the user's own changes, for Gemini.
+fn changed_plan(steps: &[PlanStep]) -> Result<String, String> {
+    let bounds = |s: &PlanStep| bounded(&s.text, 4096) && s.note.as_ref().is_none_or(|n| n.len() <= 4096);
+    if !(1..=50).contains(&steps.len()) || !steps.iter().all(bounds) { return Err("A step of the plan is empty or too long.".into()); }
+    let kept: Vec<_> = steps.iter().filter(|s| !s.out).collect();
+    if kept.is_empty() { return Err("Every step is crossed out. Keep at least one, or ask for changes.".into()); }
+    let mut text = String::new();
+    for (i, step) in kept.iter().enumerate() {
+        text.push_str(&format!("{}. {}\n", i + 1, step.text.trim()));
+        if let Some(note) = step.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) { text.push_str(&format!("   The user's note: {note}\n")); }
+    }
+    let out: Vec<_> = steps.iter().filter(|s| s.out).map(|s| format!("- {}", s.text.trim())).collect();
+    if !out.is_empty() { text.push_str(&format!("The user crossed out, so do not do it:\n{}\n", out.join("\n"))); }
+    Ok(text)
+}
+
+fn plan_result(permission: Option<Permission>, feedback: Option<String>, steps: Option<Vec<PlanStep>>) -> Result<Value, String> {
+    let changed = steps.map(|steps| changed_plan(&steps)).transpose()?;
     match permission {
         Some(Permission::Plan) => Err("Choose Ask first, Accept edits, Auto, or Full access to approve the plan.".into()),
-        Some(p) if feedback.is_none() => Ok(
-            json!({ "status": "approved", "permission": p, "message": format!("The user approved the plan. Proceed with implementation now. {}", mode_note(p, false)) }),
-        ),
+        Some(p) if feedback.is_none() => {
+            let approved = changed.map_or_else(|| "The user approved the plan.".into(), |plan|
+                format!("The user approved the plan with changes of their own. This version counts, not yours:\n{plan}"));
+            Ok(json!({ "status": "approved", "permission": p, "message": format!("{approved} Proceed with implementation now. {}", mode_note(p, false)) }))
+        }
         Some(_) => Err("Feedback is only accepted with Keep planning.".into()),
         None if feedback.as_ref().is_some_and(|s| s.len() > 4096) => {
             Err("Plan feedback may be up to 4096 bytes.".into())
         }
-        None => Ok(
-            json!({ "status": "keep_planning", "feedback": feedback, "message": "The user chose Keep planning. Stay in Plan mode and address their feedback." }),
-        ),
+        None => {
+            let changed = changed.map_or_else(String::new, |plan| format!(" They already changed the plan themselves. Start from this version:\n{plan}"));
+            Ok(json!({ "status": "keep_planning", "feedback": feedback, "message": format!("The user chose Keep planning. Stay in Plan mode and address their feedback.{changed}") }))
+        }
     }
 }
 
@@ -1085,9 +1118,21 @@ pub fn chat_queue(webview: tauri::Webview, turn: u64, text: String) -> Result<St
 }
 
 #[tauri::command]
-pub fn chat_steer(webview: tauri::Webview, turn: u64, text: Option<String>, queued_id: Option<String>) -> Result<String, String> {
+pub async fn chat_steer(webview: tauri::Webview, turn: u64, text: Option<String>, queued_id: Option<String>) -> Result<String, String> {
     attach::main_only(&webview)?;
+    steer_allowed(turn, text.as_deref(), queued_id.as_deref()).await?;
     enqueue(turn, text, Kind::Steer, queued_id.as_deref())
+}
+
+/// The user's hooks see a message into a running reply as they see any other. What they print is left out here: the
+/// message goes to Gemini beside a step's result.
+pub(crate) async fn steer_allowed(turn: u64, text: Option<&str>, queued: Option<&str>) -> Result<(), String> {
+    let Some(scope) = RUN.lock().unwrap().iter().flatten().find(|r| r.turn == turn && !r.harness).map(Run::hook_scope) else { return Ok(()) };
+    let text = match queued {
+        Some(id) => store::glance(&scope.chat, |c| c.input.queue.iter().find(|q| q.id == id).map(|q| q.text.clone())).flatten(),
+        None => text.map(|t| t.trim().to_owned()),
+    };
+    crate::hooks::before_message(&scope, &crate::hooks::Outgoing { prompt: text, ..Default::default() }, || {}).await.map(drop)
 }
 
 #[tauri::command(async)]
@@ -1115,6 +1160,46 @@ pub fn chat_queue_edit(webview: tauri::Webview, chat: String, id: String, text: 
     })?;
     if let Some(app) = app() { queue_changed(&app); }
     Ok(())
+}
+
+/// Messages the user queued one after the other go out as one, so that one reply answers them all.
+#[tauri::command(async)]
+pub fn chat_queue_join(webview: tauri::Webview, chat: String) -> Result<(), String> {
+    attach::main_only(&webview)?;
+    join_queued(&chat)
+}
+
+pub(super) fn join_queued(chat: &str) -> Result<(), String> {
+    let _runs = RUN.lock().unwrap();
+    update(chat, |c| {
+        let queue = &mut c.input.queue;
+        let at = joinable(queue).ok_or("Only one of these messages still waits.")?;
+        let text = queue[at.clone()].iter().map(|q| q.text.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        if text.len() > TEXT_LIMIT { return Err("Together these messages are too long for one. Remove or shorten one first.".into()); }
+        if queue[at.clone()].iter().map(|q| q.attachments.len()).sum::<usize>() > attach::MAX_FILES {
+            return Err(format!("One message can have {} files, and these have more together.", attach::MAX_FILES));
+        }
+        let rest: Vec<_> = queue.drain(at.start + 1..at.end).collect();
+        let first = &mut queue[at.start];
+        first.text = text;
+        for q in rest {
+            first.attachments.extend(q.attachments);
+            first.mentions.extend(q.mentions.into_iter().filter(|m| !first.mentions.contains(m)).collect::<Vec<_>>());
+        }
+        Ok(())
+    })?;
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(())
+}
+
+/// The first messages in a row that can go as one: the user's own, for the same model and mode. The window finds the
+/// same ones (`joinable` in logic.ts).
+fn joinable(queue: &[Queued]) -> Option<std::ops::Range<usize>> {
+    let own = |q: &Queued| q.kind == Kind::Message && q.is_users() && q.confirmed_media.is_none();
+    let start = queue.windows(2).position(|w| own(&w[0]) && own(&w[1]) && w[0].config == w[1].config && w[0].account == w[1].account)?;
+    let first = &queue[start];
+    let more = queue[start..].iter().take_while(|q| own(q) && q.config == first.config && q.account == first.account).count();
+    Some(start..start + more)
 }
 
 /// Take the local bridge's waiting turns out of the queue once the bridge no longer permits them (turned
@@ -1436,6 +1521,9 @@ pub(super) fn queue_snapshot() -> Value {
     let runs = RUN.lock().unwrap();
     // Only this chat's subagents work: its message in their mode goes out now, any other waits for them.
     let agents = only_subagents(&*runs).map(|(chat, permission)| json!({ "chat": chat, "permission": permission }));
+    // Several chats may work at once: what holds up the next message of each one.
+    let holds: Option<BTreeMap<String, String>> = extra_enabled().then(|| waiting_beside(&*runs, false).into_iter()
+        .filter_map(|(next, fits)| match fits { apart::Fits::Waits(why) if !why.is_empty() => Some((next.chat, why)), _ => None }).collect());
     store::inspect_chats(|chats, pause| {
         let paused = pause_reason(chats, pause);
         let items: Vec<_> = ordered_items(chats).into_iter().enumerate().map(|(i, (c, q))| json!({
@@ -1445,7 +1533,7 @@ pub(super) fn queue_snapshot() -> Value {
         })).collect();
         // The chat with the message that pauses it, to go there.
         let unclear = chats.iter().find(|c| c.unresolved.is_some()).map(|c| json!({ "chat": c.id, "title": c.title, "project": c.project }));
-        json!({ "items": items, "paused": paused, "unclear": unclear, "held_until": held_until(), "agents": agents })
+        json!({ "items": items, "paused": paused, "unclear": unclear, "held_until": held_until(), "agents": agents, "holds": holds })
     })
 }
 
@@ -1522,6 +1610,8 @@ struct Dispatch {
     account: String,
     archived: bool,
     item: Queued,
+    /// The copy of the project it works in, because another chat works in its folder (apart.rs).
+    copy: Option<store::ChatWorktree>,
 }
 
 impl Dispatch {
@@ -1529,6 +1619,12 @@ impl Dispatch {
     /// chat in that mode, or what its own background work has to say.
     fn goes_beside(&self, (chat, mode): (&str, Permission)) -> bool {
         self.chat == chat && self.item.config.permission == Some(mode) && (!self.item.waits_for_all() || self.item.wake().is_some())
+    }
+
+    /// Its own chat still answers, or it waits for all of that chat's work.
+    fn waits_for_own(&self, runs: &[Option<Run>]) -> bool {
+        let all = self.item.waits_for_all() && self.item.wake().is_none();
+        runs.iter().flatten().any(|r| r.chat == self.chat || all && apart::family(r) == self.chat)
     }
 
     fn next_turn(&self, files: Vec<attach::Attachment>) -> Result<NewTurn, String> {
@@ -1577,16 +1673,29 @@ fn queued_bridge_turn_obeys_current_settings() {
     assert!(item.check_bridge_permission((false, true)).is_err());
 }
 
-fn select_next(chats: &[store::Row], pause: Option<&str>) -> Option<Dispatch> {
+fn select_next(chats: &[store::Row], pause: Option<&str>) -> Option<Dispatch> { waiting(chats, pause).next() }
+
+/// The messages that only wait for running turns, in order.
+fn waiting<'a>(chats: &'a [store::Row], pause: Option<&'a str>) -> impl Iterator<Item = Dispatch> + 'a {
     let paused = pause_reason(chats, pause);
-    if paused == Some(receipt::UNCERTAIN) { return None; }
-    let (c, item) = ordered_items(chats).into_iter().find(|(c, item)| {
+    let items = if paused == Some(receipt::UNCERTAIN) { vec![] } else { ordered_items(chats) };
+    items.into_iter().filter(move |(c, item)| {
         (paused.is_none() && c.input.paused().is_none()) || c.input.ready_answer.as_deref() == Some(&item.id)
-    })?;
-    Some(Dispatch {
-        chat: c.id.clone(), project: c.project.clone(), archived: c.archived,
+    }).map(|(c, item)| Dispatch {
+        chat: c.id.clone(), project: c.project.clone(), archived: c.archived, copy: None,
         account: item.account.clone().unwrap_or_else(|| c.account_id.clone()), item: item.clone(),
     })
+}
+
+/// The first of each chat, as several chats work at once (`extra_enabled`), with what holds it up.
+fn waiting_beside(runs: &[Option<Run>], make: bool) -> Vec<(Dispatch, apart::Fits)> {
+    let mut seen = BTreeSet::new();
+    let first: Vec<_> = store::inspect_chats(|chats, pause| waiting(chats, pause).filter(|next| seen.insert(next.chat.clone())).collect());
+    first.into_iter().map(|next| {
+        let fits = if next.waits_for_own(runs) { apart::Fits::Waits(String::new()) }
+            else { apart::fits(runs, &next.chat, &next.project, next.item.config.permission.unwrap_or(Permission::Ask), make && !workspace_mutating(&next.project)) };
+        (next, fits)
+    }).collect()
 }
 
 /// The queue's next message only waits for running turns (not paused, not held at the usage limit).
@@ -1604,12 +1713,13 @@ type PageGuard = tokio::sync::MutexGuard<'static, ()>;
 enum Admission {
     Idle,
     Maintenance(Page),
-    Ready { next: Box<Dispatch>, main: PageGuard, extras: Vec<PageGuard> },
+    /// `main`: unless another chat works there.
+    Ready { next: Box<Dispatch>, main: Option<PageGuard>, extras: Vec<PageGuard> },
 }
 
 fn admission(runs: &[Option<Run>; PAGES]) -> Admission {
     let beside = only_subagents(runs);
-    let free = beside.is_some() || !runs.iter().any(Option::is_some) && !Page::all().any(lent);
+    let free = beside.is_some() || extra_enabled() || !runs.iter().any(Option::is_some);
     if !free || holding() || RESTARTING.load(Ordering::Relaxed) || crate::relay::setup_running() || ready().is_err() {
         return Admission::Idle;
     }
@@ -1618,11 +1728,21 @@ fn admission(runs: &[Option<Run>; PAGES]) -> Admission {
 
 /// `beside`: the subagents that work now (`only_subagents`), on pages the next turn does not need.
 fn admit_next(runs: &[Option<Run>; PAGES], beside: Option<(&str, Permission)>) -> Admission {
-    let Some(next) = store::inspect_chats(select_next) else { return Admission::Idle; };
-    if workspace_mutating(&next.project) || beside.is_some_and(|agents| !next.goes_beside(agents)) { return Admission::Idle; }
-    let Ok(main) = engine_lock(Page::MAIN).try_lock() else { return Admission::Maintenance(Page::MAIN); };
+    let next = if extra_enabled() && runs.iter().any(Option::is_some) {
+        waiting_beside(runs, true).into_iter().find_map(|(next, fits)| match fits {
+            apart::Fits::Now(copy) if !workspace_mutating(&next.project) => Some(Dispatch { copy, ..next }),
+            _ => None,
+        })
+    } else {
+        store::inspect_chats(select_next).filter(|next| !workspace_mutating(&next.project) && beside.is_none_or(|agents| next.goes_beside(agents)))
+    };
+    let Some(next) = next else { return Admission::Idle; };
+    let main = if runs[Page::MAIN.i()].is_none() {
+        let Ok(main) = engine_lock(Page::MAIN).try_lock() else { return Admission::Maintenance(Page::MAIN); };
+        Some(main)
+    } else { None };
     let mut extras = Vec::with_capacity(PAGES - 1);
-    for page in Page::all().skip(1).filter(|&page| runs[page.i()].is_none() && !lent(page)) {
+    for page in Page::all().skip(1).filter(|&page| runs[page.i()].is_none()) {
         let Ok(guard) = engine_lock(page).try_lock() else { return Admission::Maintenance(page); };
         extras.push(guard);
     }
@@ -1653,7 +1773,7 @@ pub(super) async fn run_queue(app: AppHandle) {
             next_wake = wake::pass(&app);
             let check = admission(&RUN.lock().unwrap());
             let next = match check {
-                Admission::Idle => break,
+                Admission::Idle => { apart::tidy(); break }
                 Admission::Maintenance(page) => {
                     drop(engine_lock(page).lock().await);
                     continue;
@@ -1706,11 +1826,14 @@ fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attach
             return Err(Refused::Fail("Switch back to the Google account that queued this message.".into()));
         }
         let turn = next.next_turn(files).map_err(Refused::Fail)?;
+        apart::enters(app, &next.chat, next.copy.as_ref()).map_err(Refused::Fail)?;
         start_turn_with_mentions(app, turn, Pick::User, &mut runs, Some(&item.id), item.mentions.clone())
+            .inspect_err(|_| apart::stays(app, &next.chat, next.copy.as_ref()))
     });
     match start {
         Ok(mut started) => {
-            started.engine = Some(Engine::new(Page::MAIN, engine));
+            started.engine = engine.map(|guard| Engine::new(Page::MAIN, guard));
+            apart::started(&next.chat);
             let _ = app.emit_to("main", "chat-started", json!({
                 "chat": next.chat, "turn": started.turn, "reply": started.msg, "id": item.id,
                 "text": item.text, "permission": item.config.permission, "mode": item.config.mode, "level": item.config.level,
@@ -1719,7 +1842,7 @@ fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attach
             if item.wake().is_some() { wake::went(&next.chat); }
             else if item.is_users() { wake::user_wrote(&next.chat, started.turn); }
             // A subagent's question that moved into this reply (`start_turn`): the UI knows the reply only now.
-            show_ask_in(&*runs, Page::MAIN);
+            show_ask_in(&*runs, started.page);
             if let Some(c) = store::chat(&next.chat) { emit_input(app, &next.chat, &c.input); }
             queue_changed(app);
             tauri::async_runtime::spawn(drive(app.clone(), started, None));
@@ -1759,9 +1882,34 @@ fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attach
 
 /// The message that brings the files Gemini asked to see.
 /// Plain text: the chat shows it as the user's message, which is not Markdown.
-fn media_text(files: &[String]) -> String {
-    format!("Here are the files you asked to see with view_media: {}. Continue the task.", files.join(", "))
+fn media_text(files: &[String]) -> String { format!("{BRINGS}{}. Continue the task.", files.join(", ")) }
+const BRINGS: &str = "Here are the files you asked to see with view_media: ";
+
+/// So many of these messages go out in a row. Each one costs a reply, so then the user has the word.
+const MEDIA_IN_A_ROW: usize = 3;
+
+/// Why a file does not go to Gemini with a message of the app: it has this very file, or the app has sent files
+/// again and again and the user has not said anything.
+fn no_more_media(c: &store::Chat, path: &str, changed: Option<u64>) -> Option<String> {
+    // What a message with a wake says came from background work, so it is not a word of the user either.
+    let sent = c.messages.iter().rev().filter(|m| m.role == "user" && m.wake.is_empty())
+        .take_while(|m| m.text.starts_with(BRINGS) && !m.files.is_empty()).count();
+    if sent >= MEDIA_IN_A_ROW {
+        return Some(format!("The app has sent you files {MEDIA_IN_A_ROW} times in a row without a word from the user, so no more go out now. Call view_media with a question instead, or end your reply and tell the user what you still need to see."));
+    }
+    if c.detached.is_some() { return None; } // A new conversation, which has none of them.
+    let here = &c.messages[c.segment_start()..];
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let asked = here.iter().enumerate().flat_map(|(i, m)| m.tools.iter().map(move |t| (i, t)))
+        .filter(|(_, t)| t["name"] == "view_media" && t["ok"] == true && t["args"]["attach"] == true && t["args"]["path"].as_str().is_some_and(|p| same_path(p, path)));
+    asked.into_iter().any(|(i, t)| {
+        // It did arrive, and nobody has written the file since.
+        here[i + 1..].iter().any(|m| m.role == "user" && m.files.iter().any(|f| f["name"] == name))
+            && t["time"].as_u64().zip(changed).is_some_and(|(then, changed)| changed < then)
+    }).then(|| "This file came with an earlier message of this conversation and has not changed since. Look at it there, or call view_media with a question about it.".into())
 }
+
+fn same_path(a: &str, b: &str) -> bool { a.replace('\\', "/").trim_start_matches("./") == b.trim_start_matches("./") }
 
 /// view_media, after the file was checked: Gemini's page takes no input during a reply, so the file
 /// goes with the next message. Every file asked for in a turn goes in one message, before the
@@ -1777,7 +1925,10 @@ pub fn queue_media(dest: &Dest, file: &Value) -> Result<Value, String> {
         return Err(STOPPED.into());
     }
     let config = Config::from(&*r);
+    let changed = std::fs::metadata(r.project.join(&path)).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64);
     update(&r.chat, |c| {
+        if let Some(why) = no_more_media(c, &path, changed) { return Err(why); }
         let queue = &mut c.input.queue;
         let i = match queue.iter().position(|q| q.kind == Kind::Media) {
             Some(i) => i,
@@ -1862,16 +2013,29 @@ fn take_media(chat: &str, id: &str, page: u64) -> Result<Value, String> {
 pub(super) fn record_tool(dest: &Dest, ev: &mut Value, result: &mut Value, rpc_id: &Value, mut tokens: u64,
                           text: Option<(Value, Option<Value>)>) -> Result<(), String> {
     let mut recorded = ev.clone();
+    // What the user wrote to a subagent waits in its record (agents/words.rs).
+    let words = dest.worker.as_ref().map(|w| crate::agents::words::unread(&w.job));
+    // The output of the user's own commands goes with their next message, and this is one.
+    let bangs = words.is_none().then(|| store::read_chat(&dest.chat, |c| (!c.input.steering.is_empty() && c.pending_bangs.iter().any(|b| b.included)).then(|| (c.project.clone(), c.pending_bangs.clone()))))
+        .flatten().flatten().and_then(|(project, bangs)| super::bang_context(&bangs, &crate::files::workspace_root(&project, Some(&dest.chat)).ok()?).map(|text| (bangs, text)));
     let augmented = update(&dest.chat, |c| {
-        let steered: Vec<_> = c.input.steering.iter().map(|q| json!({ "id": q.id, "text": q.text })).collect();
+        let steered: Vec<_> = match &words {
+            Some(words) => words.iter().map(|w| json!({ "id": w.id, "text": w.text })).collect(),
+            None => c.input.steering.iter().map(|q| json!({ "id": q.id, "text": q.text })).collect(),
+        };
         // A plain value (an MCP server's own answer) has no place for a key, as in the notices path.
         let mut candidate = if result.is_object() { result.clone() } else { json!({ "result": result.clone() }) };
         candidate["userSteering"] = json!({ "message": "Messages from the user that arrived during this turn.", "messages": steered });
+        if let Some((_, text)) = &bangs { candidate["userSteering"]["local_commands"] = json!(text); }
         let wire = json!({ "jsonrpc": "2.0", "id": rpc_id, "result": crate::server::tool_result(&candidate, ev["ok"] != true) });
         let fits = wire.to_string().len() <= crate::relay::REPLY_LIMIT;
         if fits {
             recorded["steered"] = json!(steered);
             c.input.steering.clear();
+            for bang in bangs.iter().flat_map(|(bangs, _)| bangs).filter(|b| b.included) {
+                for had in c.pending_bangs.iter_mut().filter(|b| b.id == bang.id) { (had.included, had.told) = (false, true); }
+            }
+            c.pending_bangs.retain(|b| b.later || !b.told);
             tokens += crate::tokens::byte_estimate(candidate["userSteering"].to_string().len() as u64 + 18);
         }
         let reply = c.reply(&dest.msg)?;
@@ -1881,7 +2045,10 @@ pub(super) fn record_tool(dest: &Dest, ev: &mut Value, result: &mut Value, rpc_i
         Ok(fits.then_some(candidate))
     })?;
     *ev = recorded;
-    if let Some(candidate) = augmented { *result = candidate; }
+    if let Some(candidate) = augmented {
+        *result = candidate;
+        if let (Some(w), Some(words)) = (&dest.worker, &words) { crate::agents::words::heard(&w.job, words); }
+    }
     Ok(())
 }
 
@@ -1905,7 +2072,7 @@ pub(crate) fn steer_message(turn: u64, text: &str) -> Result<String, String> {
 /// plan card, as `chat_plan_decide` does (chat/scenarios.rs).
 #[cfg(test)]
 pub(crate) fn decide_open_plan(chat: &str, permission: Option<Permission>, feedback: Option<String>) -> Result<&'static str, String> {
-    let result = plan_result(permission, feedback)?;
+    let result = plan_result(permission, feedback, None)?;
     let mut runs = RUN.lock().unwrap();
     let request = store::chat(chat).and_then(|c| c.input.request).ok_or("No open request.")?;
     if !matches!(request.prompt, Prompt::Plan { .. }) {
@@ -1986,7 +2153,7 @@ mod tests {
             check_queued_text(text).unwrap();
         }
         let dispatch = Dispatch {
-            chat: "chat".into(), project: "project".into(), account: "account".into(), archived: false,
+            chat: "chat".into(), project: "project".into(), account: "account".into(), copy: None, archived: false,
             item: Queued::new("/Video sunset".into(), Kind::Message, Config { mode: Some("Model".into()), level: None, permission: Some(Permission::Ask) }),
         };
         assert!(matches!(dispatch.next_turn(vec![]), Err(error) if error.contains("confirm media generation")));
@@ -2203,7 +2370,7 @@ mod tests {
             let mut runs = RUN.lock().unwrap();
             runs[0] = Some(Run { chat: active.clone(), asks: approval(), ..super::super::tests::run(Permission::Ask) });
             runs[1] = Some(Run { chat: "worker".into(), asks: approval(),
-                worker: Some(Worker { job: "job".into(), handle: "agent-1".into(), parent: active.clone(), tools: None }),
+                worker: Some(Worker { job: "job".into(), handle: "agent-1".into(), parent: active.clone(), tools: None, said: 0, copy: None }),
                 ..super::super::tests::run(Permission::Ask) });
             runs[2] = Some(Run { chat: idle, asks: approval(), stop: true, ..super::super::tests::run(Permission::Ask) });
         }
@@ -2345,7 +2512,19 @@ mod tests {
         for bad in [json!("one string"), json!([]), json!(["ok", ""]), json!(["ok", 2]), json!(42)] {
             assert!(Prompt::parse(TOOLS[1], json!({ "plan": bad })).is_err(), "{bad}");
         }
-        assert!(plan_result(Some(Permission::Plan), None).is_err());
+        assert!(plan_result(Some(Permission::Plan), None, None).is_err());
+        // The plan as the user changed it on the card.
+        let steps = |v: Value| Some(serde_json::from_value::<Vec<PlanStep>>(v).unwrap());
+        let changed = json!([{ "text": "Read `a.txt`" }, { "text": "Rewrite it", "out": true, "note": "gone" }, { "text": "Run the tests ", "note": "only the fast ones" }]);
+        let approved = plan_result(Some(Permission::Auto), None, steps(changed.clone())).unwrap();
+        let said = approved["message"].as_str().unwrap();
+        assert_eq!((&approved["status"], &approved["permission"]), (&json!("approved"), &json!("auto")));
+        assert!(said.contains("1. Read `a.txt`\n2. Run the tests\n   The user's note: only the fast ones\nThe user crossed out, so do not do it:\n- Rewrite it\n") && !said.contains("gone"), "{said}");
+        let kept = plan_result(None, Some("shorter".into()), steps(changed)).unwrap();
+        assert!(kept["feedback"] == "shorter" && kept["message"].as_str().unwrap().contains("Start from this version:\n1. Read `a.txt`"));
+        for bad in [json!([]), json!([{ "text": " " }]), json!([{ "text": "all", "out": true }]), json!([{ "text": "x".repeat(5000) }])] {
+            assert!(plan_result(Some(Permission::Auto), None, steps(bad)).is_err());
+        }
     }
 
     #[tokio::test]
@@ -2358,6 +2537,34 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn the_same_file_does_not_go_out_again_and_again() {
+        let brings = |names: &[&str]| json!({ "role": "user", "text": media_text(&names.iter().map(|n| format!("shots/{n}")).collect::<Vec<_>>()), "files": names.iter().map(|n| json!({ "name": n, "size": 4 })).collect::<Vec<_>>() });
+        let asks = |path: &str| json!({ "role": "gemini", "id": "g", "done": 1, "tools": [{ "name": "view_media", "ok": true, "args": { "path": path, "attach": true }, "time": 1_000 }] });
+        let user = json!({ "role": "user", "text": "Look at the page" });
+        let chat = |messages: Value| -> store::Chat { serde_json::from_value(json!({ "id": "c", "project": "p", "title": "t", "updated": 0, "messages": messages })).unwrap() };
+        let why = |messages: Value, path: &str, changed: u64| no_more_media(&chat(messages), path, Some(changed));
+
+        let once = json!([user, asks("./shots/a.png"), brings(&["a.png"]), { "role": "gemini" }]);
+        assert!(why(once.clone(), "shots/a.png", 500).unwrap().contains("has not changed since"));
+        assert!(why(once.clone(), "shots/b.png", 500).is_none(), "another file");
+        assert!(why(once.clone(), "shots/a.png", 2_000).is_none(), "it was written again");
+        assert!(why(json!([user, asks("shots/a.png"), user, { "role": "gemini" }]), "shots/a.png", 500).is_none(), "it never went out");
+        let mut fresh = once.clone();
+        fresh[3] = json!({ "role": "gemini", "handoff": { "tokens": 0, "previous": null, "preamble_tokens": 0, "reason": "compact", "preamble": "" } });
+        assert!(why(fresh, "shots/a.png", 500).is_none(), "a new conversation has not seen it");
+
+        let mut long = vec![user.clone()];
+        for i in 0..MEDIA_IN_A_ROW {
+            assert!(why(json!(long), "shots/new.png", 5_000).is_none(), "after {i}");
+            long.extend([asks(&format!("shots/{i}.png")), brings(&[&format!("{i}.png")])]);
+        }
+        long.push(json!({ "role": "gemini" }));
+        assert!(why(json!(long), "shots/new.png", 5_000).unwrap().contains("3 times in a row"));
+        long.extend([user, json!({ "role": "gemini" })]);
+        assert!(why(json!(long), "shots/new.png", 5_000).is_none(), "the user said something");
     }
 
     async fn media_turn() {
@@ -2402,7 +2609,7 @@ mod tests {
         std::fs::hard_link(root.join("shot.png"), root.join("linked.png")).unwrap();
         assert!(view("linked.png").await.unwrap_err().contains("linked"));
         std::fs::remove_file(root.join("linked.png")).unwrap();
-        let worker = Worker { job: "j".into(), handle: "agent-1".into(), parent: chat.clone(), tools: None };
+        let worker = Worker { job: "j".into(), handle: "agent-1".into(), parent: chat.clone(), tools: None, said: 0, copy: None };
         assert!(queue_media(&Dest { worker: Some(worker), ..dest.clone() }, &json!({ "path": "shot.png" })).unwrap_err().contains("root chat"));
 
         // One message brings every file asked for, before the user's own queued message.
@@ -2506,7 +2713,7 @@ mod tests {
             let mut g = RUN.lock().unwrap();
             let request = open_request(&chat, id).unwrap();
             let result = if matches!(request.prompt, Prompt::Plan { .. }) {
-                plan_result(permission, None).unwrap()
+                plan_result(permission, None, None).unwrap()
             } else {
                 response(&request.prompt)
             };
@@ -2545,7 +2752,7 @@ mod tests {
         {
             let mut runs = RUN.lock().unwrap();
             let r = runs[0].as_mut().unwrap();
-            r.worker = Some(Worker { job: "child".into(), handle: "agent-1".into(), parent: chat.clone(), tools: None });
+            r.worker = Some(Worker { job: "child".into(), handle: "agent-1".into(), parent: chat.clone(), tools: None, said: 0, copy: None });
             assert!(prepare_card(r, TOOLS[0], &ask_card).unwrap_err().contains("root chat"));
             r.worker = None;
         }

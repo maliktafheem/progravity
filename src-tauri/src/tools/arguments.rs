@@ -47,7 +47,10 @@ fn tidy_value(schema: &Value, value: &mut Value) {
 /// check their own.
 pub(crate) fn check(tool: &str, args: &Value) -> Result<(), String> {
     if tool == "edit_file" {
-        return super::replacements(args).map(drop);
+        return super::changes::asked(args).map(drop);
+    }
+    if tool == "edit_many_files" {
+        return super::many_file_edits(args).map(drop);
     }
     let Some(schema) = schema(tool) else { return Ok(()) };
     let args = args.as_object().ok_or("The arguments must be an object.")?;

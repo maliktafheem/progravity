@@ -3,13 +3,15 @@
 // action until the action, or a project file it reads, changes.
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { Check, Plus, TriangleAlert } from 'lucide-react';
-import type { ActionDefinition, ProjectAction } from './tauri';
+import { Menu } from '@base-ui/react/menu';
+import { Check, ChevronDown, Plus, TriangleAlert } from 'lucide-react';
+import type { ActionDefinition, LanguageServer, ProjectAction } from './tauri';
 import { bridge } from './tauri';
 import { changedSince, commandLine, duration } from './logic';
-import { keep, kept, showNotice, useApp } from './store';
-import { Group, Line } from './Settings';
-import { Button, cx, FIELD, useKept } from './ui';
+import { actionRenamed, keep, kept, setAutoCheck, setTypeErrors, showNotice, useApp } from './store';
+import { Choice, MenuPopup } from './Composer';
+import { Group, Line, Row } from './settingsUi';
+import { Button, cx, FIELD, Toggle, useKept } from './ui';
 
 const err = (e: unknown) => String(e);
 const NAME = /^[a-z0-9][a-z0-9_-]{0,47}$/;
@@ -52,6 +54,7 @@ function ActionForm({ project, initial, remembered, onDone }: { project: string;
     setSaving(true);
     try {
       await (initial ? bridge.invoke('action_edit', { project, name: initial.name, definition }) : bridge.invoke('action_add', { project, definition }));
+      if (initial) actionRenamed(project, initial.name, name);
       done(name);
     } catch (e) { setError(err(e)); setSaving(false); }
   };
@@ -123,7 +126,7 @@ function ActionRow({ project, item, focus, onChange }: { project: string; item: 
   const call = async (command: 'action_revoke' | 'action_delete') => {
     if (busy.current) return;
     busy.current = true;
-    try { await bridge.invoke(command, { project, name: d.name }); onChange(command === 'action_revoke' ? d.name : null); } catch (e) { showNotice(err(e)); }
+    try { await bridge.invoke(command, { project, name: d.name }); if (command === 'action_delete') actionRenamed(project, d.name, null); onChange(command === 'action_revoke' ? d.name : null); } catch (e) { showNotice(err(e)); }
     busy.current = false;
   };
   const cancelDelete = () => { setConfirming(false); back(deleteBtn); };
@@ -163,6 +166,55 @@ function ActionRow({ project, item, focus, onChange }: { project: string; item: 
   );
 }
 
+/** Which action runs by itself after a reply that changed files. Picking one allows it as it is now. */
+function AutoCheck({ project, items, onChange }: { project: string; items: ProjectAction[]; onChange: () => void }) {
+  const picked = useApp(s => s.projects.find(p => p.id === project)?.auto_check) ?? '';
+  const pick = async (name: string) => { await setAutoCheck(project, name || null, items.find(i => i.definition.name === name)?.fingerprint); onChange(); };
+  return (
+    <Row label="Check after edits" text={<>Runs by itself after each reply that changed files. When it fails, Gemini gets the output and goes on to fix it, up to three times. {items.length > 0 ? 'Picking an action allows it to run without asking.' : 'Add an action first, such as the project’s tests.'}</>}>
+      <Menu.Root>
+        <Menu.Trigger disabled={!items.length} aria-label={`Check after edits: ${picked || 'none'}`} className="btn btn-secondary font-normal">{picked ? <span className="font-mono text-[12.5px]">{picked}</span> : 'None'}<ChevronDown size={13} className="text-muted" aria-hidden="true" /></Menu.Trigger>
+        <MenuPopup label="Check after edits" side="bottom" align="end">
+          <Menu.RadioGroup value={picked} onValueChange={v => void pick(v)}>
+            <Choice value="" label="None" />
+            {items.map(i => <Choice key={i.definition.name} value={i.definition.name} label={i.definition.name} hint={commandLine(i.definition.program, i.definition.args)} disabled={i.grant_state === 'unavailable'} />)}
+          </Menu.RadioGroup>
+        </MenuPopup>
+      </Menu.Root>
+    </Row>
+  );
+}
+
+/** The project's language servers look at each file Gemini edits, and it hears of the errors the edit brought. */
+function TypeErrors({ project }: { project: string }) {
+  const on = useApp(s => !!s.projects.find(p => p.id === project)?.type_errors);
+  const [servers, setServers] = useState<LanguageServer[] | null>(null);
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    let stale = false;
+    bridge.invoke('type_errors_state', { project }).then(r => { if (!stale) setServers(r); }, () => { if (!stale) setServers([]); });
+    return () => { stale = true; };
+  }, [project, on, version]);
+  const set = async (to: boolean) => { if (await setTypeErrors(project, to)) setVersion(v => v + 1); };
+  const none = servers?.length === 0;
+  return (
+    <Group title="Type errors" note="A language server reads the whole project, as an editor does. The ones for Rust and Python can also run parts of it.">
+      <Row label="Type errors after edits" text={none ? 'Works in projects with TypeScript, Python, Rust, Go or C++.' : 'After each edit, Gemini hears which type errors the edit brought and fixes them in the same reply.'}>
+        <Toggle label="Type errors after edits" checked={on} disabled={!on && !servers?.some(s => s.state !== 'missing')} onChange={v => void set(v)} />
+      </Row>
+      {servers?.map(s => (
+        <div key={s.name} className="flex min-h-10 items-center gap-3 px-4 py-2 text-sm">
+          <span className="w-24 shrink-0">{s.name}</span>
+          <span className={cx('min-w-0 flex-1 [overflow-wrap:anywhere]', s.state === 'missing' ? 'text-text-2' : 'text-muted')}>
+            {s.state === 'missing' ? s.get : s.state === 'changed' ? 'This server changed since you allowed it, so it does not run' : <span className="font-mono text-[12.5px]">{s.program}</span>}
+          </span>
+          {on && s.state === 'changed' && <Button className="btn-sm" aria-label={`Allow the ${s.name} server`} onClick={() => void set(true)}>Allow</Button>}
+        </div>
+      ))}
+    </Group>
+  );
+}
+
 function Actions({ project, name }: { project: string; name: string }) {
   const [items, setItems] = useState<ProjectAction[] | null>(null);
   const [listError, setListError] = useState('');
@@ -197,7 +249,8 @@ function Actions({ project, name }: { project: string; name: string }) {
       <Group title={`Actions for ${name}`} name="Actions"
         note="Gemini can run one by its name, exactly as written here, and cannot change it. It asks until you choose “Allow and remember”, and again when the action or a file it reads changes. Their results show under each reply.">
         {items == null ? <Line>Reading</Line>
-          : items.map(item => <ActionRow key={item.definition.name} project={project} item={item} focus={focus.name === item.definition.name ? focus.n : 0} onChange={changed} />)}
+          : <AutoCheck project={project} items={items} onChange={() => setVersion(v => v + 1)} />}
+        {items?.map(item => <ActionRow key={item.definition.name} project={project} item={item} focus={focus.name === item.definition.name ? focus.n : 0} onChange={changed} />)}
         {listError && <p role="alert" className="flex items-start gap-1.5 px-4 py-3 text-sm text-bad"><TriangleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />{listError}</p>}
         {items?.length === 0 && !listError && !adding && <Line>No actions yet.{fresh.length > 0 && ' This project suggests some, below.'}</Line>}
         {adding ? <ActionForm project={project} onDone={saved => { setAdding(false); if (saved) setVersion(v => v + 1); requestAnimationFrame(() => newBtn.current?.focus()); }} /> : (
@@ -206,6 +259,7 @@ function Actions({ project, name }: { project: string; name: string }) {
           </button>
         )}
       </Group>
+      <TypeErrors project={project} />
       {(fresh.length > 0 || suggestError) && (
         <Group title="Suggested from this project" note="Found in package.json, Cargo.toml and the Makefile.">
           {suggestError && <p className="flex items-start gap-1.5 px-4 py-3 text-sm text-bad"><TriangleAlert size={14} className="mt-0.5 shrink-0" aria-hidden="true" />{suggestError}</p>}

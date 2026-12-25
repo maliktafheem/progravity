@@ -12,6 +12,8 @@ interface Item { value: string; label: string; hint?: string; extra?: string; re
 const COMPACT: PromptInfo = { name: 'compact', description: 'Shorten the chat memory: Gemini goes on from a summary', 'argument-hint': 'notes', scope: 'builtin' };
 const REWIND: PromptInfo = { name: 'rewind', description: 'Go back to an earlier point, with the files if you want', scope: 'builtin' };
 const GOAL: PromptInfo = { name: 'goal', description: 'Work toward a goal over several replies', 'argument-hint': 'what must be true at the end', scope: 'builtin' };
+const ASIDE: PromptInfo = { name: 'btw', description: 'Ask something at the side, also while Gemini works. It is not added to the chat', 'argument-hint': 'question', scope: 'builtin' };
+const STYLE: PromptInfo = { name: 'style', description: 'How Gemini answers here: short, explaining, teaching or your own', 'argument-hint': 'its name, or normal', scope: 'builtin' };
 const IMAGINE: PromptInfo = { name: 'imagine', description: 'Make an image', 'argument-hint': 'what it shows', scope: 'builtin' };
 const MUSIC: PromptInfo = { name: 'music', description: 'Make music', 'argument-hint': 'how it sounds', scope: 'builtin' };
 const VIDEO: PromptInfo = { name: 'video', description: 'Make a video', 'argument-hint': 'what it shows', scope: 'builtin' };
@@ -34,14 +36,14 @@ export function usePicker(box: RefObject<HTMLTextAreaElement | null>, draft: str
     if (kind === 'cmd') {
       if (!prompts) { void loadPrompts(); return; }
       const q = query ?? '';
-      // /compact, /rewind, /goal, /imagine, /video, /music and /deepresearch are app-owned commands, not saved prompts.
-      const builtins = useApp.getState().chat ? [COMPACT, REWIND, GOAL, IMAGINE, VIDEO, MUSIC, RESEARCH] : [GOAL, IMAGINE, VIDEO, MUSIC, RESEARCH];
-      const all = [...builtins, ...prompts];
+      // /compact, /rewind, /goal, /btw, /style, /imagine, /video, /music and /deepresearch are app-owned commands, not saved prompts.
+      const builtins = useApp.getState().chat ? [COMPACT, REWIND, GOAL, ASIDE, STYLE, IMAGINE, VIDEO, MUSIC, RESEARCH] : [GOAL, STYLE, IMAGINE, VIDEO, MUSIC, RESEARCH];
+      const all = [...builtins.filter(b => (b !== STYLE && b !== ASIDE) || !prompts.some(p => p.name === b.name)), ...prompts];
       const rank = (name: string) => (name === q ? 0 : name.startsWith(q) ? 1 : 2);
       const hits = all.filter(p => p.name.includes(q)).sort((a, b) => rank(a.name) - rank(b.name));
-      // /compact takes notes and /goal an objective, but both also run without.
+      // /compact takes notes, /goal an objective and /btw a question, but each also runs without.
       setItems(hits.map(p => ({ value: p.name, label: `/${p.name}`, hint: p.description ?? undefined, extra: p['argument-hint'] ?? (p.scope === 'builtin' ? undefined : p.scope),
-        ready: p === COMPACT || p === GOAL || !p['argument-hint'] })));
+        ready: p === COMPACT || p === GOAL || p === ASIDE || !p['argument-hint'] })));
       setActive(0);
       return;
     }

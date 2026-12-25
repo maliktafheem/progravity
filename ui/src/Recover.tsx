@@ -5,21 +5,28 @@ import { Check, Copy, RotateCcw, Send } from 'lucide-react';
 import type { Message, UndoFile } from './tauri';
 import { checkDelivery, markDelivered, resendMessage, restoreRemoved, undoEdits, useApp } from './store';
 import { Button, cx, StatusMark, Trouble, type Status } from './ui';
-import { isUndone, slashes } from './logic';
+import { isUndone, perFile, slashes } from './logic';
 
 /** The core's own text for an uncertain delivery (receipt.rs); the card says it, so the error line does not. */
 export const UNCERTAIN = 'Delivery uncertain. Gemini may have received this message. Check the conversation before sending it again.';
 
-const EDIT_TOOLS = ['edit_file', 'write_file'];
+const EDIT_TOOLS = ['edit_file', 'write_file', 'delete_file'];
 
-/** The project files a reply's own steps edited or wrote, in the order it first touched them. */
+/** The project files a reply's own steps edited, wrote, moved or deleted, in the order it first touched them. */
 export function editedFiles(m: Message): string[] {
   const out: string[] = [];
-  for (const t of m.tools ?? []) {
+  const add = (p: unknown) => { if (typeof p === 'string' && !out.includes(p)) out.push(p); };
+  for (const t of (m.tools ?? []).flatMap(perFile)) {
     // An image save_image or generate_image saved: where it went, not the path asked for.
-    if (t.ok && t.saved) { if (!out.includes(t.saved)) out.push(t.saved); continue; }
-    const path = t.args?.path;
-    if (t.ok && EDIT_TOOLS.includes(t.name) && typeof path === 'string' && !out.includes(path)) out.push(path);
+    if (t.ok && t.saved) { add(t.saved); continue; }
+    if (!t.ok) continue;
+    if (EDIT_TOOLS.includes(t.name)) add(t.args?.path);
+    else if (t.name === 'edit_many_files' && Array.isArray(t.args?.files)) {
+      for (const item of t.args.files as { path?: unknown }[]) add(item?.path);
+    } else if (t.name === 'move_file') {
+      add(t.args?.from);
+      add(t.args?.to);
+    }
   }
   return out;
 }
@@ -31,7 +38,7 @@ const STATUS: Record<Row['status'], { mark: Status; text: string }> = {
   restored: { mark: 'ok', text: 'Restored to how it was before this reply' },
   returned: { mark: 'ok', text: 'Put back as this reply made it' },
   unchanged: { mark: 'ok', text: 'Already as before' },
-  conflict: { mark: 'you', text: 'Changed since this reply, so it was kept' },
+  conflict: { mark: 'you', text: 'Something else changed it too, so it was kept' },
   error: { mark: 'bad', text: 'Could not be put back' },
   removed: { mark: 'hold', text: 'Deleted, since this reply created it. A copy is kept for 30 days.' },
 };
@@ -121,7 +128,7 @@ export function useUndo(m: Message): { idle: boolean; opener: RefObject<HTMLButt
         </ul>
         {phase === 'force' ? (
           <div className="flex flex-col gap-2 border-t border-line pt-2.5" onKeyDown={escape(() => { setPhase('idle'); refocus(replace); })}>
-            <p className="text-text-2">Replace {conflicts.length === 1 ? 'this file' : `these ${conflicts.length} files`} with how {conflicts.length === 1 ? 'it was' : 'they were'} before this reply? The changes made since are lost.</p>
+            <p className="text-text-2">Replace {conflicts.length === 1 ? 'this file' : `these ${conflicts.length} files`} with how {conflicts.length === 1 ? 'it was' : 'they were'} before this reply? Changes that you or a command made in {conflicts.length === 1 ? 'it' : 'them'} are lost.</p>
             <div className="flex items-center gap-2">
               <Button variant="primary" autoFocus disabled={busy || blocked} onClick={() => void run(conflicts.map(f => f.path))}>Replace</Button>
               <Button variant="ghost" disabled={busy} onClick={() => { setPhase('idle'); refocus(replace); }}>Cancel</Button>

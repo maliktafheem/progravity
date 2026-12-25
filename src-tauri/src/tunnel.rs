@@ -151,21 +151,44 @@ fn classify<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<Reason> 
 }
 
 /// True once `POST {origin}/mcp` gets our server's 401 through Cloudflare (not an edge error).
-/// Uses the curl.exe that ships with Windows, so no HTTP client library is needed. DNS goes over
-/// HTTPS to 1.1.1.1: Windows caches a "no such name" answer for minutes, so a lookup made a moment
-/// before the new name exists would otherwise fail every retry (seen 2026-11-30).
+/// Uses native WinHTTP first (respects system proxies, no subprocess/PATH hijack), falling back to
+/// Windows' absolute System32 `curl.exe` with DoH only when OS DNS negative-caching delays a brand-new
+/// `*.trycloudflare.com` hostname.
 async fn reachable(origin: &str) -> bool {
-    for _ in 0..15 {
-        let mut c = Command::new("curl");
-        c.args(["-s", "-o", if cfg!(windows) { "NUL" } else { "/dev/null" }, "-w", "%{http_code}", "-X", "POST",
-                "--max-time", "5", "--doh-url", "https://1.1.1.1/dns-query", &format!("{origin}/mcp")])
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        #[cfg(windows)]
-        c.creation_flags(0x0800_0000);
-        if let Ok(child) = crate::shell::create_process(|| c.spawn()) {
-            if child.wait_with_output().await.is_ok_and(|out| out.stdout == b"401") { return true; }
+    #[cfg(windows)]
+    let url = format!("{origin}/mcp");
+    let host = origin.strip_prefix("https://").unwrap_or(origin).split('/').next().unwrap_or("");
+    #[cfg(windows)]
+    let sys_curl = std::env::var_os("SystemRoot")
+        .map(|r| std::path::PathBuf::from(r).join("System32").join("curl.exe"))
+        .filter(|p| p.is_file());
+    for attempt in 0..20 {
+        if !host.is_empty() {
+            let h = host.to_owned();
+            if let Ok(Ok((status, _))) = tokio::task::spawn_blocking(move || {
+                crate::winhttp::request("POST", &h, "/mcp", "", &[])
+            }).await {
+                if status == 401 { return true; }
+            }
         }
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // On Windows, OS DNS can negative-cache a freshly created quick-tunnel subdomain for minutes;
+        // try System32's curl.exe with DoH as a fallback from attempt 2 onward without searching PATH.
+        #[cfg(windows)]
+        if attempt >= 1 {
+            if let Some(curl) = &sys_curl {
+                let mut c = Command::new(curl);
+                c.args(["-s", "-o", "NUL", "-w", "%{http_code}", "-X", "POST",
+                        "--max-time", "5", "--doh-url", "https://1.1.1.1/dns-query", &url])
+                    .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+                    .creation_flags(0x0800_0000);
+                if let Ok(child) = crate::shell::create_process(|| c.spawn()) {
+                    if child.wait_with_output().await.is_ok_and(|out| out.stdout == b"401") { return true; }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = attempt;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
     }
     false
 }

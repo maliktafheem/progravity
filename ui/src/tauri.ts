@@ -32,7 +32,8 @@ export interface TurnReceipt {
   resent_as?: string;
 }
 
-export interface ContextFolder { id: string; name: string; path: string }
+/** `write`: Gemini may change files and run commands there too. */
+export interface ContextFolder { id: string; name: string; path: string; write?: boolean }
 export type RuleEffect = 'allow' | 'deny';
 export type RuleKind = 'command' | 'web_fetch' | 'tool' | 'mcp';
 export interface PermissionRule { id: string; effect: RuleEffect; kind: RuleKind; pattern: string }
@@ -58,7 +59,9 @@ export interface RewindResult {
   message: string | null;
 }
 export interface HookView { matcher: string | null; command_label: string; timeout_ms: number }
-export interface HooksConfigView { PreToolUse: HookView[]; PostToolUse: HookView[]; Stop: HookView[] }
+/** When a hook runs: the keys of hooks.json. */
+export type HookMoment = 'SessionStart' | 'UserPromptSubmit' | 'PreToolUse' | 'PostToolUse' | 'PostToolUseFailure' | 'Stop' | 'SubagentStart' | 'SubagentStop' | 'Notification';
+export type HooksConfigView = Record<HookMoment, HookView[]>;
 /** A project's own .agents/hooks.json or .agents/mcp.json: it runs only after the owner approves its exact text. */
 export interface ConfigReview { state: 'absent' | 'off' | 'approved' | 'new' | 'changed'; sha256?: string; text?: string }
 export type ProjectConfigName = 'hooks.json' | 'mcp.json';
@@ -73,7 +76,7 @@ export interface HooksStatus {
 }
 export interface HookRunEvent {
   chat: string;
-  event: 'PreToolUse' | 'PostToolUse' | 'Stop';
+  event: HookMoment;
   tool: string | null;
   command_label: string;
   status: 'ok' | 'error' | 'blocked' | 'timeout';
@@ -91,6 +94,10 @@ export interface BangEntry {
   included: boolean;
   /** Text taken over from this page, in place of a command's output. */
   page?: string;
+  /** It ran beside a reply: it is no message yet, and gets its place right before the user's next one. */
+  later?: boolean;
+  /** Gemini got it with a message the user sent into that reply. */
+  told?: boolean;
 }
 export interface BangRunResult { chat: string; entry: BangEntry }
 export interface BangBlock {
@@ -153,7 +160,22 @@ export interface LocalBridgeStatus {
  *  in a folder of its own, `<path>\<chat id>`. The sidebar lists its chats as Chats. */
 export interface Project { id: string; name: string; path: string; instructions_enabled?: boolean; context_folders?: ContextFolder[]; permission_rules?: PermissionRule[]; plain?: boolean;
   /** The chat where the user opens the project, and what they want to reach in it (main_chat.rs). It may be archived or deleted. */
-  main_chat?: string; goal?: string }
+  main_chat?: string; goal?: string;
+  /** The action that runs by itself after a reply that changed files (chat/autocheck.rs). */
+  auto_check?: string;
+  /** Gemini hears of type errors right after an edit. */
+  type_errors?: object }
+/** `problem`: why the saved combination does not work now. */
+export interface AskShortcut { on: boolean; shortcut: string; problem: string | null }
+/** A step of a plan as the user left it: other words, crossed out (`out`), or with a note. */
+export interface PlanEdit { text: string; out?: boolean; note?: string }
+/** The automatic check that ran after a reply. `id`: its saved result. `fix`: Gemini goes on with the failure, for the nth time in a row. */
+/** How a goal's required check ended when the app ran it. `output`: the end of what a failure printed; `recall`: where Gemini finds the rest. */
+export interface GoalCheck { state: 'passed' | 'failed' | 'stopped' | 'refused'; why: string; output: string; recall: string }
+/** A language of the project and the server that looks for its type errors. `changed`: the project's own server is another
+ *  file than the one the user allowed. `get`: what a missing one needs. */
+export interface LanguageServer { name: string; state: 'found' | 'missing' | 'changed'; program: string | null; get: string }
+export interface AutoCheck { fingerprint?: string; name: string; state: 'running' | 'passed' | 'failed' | 'stopped' | 'refused'; id?: string; why?: string; fix?: number }
 export interface ChatWorktree { root: string; path: string; branch: string; base: string }
 export interface WorktreeHandoff { mode: 'apply' | 'merge'; branch: string; removed: boolean; summary: string }
 /** `waiting`: a question, plan or step in it waits for the user. */
@@ -179,14 +201,20 @@ export interface Imported { chats: number; same: number; projects: number; sched
 /** Why a chat has no Gemini conversation to go on in: it came back from the bin, or out of an export. */
 export type Detached = 'bin' | 'import';
 export interface ChatSummary { id: string; project: string; title: string; updated: number; account_id?: string; pinned?: boolean; archived?: boolean; waiting?: boolean; unread?: boolean; worktree?: ChatWorktree | null; interrupted?: boolean;
+  /** It works in a copy of the project because another chat works in the folder, or its changes are still there (chat/apart.rs).
+   *  `settles`: the files that clash with the project. `why`: what kept its changes from coming back. */
+  copy?: { settles: string[]; why: string | null };
   /** The mode the user chose for this chat; none before its first message. */
   permission?: Perm;
+  /** How Gemini answers here: the name of a style, or none. */
+  style?: string;
   /** The chat's file could not be read: why, and where it is. It is listed and cannot be opened. */
   unread_file?: string }
 /** A chat whose messages match a search, with its newest match. `message`: its place, counted from the chat's first
- *  message. `excerpt`: one line of it, in pieces, and whether each is a match. */
-export interface FoundMessage { chat: ChatSummary; message: number; time: number; excerpt: [string, boolean][] }
-/** `hits`: the newest first. `more`: some older messages are not read yet; the same search again goes on with them. */
+ *  message. `excerpt`: one line of it, in pieces, and whether each is a match. `words`: those of the words that this
+ *  message has, when no message of the chat has them all and the others stand elsewhere in the chat. */
+export interface FoundMessage { chat: ChatSummary; message: number; time: number; excerpt: [string, boolean][]; words?: string }
+/** `hits`: the newest first, those with `words` after the others. `more`: some older messages are not read yet; the same search again goes on with them. */
 export interface FoundMessages { hits: FoundMessage[]; more: boolean }
 export type CommandStopReason = 'user' | 'tool' | 'turn' | 'timeout' | 'turn_end_limit' | 'total_limit';
 export interface CommandSummary {
@@ -228,7 +256,9 @@ export type Block =
   /** `rows`: each cell's text; `cells`: the same with formatting, when any cell has some; `align` per column. */
   | { t: 'table'; rows: string[][]; cells?: Inline[][][]; align?: ('left' | 'center' | 'right' | null)[] }
   | { t: 'code'; lang?: string; s: string; tok?: Token[] }
-  | { t: 'img'; id: string; alt?: string };
+  | { t: 'img'; id: string; alt?: string }
+  /** Next messages that Gemini suggests, as its own page shows them on buttons: what the button says, and the message. */
+  | { t: 'next'; message: string; items: { label: string; query: string }[] };
 /** One sheet of a table: its cells as they read in Excel (files/office.rs). */
 export interface SheetShown { name: string; rows: string[][]; more: boolean; formulas: boolean; drawings: boolean }
 /** A project file for the panel (files/show.rs). `text`, `rich` from Markdown and `table` from a separated file have `text`. */
@@ -264,14 +294,22 @@ export interface ToolEvent {
   recall_output?: string;
   /** run_action: its saved result. */
   check?: string;
+  /** The type errors that an edit brought, as Gemini read them (type_errors.rs). */
+  type_errors?: string;
   /** A look's previews ("<chat>/<id>"): what Gemini saw, for the trace (look_image). */
   images?: string[] | null;
   /** Messages the user typed while Gemini worked, delivered with this step's result (chat/interaction.rs). */
   steered?: { id?: string; text: string }[] | null;
   /** A write_file that made a new file (server.rs), so the trace says "Created". */
   created?: boolean;
+  /** An edit_file call that changed several files: what it did to each (logic.ts `perFile`). */
+  files?: { path: string; summary?: string; detail?: string; created?: boolean }[];
   /** save_image, generate_image and deep_research: the project file the image or report went to. */
   saved?: string;
+  /** A call that a script made (script.rs): the `run` of its run_script step, which comes after it. */
+  script?: string;
+  /** run_script: the script it started or waited for. */
+  run?: string;
   /** deep_research: its plan and background job, which update this step as it goes (research.rs). */
   research?: Research;
 }
@@ -299,11 +337,11 @@ export interface Attachment { id: string; name: string; size: number; image: boo
 export interface FileRecord { name: string; size: number; image?: boolean }
 export interface Added { files: Attachment[]; refused: string[] }
 /** What background work told (chat/wake.rs): the line for the thread, and the output behind it. */
-export interface WakeNews { text: string; output?: string; /** The usage limit cut the reply off that this goes on with. */ limit?: boolean }
+export interface WakeNews { text: string; output?: string; /** The usage limit cut the reply off that this goes on with. */ limit?: boolean; /** The reply before it ran out of steps with its plan open, and this goes on with that. */ plan?: boolean }
 /** `pending`: Gemini still goes on by itself in this chat. `held`: why its news waits for the user: `row` wakes
  *  went out in a row, little of the usage limit is left, the last reply failed, or another account is active.
- *  `limit`: it goes on with a reply that the usage limit cut off, once that has reset. */
-export interface Wakes { chat: string; pending: boolean; held: 'row' | 'usage' | 'failed' | 'account' | 'paused' | null; row: number; limit?: boolean }
+ *  `limit`: it goes on with a reply that the usage limit cut off, once that has reset. `plan`: it goes on with the open plan of the last reply. */
+export interface Wakes { chat: string; pending: boolean; held: 'row' | 'usage' | 'failed' | 'account' | 'paused' | null; row: number; limit?: boolean; plan?: boolean }
 export type DragDrop = { type: 'enter' | 'drop'; paths: string[] } | { type: 'over' } | { type: 'leave' };
 export interface Message {
   id?: string;
@@ -318,8 +356,13 @@ export interface Message {
   blocks?: Block[] | BangBlock;
   /** On a reply: documents that appeared or changed while it worked and that no step names. */
   made?: string[];
+  auto_check?: AutoCheck;
+  /** On a reply that offered a note for memory: whether the user kept it. */
+  note_answer?: boolean;
   /** On a reply: its file edits that Undo took back, each path with the reply whose Undo did it. */
   undone?: Record<string, string>;
+  /** On a reply that worked in a copy of the project: what became of its changes. */
+  apart?: AgentCopy;
   tools?: ToolEvent[];
   error?: string;
   /** The app closed while Gemini wrote this reply: `blocks` is its text up to then, not the whole answer. */
@@ -330,8 +373,12 @@ export interface Message {
   handoff?: Handoff;
   /** On a user message the app sent by itself, for background work: `text` is what Gemini read. */
   wake?: WakeNews[];
+  /** In a subagent's chat: the user's own words to it. Its task and the app's messages are not. */
+  said?: boolean;
   /** On a reply that continued on another Google account at a usage limit. */
   account_note?: string;
+  /** On a reply: what its message told Gemini had changed since it last looked (chat/noticed.rs). */
+  noticed?: { name: string; how: 'changed' | 'undone' | 'gone' | 'context' }[];
   /** Gemini applied one of the Google account's own skills (Customize › Skills) in this reply. */
   skills?: boolean;
   /** The web pages the answer cites from Gemini's own Google Search, numbered from 1 by `cite` marks (protocol.rs `web_findings`). */
@@ -361,6 +408,8 @@ export interface LimitOffer { chat: string; turn: number; fromId: string; fromLa
  *  saved before counting existed. */
 export interface Context { tokens: number; window: number; unseen: number; estimated: boolean }
 /** `compact_notes`: set by /compact until the next message starts the fresh conversation. */
+export interface Aside { id: number; question: string; state: 'asking' | 'answered' | 'failed' | 'stopped'; blocks: Block[]; model: string | null; error: string | null }
+
 /** `recall_archived`: how many older messages left the chat at its limit (`chat_earlier` reads them). */
 export interface Chat extends ChatSummary { messages: Message[]; recall_archived?: number; input?: Input; compact_notes?: string | null; fork_preamble?: string | null; detached?: Detached | null; pending_bangs?: BangEntry[]; asks?: OpenAsk[]; wakes?: Wakes }
 
@@ -369,6 +418,11 @@ export interface RunConfig { mode?: string | null; level?: string | null; permis
 /** A message waiting for the turn to end ("message"), for the next tool result ("steer"), an answer given after its turn ended,
  *  or project files Gemini asked to see ("media", `files` relative to the project), sent with the next message. */
 export interface Queued { id: string; text: string; kind: 'message' | 'steer' | 'answer' | 'media'; config: RunConfig; files?: string[]; attachment_names?: string[];
+  account?: string;
+  /** The app sends it by itself: a goal's next step. */
+  alone?: boolean;
+  /** Generation or research that the user confirmed. */
+  confirmed_media?: unknown;
   /** The app's own message about background work: it can only be removed. */
   background?: { wake?: WakeNews[] } }
 export interface QueueItem {
@@ -383,7 +437,9 @@ export interface QueueItem {
  *  `unclear`: the chat with a message that may have reached Gemini or not. It pauses the queue until the user decides.
  *  `agents`: only subagents of this chat run now, in this mode. Its next message in that mode goes out beside
  *  them at once; any other message waits until they are done. */
-export interface QueueSnapshot { items: QueueItem[]; paused: string | null; unclear?: { chat: string; title: string; project: string } | null; held_until?: number | null; agents?: { chat: string; permission: Perm } | null }
+export interface QueueSnapshot { items: QueueItem[]; paused: string | null; unclear?: { chat: string; title: string; project: string } | null; held_until?: number | null; agents?: { chat: string; permission: Perm } | null;
+  /** Only where several chats may work at once: what holds up the next message of a chat, by chat. */
+  holds?: Record<string, string> | null }
 export interface WaitingChat { chat: string; title: string }
 export type SendResult = { chat: string; turn: number; reply: string } | { chat: string; queued: string };
 export interface QuestionChoice { label: string; description?: string | null }
@@ -393,7 +449,7 @@ type RequestInfo = { id: string; reply: string; config: RunConfig; staged?: unkn
 /** Gemini's question or plan, held at its card until the user decides (no time limit). `staged`: decided, not delivered yet. */
 export type InputRequest = RequestInfo & ({ kind: 'question'; questions: Question[] } | { kind: 'plan'; plan: string } | { kind: 'agents'; agents: PlannedAgent[] });
 /** One subagent Gemini proposes. `after`: the places in the list of those that are done before it (agents/proposal.rs). */
-export interface PlannedAgent { name: string; brief: string; after?: number[]; agent?: string; model?: string; level?: string }
+export interface PlannedAgent { name: string; brief: string; after?: number[]; agent?: string; model?: string; level?: string; reads_only?: boolean }
 export type StepRequest = RequestInfo & { kind: 'step'; step: ManualStep; folder: string };
 export interface Input {
   queue: Queued[]; steering: Queued[]; paused: string | null; request: InputRequest | null;
@@ -436,6 +492,7 @@ export interface ResolvedAction {
   launch_args: string[];
 }
 export interface ProjectAction extends ResolvedAction {
+  fingerprint?: string;
   grant_state: 'ungranted' | 'granted' | 'changed' | 'unavailable';
   changes: string[];
 }
@@ -541,7 +598,21 @@ export interface AgentInfo {
   paused?: boolean;
   /** The user has opened its answer. */
   looked?: boolean;
+  /** What the user wrote to it and it has not read yet. */
+  said?: { id: string; text: string }[];
+  /** The pull requests it worked on, as its own commands named them. */
+  pulls?: PullLink[];
+  copy?: AgentCopy;
 }
+/** The copy of the project a subagent works in while others change files too (agents/copy.rs). `works`: it is in it now,
+ *  and `settles` names the files where its changes clash with the project's. `back`: its changes are in the project.
+ *  `kept`: it ended and they are not. `shared`: there could be no copy. */
+export type AgentCopy =
+  | { state: 'works'; settles: string[] }
+  | { state: 'back'; files: string[]; left: string[]; /** The branch with the commits a chat made on none. */ commits?: string }
+  | { state: 'branch'; branch: string }
+  | { state: 'kept'; why: string | null }
+  | { state: 'shared'; why: string };
 export interface UsagePart { used: number; resets?: string | null }
 export interface Usage { current?: UsagePart; weekly?: UsagePart; stale?: boolean }
 export interface Choice { label: string; hint?: string; on?: boolean }
@@ -584,6 +655,9 @@ export type GitStatus = { repo: false } | {
   filters_off?: string[];
 };
 export type PrCheckState = 'running' | 'passed' | 'failed' | 'cancelled' | 'skipped';
+export interface PullLink { repo: string; number: number }
+/** How a linked pull request stands (git/prs/links.rs). `checks`: as a whole, null without any. */
+export interface PullStanding extends PullLink { title: string; state: PullRequest['state']; checks: PrCheckState | null; conflicts: boolean }
 export interface PrCheck { name: string; state: PrCheckState; url: string | null }
 export interface PrComment {
   id: number;
@@ -640,7 +714,7 @@ export type Pulls = { state: 'none' } | { state: 'no_tool' } | { state: 'signed_
 /** One level of a project folder: folders first; `dimmed` when Git ignores it. */
 export interface DirEntry { name: string; dir: boolean; size: number; dimmed: boolean }
 /** A saved slash command ("builtin" ones ship with the app and have no file). */
-export interface PromptInfo { name: string; description?: string | null; 'argument-hint'?: string | null; scope: 'global' | 'project' | 'builtin'; path?: string | null }
+export interface PromptInfo { name: string; description?: string | null; 'argument-hint'?: string | null; scope: 'global' | 'project' | 'builtin'; path?: string | null; /** Of a style of the user's own. */ text?: string }
 export type FileScope = 'global' | 'project';
 /** An instructions or memory file with the version of its text (a hash), which its save names. */
 export interface TextFile { text: string; path: string; version: string }
@@ -652,7 +726,8 @@ export interface AgentFilesStatus {
   counts: { skills: number; commands: number; agents: number; rules: number };
   errors: { scope: string; name: string; reason: string }[];
 }
-export interface RelayInfo { relay: string | null; relayNotice: 'rename' | 'update' | null; tokenKept: boolean }
+/** `signIn`: the app can offer a sign-in with Cloudflare in place of a token (relay/signin.rs). */
+export interface RelayInfo { relay: string | null; relayNotice: 'rename' | 'update' | null; tokenKept: boolean; signIn?: boolean }
 /** `developer`: started with PROGRAVITY_DEVELOPER=1; only then Harness², the team's own tool, shows. */
 /** `running`: the user's reply that runs now, for a window loaded in the middle of it. */
 export interface AppState extends RelayInfo { projects: Project[]; chats: ChatSummary[]; connection: string; developer: boolean; running?: { chat: string; turn: number } | null }
@@ -731,6 +806,10 @@ export interface Commands {
   /** Up to 50 older messages, to read only: the ones before message `before`, none before `after`. `at`: the place of
    *  each in the chat, counted from its first message. */
   chat_earlier: [{ chat: string; before?: number; after?: number }, { messages: Message[]; from: number; at?: number[] }];
+  /** Side questions about a chat (chat/aside.rs), oldest first. The answer comes in `aside` events. */
+  aside_list: [{ chat: string }, Aside[]];
+  aside_ask: [{ chat: string; question: string; mode: string | null; level: string | null }, Aside];
+  aside_stop: [{ chat: string; id: number }, void];
   chat_seen: [{ chat: string | null }, void];
   chat_checkpoints: [{ chat: string }, string[]];
   /** `replace`: only these files, also when they changed since. */
@@ -756,13 +835,19 @@ export interface Commands {
   chat_rename: [{ id: string; title: string }, ChatSummary];
   chat_pin: [{ id: string; pinned: boolean }, ChatSummary];
   chat_choose_permission: [{ chat: string; permission: Perm }, ChatSummary];
+  /** Without `chat`: for new chats. */
+  chat_style: [{ chat: string | null; style: string | null }, void];
+  styles_list: [{ project?: string }, PromptInfo[]];
+  styles_save: [{ scope: FileScope; project?: string; name: string; text: string; description?: string }, void];
+  styles_delete: [{ scope: FileScope; project?: string; name: string }, void];
   chat_keep_paused: [{ ids: string[] }, null];
   storage_report: [{}, StorageReport];
   storage_clean: [{}, number];
   chat_archive: [{ id: string; archived: boolean }, ChatSummary];
   chat_move: [{ id: string; project: string }, ChatSummary];
   command_list: [{ chat: string }, CommandSummary[]];
-  actions_list: [{ project: string }, ProjectAction[]];
+  /** `chat`: as that chat's own copy of the project has them. */
+  actions_list: [{ project: string; chat?: string | null }, ProjectAction[]];
   checks_list: [{ project: string; chat?: string }, CheckSummary[]];
   checks_running: [{ project: string; chat?: string }, string[]];
   check_get: [{ project: string; id: string }, CheckResult];
@@ -789,8 +874,18 @@ export interface Commands {
   project_main: [{ project: string }, ChatSummary];
   project_main_set: [{ project: string; chat: string | null }, Project];
   project_goal: [{ project: string; goal: string }, Project];
+  /** Picking one allows that exact action. */
+  project_auto_check: [{ project: string; name: string | null; fingerprint?: string }, Project];
+  type_errors_state: [{ project: string }, LanguageServer[]];
+  project_type_errors: [{ project: string; on: boolean }, Project];
+  chat_check_allow: [{ chat: string; reply: string; fingerprint: string }, void];
+  chat_goal_check: [{ chat: string; reply: string; name: string }, GoalCheck];
+  goal_check_allow: [{ project: string; chat: string | null; name: string; fingerprint: string }, void];
+  /** The user's answer to the note a reply offers. Keep saves it. */
+  memory_suggested: [{ chat: string; reply: string; keep: boolean }, void];
   project_context_folder_add: [{ project: string; path: string }, Project];
   project_context_folder_remove: [{ project: string; id: string }, Project];
+  project_context_folder_write: [{ project: string; id: string; write: boolean }, Project];
   project_context_folder_open: [{ project: string; id: string }, void];
   /** Returns the chats that went to the bin with it. */
   project_remove: [{ id: string }, string[]];
@@ -810,6 +905,14 @@ export interface Commands {
   agents_list: [{ chat: string }, AgentInfo[]];
   /** Let an interrupted or failed subagent go on, in its own chat. */
   agents_go_on: [{ chat: string; handle: string }, void];
+  /** Bring what a subagent changed in its copy into the project. True: it clashes, and the subagent goes on to settle it. */
+  agents_bring_back: [{ chat: string; handle: string }, boolean];
+  agents_drop_copy: [{ chat: string; handle: string }, void];
+  chat_copy_back: [{ chat: string }, boolean];
+  chat_copy_drop: [{ chat: string }, void];
+  /** The user's message to a subagent (agents/words.rs), and taking one back that it has not read. */
+  agents_write: [{ chat: string; handle: string; text: string }, void];
+  agents_unwrite: [{ chat: string; handle: string; id: string }, void];
   agents_pause: [{ chat: string; paused: boolean }, void];
   agents_looked: [{ chat: string; handle: string }, void];
   agents_cancel: [{ chat: string; handle: string | null }, void];
@@ -820,6 +923,8 @@ export interface Commands {
   usage_get: [{}, Usage | null];
   models_get: [{}, Modes];
   relay_setup: [{ token: string }, void];
+  relay_sign_in: [{}, void];
+  relay_sign_in_cancel: [{}, void];
   relay_forget_token: [{}, void];
   update_status: [{}, UpdateStatus];
   update_check: [{}, UpdateStatus];
@@ -833,7 +938,9 @@ export interface Commands {
   gemini_set_visible: [{ visible: boolean }, void];
   /** delivery: "card" (Gemini gets it in this turn) or "queued" (sent as the next message). */
   chat_answer: [{ chat: string; requestId: string; answers: QuestionAnswer[] }, { delivery: string }];
-  chat_plan_decide: [{ chat: string; requestId: string; permission: TurnPermission | null; feedback: string | null }, { delivery: string }];
+  chat_plan_decide: [{ chat: string; requestId: string; permission: TurnPermission | null; feedback: string | null;
+    /** The steps as the user left them, when they changed some. */
+    steps?: PlanEdit[] }, { delivery: string }];
   chat_agents_decide: [{ chat: string; requestId: string; keep: number[] | null }, void];
   chat_step_decide: [{ chat: string; requestId: string; decision: 'done' | 'skip' }, { delivery: 'card' | 'queued' }];
   chat_request_dismiss: [{ chat: string; requestId: string }, void];
@@ -842,6 +949,8 @@ export interface Commands {
   /** text null removes the item. */
   chat_queue_edit: [{ chat: string; id: string; text: string | null }, void];
   /** Moves a queued message to just before another queued message, in any chat, or to the end (null). */
+  /** The first waiting messages that can go as one become one. */
+  chat_queue_join: [{ chat: string }, void];
   chat_queue_move: [{ chat: string; id: string; before: { chat: string; id: string } | null }, void];
   chat_queue_resume: [{ chat?: string }, void];
   queue_list: [undefined, QueueSnapshot];
@@ -887,6 +996,7 @@ export interface Commands {
   git_branch_create: [{ project: string; chat?: string; name: string }, void];
   /** `chat`: the worktree's chat, as for Git. Without `look`, GitHub is not asked. */
   pr_status: [{ project: string; chat?: string; look: boolean }, Pulls];
+  pr_states: [{ links: PullLink[] }, PullStanding[]];
   pr_open: [{ project: string; chat?: string; title: string; body: string; base: string; draft: boolean; approved: { repo: string; into: string; public: boolean; branch: string; head: string } }, { number: number; url: string }];
   pr_comment: [{ project: string; chat?: string; repo: string; number: number; text: string; answers?: number }, void];
   /** Puts failed checks with their logs, or those comments, before the next message of the open chat (`seenIn`). */
@@ -905,7 +1015,16 @@ export interface Commands {
   browse_list: [{ path: string; files: boolean }, Listing];
   /** Makes folder `name` inside `parent` (the picker's New folder) and returns its path. */
   browse_create_dir: [{ parent: string; name: string }, string];
-  tray_action: [{ action: 'open' | 'quit' | 'close' } | { action: 'open-chat'; chat: string }, void];
+  /** The message box over other programs, in its own window (ask.rs). */
+  ask_state: [undefined, { projects: { id: string; name: string }[] }];
+  ask_send: [{ project: string; text: string; mode: string | null; level: string | null; permission: Perm }, { chat: string; waits: boolean; tells: boolean }];
+  ask_open: [{ chat: string | null }, void];
+  ask_resize: [{ height: number }, void];
+  ask_close: [undefined, void];
+  /** The shortcut that opens it, from the app's own window. */
+  ask_shortcut_get: [undefined, AskShortcut];
+  ask_shortcut_set: [{ on: boolean; shortcut: string }, AskShortcut];
+  tray_action: [{ action: 'open' | 'quit' | 'close' | 'ask' } | { action: 'open-chat'; chat: string }, void];
   tray_waiting: [undefined, WaitingChat[]];
   tray_resize: [{ height: number }, void];
   /** A chat a notification asked to open before the UI was listening. */
@@ -966,19 +1085,25 @@ export interface Listing { path: string; parent: string | null; entries: BrowseE
 
 /** Settings the core reads before any window opens; they apply on the next start. */
 export interface CoreSettings {
+  /** How Gemini answers in new chats. */
+  answerStyle?: string | null;
   hardwareAcceleration: boolean;
   /** Subagents at once (1 to 3); the core defaults it to 1. */
   subagents?: number;
   /** Which Windows notifications the core shows. */
-  notifications?: { replies: 'never' | 'background' | 'always'; approvals: boolean; questions: boolean };
+  notifications?: { replies: 'never' | 'background' | 'always'; approvals: boolean; questions: boolean;
+    /** The notice that Gemini finished shows how its answer starts. */
+    preview?: boolean };
   keepAwake?: boolean;
+  /** For how many minutes a command that still runs after a reply keeps the computer awake; null: until it ends. */
+  awakeAfter?: number | null;
   /** Start a fresh Gemini conversation at this upper token estimate (50K to 900K); null: never by itself. */
   compactAt?: number | null;
   /** Ask Gemini for a state snapshot in the old conversation before handoff. Defaults to on. */
   compactSnapshot?: boolean;
   /** At a usage limit, continue on another account without asking. */
   autoSwitchAccount?: boolean;
-  /** Check for updates at start and once a day (release builds). Defaults to on. */
+  /** Check for updates at start and every 15 minutes (release builds). Defaults to on. */
   updateCheck?: boolean;
   /** Hide the main window in the tray on Close. Defaults to on. */
   closeToTray?: boolean;
@@ -997,6 +1122,12 @@ export interface CoreSettings {
   wakeChats?: boolean;
   /** A reply that the usage limit cut off goes on by itself after the reset (chat/wake.rs). Defaults to on. */
   goOnAfterLimit?: boolean;
+  /** Subagents that change files at the same time each work in a copy of the project (agents/copy.rs). On when unset. */
+  ownCopies?: boolean;
+  /** Gemini may search the project's other chats and read one (chat/recall.rs). On when unset. */
+  lookInChats?: boolean;
+  /** Gemini may offer notes to remember. */
+  suggestNotes?: boolean;
   /** A harness run pauses at or above this share of the weekly limit (percent, default 95). */
   harnessWeekly?: number;
   /** The Gemini model and thinking level every harness run chat uses, by name (default Helium High). */
@@ -1014,6 +1145,8 @@ export type UpdateStatus =
 export interface Events {
   connection: string;
   'relay-info': RelayInfo;
+  /** Cloudflare let the app in; the setup follows. */
+  'relay-signed-in': null;
   'update-status': UpdateStatus;
   startup: StartupState;
   /** Quit was chosen while something runs: ask, then `quit_answer`. */
@@ -1027,6 +1160,8 @@ export interface Events {
   'chat-undone': { chat: string; replies: Record<string, Record<string, string>> };
   /** The documents a reply left that no step names (chat/made.rs), some time after its end. */
   'chat-made': { chat: string; reply: string; files: string[] };
+  'chat-check': { chat: string; reply: string; check: AutoCheck | null };
+  aside: { chat: string; aside: Aside };
   'chat-tool-updated': { chat: string; reply: string; tool: ToolEvent; waited?: string };
   'chat-receipt': { chat: string; reply: string };
   'chat-delivery': { chat: string; reply: string; delivery: Delivery };

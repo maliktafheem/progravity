@@ -53,7 +53,12 @@ pub fn add_event(line: String, event: Event) {
 
 fn add_line(line: String, event: Option<Event>) {
     #[cfg(not(debug_assertions))]
-    let _ = line;
+    {
+        let _ = line;
+        if event.is_none() {
+            return;
+        }
+    }
     push(Entry {
         ms: utc_ms(),
         #[cfg(debug_assertions)]

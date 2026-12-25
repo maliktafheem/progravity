@@ -1,7 +1,7 @@
 // The findings of a "Review my changes" reply: each one a row with its place and one way to act on it.
 import { Wrench } from 'lucide-react';
 import type { FindingSeverity, ReviewFinding } from './review';
-import { fixFinding, openFile } from './store';
+import { fixFinding, fixFindings, openFile } from './store';
 import { Button, cx, StatusMark } from './ui';
 
 const SEVERITY: Record<FindingSeverity, string> = { high: 'High', medium: 'Medium', low: 'Low' };
@@ -19,9 +19,12 @@ export function FindingCards({ findings, cleanReview }: { findings: ReviewFindin
   const summary = (['high', 'medium', 'low'] as const).filter(count).map(s => `${count(s)} ${s}`).join(', ');
   return (
     <section aria-label="Review findings" className="card-surface mt-4 overflow-hidden rounded-xl text-sm">
-      <div className="flex items-baseline justify-between gap-2 border-b border-line px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-2.5">
         <h3 className="font-semibold">{findings.length === 1 ? '1 finding' : `${findings.length} findings`}</h3>
-        <span className="text-muted tabular-nums">{summary}</span>
+        <span className="flex items-center gap-3">
+          <span className="text-muted tabular-nums">{summary}</span>
+          {findings.length > 1 && <Button className="btn-sm" onClick={() => void fixFindings(findings)}><Wrench size={12} aria-hidden="true" />Fix all</Button>}
+        </span>
       </div>
       <ul className="divide-y divide-line">
         {findings.map((f, idx) => (

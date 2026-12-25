@@ -102,8 +102,35 @@ pub async fn look_image(webview: tauri::Webview, image: String) -> Result<tauri:
 /// For the file view (files/show.rs).
 pub(crate) fn pdf_pages(path: &std::path::Path) -> Result<u32, String> { render::pdf_pages(path) }
 
+type PdfPageKey = (PathBuf, u64, u64, u32, u32);
+type PdfPageCacheQueue = std::collections::VecDeque<(PdfPageKey, Vec<u8>)>;
+
+static PDF_PAGE_CACHE: std::sync::LazyLock<std::sync::Mutex<PdfPageCacheQueue>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(16)));
+
 pub(crate) fn pdf_page(path: &std::path::Path, width: u32, page: u32) -> Result<Vec<u8>, String> {
-    render::pdf(path, width, page..page + 1)?.pop().ok_or_else(|| "The PDF has no such page.".into())
+    let key = std::fs::metadata(path).ok().and_then(|m| {
+        let mtime = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+        Some((path.to_path_buf(), m.len(), mtime, width, page))
+    });
+    if let Some(ref k) = key {
+        let mut cache = PDF_PAGE_CACHE.lock().unwrap();
+        if let Some(pos) = cache.iter().position(|(ck, _)| ck == k) {
+            let entry = cache.remove(pos).unwrap();
+            let bytes = entry.1.clone();
+            cache.push_back(entry);
+            return Ok(bytes);
+        }
+    }
+    let bytes = render::pdf(path, width, page..page + 1)?.pop().ok_or_else(|| "The PDF has no such page.".to_string())?;
+    if let Some(k) = key {
+        let mut cache = PDF_PAGE_CACHE.lock().unwrap();
+        if cache.len() >= 16 {
+            cache.pop_front();
+        }
+        cache.push_back((k, bytes.clone()));
+    }
+    Ok(bytes)
 }
 
 /// Remove previews `make` returned (a look that failed after all).

@@ -131,6 +131,12 @@ pub(crate) fn preview(chat: &Chat, project: &std::path::Path, notes: Option<&str
     Preview { tokens: total, preamble, preamble_tokens, has_snapshot }
 }
 
+/// The chat's record as a handoff has it, without the words that hand it over.
+pub(super) fn plain_record(chat: &Chat, project: &std::path::Path) -> String {
+    let text = preview(chat, project, None).preamble;
+    text.strip_prefix(header(Reason::Fork)).and_then(|t| t.strip_suffix(END)).unwrap_or(&text).trim_end().to_owned()
+}
+
 pub(super) fn prepare_resend(chat: &Chat, reply: &str) -> Result<Option<Handoff>, String> {
     let (message, receipt) = super::receipt::retry_source(chat, reply)?;
     if receipt.uncertain_path().is_some() {
@@ -265,7 +271,7 @@ End of the cut-off work. Do not repeat steps that already ran. Read changed file
 }
 
 /// One cut-off turn, bounded: the request, the newest steps with their results and the end of the text.
-fn cut_off_turn(asked: &crate::store::Message, reply: &crate::store::Message) -> String {
+pub(super) fn cut_off_turn(asked: &crate::store::Message, reply: &crate::store::Message) -> String {
     const REQUEST: usize = 1_500;
     const STEPS: usize = 4_000;
     let mut out = format!("{}:\n{}", if asked.wake.is_empty() { "User message" } else { "Message from the app" }, short(&asked.text, REQUEST));
@@ -422,6 +428,17 @@ fn command_status(command: &mut Command, event: &Value, order: usize) {
         || status.strip_prefix("exit ").is_some_and(|s| s != "0");
 }
 
+const END: &str = "End of context handoff.\n\n";
+
+fn header(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Recovery => "The previous Gemini conversation could not be continued. Some work may already be complete. Check the recorded steps, current files and running work before repeating any action. Use recall for details. The user's current request follows this handoff.\n\n",
+        Reason::Fork => "This new conversation starts with a user-reviewed summary from a source chat. Use the summary as background for the user's next request. Re-read current files before editing.\n\n",
+        Reason::Rewind => "The user chose an earlier point in the conversation. Continue from the turns summarized below. Re-read current files before editing. The new user message follows this handoff.\n\n",
+        _ => "Context handoff from the previous Gemini conversation. Continue the same work. Use recall for earlier details. Re-read current files before editing. The new user message follows this handoff.\n\n",
+    }
+}
+
 fn preamble(chat: &Chat, root: Option<&std::path::Path>, snapshot: Option<&str>, reason: Reason,
             scrub: impl Fn(&str) -> String) -> (String, u64) {
     let mut user = Vec::new();
@@ -461,13 +478,13 @@ fn preamble(chat: &Chat, root: Option<&std::path::Path>, snapshot: Option<&str>,
             }
             let args = &event["args"];
             let path = args["path"].as_str().unwrap_or("");
-            let summary = event["summary"].as_str().unwrap_or("");
             let ok = event["ok"] == true;
             if let Some((_, names, paths)) = index.last_mut() {
                 if let Some(name) = event["name"].as_str().filter(|name| !names.iter().any(|n| n == name)) {
                     names.push(name.to_string());
                 }
-                for path in std::iter::once(path).chain(event["read_paths"].as_array().into_iter().flatten().filter_map(Value::as_str)) {
+                let several = args["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str());
+                for path in std::iter::once(path).chain(several).chain(event["read_paths"].as_array().into_iter().flatten().filter_map(Value::as_str)) {
                     if !path.is_empty() && !paths.iter().any(|p| p == path) { paths.push(path.into()); }
                 }
             }
@@ -485,12 +502,13 @@ fn preamble(chat: &Chat, root: Option<&std::path::Path>, snapshot: Option<&str>,
                         read_order.push(path.into());
                     }
                 }
-                Some("edit_file" | "write_file") if ok && !path.is_empty() => {
-                    if let Some((added, removed)) = counts(summary) {
-                        let key = path_key(path);
+                Some("edit_file" | "write_file") if ok => {
+                    for edited in crate::tools::changes::edited(event) {
+                        let Some((added, removed)) = counts(edited.summary).filter(|_| !edited.path.is_empty()) else { continue };
+                        let key = path_key(&edited.path);
                         let unread = !reads.contains(&key);
                         let file = changes.entry(key).or_default();
-                        file.path = path.into();
+                        file.path = edited.path.into();
                         file.added += added;
                         file.removed += removed;
                         file.unread |= unread;
@@ -608,15 +626,9 @@ fn preamble(chat: &Chat, root: Option<&std::path::Path>, snapshot: Option<&str>,
         ("Focus for this handoff", chat.compact_notes.clone().unwrap_or_default(), 3_000, false),
         ("Last Gemini reply", last, 4_000, true),
     ];
-    let header = match reason {
-        Reason::Recovery => "The previous Gemini conversation could not be continued. Some work may already be complete. Check the recorded steps, current files and running work before repeating any action. Use recall for details. The user's current request follows this handoff.\n\n",
-        Reason::Fork => "This new conversation starts with a user-reviewed summary from a source chat. Use the summary as background for the user's next request. Re-read current files before editing.\n\n",
-        Reason::Rewind => "The user chose an earlier point in the conversation. Continue from the turns summarized below. Re-read current files before editing. The new user message follows this handoff.\n\n",
-        _ => "Context handoff from the previous Gemini conversation. Continue the same work. Use recall for earlier details. Re-read current files before editing. The new user message follows this handoff.\n\n",
-    };
+    let header = header(reason);
     let marker = if matches!(reason, Reason::Fork | Reason::Rewind) { "[Section trimmed.]" } else { "[Section trimmed. Use recall for details.]" };
-    let end = "End of context handoff.\n\n";
-    let mut left = LIMIT - tokens::text(header) - tokens::text(end) - 64;
+    let mut left = LIMIT - tokens::text(header) - tokens::text(END) - 64;
     let mut parts = vec![String::new(); sections.len()];
     // Keep the goal whole whenever it fits alongside the current state. Every clipped section
     // points to recall, including an exceptionally large original message.
@@ -635,7 +647,7 @@ fn preamble(chat: &Chat, root: Option<&std::path::Path>, snapshot: Option<&str>,
         left = left.saturating_sub(tokens::text(&parts[i]) + 4);
     }
     loop {
-        let out = format!("{header}{}{end}", parts.join(""));
+        let out = format!("{header}{}{END}", parts.join(""));
         let n = tokens::text(&out);
         if n <= LIMIT { return (out, n); }
         if let Some(i) = [2, 1, 4, 3, 5, 6, 8, 7, 9, 10, 0].into_iter().find(|&i| !parts[i].is_empty()) {
@@ -649,6 +661,9 @@ fn short(text: &str, bytes: usize) -> &str {
 }
 
 fn fit(text: &str, budget: u64, keep_tail: bool) -> &str {
+    if budget == 0 || text.is_empty() {
+        return "";
+    }
     if tokens::text(text) <= budget {
         return text;
     }
@@ -659,8 +674,17 @@ fn fit(text: &str, budget: u64, keep_tail: bool) -> &str {
             &text[..text.floor_char_boundary(bytes)]
         }
     };
-    let (mut good, mut bad) = (0, text.len());
-    while bad - good > 1 {
+    // Narrow the bracket around ~4 bytes/token before binary search to cut BPE passes ~3x.
+    let (mut good, mut bad) = (0usize, text.len());
+    let guess = (budget as usize).saturating_mul(4).min(text.len());
+    if guess > 0 && guess < text.len() {
+        if tokens::text(slice(guess)) <= budget {
+            good = guess;
+        } else {
+            bad = guess;
+        }
+    }
+    while bad - good > 64 {
         let bytes = good + (bad - good) / 2;
         if tokens::text(slice(bytes)) <= budget {
             good = bytes;
@@ -811,7 +835,9 @@ mod tests {
                 {"name":"update_plan","ok":true,"args":{"plan":[{"step":"Old plan","status":"pending"}]}},
                 read, shell,
                 {"name":"edit_file","ok":true,"args":{"path":"a.txt","new_string":"DO NOT COPY EDIT"},"summary":"+2 −1","detail":"DO NOT COPY DIFF"},
-                {"name":"write_file","ok":true,"args":{"path":"new.txt"},"summary":"+1 −0"}
+                {"name":"write_file","ok":true,"args":{"path":"new.txt"},"summary":"+1 −0"},
+                {"name":"edit_file","ok":true,"args":{"files":[{"path":"b.txt"},{"path":"c.txt"}]},"summary":"+4 −3",
+                    "files":[{"path":"b.txt","summary":"+3 −3","detail":"DO NOT COPY DIFF"},{"path":"c.txt","summary":"+1 −0"}]}
             ]},
             {"role":"user","text":"Follow-up\nwith  spaces"},
             {"role":"gemini","blocks":[{"t":"p","c":[{"s":"Previous reply."}]}],"tools":[
@@ -831,6 +857,8 @@ mod tests {
             "[in_progress] Test",
             "a.txt (+6 −1, read before editing: yes)",
             "new.txt (+1 −0, read before editing: no)",
+            "b.txt (+3 −3, read before editing: no)",
+            "c.txt (+1 −0, read before editing: no)",
             "Command (exit 9): cargo test",
             "error at end",
             "Previous reply.",

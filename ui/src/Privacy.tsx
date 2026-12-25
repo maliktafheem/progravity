@@ -6,7 +6,7 @@ import { PERMS } from './logic';
 import { acceptPrivacy, loadCoreSettings, startPerm, useApp } from './store';
 import { Start, StartTitle } from './Start';
 import { Button, Link, StatusMark } from './ui';
-import { Group } from './Settings';
+import { Group } from './settingsUi';
 
 export const GEMINI_PRIVACY_URL = 'https://support.google.com/gemini/answer/13594961';
 
@@ -41,7 +41,7 @@ export const PRIVACY_ITEMS: { title: string; text: string }[] = [
   },
   {
     title: 'Updates',
-    text: 'Progravity asks GitHub when it starts and once a day whether a newer version exists, and again after a failed try; GitHub sees your IP address. You can turn this off in Settings, About.',
+    text: 'Progravity asks GitHub when it starts, every 15 minutes while it runs and when you come back to its window whether a newer version exists; GitHub sees your IP address. You can turn this off in Settings, About.',
   },
   {
     title: 'Pull requests',

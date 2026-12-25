@@ -341,16 +341,29 @@ fn valid_stored(stored: &Stored) -> bool { stored.saved.valid_accounts() }
 
 pub fn load(save_path: PathBuf) -> Result<Shared, String> {
     let stored = crate::store::load_critical(&save_path, valid_stored)?;
+    let existed = stored.is_some();
     let protected = stored.as_ref().is_none_or(|s| s.protected);
+    let mut dirty = !existed || !protected;
     let mut saved = stored.map(|s| s.saved).unwrap_or_else(|| Saved {
         first: Entry::new(), more: vec![], relay_setup: None, relay_credential: None, remove_legacy_cards: false,
         account: Default::default(), inactive_accounts: vec![],
     });
-    if saved.account.created_at == 0 { saved.account.created_at = crate::store::now(); }
+    if saved.account.created_at == 0 {
+        saved.account.created_at = crate::store::now();
+        dirty = true;
+    }
     // An install from before entries gets the new ones with fresh clients; entry 1 is untouched.
-    while saved.more.len() + 1 < ENTRIES { saved.more.push(Entry::new()); }
+    while saved.more.len() + 1 < ENTRIES {
+        saved.more.push(Entry::new());
+        dirty = true;
+    }
     for i in 0..ENTRIES {
-        if let Some(relay) = &mut saved.entry_mut(i).relay { relay.migrate_title(i); }
+        if let Some(relay) = &mut saved.entry_mut(i).relay {
+            if relay.title.is_empty() {
+                relay.migrate_title(i);
+                dirty = true;
+            }
+        }
     }
     let live = (0..=saved.more.len()).map(|_| Live {
         traffic: Traffic::default(),
@@ -359,7 +372,10 @@ pub fn load(save_path: PathBuf) -> Result<Shared, String> {
         linked: HashMap::new(), refreshed: HashMap::new(), listed: None,
     }).collect();
     let inner = Inner { saved, save_path, live };
-    inner.save()?;
+    // Avoid an unconditional DPAPI encrypt + fsync on every startup when nothing changed.
+    if dirty {
+        inner.save()?;
+    }
     // The first protected save keeps the plaintext file as the last good copy; a second one
     // replaces that copy with the protected file.
     if !protected { inner.save()?; }
@@ -616,7 +632,7 @@ pub fn router(state: Shared, entry: usize) -> Router {
         .route("/token", post(token).layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/mcp", post(mcp).get(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .layer(middleware::from_fn_with_state(
-            Arc::new(tokio::sync::Semaphore::new(8)), check_request,
+            Arc::new(tokio::sync::Semaphore::new(crate::relay::SLOTS)), check_request,
         ))
         .layer(middleware::from_fn_with_state(At { s: state.clone(), i: entry }, count_status))
         .with_state(At { s: state, i: entry })
@@ -890,16 +906,22 @@ pub(crate) struct Told {
     pub check: Option<Value>,
     /// A command ended, and the result says how.
     pub ended: bool,
+    /// An edit of several files: each with its own summary and diff.
+    pub files: Value,
 }
 
 impl Told {
+    /// The command whose end this result says.
+    fn final_command(&self) -> Option<&str> { self.recall_output.as_ref().filter(|_| self.ended).and_then(Value::as_str) }
+
     pub(crate) fn of(tool: &str, outcome: Result<Value, String>, harness: bool) -> Self {
         let mut v = match outcome {
             Ok(v) => v,
             // The trace shows the first sentence; the rest is guidance for Gemini.
             Err(e) => return Self { shown: e.split(". ").next().unwrap_or("").chars().take(120).collect(), result: json!({ "error": e }), failed: true, ..Default::default() },
         };
-        let mut told = Self { failed: tool == "mcp_call" && v["isError"] == true, ..Default::default() };
+        let script = tool == crate::script::TOOL;
+        let mut told = Self { failed: tool == "mcp_call" && v["isError"] == true || script && v["error"].is_string(), ..Default::default() };
         let mut take = |name: &str| v.as_object_mut().and_then(|o| o.remove(name));
         if matches!(tool, "exec_command" | "run_action" | "write_stdin") { told.recall_output = take("recall_output"); }
         // The diff is for the app's trace only; Gemini already knows what it changed.
@@ -908,14 +930,35 @@ impl Told {
         if let Some(images) = take("images") { told.images = images; }
         // A research job's record is the app's own (research.rs): it goes with the step, not to Gemini.
         if let Some(record) = take("research") { told.research = record; }
+        let several = v.get_mut("files").and_then(Value::as_array_mut).filter(|_| matches!(tool, "edit_file" | "edit_many_files"));
+        let several = several.map(|files| files.iter_mut().map(|file| {
+            let one = Self::of(tool, Ok(file.take()), harness);
+            *file = one.result;
+            // A file that had its change already is not one more edit.
+            let shown = if file["note"].is_string() { "+0 −0".into() } else { one.shown };
+            let mut step = json!({ "path": file["path"], "summary": shown, "detail": one.detail });
+            if file["created"] == true { step["created"] = json!(true); }
+            step
+        }).collect::<Vec<_>>());
         told.check = v.get("check_id").filter(|id| tool == "run_action" && id.is_string()).cloned();
         told.ended = told.recall_output.is_some() && v.get("exit_code").is_some();
         let plural = |n: usize, one: &str| format!("{n} {one}{}", if n == 1 { "" } else { "s" });
-        told.shown = if told.failed {
+        told.shown = if let Some(files) = several {
+            let count = |sign: char| files.iter().filter_map(|f| f["summary"].as_str()?.split(' ').find_map(|part| part.strip_prefix(sign)?.parse::<usize>().ok())).sum::<usize>();
+            let shown = format!("+{} −{}", count('+'), count('−'));
+            told.files = files.into();
+            shown
+        } else if script && v["running"] != true {
+            if told.failed { "failed".into() } else { plural(v["calls"].as_u64().unwrap_or(0) as usize, "call") }
+        } else if told.failed {
             "MCP tool returned an error".into()
         } else if let Some(d) = diff.as_ref().and_then(Value::as_str) {
-            let count = |c: char| d.lines().skip(2).filter(|l| l.starts_with(c)).count();
-            format!("+{} −{}", count('+'), count('-'))
+            let (mut add, mut del) = (0usize, 0usize);
+            for line in d.lines() {
+                if line.starts_with("+++ ") || line.starts_with("--- ") { continue; }
+                if line.starts_with('+') { add += 1; } else if line.starts_with('-') { del += 1; }
+            }
+            format!("+{add} −{del}")
         } else if let (Some(d), Some(n)) = (v["completed"].as_u64(), v["steps"].as_u64()) {
             format!("{d} of {n} done")
         } else if let Some(e) = v["entries"].as_array() {
@@ -946,12 +989,156 @@ impl Told {
         // not there (`spec.obs_trunc`). Run chats exist only in developer mode.
         // A look's answer (vision.rs) shows what Gemini saw.
         let cap = if harness { 32_000 } else { 8000 };
-        told.detail = diff.or_else(|| v.get("output").or_else(|| v.get("answer")).cloned()).and_then(|d| d.as_str().map(|s| {
+        told.detail = if script { crate::script::detail(&v) } else { None }.or(diff).or_else(|| v.get("output").or_else(|| v.get("answer")).cloned()).and_then(|d| d.as_str().map(|s| {
             let n = s.chars().count();
             if n > cap { format!("{}\n[... {} more characters]", s.chars().take(cap).collect::<String>(), n - cap) } else { s.to_string() }
         })).map_or(Value::Null, Value::from);
         told.result = v;
         told
+    }
+}
+
+/// The project a call works in, for its hooks, and how long they have.
+fn hook_of(admitted: &Result<crate::chat::Admit, String>) -> Option<(crate::hooks::Scope, Instant)> {
+    admitted.as_ref().ok().and_then(|admit| admit.hook_scope().map(|scope| (scope, admit.deadline)))
+}
+
+async fn run_admitted(admitted: Result<crate::chat::Admit, String>, tool: &str, args: &Value, caller: crate::binding::Caller, page: crate::gemini::Page) -> Result<Value, String> {
+    match admitted {
+        Ok(a) if crate::agents::TOOLS.contains(&tool) => crate::agents::call(a.dest.turn, a.deadline, tool, args).await,
+        Ok(a) if tool == crate::script::TOOL => crate::script::call(a, caller, page, args).await,
+        Ok(a) if crate::chat::interaction::TOOLS.contains(&tool) => crate::chat::interaction::call(a, tool, args.clone()).await,
+        Ok(a) if tool == "recall" => {
+            let args = args.clone();
+            let deadline = a.deadline;
+            let lookup = tokio::task::spawn_blocking(move ||
+                crate::chat::recall::call(&a.dest.chat, &a.project, &args, deadline));
+            match tokio::time::timeout_at(deadline.into(), lookup).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err("Could not read recall history.".into()),
+                Err(_) => Err("Recall took too long.".into()),
+            }
+        }
+        // Answered now on another page (vision.rs), unless the real file was asked for.
+        Ok(a) if matches!(tool, "screenshot" | "generate_image" | "generate_video" | "generate_music") || (tool == "view_media" && args["attach"] != true) => crate::vision::call(&a, tool, args).await,
+        Ok(a) if tool == "deep_research" => crate::research::call(&a, args).await,
+        Ok(a) if tool == "view_media" && a.dest.worker.is_some() => Err(crate::chat::interaction::MEDIA_ROOT_ONLY.into()),
+        Ok(a) if tool == "view_media" => match tools::call_in(a.dest.chat.clone(), a.project, a.deadline, tool, args).await {
+            Ok(file) => crate::chat::interaction::queue_media(&a.dest, &file),
+            Err(e) => Err(e),
+        },
+        Ok(a) if tool == "web_fetch" => {
+            let read = tokio::select! {
+                biased;
+                _ = crate::chat::wait_for_stop(a.dest.turn) => Err("The web fetch was stopped.".into()),
+                result = tools::call_in(a.dest.chat.clone(), a.project.clone(), a.deadline, tool, args) => result,
+            };
+            // A PDF with a question: Gemini reads the file itself on an extra page, as
+            // view_media does, from the copy just downloaded (web_fetch.rs `cached_pdf`).
+            match read {
+                Ok(page) if page["pdf"] == true && args.get("question").is_some() => crate::vision::call(&a, tool, args).await,
+                other => other,
+            }
+        }
+        Ok(a) if crate::mcp_client::TOOLS.contains(&tool) => {
+            let turn = a.dest.turn;
+            tokio::select! {
+                biased;
+                _ = crate::chat::wait_for_stop(turn) => Err("The MCP request was stopped.".into()),
+                result = tools::call_admitted(a, tool, args) => result,
+            }
+        }
+        Ok(a) if matches!(tool, "exec_command" | "write_stdin") => { let turn = a.dest.turn; crate::shell::TURN.scope(turn, tools::call_admitted(a, tool, args)).await }
+        Ok(a) => tools::call_admitted(a, tool, args).await,
+        Err(e) => Err(e),
+    }
+}
+
+/// What the project's type checker and hooks say after a call.
+async fn after_call(hook: Option<(crate::hooks::Scope, Instant)>, tool: &str, args: &Value, outcome: &mut Result<Value, String>) {
+    let Some((scope, deadline)) = hook else { return };
+    match outcome {
+        Ok(value) if tool == "mcp_call" && value["isError"] == true => {}
+        Ok(value) if tool == crate::script::TOOL && value["error"].is_string() => {}
+        Ok(value) => {
+            crate::type_errors::after(&scope, deadline, value).await;
+            crate::hooks::post(&scope, tool, args, deadline, value).await;
+        }
+        Err(error) => crate::hooks::failed(&scope, tool, args, deadline, error).await,
+    }
+}
+
+/// A call as its step in the chat.
+fn step(tool: &str, args: Value, told: &Told, ms: u64, dest: Option<&crate::chat::Dest>, denied: Option<String>) -> Value {
+    let (result, is_error) = (&told.result, told.failed);
+    // Gemini's time is over and the user's is not: the call waits for them (chat/late.rs).
+    let waits = dest.and_then(|d| crate::chat::late::step_of(d, tool, &args, result["error"].as_str()));
+    let trace_args = if tool == "remember" && !is_error {
+        // The step shows what was saved: the note goes into every new chat from now on.
+        // An offered one is not saved, and the user answers it under the reply.
+        let mut kept = json!({ "scope": args["scope"], "text": args["text"] });
+        if crate::agent_files::suggests(&args).unwrap_or(false) { kept["suggest"] = json!(true); }
+        kept
+    } else if tool == "remember" {
+        json!({ "scope": args["scope"], "bytes": args["text"].as_str().map_or(0, str::len) })
+    } else if is_error && args.get("context_folder").is_some() {
+        // An invalid call may have supplied a local path where an alias was expected.
+        tools::context_argument(tool, &args).ok().flatten()
+            .map_or_else(|| json!({}), |alias| json!({ "context_folder": alias }))
+    } else { args };
+    let mut event = json!({ "name": tool, "args": trace_args, "ok": !is_error, "summary": told.shown, "ms": ms, "detail": told.detail, "images": told.images, "time": crate::store::now() });
+    if let Some(id) = &told.recall_output { event["recall_output"] = id.clone(); }
+    if let Some(id) = &told.check { event["check"] = id.clone(); }
+    if !told.files.is_null() { event["files"] = told.files.clone(); }
+    if let Some(errors) = result.get("type_errors").filter(|_| !is_error) { event["type_errors"] = errors.clone(); }
+    if let Some(reason) = denied { event["denialReason"] = json!(reason); }
+    // Its answer finds the step by this name.
+    if let Some(step) = waits { (event["waits"], event["summary"]) = (json!(step), json!("Waits for you")); }
+    if !told.research.is_null() { event["research"] = told.research.clone(); }
+    // The steps of its calls name it (`script`).
+    if tool == crate::script::TOOL && result["script"].is_string() { event["run"] = result["script"].clone(); }
+    // A write that made a new file reads "Created" in the trace (fresh-user test 2026-12-13).
+    if tool == "write_file" && !is_error && result["created"] == json!(true) { event["created"] = json!(true); }
+    // Where an image was saved, which can differ from the path asked for (format, a -2 sibling).
+    if matches!(tool, "save_image" | "generate_image" | "generate_video" | "generate_music") && !is_error {
+        if let Some(path) = result["path"].as_str() { event["saved"] = json!(path); }
+    }
+    event
+}
+
+/// A call that a script asks for (script.rs), for the running reply `dest` and no other. It is checked, asked about,
+/// recorded and undone like a call of Gemini's own. The result goes to the script.
+pub(crate) fn nested(caller: crate::binding::Caller, page: crate::gemini::Page, dest: crate::chat::Dest, script: String, tool: String, args: Value)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send>> {
+    // Boxed: a script is a call too.
+    Box::pin(crate::shell::hold_final_read(async move {
+        let arrived = Instant::now();
+        let _in_flight = in_flight(caller, page);
+        let args = tools::arguments::tidy(&tool, args);
+        let (mut dest, mut denied) = (Some(dest), None);
+        let admitted = match tools::context_argument(&tool, &args).and_then(|_| tools::arguments::check(&tool, &args)) {
+            Ok(()) => crate::chat::authorize_caller(caller, &mut dest, &mut denied, &tool, &args, arrived).await,
+            Err(error) => Err(error),
+        };
+        let hook = hook_of(&admitted);
+        let mut outcome = run_admitted(admitted, &tool, &args, caller, page).await;
+        after_call(hook, &tool, &args, &mut outcome).await;
+        let mut told = Told::of(&tool, outcome, false);
+        if let Some(command) = told.final_command() { crate::shell::heard(command); }
+        let ms = arrived.elapsed().as_millis() as u64;
+        log::add_event(format!("  script: {tool} -> {} in {ms} ms", if told.failed { "ERROR" } else { "ok" }), log::Event::Tool { failed: told.failed });
+        let mut event = step(&tool, args, &told, ms, dest.as_ref(), denied);
+        event["script"] = json!(script);
+        crate::chat::tool_event_caller(caller, page, dest, event, &mut told.result, None, 0).await;
+        match told.result["error"].as_str().filter(|_| told.failed) { Some(error) => Err(error.into()), None => Ok(told.result) }
+    }))
+}
+
+/// Holds the reply open for a call that runs.
+fn in_flight(caller: crate::binding::Caller, page: crate::gemini::Page) -> (Option<crate::chat::InFlight>, Option<crate::chat::HollowInFlight>) {
+    match caller {
+        crate::binding::Caller::Hollow(stream) => (None, Some(crate::chat::HollowInFlight::start(stream))),
+        _ => (Some(crate::chat::InFlight::start(page)), None),
     }
 }
 
@@ -1125,10 +1312,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
                     crate::binding::probe(caller, arrived)));
             }
             let page = match caller { Caller::Page(p) => p, Caller::Hollow(_) | Caller::Nobody => Page::from_entry(i) };
-            let _in_flight = match caller {
-                Caller::Hollow(sid) => { let _h = crate::chat::HollowInFlight::start(sid); (None, Some(_h)) }
-                _ => (Some(InFlight::start(page)), None),
-            };
+            let _in_flight = in_flight(caller, page);
             drop(held);
             drop(held_hollow);
             match caller {
@@ -1150,7 +1334,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 crate::chat::authorize_caller(caller, &mut dest, &mut denial_reason, tool, &args, t0).await
             };
             let was_admitted = admitted.is_ok();
-            let hook = admitted.as_ref().ok().and_then(|admit| admit.hook_scope().map(|scope| (scope, admit.deadline)));
+            let hook = hook_of(&admitted);
             #[cfg(debug_assertions)]
             let media = (was_admitted && tools::MEDIA_EXPERIMENT_TOOLS.contains(&tool))
                 .then(|| crate::experiment::media::call(tool, &args));
@@ -1160,62 +1344,12 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 // Only the summary reaches the trace and retry history.
                 Some(Ok(item)) => (Ok(json!({ "summary": "Media returned" })), Some(item)),
                 Some(Err(error)) => (Err(error), None),
-                None => (match admitted {
-                    Ok(a) if crate::agents::TOOLS.contains(&tool) => crate::agents::call(a.dest.turn, a.deadline, tool, &args).await,
-                    Ok(a) if crate::chat::interaction::TOOLS.contains(&tool) => crate::chat::interaction::call(a, tool, args.clone()).await,
-                    Ok(a) if tool == "recall" => {
-                        let args = args.clone();
-                        let deadline = a.deadline;
-                        let lookup = tokio::task::spawn_blocking(move ||
-                            crate::chat::recall::call(&a.dest.chat, &a.project, &args, deadline));
-                        match tokio::time::timeout_at(deadline.into(), lookup).await {
-                            Ok(Ok(result)) => result,
-                            Ok(Err(_)) => Err("Could not read recall history.".into()),
-                            Err(_) => Err("Recall took too long.".into()),
-                        }
-                    }
-                    // Answered now on another page (vision.rs), unless the real file was asked for.
-                    Ok(a) if matches!(tool, "screenshot" | "generate_image" | "generate_video" | "generate_music") || (tool == "view_media" && args["attach"] != true) => crate::vision::call(&a, tool, &args).await,
-                    Ok(a) if tool == "deep_research" => crate::research::call(&a, &args).await,
-                    Ok(a) if tool == "view_media" && a.dest.worker.is_some() => Err(crate::chat::interaction::MEDIA_ROOT_ONLY.into()),
-                    Ok(a) if tool == "view_media" => match tools::call_in(a.dest.chat.clone(), a.project, a.deadline, tool, &args).await {
-                        Ok(file) => crate::chat::interaction::queue_media(&a.dest, &file),
-                        Err(e) => Err(e),
-                    },
-                    Ok(a) if tool == "web_fetch" => {
-                        let read = tokio::select! {
-                            biased;
-                            _ = crate::chat::wait_for_stop(a.dest.turn) => Err("The web fetch was stopped.".into()),
-                            result = tools::call_in(a.dest.chat.clone(), a.project.clone(), a.deadline, tool, &args) => result,
-                        };
-                        // A PDF with a question: Gemini reads the file itself on an extra page, as
-                        // view_media does, from the copy just downloaded (web_fetch.rs `cached_pdf`).
-                        match read {
-                            Ok(page) if page["pdf"] == true && args.get("question").is_some() => crate::vision::call(&a, tool, &args).await,
-                            other => other,
-                        }
-                    }
-                    Ok(a) if crate::mcp_client::TOOLS.contains(&tool) => {
-                        let turn = a.dest.turn;
-                        tokio::select! {
-                            biased;
-                            _ = crate::chat::wait_for_stop(turn) => Err("The MCP request was stopped.".into()),
-                            result = tools::call_admitted(a, tool, &args) => result,
-                        }
-                    }
-                    Ok(a) if matches!(tool, "exec_command" | "write_stdin") => { let turn = a.dest.turn; crate::shell::TURN.scope(turn, tools::call_admitted(a, tool, &args)).await }
-                    Ok(a) => tools::call_admitted(a, tool, &args).await,
-                    Err(e) => Err(e),
-                }, None),
+                None => (run_admitted(admitted, tool, &args, caller, page).await, None),
             };
-            if let (Some((scope, deadline)), Ok(value)) = (hook, &mut outcome) {
-                if tool != "mcp_call" || value["isError"] != true {
-                    crate::hooks::post(&scope, tool, &args, deadline, value).await;
-                }
-            }
+            after_call(hook, tool, &args, &mut outcome).await;
             let harness = dest.as_ref().is_some_and(|d| crate::store::chat_harness(&d.chat).is_some());
-            let Told { mut result, failed: is_error, shown, detail, images: look_images, research, recall_output, check, ended } = Told::of(tool, outcome, harness);
-            let final_command = recall_output.as_ref().filter(|_| ended).and_then(Value::as_str);
+            let mut told = Told::of(tool, outcome, harness);
+            let is_error = told.failed;
             let ms = t0.elapsed().as_millis() as u64;
             // Log schema-backed names only. Unknown tool or field names are caller-controlled.
             let schemas = LOG_SCHEMAS.get_or_init(tools::advertised);
@@ -1230,55 +1364,40 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 format!("  {logged_tool} [{fields}] -> {} in {ms} ms", if is_error { "ERROR" } else { "ok" }),
                 log::Event::Tool { failed: is_error },
             );
-            let mut completions = dest.as_ref().and_then(|d| crate::chat::command_completions(d.turn, final_command));
+            let mut completions = dest.as_ref().and_then(|d| crate::chat::command_completions(d.turn, told.final_command()));
             let mut can_steer = media.is_none() && was_admitted && !matches!(caller, Caller::Nobody)
                 && !(is_error && crate::chat::interaction::TOOLS.contains(&tool));
             if !control && (pages.len() + hollow_streams.len()) > 1 {
                 can_steer &= dest.as_ref().is_some_and(crate::chat::interaction::steering_pending);
                 // User steering and command notices require an unambiguous caller.
-                if (can_steer || completions.as_ref().is_some_and(|c| !c.is_empty()))
-                    && crate::binding::unique_caller_with_hollow(i, arrived, pages, hollow_streams).await != caller {
-                    can_steer = false;
-                    completions = None;
+                // Re-read currently active callers intersected with the original cohort (plus `caller`)
+                // so a sibling that cleanly completed during tool execution never causes a false Gap.
+                if can_steer || completions.as_ref().is_some_and(|c| !c.is_empty()) {
+                    let (cur_pages, cur_hollow) = crate::chat::sent_callers();
+                    let still_pages: Vec<_> = pages.into_iter()
+                        .filter(|p| cur_pages.contains(p) || caller == Caller::Page(*p))
+                        .collect();
+                    let still_hollow: Vec<_> = hollow_streams.into_iter()
+                        .filter(|id| cur_hollow.contains(id) || caller == Caller::Hollow(*id))
+                        .collect();
+                    if crate::binding::unique_caller_with_hollow(i, arrived, still_pages, still_hollow).await != caller {
+                        can_steer = false;
+                        completions = None;
+                    }
                 }
             }
             let notices = completions.as_ref().and_then(crate::shell::Completions::text);
             if let Some(notices) = &notices {
-                if !result.is_object() { result = json!({ "result": result }); }
-                result["command_completions"] = json!(notices);
+                if !told.result.is_object() { told.result = json!({ "result": told.result }); }
+                told.result["command_completions"] = json!(notices);
             }
             let tokens = if dest.is_some() {
-                let (args, result) = (args.clone(), media.as_ref().unwrap_or(&result).clone());
+                let (args, result) = (args.clone(), media.as_ref().unwrap_or(&told.result).clone());
                 tokio::task::spawn_blocking(move || crate::tokens::tool_call(&args, &result))
                     .await.unwrap_or(crate::tokens::WINDOW)
             } else { 0 };
-            // Gemini's time is over and the user's is not: the call waits for them (chat/late.rs).
-            let waits = dest.as_ref().and_then(|d| crate::chat::late::step_of(d, tool, &args, result["error"].as_str()));
-            let trace_args = if tool == "remember" && !is_error {
-                // The step shows what was saved: the note goes into every new chat from now on.
-                json!({ "scope": args["scope"], "text": args["text"] })
-            } else if tool == "remember" {
-                json!({ "scope": args["scope"], "bytes": args["text"].as_str().map_or(0, str::len) })
-            } else if is_error && args.get("context_folder").is_some() {
-                // An invalid call may have supplied a local path where an alias was expected.
-                tools::context_argument(tool, &args).ok().flatten()
-                    .map_or_else(|| json!({}), |alias| json!({ "context_folder": alias }))
-            } else { args };
-            let mut event = json!({ "name": tool, "args": trace_args, "ok": !is_error, "summary": shown, "ms": ms, "detail": detail, "images": look_images, "time": crate::store::now() });
-            if let Some(id) = recall_output {
-                event["recall_output"] = id;
-            }
-            if let Some(id) = check { event["check"] = id; }
-            if let Some(reason) = denial_reason { event["denialReason"] = json!(reason); }
-            // Its answer finds the step by this name.
-            if let Some(step) = waits { (event["waits"], event["summary"]) = (json!(step), json!("Waits for you")); }
-            if !research.is_null() { event["research"] = research; }
-            // A write that made a new file reads "Created" in the trace (fresh-user test 2026-12-13).
-            if tool == "write_file" && !is_error && result["created"] == json!(true) { event["created"] = json!(true); }
-            // Where an image was saved, which can differ from the path asked for (format, a -2 sibling).
-            if matches!(tool, "save_image" | "generate_image" | "generate_video" | "generate_music") && !is_error {
-                if let Some(path) = result["path"].as_str() { event["saved"] = json!(path); }
-            }
+            let event = step(tool, args, &told, ms, dest.as_ref(), denial_reason);
+            let mut result = told.result;
             crate::chat::tool_event_caller(caller, page, dest, event, &mut result, can_steer.then_some(&id), tokens).await;
             if let Some(batch) = &mut completions { batch.delivered(); }
             if let Some(item) = media {

@@ -288,7 +288,7 @@ fn a_lost_or_old_index_costs_no_chat_and_a_lost_file_is_told() {
     let index = b.root().join("history/index.json");
     let good = fs::read(&index).unwrap();
     for (what, bytes) in [("missing", None), ("behind", Some(good.clone())), ("damaged", Some(b"{\"version\":".to_vec())), ("empty", Some(vec![])),
-        ("of another version", Some(String::from_utf8(good).unwrap().replace(&format!("\"version\":\"{VERSION}\""), "\"version\":\"99.0.0\"").replace("Chat 4", "Wrong").into_bytes()))]
+        ("of another version", Some(String::from_utf8(good).unwrap().replace(&format!("\"version\":\"{}\"", files::INDEX_SCHEMA), "\"version\":\"schema-99\"").replace("Chat 4", "Wrong").into_bytes()))]
     {
         match bytes { Some(bytes) => fs::write(&index, bytes).unwrap(), None => fs::remove_file(&index).unwrap() }
         b.start();

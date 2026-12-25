@@ -271,11 +271,52 @@ impl Client {
     }
 }
 
+fn is_secret_flag(flag: &str) -> bool {
+    let f = flag.trim_start_matches('-').to_ascii_lowercase();
+    ["token", "secret", "key", "pass", "pwd", "auth", "cred", "cookie", "bearer", "pat"]
+        .iter()
+        .any(|needle| f.contains(needle))
+}
+
+fn looks_like_arg_secret(value: &str) -> bool {
+    value.len() >= 16
+        && (value.starts_with("sk-")
+            || value.starts_with("ghp_")
+            || value.starts_with("gho_")
+            || value.starts_with("github_pat_")
+            || value.starts_with("xox")
+            || value.starts_with("AIza")
+            || value.to_ascii_lowercase().starts_with("bearer "))
+}
+
 fn redactor<'a>(root: &Path, server: &'a Server) -> impl Fn(&str) -> String + 'a {
     let scrub = shell::private_output(root);
-    let secrets: Vec<_> = server.env.values().map(String::as_str)
-        .chain(server.args.iter().flat_map(|arg| std::iter::once(arg.as_str()).chain(arg.split_once('=').map(|(_, value)| value))))
-        .filter(|value| !value.is_empty()).collect();
+    let mut secrets: Vec<&'a str> = server
+        .env
+        .values()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .collect();
+    // Only extract secret-bearing CLI arguments (never common words like "stdio", "read", "text")
+    // so tool names and JSON schemas are never corrupted.
+    let mut prev_secret_flag = false;
+    for arg in &server.args {
+        if let Some((flag, value)) = arg.split_once('=') {
+            if !value.is_empty() && (is_secret_flag(flag) || looks_like_arg_secret(value)) {
+                secrets.push(value);
+            }
+            prev_secret_flag = false;
+        } else if prev_secret_flag {
+            if !arg.is_empty() && !arg.starts_with('-') {
+                secrets.push(arg.as_str());
+            }
+            prev_secret_flag = false;
+        } else if arg.starts_with('-') && is_secret_flag(arg) {
+            prev_secret_flag = true;
+        } else if looks_like_arg_secret(arg) {
+            secrets.push(arg.as_str());
+        }
+    }
     move |input| {
         let mut text = input.to_owned();
         for secret in &secrets {
@@ -517,6 +558,26 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn redactor_hides_env_and_secret_flags_without_corrupting_common_cli_words() {
+        let fixture = crate::test_dir::test_dir();
+        let root = fixture.path().canonicalize().unwrap();
+        let server = Server {
+            command: "node".into(),
+            args: vec![
+                "--transport".into(), "stdio".into(),
+                "--mode=read".into(), "--format=text".into(),
+                "--api-key".into(), "flag-secret-999".into(),
+                "--auth-token=inline-tok-888".into(),
+            ],
+            env: BTreeMap::from([("API_SECRET".into(), "env-secret-777".into())]),
+            enabled: true,
+        };
+        let scrub = redactor(&root, &server);
+        assert_eq!(scrub("read_text_stdio"), "read_text_stdio");
+        assert_eq!(scrub("env-secret-777 flag-secret-999 inline-tok-888"), "[redacted] [redacted] [redacted]");
+    }
+
+    #[test]
     fn refuses_linked_executables_and_incomplete_frames() {
         let fixture = crate::test_dir::test_dir();
         let root = fixture.path().canonicalize().unwrap();
@@ -539,7 +600,7 @@ mod tests {
         fs::write(&global, br#"{"mcpServers":{"Build":{"command":"node","args":["global.js"]}}}"#).unwrap();
         fs::write(&local, br#"{"mcpServers":{"build":{"command":"node","args":["local.js"],"env":{"KEY":"owner-secret"}}}}"#).unwrap();
         let mut saved = store::Project { id: "p".into(), name: "p".into(), path: String::new(),
-            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, approved_configs: Default::default(), plain: false };
+            instructions_enabled: true, context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, auto_check: None, type_errors: None, declined_notes: Vec::new(), approved_configs: Default::default(), plain: false };
         let config = |saved: &store::Project| agent_files::project_config(saved, fixture.path(), "mcp.json");
         let review = |found: &Discovery| serde_json::to_value(&found.project_trust).unwrap();
 

@@ -1,8 +1,8 @@
 // A stand-in for the Rust core, used only by `npm run dev` outside the app (never in a build), to
 // render every state for design review: ?s=welcome|new|chat|live|ask|question|plan|queue|settings[&section=…]&theme=light|dark
 // ?harness=running|paused|failed|done|result|start: a Harness² run in the panel, its result, or the start dialog (&data=worst: long paths).
-import type { AppState, AgentInfo, Bridge, FileShown, Chat, ChatSummary, CheckResult, CoreSettings, OpenAsk, HarnessRun, Input, Modes, PermissionRulesSnapshot, ProjectAction, Queued, ToolEvent, Perm, BinEntry, FoundMessages, ImportCheck, ImportChoices, Imported, CommandSummary, PrCheck, PrComment, PrWatch, Pulls, Wakes } from './tauri';
-import { COMMAND_ASKS, plainText, searchWords, stepArg, typedText } from './logic';
+import type { Aside, AppState, AgentInfo, Bridge, FileShown, Chat, ChatSummary, CheckResult, CoreSettings, OpenAsk, HarnessRun, HooksConfigView, Input, Modes, PermissionRulesSnapshot, ProjectAction, PromptInfo, Queued, ToolEvent, Perm, BinEntry, FoundMessage, FoundMessages, ImportCheck, ImportChoices, Imported, CommandSummary, PrCheck, PrComment, PrWatch, PullLink, PullStanding, Pulls, Wakes } from './tauri';
+import { COMMAND_ASKS, joinable, plainText, searchWords, stepArg, typedText } from './logic';
 
 const MIN = 60_000;
 const now = Date.now();
@@ -23,12 +23,15 @@ const removedFile = {
 };
 // ?removed: a file Undo deleted is already kept (the panel lists it); ?undo=removed: the next Undo deletes one.
 let hasRemovedFile = params.has('removed');
+const NO_HOOKS: HooksConfigView = { SessionStart: [], UserPromptSubmit: [], PreToolUse: [], PostToolUse: [], PostToolUseFailure: [], Stop: [], SubagentStart: [], SubagentStop: [], Notification: [] };
 const trustReview = (name: 'hooks.json' | 'mcp.json') => name === 'hooks.json'
   ? { state: 'new' as const, sha256: 'a1'.repeat(32), text: JSON.stringify({ PreToolUse: [{ matcher: 'write_file|edit_file', command: 'npm run lint --silent', timeout_ms: 10000 }], Stop: [{ command: 'node scripts/notify.mjs' }] }, null, 2) }
   : { state: 'changed' as const, sha256: 'b2'.repeat(32), text: JSON.stringify({ mcpServers: { docs: { command: 'node', args: ['tools/docs-server.mjs'] } } }, null, 2) };
 
 const projects = pick([
-  { id: 'p1', name: 'invoice-cli', path: 'C:\\Users\\dev\\code\\invoice-cli' },
+  { id: 'p1', name: 'invoice-cli', path: 'C:\\Users\\dev\\code\\invoice-cli',
+    // ?folders: two folders beside the project, one of them open for changes
+    ...(params.has('folders') ? { context_folders: [{ id: 'cf1', name: 'invoice-web', path: 'C:\\Users\\dev\\code\\invoice-web', write: true }, { id: 'cf2', name: 'design-notes', path: 'C:\\Users\\dev\\Documents\\design-notes' }] } : {}) },
   { id: 'p2', name: 'portfolio-site', path: 'C:\\Users\\dev\\code\\portfolio-site' },
 ], [
   { id: 'p1', name: 'benachrichtigungseinstellungen-migrationswerkzeug', path: 'C:\\Users\\Aleksandra Wiśniewska-Kowalczyk\\OneDrive - Northwind Industries Holdings\\Documents\\GitHub\\benachrichtigungseinstellungen-migrationswerkzeug' },
@@ -82,8 +85,16 @@ const tools: ToolEvent[] = [
   { name: 'read_file', ok: true, args: { path: 'test/export.test.ts' }, summary: '64 lines', ...(params.has('steer') ? { steered: [{ id: 'q9', text: 'Pretty-print the JSON with two spaces.' }] } : {}) },
   {
     name: 'edit_file', ok: true, args: { path: pick('src/commands/export.ts', longFile) }, summary: pick('+9 −2', '+1284 −1009'),
+    // ?types: the edit brought two type errors
+    ...(params.has('types') ? { type_errors: "TypeScript finds 2 new errors after this edit. Fix them, unless one of your next edits does.\nsrc/commands/export.ts:14 Property 'json' does not exist on type 'ExportOptions'. (2339)\nsrc/cli.ts:31 Expected 2 arguments, but got 1. (2554)\n1 older error is still in this file." } : {}),
     detail: '--- a/src/commands/export.ts\n+++ b/src/commands/export.ts\n@@ -41,8 +41,15 @@\n   .option(\'--from <date>\', \'first invoice date\')\n-  .action(async (opts) => {\n-    await writeCsv(await load(opts), process.stdout);\n+  .option(\'--json\', \'write JSON instead of CSV\')\n+  .action(async (opts) => {\n+    const rows = await load(opts);\n+    if (opts.json) {\n+      process.stdout.write(JSON.stringify(rows, null, 2) + \'\\n\');\n+      return;\n+    }\n+    await writeCsv(rows, process.stdout);\n   });\n',
   },
+  // ?several: one edit across three files
+  ...(params.has('several') ? [{ name: 'edit_file', ok: true, args: { files: [{ path: 'src/format.ts' }, { path: 'src/cli.ts' }, { path: 'src/json.ts' }] }, summary: '+7 −2', files: [
+    { path: 'src/format.ts', summary: '+1 −1', detail: '--- src/format.ts\n+++ src/format.ts\n@@ -3,1 +3,1 @@\n-export type Format = \'csv\';\n+export type Format = \'csv\' | \'json\';\n' },
+    { path: 'src/cli.ts', summary: '+2 −1', detail: '--- src/cli.ts\n+++ src/cli.ts\n@@ -12,1 +12,2 @@\n-import { toCsv } from \'./csv\';\n+import { toCsv } from \'./csv\';\n+import { toJson } from \'./json\';\n' },
+    { path: 'src/json.ts', summary: '+4 −0', created: true, detail: '--- src/json.ts\n+++ src/json.ts\n@@ -0,0 +1,4 @@\n+/** Rows as JSON, one line each. */\n+export function toJson(rows: Row[]): string {\n+  return rows.map(r => JSON.stringify(r)).join(\'\\n\');\n+}\n' },
+  ] }] : []),
   { name: 'update_plan', ok: true, args: { plan: plan(2) }, summary: '2 of 4' },
   { name: 'write_file', ok: false, args: { path: 'test/export-json.test.ts' }, summary: 'denied' },
   { name: 'view_media', ok: true, args: { path: 'docs/export-dialog.png', question: 'Which formats does the export dialog offer?' }, summary: 'answered',
@@ -158,7 +169,11 @@ messages.c2 = [
   { role: 'user', text: 'Now fix it and add a regression test for 29 Feb 2028.',
     handoff: { reason: 'auto', tokens: 402_118, preamble_tokens: 6_240, previous: '/app/0f3c9a1b2d4e5f60',
       preamble: 'You are continuing a coding chat in a fresh conversation. Summary so far:\n- The user asked why the date parser fails on 29 Feb.\n- Cause: parseDate builds the date from the previous invoice year.\n\nFiles read: src/dates.ts, test/dates.test.ts.' } },
-  { id: 'r5', role: 'gemini', mode: 'Neon High · Ask first', tools: [tools[2], tools[4], tools[9]],
+  { id: 'r5', role: 'gemini', mode: 'Neon High · Ask first', tools: [tools[2], tools[4], tools[9], ...(params.has('offers') ? [{ name: 'remember', ok: true, summary: 'Suggested a note', args: { scope: 'project', suggest: true, text: 'Dates in this project are always UTC. Never use the local time zone in a test.' } }] : [])],
+    // &autocheck=running, passed, failed, stopped or refused
+    auto_check: params.has('autocheck') ? ({ running: { name: 'test', state: 'running' }, passed: { name: 'test', state: 'passed', id: 'k1' }, failed: { name: 'test', state: 'failed', id: 'k2', why: 'exit code 1', fix: 1 },
+      stopped: { name: 'test', state: 'stopped', why: 'a new message went out' }, refused: { name: 'test', state: 'refused', why: 'Project input changed: package.json' } } as const)[params.get('autocheck') as 'running'] : undefined,
+    noticed: params.has('noticed') ? [{ name: 'src/dates.ts', how: 'changed' }, { name: 'src/export.ts', how: 'undone' }, { name: 'AGENTS.md', how: 'gone' }, { name: 'Project memory', how: 'context' }] : undefined,
     account_note: params.has('moved') ? 'Continued on Sam (work). The limit on Sam Taylor resets at 18:40.' : undefined,
     blocks: [
       { t: 'p', c: [{ s: 'The parser takes the year from the previous invoice, so I will read the export command first.' }] },
@@ -201,6 +216,17 @@ const agents: AgentInfo[] = [
   { handle: 'agent-2', status: 'running', name: 'Callers of formatRow', task: 'Find other callers of formatRow', steps: 3, model: 'Neon High', chat: 'a2', recent_steps: ['read_file src/report.ts: 88 lines'] },
   { handle: 'agent-3', status: 'queued', name: 'Changelog entry', task: 'Draft the changelog entry', steps: 0, waiting: 'Waiting for Gemini to connect.' },
 ];
+// &copy=works|clash|back|branch|kept|shared: how the second or, once done, the first one stands with its own copy of the project.
+const copies: Record<string, NonNullable<AgentInfo['copy']>> = {
+  works: { state: 'works', settles: [] }, clash: { state: 'works', settles: ['src/report.ts'] }, shared: { state: 'shared', why: 'the project is not in a Git repository' },
+  back: { state: 'back', files: ['src/report.ts', 'src/commands/export.ts', 'test/export.test.ts', 'package-lock.json'], left: ['.env.example'] }, branch: { state: 'branch', branch: 'json-flag' },
+  kept: { state: 'kept', why: 'They clash with the project in src/report.ts.' },
+};
+// &apart=works|clash|kept|back|branch|commits: the open chat worked in such a copy because another chat worked in the folder.
+{ const a = params.get('apart') ?? '', last = messages.c1[messages.c1.length - 1];
+  if (['works', 'clash', 'kept'].includes(a)) chats[0].copy = { settles: a === 'clash' ? ['src/report.ts'] : [], why: a === 'kept' ? 'They clash with the project in src/report.ts.' : null };
+  else if (a) last.apart = a === 'commits' ? { state: 'back', files: ['src/report.ts'], left: [], commits: 'progravity/c1' } : copies[a]; }
+{ const c = params.get('copy') ?? ''; if (copies[c]) agents[['works', 'clash', 'shared'].includes(c) ? 1 : 0].copy = copies[c]; }
 messages.a2 = [
   { role: 'user', text: 'Find every caller of formatRow and say which would break if it returned JSON. Read only; change nothing.' },
   { role: 'gemini', mode: 'Neon High · Ask first', tools: [
@@ -251,6 +277,12 @@ const detachedAsks: OpenAsk[] = [
   { chat: 'c1', turn: 22, detached: true, ask: { id: 22, kind: 'call', tool: 'write_file', args: { path: 'CHANGELOG.md', content: '## Unreleased\n\n- `export --json`\n' }, left_ms: 110_000, worker: 'agent-2' } },
 ];
 if (params.has('threads')) detachedAsks.splice(0, 2, { chat: 'c1', turn: 31, detached: true, ask: { id: 31, kind: 'call', tool: 'exec_command', stays: true, args: { cmd: 'npx tsx scripts/release-notes.ts --write', purpose: 'Writes the draft of the release notes.' }, left_ms: 95_000, worker: 'agent-3' } });
+
+if (params.has('several')) detachedAsks.splice(0, 2, { chat: 'c1', turn: 51, detached: true, ask: { id: 51, kind: 'call', tool: 'edit_file', left_ms: 95_000, args: { files: [
+  { path: 'src/format.ts', old_string: "export type Format = 'csv';", new_string: "export type Format = 'csv' | 'json';" },
+  { path: 'src/cli.ts', edits: [{ old_string: "import { toCsv } from './csv';", new_string: "import { toCsv } from './csv';\nimport { toJson } from './json';" }, { old_string: 'toCsv(rows)', new_string: "format === 'json' ? toJson(rows) : toCsv(rows)", replace_all: true }] },
+  { path: 'src/json.ts', content: '/** Rows as JSON, one line each. */\nexport function toJson(rows: Row[]): string {\n  return rows.map(r => JSON.stringify(r)).join(\'\\n\');\n}\n' },
+] } } });
 
 // ?late: the user was away, so Gemini ended its reply without an answer to one step, which still waits.
 if (params.has('late')) {
@@ -316,11 +348,13 @@ function findMessages(query: string): FoundMessages | Promise<never> {
   const how = params.get('found'), words = searchWords(query);
   if (how === 'busy') return new Promise<never>(() => {});
   if (how === 'error') throw 'The search failed.';
-  const hits = how === 'none' ? [] : chats.flatMap(chat => {
+  const count = (l: string) => words.filter(w => plainText(l).includes(w)).length;
+  const hits = how === 'none' ? [] : chats.flatMap((chat): FoundMessage[] => {
     const before = chat.id === 'c1' ? OLDER : 0, all = [...Array.from({ length: before }, (_, i) => older(i)), ...(messages[chat.id] ?? [])];
-    const message = all.findLastIndex(m => { const text = plainText(saidIn(m).join('\n')); return words.every(w => text.includes(w)); });
-    if (message < 0) return [];
-    const count = (l: string) => words.filter(w => plainText(l).includes(w)).length;
+    const has = all.map(m => count(saidIn(m).join('\n'))), most = Math.max(0, ...has), message = has.lastIndexOf(most);
+    // No message has them all: the chat counts when it has the others elsewhere, but not when its title has them all.
+    if (!most || count([chat.title, ...all.flatMap(saidIn)].join('\n')) < words.length || (most < words.length && count(chat.title) === words.length)) return [];
+    const there = plainText(saidIn(all[message]).join('\n'));
     const line = saidIn(all[message]).reduce((a, b) => (count(b) > count(a) ? b : a)), plain = plainText(line);
     // As the core cuts it: from a word shortly before the first match.
     const first = Math.min(...words.map(w => plain.indexOf(w)).filter(i => i >= 0)), from = first > 14 ? line.indexOf(' ', first - 14) + 1 : 0;
@@ -329,10 +363,12 @@ function findMessages(query: string): FoundMessages | Promise<never> {
       const hit = words.some(w => { const at = plain.lastIndexOf(w, i); return at >= 0 && i < at + w.length; }), last = excerpt.at(-1);
       if (last && last[1] === hit) last[0] += line[i]; else excerpt.push([line[i], hit]);
     }
-    return [{ chat, message, time: message < before ? now - 40 * DAY : chat.updated, excerpt }];
+    return [{ chat, message, time: message < before ? now - 40 * DAY : chat.updated, excerpt, ...(most < words.length ? { words: words.filter(w => there.includes(w)).join(' ') } : {}) }];
   });
-  return { hits: hits.sort((a, b) => b.time - a.time), more: how === 'older' };
+  return { hits: hits.sort((a, b) => Number(!!a.words) - Number(!!b.words) || b.time - a.time), more: how === 'older' };
 }
+
+let stopSignIn = () => {};
 
 export async function mockBridge(): Promise<Bridge> {
   const state: AppState = {
@@ -341,7 +377,7 @@ export async function mockBridge(): Promise<Bridge> {
     connection: params.get('conn') ?? 'connected',
     relay: params.has('norelay') || params.has('cloudflare') ? null : 'https://progravity-relay.example.workers.dev',
     relayNotice: null,
-    tokenKept: true,
+    tokenKept: true, signIn: params.has('signin'),
     // UI scenes show Harness²; ?dev=0 shows the app as users see it.
     developer: params.get('dev') !== '0',
   };
@@ -426,6 +462,26 @@ if (params.has('threads')) {
     { handle: 'agent-3', status: 'running', name: 'Release notes', task: 'Draft the notes.', steps: 2, model: 'Neon High', chat: 'a2', recent_steps: ['read_file CHANGELOG.md: 210 lines'] },
     { handle: 'agent-4', status: 'queued', name: 'Update the docs', task: 'Update the docs.', steps: 0, waiting: 'Starts after Checkout test.' },
     { handle: 'agent-5', status: 'interrupted', name: 'Load test', task: 'Measure checkout under load.', steps: 4, chat: 'a1', error: 'The app closed while this subagent worked, so it stopped there. It goes on after the user pressed Continue.' });
+  // &pulls: two of them worked on pull requests.
+  if (params.has('pulls')) {
+    agents[0].pulls = [{ repo: 'acme/shop', number: 18 }];
+    agents[1].pulls = [{ repo: 'acme/shop', number: 19 }, { repo: 'acme/shop', number: 18 }];
+    agents[2].pulls = [{ repo: 'acme/shop', number: 19 }];
+  }
+}
+
+// ?script: Gemini wrote a script that called its tools. &script=failed: a call in it was refused.
+if (params.has('script')) {
+  const failed = params.get('script') === 'failed', run = 'run-1', call = (t: Partial<ToolEvent> & { name: string }): ToolEvent => ({ ok: true, summary: 'done', script: run, ...t });
+  const code = "const changed = [];\nfor (const { path } of (await grep_search({ pattern: 'timeout: 30', include_pattern: '*.ts' })).matches) {\n  await edit_file({ path, old_string: 'timeout: 30', new_string: 'timeout: 60' });\n  changed.push(path);\n}\nconst { exit_code } = await exec_command({ cmd: 'npm test' });\n({ changed, tests: exit_code })";
+  messages.c1 = [...messages.c1, { role: 'user', text: 'Double every request timeout and run the tests.' },
+    { id: 'rs', role: 'gemini', mode: 'Neon High · Accept edits', time: now - 4 * MIN, done: now - 3 * MIN,
+      tools: [call({ name: 'grep_search', args: { pattern: 'timeout: 30', include_pattern: '*.ts' }, summary: '4 matches' }),
+        ...['src/api/client.ts', 'src/api/upload.ts', 'src/sync/pull.ts', 'src/sync/push.ts'].map((path, i) => call({ name: 'edit_file', args: { path }, summary: '+1 −1', detail: `--- a/${path}\n+++ b/${path}\n@@ -12 +12 @@\n-  timeout: 30,\n+  timeout: 60,`, ...(failed && i === 3 && { ok: false, summary: 'The user denied this call.', detail: undefined }) })),
+        ...(failed ? [] : [call({ name: 'exec_command', args: { cmd: 'npm test' }, summary: 'exit 0', detail: '48 tests pass' })]),
+        { name: 'run_script', args: { code, purpose: 'Doubles every request timeout and runs the tests' }, ok: !failed, run, summary: failed ? 'failed' : '6 calls',
+          detail: failed ? 'The script failed.\nError: The user denied this call.\n  at <anonymous> (script.js:3:9)\nIt had made 5 calls, 1 of them failed. What the others did stays done.' : '{\n  "changed": [\n    "src/api/client.ts",\n    "src/api/upload.ts",\n    "src/sync/pull.ts",\n    "src/sync/push.ts"\n  ],\n  "tests": 0\n}' }],
+      blocks: [{ t: 'p', c: [{ s: failed ? 'Three files wait up to 60 seconds now. You kept the fourth as it was.' : 'All four requests wait up to 60 seconds now, and the tests pass.' }] }] }];
 }
 
 // ?made: a script left a spreadsheet, a PDF and a chart; Gemini wrote a report. &file=<path> opens one.
@@ -468,6 +524,9 @@ async function pdfPage(page: number): Promise<ArrayBuffer> {
 }
 
 // ?watch: a dev server that Gemini watches, and a reply that a line of it started.
+// ?suggest: the last reply ends with next messages that Gemini suggests.
+if (params.has('suggest')) messages.c1 = [...messages.c1, { role: 'user', text: 'Is it ready to release?' }, { id: 'rs', role: 'gemini', mode: 'Neon High', blocks: [{ t: 'p', c: [{ s: 'Nearly. The flag works and is tested, and two things are left.' }] },
+  { t: 'next', message: 'What should I do first?', items: [{ label: 'Write the changelog entry', query: 'Write the changelog entry for the --json flag.' }, { label: pick('Show how large exports behave', 'Vergleiche das Verhalten beim Export von mehr als hunderttausend Rechnungen mit der alten Fassung und schreibe die Messwerte in docs/performance.md'), query: 'Measure the export of 100,000 invoices and show me the numbers.' }] }] }];
 if (params.has('watch')) messages.c1 = [...messages.c1, { role: 'user', text: 'Start the dev server and tell me if it throws while I click around.' },
   { id: 'rs', role: 'gemini', mode: 'Neon High · Ask first', time: now - 12 * MIN, done: now - 12 * MIN + 9_000, blocks: [{ t: 'p', c: [{ s: 'The server runs on port 5180. I look at each error it prints.' }] }],
     tools: [{ name: 'exec_command', args: { cmd: 'npm run dev -- --port 5180', keep_running: true, watch: 'error' }, ok: true, summary: 'still running' }] },
@@ -512,15 +571,23 @@ const mockChecks: CheckResult[] = [
 if (params.has('checks')) tools.push({ name: 'run_action', ok: true, args: { name: 'test' }, summary: 'exit 0' }, { name: 'run_action', ok: true, args: { name: 'typecheck' }, summary: 'exit 2' });
 
 const projectActions = new Map<string, ProjectAction[]>(params.has('actions') ? [['p1', [
-  { definition: { name: 'test', program: 'npm', args: ['run', 'test'], folder: 'packages/cli' }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'test'], grant_state: 'granted', changes: [] },
-  { definition: { name: 'build', program: 'npm', args: ['run', 'build'], folder: '.', timeout_ms: 300_000 }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'build'], grant_state: 'changed', changes: ['Project input changed: package.json'] },
+  { definition: { name: 'test', program: 'npm', args: ['run', 'test'], folder: 'packages/cli' }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'test'], fingerprint: 'shown-1', grant_state: 'granted', changes: [] },
+  { definition: { name: 'build', program: 'npm', args: ['run', 'build'], folder: '.', timeout_ms: 300_000 }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\Program Files\\nodejs\\node_modules\\npm\\bin\\npm-cli.js', 'run', 'build'], fingerprint: 'shown-2', grant_state: 'changed', changes: ['Project input changed: package.json'] },
   { definition: { name: 'lint', program: 'eslint', args: ['src'], folder: '.' }, program_path: 'eslint', launch_args: ['src'], grant_state: 'unavailable', changes: ['That executable was not found on PATH.'] },
-  { definition: { name: 'typecheck', program: 'node', args: ['node_modules/typescript/bin/tsc', '--noEmit'], folder: '.' }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['node_modules/typescript/bin/tsc', '--noEmit'], grant_state: 'ungranted', changes: [] },
+  { definition: { name: 'typecheck', program: 'node', args: ['node_modules/typescript/bin/tsc', '--noEmit'], folder: '.' }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['node_modules/typescript/bin/tsc', '--noEmit'], fingerprint: 'shown-3', grant_state: 'ungranted', changes: [] },
 ]]] : []);
+let asides: Aside[] = [];
+let ownStyles: PromptInfo[] = [
+  { name: 'explaining', description: 'Does the work and explains its choices', scope: 'builtin' },
+  ...(params.has('ownstyle') ? [{ name: 'diagram-first', description: 'A small diagram, then the words', scope: 'global' as const, text: 'Start with a diagram.' }] : []),
+  { name: 'short', description: 'The result first, and no more than you need', scope: 'builtin' },
+  { name: 'teaching', description: 'Explains, and leaves you a small part to write yourself', scope: 'builtin' },
+];
+let askShortcut = { on: true, shortcut: 'Alt+Shift+Space', problem: params.has('taken') ? 'Another program uses this combination. Choose another one.' : null as string | null };
 let coreSettings: CoreSettings = {
   hardwareAcceleration: params.get('gpu') === 'on', subagents: 1,
   notifications: { replies: 'background', approvals: true, questions: true },
-  keepAwake: true, compactAt: 400_000, compactSnapshot: true,
+  keepAwake: true, awakeAfter: null, compactAt: 400_000, compactSnapshot: true,
   autoSwitchAccount: params.has('auto'), closeToTray: true, privacyAccepted: !params.has('privacy'), connectionChosen: !params.has('cloudflare'),
 };
 
@@ -585,7 +652,7 @@ const handlers: Record<string, (args: never) => unknown> = {
   action_add: ({ project, definition }: { project: string; definition: ProjectAction['definition'] }) => {
     const items = projectActions.get(project) ?? [];
     if (items.some(item => item.definition.name === definition.name)) throw new Error('An action with this name already exists.');
-    items.push({ definition, program_path: definition.program, launch_args: definition.args, grant_state: 'ungranted', changes: [] });
+    items.push({ definition, program_path: definition.program, launch_args: definition.args, fingerprint: 'shown-new', grant_state: 'ungranted', changes: [] });
     projectActions.set(project, items);
   },
   action_edit: ({ project, name, definition }: { project: string; name: string; definition: ProjectAction['definition'] }) => {
@@ -637,6 +704,9 @@ const handlers: Record<string, (args: never) => unknown> = {
   },
   chat_check_delivery: () => false,
     state_get: () => ({ ...state, chats: state.chats.filter(c => !c.archived) }),
+    // &signin: a version that can offer the sign-in with Cloudflare.
+    relay_sign_in: () => new Promise<void>((_, no) => { stopSignIn = () => no('The Cloudflare sign-in was cancelled.'); }),
+    relay_sign_in_cancel: () => stopSignIn(),
     relay_forget_token: () => {
       state.tokenKept = false;
       emit('relay-info', { relay: state.relay, relayNotice: state.relayNotice, tokenKept: false });
@@ -768,7 +838,14 @@ const handlers: Record<string, (args: never) => unknown> = {
         paused: params.get('upnext') === 'paused' ? 'The app restarted. Press Continue to send what waits.' : null,
         held_until: params.get('upnext') === 'held' || params.has('limit') ? resets() : null,
         items: items.map((q, i) => ({ ...q, position: i + 1 })),
+        // &two: several chats may work at once; &two=held says what holds up the message that waits here.
+        ...(params.has('two') ? { holds: params.get('two') === 'held' ? { c1: 'Another chat works in this folder.' } : {} } : {}),
       };
+    },
+    chat_queue_join: () => {
+      const i = store.useApp.getState().input; if (!i) return;
+      const n = joinable(i.queue);
+      store.useApp.setState({ input: { ...i, queue: [{ ...i.queue[0], text: i.queue.slice(0, n).map(q => q.text).join('\n\n') }, ...i.queue.slice(n)] } });
     },
     // As the core does: the message goes just before `before` (any chat) or to the end, and the queue is read again.
     chat_queue_move: ({ chat, id, before }: { chat: string; id: string; before: { chat: string; id: string } | null }) => {
@@ -783,6 +860,13 @@ const handlers: Record<string, (args: never) => unknown> = {
       if (upnext) move(upnext);
       else { const i = store.useApp.getState().input; if (i) store.useApp.setState({ input: { ...i, queue: move([...i.queue]) } }); }
       emit('queue-changed', null);
+    },
+    ask_state: () => ({ projects: projects.filter(p => p.id !== 'chats').map(p => ({ id: p.id, name: p.name })) }),
+    ask_send: () => ({ chat: 'c1', waits: params.has('waits'), tells: true }),
+    ask_shortcut_get: () => askShortcut,
+    ask_shortcut_set: ({ on, shortcut }: { on: boolean; shortcut: string }) => {
+      if (shortcut === 'Ctrl+Alt+G') throw 'Another program uses this combination. Choose another one.';
+      return (askShortcut = { on, shortcut, problem: null });
     },
     tray_waiting: () => chats.filter(chat => chat.waiting).map(chat => ({ chat: chat.id, title: chat.title })),
   // ?update: a newer version waits; ?update=failed: the last check failed; ?update=busy: Restart is refused.
@@ -836,6 +920,23 @@ const handlers: Record<string, (args: never) => unknown> = {
       p.goal = goal.trim() || undefined;
       return { ...p };
     },
+    goal_check_allow: () => {},
+    // ?types: this project's languages; &types=none: it has none.
+    type_errors_state: () => (params.get('types') === 'none' ? [] : [
+      { name: 'TypeScript', state: params.get('types') === 'changed' ? 'changed' : 'found', program: 'node_modules/@typescript/typescript-win32-x64/lib/tsc.exe', get: '' },
+      { name: 'Rust', state: 'missing', program: null, get: 'Needs rust-analyzer: rustup component add rust-analyzer' },
+    ]),
+    project_type_errors: ({ project, on }: { project: string; on: boolean }) => {
+      const p = state.projects.find(x => x.id === project)!;
+      p.type_errors = on ? {} : undefined;
+      return { ...p };
+    },
+    chat_goal_check: () => ({ state: 'passed', why: '', output: '', recall: '' }),
+    project_auto_check: ({ project, name }: { project: string; name: string | null }) => {
+      const p = state.projects.find(x => x.id === project)!;
+      p.auto_check = name ?? undefined;
+      return { ...p };
+    },
     project_context_folder_add: ({ project, path }: { project: string; path: string }) => {
       const p = state.projects.find(x => x.id === project);
       if (!p) throw new Error('That project no longer exists.');
@@ -848,6 +949,11 @@ const handlers: Record<string, (args: never) => unknown> = {
       if (!p) throw new Error('That project no longer exists.');
       p.context_folders = (p.context_folders ?? []).filter(f => f.id !== id);
       return { ...p, context_folders: [...p.context_folders] };
+    },
+    project_context_folder_write: ({ project, id, write }: { project: string; id: string; write: boolean }) => {
+      const p = state.projects.find(x => x.id === project)!;
+      p.context_folders = (p.context_folders ?? []).map(f => (f.id === id ? { ...f, write } : f));
+      return { ...p };
     },
     project_context_folder_open: () => {},
     // ?s=settings&section=permissions&rules: some rules, and programs Auto remembers.
@@ -867,16 +973,16 @@ const handlers: Record<string, (args: never) => unknown> = {
       project_enabled: true,
       // ?s=settings&section=instructions&trust shows a project file waiting for approval.
       project_trust: params.has('trust') ? trustReview('hooks.json') : { state: 'absent' },
-      global: { PreToolUse: [], PostToolUse: [], Stop: [] },
-      project: { PreToolUse: [], PostToolUse: [], Stop: [] },
+      global: { ...NO_HOOKS, UserPromptSubmit: params.has('hooks') ? [{ matcher: null, command_label: 'Global hooks.json #1', timeout_ms: 5_000 }] : [] },
+      project: { ...NO_HOOKS, Stop: params.has('hooks') ? [{ matcher: null, command_label: 'Project hooks.json #1', timeout_ms: 30_000 }] : [] },
       errors: [],
     }),
     project_config_trust: () => null,
     chat_bang_run: ({ chat, command }: { chat?: string; command: string }) => ({
       chat: chat ?? 'c1',
-      entry: { id: `bang-${Date.now()}`, command, exit_code: 0, output: 'Mock command output\n', truncated: false, duration_ms: 42, time: Date.now(), included: true },
+      entry: { id: `bang-${Date.now()}`, command, exit_code: 0, output: 'Mock command output\n', truncated: false, duration_ms: 42, time: Date.now(), included: true, ...(chat && store.useApp.getState().running === chat ? { later: true } : {}) },
     }),
-    chat_bang_toggle: () => [],
+    chat_bang_toggle: ({ id, included }: { id: string; included: boolean }) => store.useApp.getState().pendingBangs.map(b => (b.id === id ? { ...b, included } : b)),
     mcp_servers_list: () => ({
       global_path: 'C:\\Users\\dev\\.progravity\\mcp.json',
       project_path: 'C:\\Users\\dev\\code\\invoice-cli\\.agents\\mcp.json',
@@ -983,9 +1089,34 @@ const handlers: Record<string, (args: never) => unknown> = {
         emit('agent', { parent: chat, agent: { ...a } });
       }
     },
+    // As the core does with the sample above: its changes clash, so it goes on.
+    agents_bring_back: ({ chat, handle }: { chat: string; handle: string }) => {
+      const a = agents.find(a => a.handle === handle)!, clash = !!(a.copy as { why?: string | null }).why;
+      Object.assign(a, clash ? { status: 'queued', copy: copies.clash } : { copy: copies.back });
+      emit('agent', { parent: chat, agent: { ...a } });
+      return clash;
+    },
+    agents_drop_copy: ({ chat, handle }: { chat: string; handle: string }) => {
+      const a = agents.find(a => a.handle === handle)!;
+      a.copy = undefined;
+      emit('agent', { parent: chat, agent: { ...a } });
+    },
     agents_looked: ({ chat, handle }: { chat: string; handle: string }) => {
       const a = agents.find(a => a.handle === handle);
       if (a) emit('agent', { parent: chat, agent: { ...Object.assign(a, { looked: true }) } });
+    },
+    // A running one reads it with its next step, any other goes on with it.
+    agents_write: ({ chat, handle, text }: { chat: string; handle: string; text: string }) => {
+      const a = agents.find(a => a.handle === handle);
+      if (!a) throw 'No such subagent in this chat.';
+      a.said = [...(a.said ?? []), { id: `w${Date.now()}`, text }];
+      if (['done', 'failed', 'interrupted', 'cancelled'].includes(a.status) && !a.paused) Object.assign(a, { status: 'queued', waiting: 'Waiting for a free subagent page (3 at once).', error: undefined });
+      emit('agent', { parent: chat, agent: { ...a } });
+    },
+    agents_unwrite: ({ chat, handle, id }: { chat: string; handle: string; id: string }) => {
+      const a = agents.find(a => a.handle === handle)!;
+      a.said = a.said?.filter(s => s.id !== id);
+      emit('agent', { parent: chat, agent: { ...a } });
     },
     project_open: () => undefined,
     // Git for the panel (?git): a feature branch with uncommitted work and a comparison with main.
@@ -1013,6 +1144,7 @@ const handlers: Record<string, (args: never) => unknown> = {
     } : { repo: false }),
     // The pull request of the branch (?git&pr=off|offer|main|draft|open|passed|merged|notool|signedout|noaccess); ?pr alone: open.
     pr_status: ({ look }: { look: boolean }) => mockPulls(look),
+    pr_states: ({ links }: { links: PullLink[] }) => links.map(l => ({ ...l, title: l.number === 18 ? 'Ask for every price once' : 'Cover checkout with a test', state: l.number === 18 ? 'merged' : 'open', checks: l.number === 18 ? null : 'failed', conflicts: false } as PullStanding)),
     pr_open: async () => { await wait(400); prNow = 'draft'; return { number: 18, url: 'https://github.com/acme/invoice-cli/pull/18' }; },
     pr_comment: async ({ text, answers }: { text: string; answers?: number }) => {
       await wait(300);
@@ -1063,11 +1195,31 @@ const handlers: Record<string, (args: never) => unknown> = {
       { scope: 'project', path: 'AGENTS.md', bytes: 2_410, included: true },
       { scope: 'project', path: 'CLAUDE.md', bytes: 900, included: false },
     ] }),
+    styles_list: () => ownStyles,
+    aside_list: () => asides,
+    aside_ask: ({ chat, question }: { chat: string; question: string }) => {
+      const aside: Aside = { id: asides.length + 1, question, state: 'asking', blocks: [], model: null, error: null };
+      const say = (change: Partial<Aside>) => { const now = { ...asides.find(a => a.id === aside.id)!, ...change }; asides = asides.map(a => (a.id === now.id ? now : a)); emit('aside', { chat, aside: now }); };
+      asides = [...asides, aside];
+      if (question.includes('…')) return aside;
+      setTimeout(() => say(question.includes('fail') ? { state: 'failed', error: 'Gemini did not answer. Try again.' } : { state: 'answered', model: '3 Neon', blocks: [
+        { t: 'p', c: [{ s: 'In ' }, { s: 'src/commands/export.ts', code: true }, { s: '. Gemini added the flag there, beside the CSV writer.' }] },
+        { t: 'p', c: [{ s: 'The chat does not say why it is not in a file of its own.' }] },
+      ] }), 60);
+      return aside;
+    },
+    aside_stop: ({ chat, id }: { chat: string; id: number }) => { asides = asides.map(a => (a.id === id ? { ...a, state: 'stopped' } : a)); emit('aside', { chat, aside: asides.find(a => a.id === id)! }); },
+    styles_save: ({ scope, name, text, description }: { scope: 'global' | 'project'; name: string; text: string; description?: string }) => { ownStyles = [...ownStyles.filter(s => s.name !== name), { name, text, description, scope }].sort((a, b) => a.name.localeCompare(b.name)); },
+    styles_delete: ({ name }: { name: string }) => { ownStyles = ownStyles.filter(s => s.name !== name); },
+    chat_style: ({ chat, style }: { chat: string | null; style: string | null }) => { const c = chats.find(c => c.id === chat); if (c) { c.style = style ?? undefined; emit('chat-organized', { ...c }); } },
     prompts_list: () => [
       { name: 'explain', description: 'Explain the selected code', scope: 'builtin' },
       { name: 'release', description: 'Bump the version and write the changelog', 'argument-hint': '<version>', scope: 'project', path: 'x' },
       { name: 'review', description: 'Review the current changes', scope: 'builtin' },
+      { name: 'security-review', description: 'Look for security problems in the current changes', scope: 'builtin' },
+      { name: 'simplify', description: 'Make the current changes simpler, same behaviour', scope: 'builtin' },
       { name: 'test', description: 'Test the current change', scope: 'builtin' },
+      { name: 'verify', description: 'Run the program and see that the change works', scope: 'builtin' },
     ],
     files_find: ({ query }: { query: string }) => ({ truncated: false, paths: ['src/commands/export.ts', 'src/commands/import.ts', 'test/export.test.ts', 'src/writers/csv.ts'].filter(p => [...query].every(c => p.includes(c))) }),
     files_list: ({ dir }: { dir?: string }) => ({ truncated: false, entries: dir ? [{ name: 'export.ts', dir: false, size: 5_400, dimmed: false }, { name: 'import.ts', dir: false, size: 2_100, dimmed: false }]
@@ -1204,6 +1356,14 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
   }
   const listeners = new Map<string, ((p: unknown) => void)[]>();
   const emit = (event: string, payload: unknown) => listeners.get(event)?.forEach(h => h(payload));
+  // ?two: Gemini works in c4, a chat of another project, at the same time (&two=asks: it waits for an approval there).
+  const startSecond = () => {
+    messages.c4 = [{ role: 'user', text: 'Load the pictures when they come into view' }, { id: 'r40', role: 'gemini', blocks: [], time: Date.now() }];
+    emit('chat-started', { chat: 'c4', turn: 40, reply: 'r40', id: 'q40', text: 'Load the pictures when they come into view', permission: 'ask' });
+    emit('chat-tool', { chat: 'c4', turn: 40, tool: { name: 'read_file', args: { path: 'src/gallery.ts' }, ok: true, preview: '140 lines' } });
+    emit('chat', { chat: 'c4', turn: 40, done: false, blocks: [{ t: 'p', c: [{ s: 'The gallery loads every picture at once.' }] }], status: 'Working' });
+    if (params.get('two') === 'asks') emit('chat-approval', { chat: 'c4', turn: 40, ask: { id: 40, kind: 'call', tool: 'exec_command', args: { cmd: 'npm run build' }, left_ms: 95_000 } });
+  };
   // ?snapshot: Gemini writes its handoff notes in c1's old conversation.
   if (params.has('snapshot')) setTimeout(() => emit('compact-snapshot', { chat: 'c1', turn: 9, status: 'running' }), 300);
   // ?menu=edit|link: our right-click menu as WebView2 would ask for it over the message box or a link.
@@ -1225,7 +1385,10 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
   }), 900);
   return {
     invoke: (async (cmd: string, args?: object) => (handlers[cmd] ? handlers[cmd](args as never) : undefined)) as Bridge['invoke'],
-    listen: (event: string, handle: (p: never) => void) => { listeners.set(event, [...(listeners.get(event) ?? []), handle as (p: unknown) => void]); },
+    listen: (event: string, handle: (p: never) => void) => {
+      if (event === 'chat-started' && params.has('two') && !listeners.has(event)) setTimeout(startSecond, 500);
+      listeners.set(event, [...(listeners.get(event) ?? []), handle as (p: unknown) => void]);
+    },
     win: { minimize() {}, toggleMaximize() {}, close() {}, startDragging() {}, isMaximized: async () => params.has('max'), onResized() {} },
     // The browser has no page zoom to set from script; CSS zoom stands in for the design mock.
     setZoom: scale => { document.documentElement.style.zoom = String(scale); },

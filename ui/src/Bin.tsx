@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, RotateCcw } from 'lucide-react';
 import { binWhen, fileSize, PLAIN } from './logic';
 import { bringBack, jumpToChat, loadStorage, showNotice, useApp } from './store';
-import { Group } from './Settings';
+import { Group } from './settingsUi';
 import { bridge, type BinEntry, type ChatSummary } from './tauri';
 import { Button, cx, keepFocus } from './ui';
 

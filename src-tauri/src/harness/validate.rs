@@ -172,15 +172,21 @@ fn named_scripts(body: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut rest = body;
     while let Some(i) = rest.find("scripts/") {
-        let before = rest[..i].chars().next_back();
+        let prefix = &rest[..i];
+        let before = prefix.chars().next_back();
         let tail = &rest[i + "scripts/".len()..];
         let end = tail
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/')))
             .unwrap_or(tail.len());
         let name = tail[..end].trim_end_matches(['.', '/']);
+        // Ignore URLs like https://example.com/scripts/app.js.
+        let token_start = prefix
+            .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '`' | '<'))
+            .map_or(0, |p| p + 1);
+        let in_url = prefix[token_start..].contains("://");
         // `.agents/skills/x/scripts/y` names x's script too; any other prefix is another folder.
         let standalone =
-            before.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
+            !in_url && before.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'));
         if standalone && !name.is_empty() && name.contains('.') {
             out.insert(name.to_owned());
         }

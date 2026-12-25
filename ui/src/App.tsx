@@ -1,11 +1,11 @@
-import { type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Tooltip } from '@base-ui/react/tooltip';
 import { ArrowDownToLine, PanelRight, SquarePen, SquareTerminal } from 'lucide-react';
 import { announcement, CHAT_MIN, columnMax, COLUMNS, findChat, PLAIN, isTextEntry, panelHasWork, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
 import { bridge } from './tauri';
-import { answerQuit, chatIsEmpty, deleteChat, closeHandoffDialog, closeHarnessStart, closeRewindDialog, closeSettings, closeWorktreeDialog, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, NARROW_QUERY, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp, wideView } from './store';
+import { answerQuit, worksIn, chatIsEmpty, deleteChat, closeHandoffDialog, closeHarnessStart, closeRewindDialog, closeSettings, closeWorktreeDialog, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, NARROW_QUERY, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp, wideView } from './store';
 import { ProjectGoal } from './MainChat';
 import { Composer } from './Composer';
 import { Thread } from './Thread';
@@ -13,7 +13,6 @@ import { NewChat } from './NewChat';
 import { Panel } from './Panel';
 import { Launch } from './Launch';
 import { PrivacyGate, SettingsLoadError } from './Privacy';
-import { ConnectionStep } from './FirstRun';
 import { ChatMenu, Confirm, RenameRow, Sidebar } from './Sidebar';
 import { SettingsNav, SettingsPage, ShortcutSheet } from './Settings';
 import { CommandPalette } from './Palette';
@@ -21,17 +20,27 @@ import { HandoffDialog } from './HandoffDialog';
 import { RewindDialog } from './RewindDialog';
 import { WorktreeDialog } from './WorktreeDialog';
 import { QuitDialog } from './QuitDialog';
-import { HarnessStartDialog, IfDeveloper } from './HarnessViews';
-import { TerminalPane } from './TerminalPane';
 import { Bar, Captions, ContextMenuHost, SidebarToggle, useCompact } from './Chrome';
-import { IconButton, Resizer, Safe, StatusMark, Tip } from './ui';
+import { IconButton, IfDeveloper, Resizer, Safe, StatusMark, Tip } from './ui';
 import { BrowseDialog, cancelBrowse } from './Browse';
+import { applyTheme } from './theme';
 
-/** Settings chooses the theme; "system" leaves it to Windows (CSS media query). */
-export function applyTheme(theme: string) {
-  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
-  else delete document.documentElement.dataset.theme;
+// Lazy-loaded non-initial surfaces so release builds do not parse first-run, developer-only Harness²,
+// or the ConPTY terminal until actually opened.
+const ConnectionStep = lazy(() => import('./FirstRun').then(m => ({ default: m.ConnectionStep })));
+const HarnessStartDialog = lazy(() => import('./HarnessViews').then(m => ({ default: m.HarnessStartDialog })));
+const TerminalPane = lazy(() => import('./TerminalPane').then(m => ({ default: m.TerminalPane })));
+
+/** Mounts TerminalPane lazily on first open and keeps it mounted so the ConPTY session stays warm. */
+function LazyTerminal() {
+  const open = useApp(s => s.terminalOpen);
+  const [everOpened, setEverOpened] = useState(open);
+  useEffect(() => { if (open && !everOpened) setEverOpened(true); }, [open, everOpened]);
+  if (!everOpened) return null;
+  return <Suspense fallback={null}><TerminalPane /></Suspense>;
 }
+
+export { applyTheme };
 
 /** One hidden status line for screen readers: the open chat's turn started, needs a decision, ended
  *  or failed. The thread itself is not a live region, so streamed text is never read out. */
@@ -54,7 +63,7 @@ function Announcer() {
 
 /** Other chats that wait for the user's decision, while the sidebar that lists them is not on screen; a click opens the first. */
 function WaitingElsewhere() {
-  const others = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks).filter(id => id !== s.chat)
+  const others = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks, s.others).filter(id => id !== s.chat)
     .map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
   const first = others[0];
   // A main chat goes by its project's name.
@@ -226,7 +235,7 @@ function TerminalToggle() {
 function ChatTitle() {
   const p = useApp(s => s.projects.find(x => x.id === s.project));
   const c = useApp(s => findChat(s, s.chat));
-  const { main, running } = useApp(useShallow(s => ({ main: !!c && p?.main_chat === c.id, running: !!c && s.running === c.id })));
+  const { main, running } = useApp(useShallow(s => ({ main: !!c && p?.main_chat === c.id, running: worksIn(s, c?.id) })));
   const [mode, setMode] = useState<'' | 'confirm' | 'rename'>('');
   const box = useRef<HTMLSpanElement>(null);
   useEffect(() => setMode(''), [c?.id]);
@@ -440,7 +449,7 @@ export function App() {
               {fatal || (!coreLoaded && !coreError) ? <Launch />
                 : coreError ? <SettingsLoadError message={coreError} />
                 : needsPrivacy ? <PrivacyGate />
-                : needsConnection ? <ConnectionStep />
+                : needsConnection ? <Suspense fallback={null}><ConnectionStep /></Suspense>
                 : <Launch />}
             </Safe>
           </div>
@@ -451,7 +460,7 @@ export function App() {
               <Safe what="title"><MainBar /></Safe>
               {view === 'settings' ? <SettingsPage /> : <>
                 {empty ? <Safe what="new chat"><NewChat /></Safe> : <><Safe what="project goal"><ProjectGoal /></Safe><OpenChat /><Safe what="message box"><Composer /></Safe></>}
-                <Safe what="terminal"><TerminalPane /></Safe><Announcer />
+                <Safe what="terminal"><LazyTerminal /></Safe><Announcer />
               </>}
             </main>
             {view === 'chat' && compact && navOpen && <Safe what="sidebar"><NavOverlay /></Safe>}
@@ -467,7 +476,7 @@ export function App() {
         <Safe what="dialog" onClose={closeHandoffDialog}><HandoffDialog /></Safe>
         <Safe what="dialog" onClose={closeRewindDialog}><RewindDialog /></Safe>
         <Safe what="dialog" onClose={closeWorktreeDialog}><WorktreeDialog /></Safe>
-        <Safe what="dialog" onClose={closeHarnessStart}><IfDeveloper><HarnessStartDialog /></IfDeveloper></Safe>
+        <Safe what="dialog" onClose={closeHarnessStart}><IfDeveloper><Suspense fallback={null}><HarnessStartDialog /></Suspense></IfDeveloper></Safe>
       </>}
       <Safe what="question about quitting" onClose={() => void answerQuit(false)}><QuitDialog /></Safe>
       <Safe what="list of shortcuts" onClose={() => useApp.setState({ keys: false })}><ShortcutSheet /></Safe>

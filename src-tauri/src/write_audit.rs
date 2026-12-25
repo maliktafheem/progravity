@@ -17,6 +17,9 @@ const WRITES: &[&str] = &[
     "fs::create_dir(",
     "fs::create_dir_all(",
     "OpenOptions::new()",
+    ".write(true)",
+    ".create_new(true)",
+    "File::options()",
     "write_atomic(",
     "write_atomic_with(",
     "fs::rename(",
@@ -37,23 +40,28 @@ const WRITES: &[&str] = &[
     "override_temp_dir(",
 ];
 
-/// Per source file: how many write calls it has and where they go. Roots:
+/// Opened to read only.
+const READS: &str = "File::options().read(true)";
+
+/// Per source file: how many write calls it has (a file opened with options counts too, unless the line says it only reads) and where they go. Roots:
 /// - data: under `store::data_dir()` (`%USERPROFILE%\.progravity`), removed by the uninstaller
 ///   when the user ticks "Delete the application data".
 /// - project: inside a project folder the user chose (Gemini's edits, Undo, Git's exclude file).
 /// - HKCU: per-user registry keys the uninstaller hook removes.
 /// - user-chosen: a folder the user names in the picker, where the user picks (not app data).
 const SITES: &[(&str, usize, &str)] = &[
-    ("agent_files.rs", 5, "data (global AGENTS.md, skills) or project (agent files, .git/info/exclude)"),
+    ("agent_files.rs", 7, "data (global AGENTS.md, skills) or project (agent files, .git/info/exclude)"),
     ("api.rs", 1, "data: Settings › Open data folder creates it if missing"),
-    ("attach.rs", 8, "data: attachments/ (root set from data_dir in main.rs)"),
+    ("ask.rs", 1, "data: the message box's WebView2 profile, the same as the tray window's"),
+    ("attach.rs", 9, "data: attachments/ (root set from data_dir in main.rs)"),
     ("browse.rs", 1, "user-chosen: the folder picker's New folder, a name the user typed in a folder the user picked"),
     ("bridge_windows.rs", 3, "data: bridge.token for progravity-cli (written by the app, read by the CLI)"),
     ("chat/bin.rs", 3, "data: bin/, the chats deleted in the last 30 days"),
-    ("chat/recall.rs", 3, "data: history/recall/ (recall/ while the chats are in chats.json)"),
+    ("chat/recall.rs", 4, "data: history/recall/ (recall/ while the chats are in chats.json)"),
     ("gemini.rs", 1, "data: the Gemini page's WebView2 profile"),
     ("portable.rs", 1, "user-chosen: the export, in the folder the user picked"),
     ("gemini/hollow.rs", 3, "data: hollow.log and the hollow host's WebView2 profile"),
+    ("git/copies.rs", 7, "data: copies/, a subagent's copy of a project; user-chosen: a temporary index and folder in the project's own .git while a copy is made or read, deleted at once"),
     ("git/run_snapshot.rs", 1, "data: harness run checkout"),
     ("git/worktrees.rs", 1, "data: worktrees/"),
     ("harness.rs", 3, "data: harness/ (run folders, and Progravity's prompt as a run's base harness)"),
@@ -61,12 +69,14 @@ const SITES: &[(&str, usize, &str)] = &[
     ("harness/owner.rs", 2, "project: an adopted Harness² edit; data: harness/_progravity/proposals/ for an adopted edit of Progravity's own prompt"),
     ("main.rs", 7, "data: the data folder, its marker, the legacy-folder move into it, the main and startup WebView2 profiles"),
     ("notifications.rs", 3, "data: notification-icon.png; HKCU: Software\\Classes\\progravity-chat and AppUserModelId"),
-    ("store.rs", 21, "data: chats.json (when the chats have no files of their own), settings and the other store files (write_atomic is the shared helper); chats/<id>, the folder of a chat without a project, its fork and one that comes back"),
+    ("server/dpapi.rs", 1, "data: .unix-key, per-install random key for non-Windows connection encryption"),
+    ("store.rs", 24, "data: chats.json (when the chats have no files of their own), settings and the other store files (write_atomic is the shared helper); chats/<id>, the folder of a chat without a project, its fork and one that comes back"),
     ("store/files.rs", 7, "data: history/, a file per chat with its last good copy, the projects and the index; damaged ones set aside there"),
     ("store/moving.rs", 7, "data: history.moving/, which becomes history/; history/moved.json; history/recall/ and history/looks/ of the chats that came from chats.json; chats/<id> of a chat that is here twice after an older version"),
-    ("tools.rs", 10, "project: write_file, edit_file and their staging folder beside the file; copy_new_into, a moved chat's files (never a replacement)"),
-    ("tools/checkpoints.rs", 2, "data: checkpoints/; project: Undo restores a file"),
-    ("tools/checkpoints/removed.rs", 6, "data: checkpoints/removed/; project: Put back"),
+    ("tools.rs", 16, "project: write_file, edit_file, edit_many_files, move_file and their staging folder beside the file; copy_new_into, a moved chat's files (never a replacement)"),
+    ("tools/checkpoints.rs", 2, "data: checkpoints/; project: Undo restores a file via tools::make_parents"),
+    ("tools/checkpoints/removed.rs", 6, "data: checkpoints/removed/; project: Put back via tools::make_parents"),
+    ("tools/incoming.rs", 1, "project: the files a subagent changed in its own copy"),
     ("tray.rs", 1, "data: the tray window's WebView2 profile"),
     ("update.rs", 2, "data: update-cache/ (the installer download, and the temp folder pointed there)"),
     ("vision/preview.rs", 4, "data: history/looks/ (looks/ while the chats are in chats.json)"),
@@ -131,6 +141,7 @@ fn count_writes(text: &str) -> usize {
         .map(|line| line.split("//").next().unwrap_or_default())
         // The shared helper's own definition is not a call.
         .map(|code| code.replace("fn write_atomic", "fn _"))
+        .map(|code| if code.contains(".write(true)") { code } else { code.replace(READS, "") })
         .map(|code| WRITES.iter().map(|w| code.matches(w).count()).sum::<usize>())
         .sum()
 }
@@ -198,7 +209,7 @@ fn every_webview_profile_is_in_the_data_folder() {
     // A WebView2 window built without a data directory would get a profile in
     // %LOCALAPPDATA%\com.progravity.app\EBWebView, outside the data folder.
     for (file, text) in [("gemini.rs", include_str!("gemini.rs")), ("gemini/hollow.rs", include_str!("gemini/hollow.rs")),
-        ("tray.rs", include_str!("tray.rs")), ("main.rs", include_str!("main.rs"))]
+        ("tray.rs", include_str!("tray.rs")), ("ask.rs", include_str!("ask.rs")), ("main.rs", include_str!("main.rs"))]
     {
         let code = without_tests(text);
         for (at, _) in code.match_indices(".data_directory(") {

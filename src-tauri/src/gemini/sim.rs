@@ -81,6 +81,7 @@ pub(crate) struct Send {
     pub conversation: Option<String>,
     pub parent_response: Option<String>,
     pub tool_mentions: usize,
+    pub temporary: bool,
     /// The `fileRef`s the request carried (see [`Sim::uploads`]).
     pub attachments: Vec<String>,
     /// Their MIME types, in the same order.
@@ -125,6 +126,8 @@ struct State {
     /// or `upload_abort`.
     parts: HashMap<String, (String, Vec<u8>)>,
     open: Vec<&'static str>,
+    /// Gates that `drain` has actually reached (after all prior events including `Ev::Call` finished).
+    at_gate: HashMap<String, &'static str>,
     /// Subagents end their replies without completing a plan, as one that ran out of steps does.
     planless: bool,
     /// While set, uplink POSTs fail as this cut says, and `finish_turn` (`ofs=2`) throws.
@@ -219,7 +222,7 @@ impl Sim {
     }
     /// Whether some stream reached [`Ev::Gate`] `name` and waits there.
     pub(crate) fn waiting_at(&self, name: &'static str) -> bool {
-        with(|s| !s.open.contains(&name) && s.streams.values().any(|e| matches!(e.front(), Some(Ev::Gate(g)) if *g == name)))
+        with(|s| !s.open.contains(&name) && s.at_gate.values().any(|&g| g == name))
     }
     /// Cut the network for uplink POSTs (`None`: it is back).
     pub(crate) fn cut_uplinks(&self, cut: Option<Cut>) {
@@ -283,6 +286,7 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
                     conversation: args["conversationId"].as_str().map(str::to_owned),
                     parent_response: args["parentResponseId"].as_str().map(str::to_owned),
                     tool_mentions: args["toolMentions"].as_array().map_or(0, Vec::len),
+                    temporary: args["temporary"] == true,
                     attachments: args["attachments"].as_array().into_iter().flatten()
                         .filter_map(|a| a["fileRef"].as_str().or_else(|| a["file_ref"].as_str()).map(str::to_owned)).collect(),
                     mimes: args["attachments"].as_array().into_iter().flatten()
@@ -328,6 +332,7 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             with(|s| {
                 let id = args["id"].as_str().unwrap_or_default().to_string();
                 s.streams.remove(&id);
+                s.at_gate.remove(&id);
                 let posted = s.posted.contains(&id);
                 s.closed.push(id);
                 Ok(json!({ "ok": true, "posted": posted }))
@@ -412,8 +417,15 @@ async fn drain(app: &AppHandle, id: &str) -> Result<Value, String> {
             None => Some(None),
             Some(events) => match events.front() {
                 Some(Ev::Hang) => None,
-                Some(Ev::Gate(name)) if !s.open.contains(name) => None,
-                Some(Ev::Gate(_)) => { events.pop_front(); Some(Some(Ev::Wait(Duration::ZERO))) }
+                Some(Ev::Gate(name)) if !s.open.contains(name) => {
+                    s.at_gate.insert(id.to_owned(), name);
+                    None
+                }
+                Some(Ev::Gate(_)) => {
+                    s.at_gate.remove(id);
+                    events.pop_front();
+                    Some(Some(Ev::Wait(Duration::ZERO)))
+                }
                 _ => Some(events.pop_front()),
             },
         });
@@ -422,7 +434,10 @@ async fn drain(app: &AppHandle, id: &str) -> Result<Value, String> {
             Some(None) if !with(|s| s.streams.contains_key(id)) => return Ok(json!({ "missing": true })),
             Some(None) => {
                 // As `hollow.js`: a stream that is done is dropped from the page's streams.
-                with(|s| s.streams.remove(id));
+                with(|s| {
+                    s.streams.remove(id);
+                    s.at_gate.remove(id);
+                });
                 return Ok(json!({ "done": true }));
             }
             Some(Some(Ev::Chunk(data))) => return Ok(json!({ "data": data })),

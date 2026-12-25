@@ -29,7 +29,7 @@ describe('design rules in the source', () => {
   });
 
   it('tells states apart by shape, not by colour alone', () => {
-    const shapes = [...sources['./ui.tsx'].matchAll(/\{status === '(\w+)' && (.*)\}\n/g)];
+    const shapes = [...sources['./ui.tsx'].matchAll(/\{status === '(\w+)' && (.*)\}\r?\n/g)];
     expect(shapes.map(m => m[1])).toEqual(['work', 'you', 'ok', 'bad', 'hold', 'todo', 'new']);
     expect(new Set(shapes.map(m => m[2])).size).toBe(7);
   });

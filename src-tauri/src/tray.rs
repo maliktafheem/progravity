@@ -223,6 +223,10 @@ pub fn tray_action(webview: Webview, action: String, chat: Option<String>) -> Re
             let _ = window.destroy();
         }
         "quit" => quit(webview.app_handle()),
+        "ask" => {
+            crate::ask::toggle(webview.app_handle());
+            let _ = window.destroy();
+        }
         // Esc in the menu.
         "close" => { let _ = window.destroy(); }
         _ => return Err("Unknown tray action.".into()),

@@ -1,12 +1,12 @@
 //! Live looks: Gemini sees a project image or PDF (view_media) or a screenshot (screenshot) during
 //! a reply and gets its answer as the tool result. Tool results reach Gemini as text only, and its
-//! page takes no input during a reply (both measured), so a free
-//! extra page opens the file in a temporary chat, which stays out of the history, asks the
+//! page takes no input during a reply (both measured), so the file
+//! goes into a temporary chat beside the reply (chat/beside.rs), which stays out of the history, asks the
 //! question and reads the answer. generate_image, generate_video and generate_music make media the
-//! same way on a lent page (a video's or track's chat is saved, read back, then deleted). Measured 2026-12-04 on 4
+//! same way (a video's or track's chat is saved, read back, then deleted). Measured 2026-12-04 on 4
 //! Hydrogen Low: 9-11 s from a cold page, exact for a screenshot's text, a scanned two-page PDF
 //! and shapes with their colours and places.
-use crate::{attach::MediaUploads, chat::{self, Admit}, gemini::Page, log};
+use crate::{attach::MediaUploads, chat::{self, beside::{Kind, Slot}, Admit}, log};
 use serde_json::{json, Value};
 use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
 
@@ -16,8 +16,8 @@ const MARGIN: Duration = Duration::from_secs(2);
 pub(crate) mod preview;
 
 /// Set when the tool call stops waiting for its look (Stop, the deadline, or Gemini dropping the
-/// request). A step already running in the page cannot be recalled, so the look runs in its own
-/// task that keeps the page until that step ends, and then stops before the next one.
+/// request). A step already running in the host cannot be recalled, so the look runs in its own
+/// task that keeps its place until that step ends, and then stops before the next one.
 struct Cancel(Arc<AtomicBool>);
 
 impl Drop for Cancel {
@@ -92,7 +92,7 @@ fn capture_on_thread(slot: &'static tokio::sync::Semaphore, window: Option<Strin
     Ok(receive)
 }
 
-/// A look whose tool call had to answer before Gemini finished. It keeps its page and runs on; the
+/// A look whose tool call had to answer before Gemini finished, or while it waited in line. It runs on; the
 /// next call with the same chat, tool, file or window and question takes its answer, so a slow look
 /// never fails on the 55 s a tool call gets. Dropped with its turn.
 struct Pending {
@@ -103,7 +103,6 @@ struct Pending {
     cancel: Cancel,
     previews: tokio::task::JoinHandle<Vec<String>>,
     result: Value,
-    page: Page,
     t0: Instant,
 }
 
@@ -175,7 +174,7 @@ enum Got {
 }
 
 /// view_media with a question, screenshot, and generate_image (a new image made the same way, in a
-/// temporary chat on an extra page, and saved into the project, as Codex's image tool works inside
+/// temporary chat of its own, and saved into the project, as Codex's image tool works inside
 /// a turn).
 pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> {
     let (field, missing) = match tool {
@@ -211,8 +210,8 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
                 let secs = p.t0.elapsed().as_secs();
                 let mut result = p.result.clone();
                 result["running"] = json!(true);
-                result["note"] = json!(format!("Gemini has been looking for {secs} s and is not done yet. Call {tool} again with exactly the same arguments to get the answer."));
-                log::add(format!("look: {} still looking after {secs} s", p.page.label()));
+                result["note"] = json!(format!("This is not done after {secs} s. A few run at once, and the others wait in line. Call {tool} again with exactly the same arguments to get the answer."));
+                log::add(format!("look: still looking after {secs} s"));
                 PENDING.lock().unwrap().push(p);
                 // The turn could have ended between the timeout and insertion.
                 if !chat::turn_active(a.dest.turn) {
@@ -223,9 +222,9 @@ pub async fn call(a: &Admit, tool: &str, args: &Value) -> Result<Value, String> 
             }
         },
     };
-    let Pending { cancel, previews, mut result, page, t0, .. } = p;
+    let Pending { cancel, previews, mut result, t0, .. } = p;
     drop(cancel);
-    log::add(format!("look: {} {} in {} ms", page.label(), if answer.is_ok() { "answered" } else { "failed" }, t0.elapsed().as_millis()));
+    log::add(format!("look: {} in {} ms", if answer.is_ok() { "answered" } else { "failed" }, t0.elapsed().as_millis()));
     // Usually done long before the answer; a failed look keeps none.
     let images = tokio::time::timeout(Duration::from_secs(3), previews).await.ok().and_then(Result::ok).unwrap_or_default();
     let answer = match answer {
@@ -272,7 +271,13 @@ fn generated_result(tool: &str, saved: Result<Option<Value>, String>, kept: Opti
     Ok(result)
 }
 
-/// Stage the file or screenshot and start the look on a lent page.
+fn app() -> Option<tauri::AppHandle> {
+    #[cfg(test)]
+    if crate::gemini::sim::active() { return Some(crate::gemini::sim::app()); }
+    chat::app()
+}
+
+/// Stage the file or screenshot and start the look. It may first wait for others, so the call can answer before it.
 async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Instant, key: String) -> Result<Pending, String> {
     let (files, result) = tokio::select! {
         biased;
@@ -280,14 +285,16 @@ async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Insta
         _ = tokio::time::sleep_until(end.into()) => return Err("Preparing the file for Gemini took too long.".into()),
         staged = stage(a, tool, args) => staged?,
     };
-    let lent = chat::lend_page().ok_or("All extra Gemini pages are busy. Try again when a page is free.")?;
-    // The trace shows what Gemini saw. Drawn while Gemini looks, from the same staged copy.
+    let generation = tool.starts_with("generate_");
+    // The trace shows what Gemini saw for look tools; generation tools discard input previews
+    // in favor of the newly generated output, so skip encoding/writing/deleting them.
     let files = Arc::new(files);
-    let previews = {
+    let previews = if generation {
+        tokio::task::spawn_blocking(Vec::new)
+    } else {
         let (chat, files) = (a.dest.chat.clone(), files.clone());
         tokio::task::spawn_blocking(move || preview::make(&chat, &files.files))
     };
-    let page = lent.page();
     let t0 = Instant::now();
     let cancelled = Arc::new(AtomicBool::new(false));
     let cancel = Cancel(cancelled.clone());
@@ -295,27 +302,27 @@ async fn start(a: &Admit, tool: &str, args: &Value, question: String, end: Insta
     let make = tool.to_string();
     let portrait = args["portrait"] == true;
     let look = tokio::spawn(async move {
-        let app = chat::app().ok_or("The Gemini engine is not initialized.")?;
+        let app = app().ok_or("The Gemini engine is not initialized.")?;
         let live = || {
             if cancelled.load(Ordering::SeqCst) || !chat::turn_active(turn) {
                 Err("The look was cancelled.".to_string())
             } else { Ok(()) }
         };
+        let _slot = Slot::take(if generation { Kind::Long } else { Kind::Look }).await?;
         live()?;
-        let _keep_lent = lent;
         match make.as_str() {
-            "generate_image" => imagine(&app, page, &files, &question, t0, live).await.map(|bytes| Got::Made(bytes, None)),
-            "generate_video" => film(&app, page, &files.files, &question, portrait, t0, live).await.map(|(bytes, chat)| Got::Made(bytes, Some(chat))),
-            "generate_music" => compose(&app, page, &question, t0, live).await.map(|(bytes, chat)| Got::Made(bytes, Some(chat))),
-            _ => ask(&app, page, &files, &question, t0, live).await.map(Got::Answer),
+            "generate_image" => imagine(&app, &files, &question, t0, live).await.map(|bytes| Got::Made(bytes, None)),
+            "generate_video" => film(&app, &files.files, &question, portrait, t0, live).await.map(|(bytes, chat)| Got::Made(bytes, Some(chat))),
+            "generate_music" => compose(&app, &question, t0, live).await.map(|(bytes, chat)| Got::Made(bytes, Some(chat))),
+            _ => ask(&app, &files, &question, t0, live).await.map(Got::Answer),
         }
     });
-    Ok(Pending { generation: tool.starts_with("generate_"), key, turn, look, cancel, previews, result, page, t0 })
+    Ok(Pending { generation, key, turn, look, cancel, previews, result, t0 })
 }
 
-/// Ask Gemini `question` about `files` in a temporary chat on `page`; its answer as Markdown.
+/// Ask Gemini `question` about `files` in a temporary chat; its answer as Markdown.
 /// Every step checks `cancelled` first.
-async fn ask(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
+async fn ask(app: &tauri::AppHandle, files: &MediaUploads,
              question: &str, t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<String, String> {
     use crate::gemini::hollow::{self, HollowTurnRequest};
 
@@ -340,17 +347,16 @@ async fn ask(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
     let blocks = crate::gemini::blocks::markdown_to_blocks(&res.text);
     let answer = look_answer(&blocks)?;
     log::add(format!(
-        "look: hollow {} on {} in {} ms",
-        page.label(),
+        "look: hollow on {} in {} ms",
         res.model_name.as_deref().unwrap_or("?"),
         t0.elapsed().as_millis()
     ));
     Ok(answer)
 }
 
-/// Make the image `prompt` describes in a temporary chat on `page`, from `files` if any are given,
+/// Make the image `prompt` describes in a temporary chat, from `files` if any are given,
 /// and fetch it as Gemini's image download serves it.
-async fn imagine(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
+async fn imagine(app: &tauri::AppHandle, files: &MediaUploads,
                  prompt: &str, t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<Vec<u8>, String> {
     use crate::gemini::hollow::{self, HollowTurnRequest};
     use base64::Engine as _;
@@ -382,17 +388,17 @@ async fn imagine(app: &tauri::AppHandle, page: Page, files: &MediaUploads,
     let media = hollow::fetch_media(app, url).await?;
     let bytes = base64::engine::general_purpose::STANDARD.decode(media.base64.as_bytes())
         .map_err(|_| "The generated image could not be read.")?;
-    log::add(format!("imagine: hollow {} on {} in {} ms, {} bytes", page.label(),
+    log::add(format!("imagine: hollow on {} in {} ms, {} bytes",
         res.model_name.as_deref().unwrap_or("?"), t0.elapsed().as_millis(), bytes.len()));
     Ok(bytes)
 }
 
-/// Make the video `prompt` describes with Gemini web's Video tool (Veo) in its own chat on `page`.
+/// Make the video `prompt` describes with Gemini web's Video tool (Veo) in its own chat.
 /// Gemini takes the Video tool only as a follow-up turn, so a short first turn opens the chat; the
 /// video then renders on Google's side after the reply, and the chat is read every few seconds until
 /// it is there (FarisHijazi/gemini-web-api, docs/devlog, 2026-07-08 and 2026-09-16). Returns the video
 /// and that chat, to delete once the video is kept.
-async fn film(app: &tauri::AppHandle, page: Page, files: &[crate::attach::Attachment], prompt: &str, portrait: bool,
+async fn film(app: &tauri::AppHandle, files: &[crate::attach::Attachment], prompt: &str, portrait: bool,
               t0: Instant, live: impl Fn() -> Result<(), String>) -> Result<(Vec<u8>, String), String> {
     use crate::gemini::hollow::{self, HollowTurnRequest};
 
@@ -434,7 +440,7 @@ async fn film(app: &tauri::AppHandle, page: Page, files: &[crate::attach::Attach
         // shape the chat parser does not know, no text), so the chat itself says how the video goes.
         media_asked(&res)?;
         let said: String = res.text.trim().chars().take(400).collect();
-        hollow::append_hollow_log(&format!("video: asked on {} in {} ms, reply {} chars, error {}", page.label(), t0.elapsed().as_millis(),
+        hollow::append_hollow_log(&format!("video: asked in {} ms, reply {} chars, error {}", t0.elapsed().as_millis(),
             res.text.len(), res.status_error.is_some()));
         // Veo takes one to two minutes; ten is a guard against a turn that never ends.
         made(app, &conversation, res.reply_id.as_deref(), first.reply_id.as_deref(), &said, Made::VIDEO, t0, live).await
@@ -442,10 +448,10 @@ async fn film(app: &tauri::AppHandle, page: Page, files: &[crate::attach::Attach
     settle(app, conversation, "video", result).await
 }
 
-/// Make the music `prompt` describes with Gemini web's Create music tool (Lyria) in its own chat on
-/// `page`. Unlike Video it works as the chat's first turn; the track (an MP3 of about a minute,
+/// Make the music `prompt` describes with Gemini web's Create music tool (Lyria) in its own chat.
+/// Unlike Video it works as the chat's first turn; the track (an MP3 of about a minute,
 /// live 2026-12-19) is then read from the chat like a video.
-async fn compose(app: &tauri::AppHandle, page: Page, prompt: &str, t0: Instant,
+async fn compose(app: &tauri::AppHandle, prompt: &str, t0: Instant,
                  live: impl Fn() -> Result<(), String>) -> Result<(Vec<u8>, String), String> {
     use crate::gemini::hollow::{self, HollowTurnRequest};
 
@@ -470,7 +476,7 @@ async fn compose(app: &tauri::AppHandle, page: Page, prompt: &str, t0: Instant,
     let result = async {
         media_asked(&res)?;
         let said: String = res.text.trim().chars().take(400).collect();
-        hollow::append_hollow_log(&format!("music: asked on {} in {} ms, reply {} chars, model_seen={}", page.label(), t0.elapsed().as_millis(),
+        hollow::append_hollow_log(&format!("music: asked in {} ms, reply {} chars, model_seen={}", t0.elapsed().as_millis(),
             res.text.len(), res.model_name.is_some()));
         made(app, &conversation, res.reply_id.as_deref(), None, &said, Made::MUSIC, t0, live).await
     }.await;
@@ -848,7 +854,7 @@ async fn a_pending_generation_matches_its_references_and_is_released_with_its_tu
     PENDING.lock().unwrap().push(Pending {
         generation: true, key: key("first.png"), turn, look: tokio::spawn(async { Ok(Got::Made(vec![1], None)) }),
         cancel: Cancel(cancelled.clone()), previews: tokio::spawn(async { vec![] }),
-        result: Value::Null, page: Page::EXTRA, t0: Instant::now(),
+        result: Value::Null, t0: Instant::now(),
     });
     // Another reference image is another request (take_pending would also sweep this inactive turn).
     assert_ne!(key("first.png"), key("other.png"));
@@ -908,7 +914,7 @@ async fn a_video_survives_failed_reads_and_its_chat_stays_until_it_is_kept() {
     let app = crate::gemini::sim::app();
     let reply = |id: &str| Reply::Stream(vec![Downlink::new().chunk(&[Frame::of("5c0ffee0", id).text("READY").token("t").done()])]);
     let sim = Sim::install((0..4).flat_map(|_| [reply("5e1f0001"), reply("5e1f0002")]).collect());
-    let film = || async { film(&app, Page::EXTRA, &[], "a cat", false, Instant::now(), || Ok(())).await };
+    let film = || async { film(&app, &[], "a cat", false, Instant::now(), || Ok(())).await };
     let mp4 = [&[0, 0, 0, 24][..], b"ftypisom", &[0; 32]].concat();
     let ready = || Ok(json!({ "ok": true, "state": "ready", "base64": base64::engine::general_purpose::STANDARD.encode(&mp4) }));
 

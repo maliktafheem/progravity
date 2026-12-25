@@ -139,8 +139,8 @@ export function NewChat() {
   }, [project, plain]);
   const suggestions = useMemo(() => newChatSuggestions({ uncommitted, failedCheck, noAgents, lastChat, now: Date.now(), plain }),
     [uncommitted, failedCheck, noAgents, lastChat, plain]);
-  const { chats, running, live, asks, queue, chat } = useApp(useShallow(s => ({ chats: s.chats, running: s.running, live: s.live, asks: s.asks, queue: s.queue, chat: s.chat })));
-  const others = otherChats(chats, { waiting: waitingChats(chats, running, live, asks), running, step: planLine(latestPlan([], live?.tools)), queue, open: chat, now: Date.now() });
+  const { chats, running, live, asks, queue, chat, atWork } = useApp(useShallow(s => ({ chats: s.chats, running: s.running, live: s.live, asks: s.asks, queue: s.queue, chat: s.chat, atWork: s.others })));
+  const others = otherChats(chats, { waiting: waitingChats(chats, running, live, asks, atWork), running, others: atWork, step: id => planLine(latestPlan([], (id === running ? live : atWork[id]?.live)?.tools)), queue, open: chat, now: Date.now() });
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <div className="m-auto w-full max-w-[792px] pt-4 pb-14 max-[559px]:pb-4">

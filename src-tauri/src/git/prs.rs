@@ -3,6 +3,7 @@
 //! Everything goes through GitHub's own `gh`, signed in as the user on this computer. The app never asks for,
 //! reads or keeps that sign-in, and it talks to github.com only. What comes back (titles, comments, logs) is
 //! text of other people: shown as plain text, and given to Gemini as data.
+pub(crate) mod links;
 mod logs;
 pub(crate) mod watch;
 
@@ -611,6 +612,16 @@ async fn pulls(root: &Path, look: bool) -> Result<Pulls, String> {
     Ok(Pulls::Ready { repo: own, public, into, base, branch: local.branch, head: local.head, pr, offer })
 }
 
+/// Of a pull request that was read by its number.
+fn state(whole: &Value) -> &'static str {
+    match (whole["state"].as_str(), whole["merged"].as_bool(), whole["draft"].as_bool()) {
+        (_, Some(true), _) => "merged",
+        (Some("open"), _, Some(true)) => "draft",
+        (Some("open"), ..) => "open",
+        _ => "closed",
+    }
+}
+
 async fn describe(root: &Path, local: &Local, into: &str, found: &Value) -> Result<Pr, String> {
     let number = found["number"].as_u64().ok_or("GitHub's answer could not be read.")?;
     let sha = text(&found["head"]["sha"]);
@@ -618,12 +629,7 @@ async fn describe(root: &Path, local: &Local, into: &str, found: &Value) -> Resu
     // The list does not say whether it can be merged, nor that it was.
     let whole = get(&format!("repos/{into}/pulls/{number}")).await?;
     let (checks, talk) = tokio::try_join!(checks_of(into, &sha), comments_of(&repo, number, &whole))?;
-    let state = match (whole["state"].as_str(), whole["merged"].as_bool(), whole["draft"].as_bool()) {
-        (_, Some(true), _) => "merged",
-        (Some("open"), _, Some(true)) => "draft",
-        (Some("open"), ..) => "open",
-        _ => "closed",
-    };
+    let state = state(&whole);
     let (comments, more_comments, approved, changes_asked) = talk;
     Ok(Pr {
         number, state, checks, comments, more_comments, approved, changes_asked,
@@ -764,7 +770,7 @@ pub async fn pr_collect(app: tauri::AppHandle, webview: tauri::Webview, project:
         else { (format!("{} from pull request #{number}", if comments.len() == 1 { "Comment" } else { "Comments" }), chosen(&repo, number, &comments).await?) };
     let entry = store::BangEntry {
         id: store::new_id(), command: what, exit_code: None, output: crate::shell::private_output(&root)(&text), truncated: false,
-        duration_ms: started.elapsed().as_millis() as u64, time: store::now(), included: true, page: Some(format!("https://{HOST}/{}/pull/{number}", repo.full())),
+        duration_ms: started.elapsed().as_millis() as u64, time: store::now(), included: true, page: Some(format!("https://{HOST}/{}/pull/{number}", repo.full())), later: false, told: false,
     };
     crate::chat::add_output(&app, seen_in.as_deref(), &project, &format!("Pull request #{number}"), entry)
 }

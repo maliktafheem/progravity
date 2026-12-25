@@ -490,9 +490,13 @@ test('second-chat smoke fails on a whole Gemini error or empty reply', async () 
     const process = { argv: ['node', 'smoke', 'second', 'hello', 'ask'], env: {}, exitCode: 0 };
     const replies = [{ chat: 'c' }, { messages: [{ role: 'gemini', blocks }] }];
     const run = vm.runInNewContext('(async () => {' + smoke() + '})', { process, geminiFailures, console: { log() {} },
-      fetch: async () => ({ json: async () => [{ type: 'page', url: 'tauri://localhost/' }] }),
+      fetch: async () => ({ json: async () => [
+        { type: 'page', url: 'tauri://localhost/?view=ask', webSocketDebuggerUrl: 'ask' },
+        { type: 'page', url: 'tauri://localhost/?view=tray', webSocketDebuggerUrl: 'tray' },
+        { type: 'page', url: 'tauri://localhost/', webSocketDebuggerUrl: 'main' },
+      ] }),
       WebSocket: class {
-        constructor() { queueMicrotask(() => this.onopen()); }
+        constructor(target) { assert.equal(target, 'main'); queueMicrotask(() => this.onopen()); }
         send(raw) { this.onmessage({ data: JSON.stringify({ id: JSON.parse(raw).id, result: { result: { value: replies.shift() } } }) }); }
         close() {}
       },
@@ -1081,6 +1085,30 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
   assert.equal(drained.polls, 7);
   assert.equal(drained.pollErrors, 5);
   assert.equal(drained.reconnecting, false);
+});
+
+test('hollow strips WebChannel ["c", "<SID>"] handshake frames before crossing IPC', async () => {
+  const streams = new Map();
+  const frame = items => { const body = JSON.stringify(items); return `${body.length}\n${body}`; };
+  const secretSid = 'SECRET_WEBCHANNEL_SID_12345';
+  const payload = frame([[1, ['c', secretSid, '', 8]], [2, ['noop']]]) + frame([[3, ['close']]]);
+  const window = { __pgHollow: { streams, ...signedIn }, ...robotCheck };
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window,
+    document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    setTimeout: soon,
+    fetch: async (url, opts) => {
+      if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => `["c","${secretSid}"]` };
+      if (opts.method === 'POST') return { status: 200 };
+      return new Response(payload);
+    },
+  });
+  assert.ok((await step('start_turn', { id: 'sid-test', prompt: 'test', batchOfs01: true })).ok);
+  await new Promise(resolve => setImmediate(resolve));
+  const drained = window.__pgHollow.drain('sid-test');
+  assert.ok(!drained.data.includes(secretSid), 'SID must never cross IPC');
+  assert.ok(drained.data.includes('noop') && drained.data.includes('close'));
 });
 
 test('hollow reads a long reply to its end, through busy answers and more than 40 polls', async () => {

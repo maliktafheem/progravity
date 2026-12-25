@@ -250,10 +250,19 @@ fn list(data: &Path, chat: &str) -> Result<Vec<RemovedFile>, String> {
     Ok(records)
 }
 
+/// Where the file of a record belongs: in the chat's own folder, or in the other folder of its project that its path names.
+fn place<'a>(record: &'a Record, project: &str, root: &Path) -> Result<(&'a Path, crate::agent_files::ProjectIgnores), String> {
+    if record.workspace == root { return Ok((&record.file.path, crate::agent_files::ProjectIgnores::new(root))); }
+    let rel = record.file.path.to_str().and_then(tools::other_path).filter(|_| super::other_folder(project, &record.workspace));
+    Ok((Path::new(rel.ok_or(ELSEWHERE)?), crate::agent_files::ProjectIgnores::for_context(&record.workspace)?))
+}
+const ELSEWHERE: &str = "This removed file belongs to a different workspace.";
+
 fn restore(
     data: &Path,
     chat: &str,
     id: &str,
+    project: &str,
     root: &Path,
     before_change: impl FnOnce() -> Result<(), String>,
 ) -> Result<PathBuf, String> {
@@ -262,20 +271,17 @@ fn restore(
     }
     let dir = chat_dir(data, chat).map_err(|e| e.to_string())?.join(id);
     let record = read_record(&dir, chat, id)?;
-    if record.workspace != root
-        || workspace_identity(root).map_err(|e| e.to_string())? != record.workspace_identity
-    {
-        return Err("This removed file belongs to a different workspace.".into());
-    }
-    let rel = &record.file.path;
+    let (rel, ignores) = place(&record, project, root)?;
+    let root = record.workspace.as_path();
+    if workspace_identity(root).map_err(|e| e.to_string())? != record.workspace_identity { return Err(ELSEWHERE.into()); }
     let destination = tools::resolve_at(root, rel, true)?;
-    crate::agent_files::ProjectIgnores::new(root).check(&destination, false)?;
+    ignores.check(&destination, false)?;
     match fs::symlink_metadata(&destination) {
         Ok(_) => return Err("A file or folder already exists at the restore path.".into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
     }
-    let (file, meta) = tools::open_plain_file(&payload(&dir, rel)?, SHARE_EDIT)?;
+    let (file, meta) = tools::open_plain_file(&payload(&dir, &record.file.path)?, SHARE_EDIT)?;
     if meta.len() != record.file.size as u64 {
         return Err("The retained copy's size does not match its record.".into());
     }
@@ -287,8 +293,7 @@ fn restore(
         return Err("The retained copy does not match its record.".into());
     }
     before_change()?;
-    fs::create_dir_all(destination.parent().ok_or("File has no parent.")?)
-        .map_err(|e| e.to_string())?;
+    tools::make_parents(root, destination.parent().ok_or("File has no parent.")?)?;
     if tools::resolve_at(root, rel, true)? != destination {
         return Err("The restore path changed.".into());
     }
@@ -436,9 +441,11 @@ pub(crate) async fn put_back(chat: String, id: String) -> Result<PathBuf, String
                 let (_, owner) = store::workspace(&project, Some(&chat))?;
                 let data = store::data_dir()?;
                 let file = list(&data, &chat)?.into_iter().find(|file| file.id == id);
-                let there = |file: &RemovedFile| root.join(&file.path).exists();
+                let kept = read_record(&chat_dir(&data, &chat).map_err(|e| e.to_string())?.join(&id), &chat, &id).ok();
+                let at = kept.as_ref().and_then(|record| Some(record.workspace.join(place(record, &project, &root).ok()?.0)));
+                let there = |_: &RemovedFile| at.as_ref().is_some_and(|at| at.exists());
                 let was_gone = file.as_ref().is_some_and(|file| !there(file));
-                let restored = restore(&data, &chat, &id, &root, || {
+                let restored = restore(&data, &chat, &id, &project, &root, || {
                     crate::checks::invalidate_workspace(&project, owner.as_deref())
                 });
                 // Also when only the copy could not be cleared away: the file itself is back.
@@ -456,6 +463,10 @@ pub(crate) async fn put_back(chat: String, id: String) -> Result<PathBuf, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn places<'a>(project: &'a str, root: &'a Path) -> super::super::Places<'a> {
+        super::super::Places { project, root, ignores: crate::agent_files::ProjectIgnores::new(root) }
+    }
 
     /// A new image Gemini saved is often over the 2 MB a text write may have (4.6 MB live,
     /// 2026-12-15): Undo still removes it with a copy, and Put back returns the same bytes.
@@ -477,13 +488,13 @@ mod tests {
         let bytes: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
         let path = root.join("hero.png");
         fs::write(&path, &bytes).unwrap();
-        let change = super::super::Change { path: "hero.png".into(), original: None, previous: None, intended: super::super::hash(&bytes) };
-        let result = serde_json::to_value(super::super::undo_file(&root, &crate::agent_files::ProjectIgnores::new(&root),
+        let change = super::super::Change { path: "hero.png".into(), folder: None, original: None, original_b64: None, previous: None, intended: super::super::hash(&bytes), mixed: false, deleted: false };
+        let result = serde_json::to_value(super::super::undo_file(&places(&project.id, &root),
             change, false, owner, || Ok(()))).unwrap();
         assert_eq!(result["status"], "removed", "{result}");
         assert!(!path.exists());
         let id = result["kept"].as_str().unwrap();
-        assert_eq!(restore(data, &chat, id, &root, || Ok(())).unwrap(), Path::new("hero.png"));
+        assert_eq!(restore(data, &chat, id, &project.id, &root, || Ok(())).unwrap(), Path::new("hero.png"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 
@@ -522,25 +533,28 @@ mod tests {
             chat: &chat,
             reply: "reply",
         };
-        let ignores = crate::agent_files::ProjectIgnores::new(&root);
+        let places = places(&project.id, &root);
         let path = root.join("new.txt");
         let bytes = b"outside edit\r\n\xff\0";
         let undo = || {
             super::super::undo_file(
-                &root,
-                &ignores,
+                &places,
                 super::super::Change {
                     path: "new.txt".into(),
+                    folder: None,
                     original: None,
+                    original_b64: None,
                     previous: None,
                     intended: super::super::hash(bytes),
+                    mixed: false,
+                    deleted: false,
                 },
                 false,
                 owner,
                 || Ok(()),
             )
         };
-        let recover = |id, root: &Path| restore(data, &chat, id, root, || Ok(()));
+        let recover = |id, root: &Path| restore(data, &chat, id, &project.id, root, || Ok(()));
         fs::write(&path, bytes).unwrap();
         fs::write(data.join("removed"), b"blocked storage").unwrap();
         let error = serde_json::to_value(undo()).unwrap();

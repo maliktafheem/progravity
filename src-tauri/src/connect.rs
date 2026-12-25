@@ -153,17 +153,16 @@ pub async fn signed_in(engine: &Arc<Engine>, app: &AppHandle) -> Result<(), Reas
     if !crate::accounts::needs_sign_in(app) {
         startup::work(app, Step::Engine, "Opening Gemini in the background", 5);
         startup::begin_signin(app);
-        match gemini::hollow::check_signed_in(app).await {
-            // Signed in, but Gemini's first-use steps may still be pending: they need its window.
-            Ok(true) if !matches!(gemini::hollow::gemini_ready(app).await, Ok(false)) => {
+        match gemini::hollow::sign_in_state(app).await {
+            Ok(gemini::hollow::SignInState::Ready) => {
                 startup::set(app, Step::Engine, Progress::Done);
                 startup::set(app, Step::Signin, Progress::Done);
                 return Ok(());
             }
-            Ok(true) => {
+            Ok(gemini::hollow::SignInState::SetupNeeded) => {
                 log::add("connect: signed in, but Gemini’s first-use steps are pending; opening its window".into());
             }
-            Ok(false) => {
+            Ok(gemini::hollow::SignInState::SignedOut) => {
                 log::add("connect: hollow sign-in check indicates sign-in is required; opening sign-in page".into());
             }
             Err(e) => {

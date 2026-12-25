@@ -3,8 +3,8 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { ExternalLink, FilePen, RotateCcw, SquareTerminal } from 'lucide-react';
 import type { Message } from './tauri';
-import { documentKind, fileName, filesText, mediaLabel, replyDiff, replyReceipt, type Changed } from './logic';
-import { openCheck, openFile, openOutside, reviewReply, showDiff, useApp } from './store';
+import { PLAIN, documentKind, fileName, filesText, mediaLabel, replyDiff, replyReceipt, type Changed } from './logic';
+import { allowCheck, openCheck, openFile, openOutside, openSettings, reviewReply, showDiff, useApp } from './store';
 import { useUndo } from './Recover';
 import { DocumentIcon } from './Looks';
 import { Button, cx, IconButton, StatusMark, Tip } from './ui';
@@ -58,10 +58,13 @@ function Row({ icon, label, children, action }: { icon: ReactNode; label: string
 }
 
 /** `undo`: the reply has a checkpoint. `onStep`: shows a step of the reply, with its output open. */
-export function Receipt({ m, undo, onStep }: { m: Message; undo: boolean; onStep: (step: number) => void }) {
+export function Receipt({ m, undo, onStep, here: hereProp }: { m: Message; undo: boolean; onStep: (step: number) => void; here?: boolean }) {
   const saved = useApp(s => s.checks);
-  // The panel's Reply view reads the open chat's messages.
-  const here = useApp(s => s.messages.some(x => x.id === m.id));
+  // The panel's Reply view reads the open chat's messages; Thread passes `here` directly to avoid scanning messages per receipt.
+  const inOpenChat = useApp(s => (hereProp !== undefined ? hereProp : s.messages.some(x => x.id === m.id)));
+  const here = hereProp ?? inOpenChat;
+  // A project whose checks do not run by themselves yet.
+  const offer = useApp(s => !!s.project && s.project !== PLAIN && !s.projects.find(p => p.id === s.project)?.auto_check);
   const r = useMemo(() => replyReceipt(m, saved, Date.now()), [m, saved]);
   const back = useUndo(m);
   const [all, setAll] = useState(false);
@@ -99,13 +102,16 @@ export function Receipt({ m, undo, onStep }: { m: Message; undo: boolean; onStep
         </div>
       )}
       {r.checks.map(c => (
-        <Row key={c.text} icon={<StatusMark status={c.tone} size={14} />} label={c.unfinished ? 'Not finished' : c.tone === 'bad' ? 'Failed' : 'Checked'}
-          action={<Button variant="ghost" className="btn-sm" onClick={() => (c.check ? void openCheck(c.check) : onStep(c.step))}>Output</Button>}>
+        <Row key={c.text} icon={<StatusMark status={c.auto === 'running' ? 'work' : c.tone} size={14} />}
+          label={c.auto === 'running' ? 'Checking' : c.auto === 'refused' ? 'Not checked' : c.unfinished ? 'Not finished' : c.tone === 'bad' ? 'Failed' : 'Checked'}
+          action={c.auto === 'refused' ? here && m.auto_check?.fingerprint && <Button className="btn-sm" onClick={() => void allowCheck(m.id!, m.auto_check!.fingerprint!)}>Allow and run</Button>
+            : (c.check || c.step >= 0) && <Button variant="ghost" className="btn-sm" onClick={() => (c.check ? void openCheck(c.check) : onStep(c.step))}>Output</Button>}>
           <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5"><Tip label={c.text}><code className="max-w-full truncate font-mono text-[12.5px]">{c.text}</code></Tip><span className="text-text-2">{c.said}</span></span>
         </Row>
       ))}
       {r.unchecked && (
-        <Row icon={<StatusMark status="todo" size={14} />} label="Not checked"><span className="text-text-2">No test or build ran after the last edit</span></Row>
+        <Row icon={<StatusMark status="todo" size={14} />} label="Not checked"
+          action={offer && here && <Button variant="ghost" className="btn-sm" onClick={() => openSettings('actions', 'Check after edits')}>Set up a check</Button>}><span className="text-text-2">No test or build ran after the last edit</span></Row>
       )}
       {changed && other && (
         <Row icon={<SquareTerminal size={14} />} label="Also ran" action={<Button variant="ghost" className="btn-sm" onClick={() => onStep(other.step)}>Details</Button>}>

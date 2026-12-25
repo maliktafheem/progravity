@@ -119,6 +119,7 @@ fn start(chat: &str, project: &str, repo: &str, number: u64, asked: Config, sour
         sha: String::new(), told: BTreeSet::new(), failing: None, green: false, trouble: None,
     });
     if cfg!(test) { return; }
+    if let Some(app) = crate::chat::app() { crate::awake::look(&app); }
     tauri::async_runtime::spawn(async move {
         while look(id).await { tokio::time::sleep(EVERY).await; }
     });

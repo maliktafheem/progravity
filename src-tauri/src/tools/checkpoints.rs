@@ -27,10 +27,59 @@ struct Checkpoint {
 
 #[derive(Serialize, Deserialize)]
 struct Change {
+    /// In the project, or as [`super::other_name`] names a file of another folder.
     path: PathBuf,
+    /// That other folder. An older version does not know it: there the path names no file, and nothing is put back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folder: Option<PathBuf>,
     original: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    original_b64: Option<String>,
     previous: Option<[u8; 32]>,
     intended: [u8; 32],
+    /// A command or the user changed the file between two of the reply's own edits. Undo would take that change back
+    /// too, so it asks first. An older version does not know it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mixed: bool,
+    /// The file was deleted, so `intended` says nothing. An older version asks before it puts such a file back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    deleted: bool,
+}
+
+impl Change {
+    /// What it left in the folder. None: no file.
+    fn left(&self) -> Option<[u8; 32]> { (!self.deleted).then_some(self.intended) }
+    fn has_original(&self) -> bool {
+        self.original.is_some() || self.original_b64.is_some()
+    }
+
+    fn original_bytes(&self) -> Result<Option<Vec<u8>>, String> {
+        if let Some(text) = &self.original {
+            return Ok(Some(text.as_bytes().to_vec()));
+        }
+        if let Some(b64) = &self.original_b64 {
+            use base64::Engine as _;
+            return base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map(Some)
+                .map_err(|e| format!("Corrupt binary checkpoint: {e}"));
+        }
+        Ok(None)
+    }
+
+    fn original_hash(&self) -> Option<[u8; 32]> {
+        if let Some(text) = &self.original {
+            return Some(hash(text.as_bytes()));
+        }
+        if let Some(b64) = &self.original_b64 {
+            use base64::Engine as _;
+            return base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .ok()
+                .map(|bytes| hash(&bytes));
+        }
+        None
+    }
 }
 
 fn hash(bytes: &[u8]) -> [u8; 32] {
@@ -143,32 +192,60 @@ fn make_room(
     Ok(())
 }
 
-fn prepare(path: &Path, workspace: Option<&Path>, rel: &Path, old: Option<&str>, new: impl AsRef<[u8]>) -> Result<Vec<u8>, String> {
+#[cfg(test)]
+fn prepare(path: &Path, workspace: Option<&Path>, (folder, rel): (Option<&Path>, &Path), old: Option<&str>, new: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    prepare_bytes(path, workspace, (folder, rel), old.map(str::as_bytes), new)
+}
+
+fn prepare_bytes(path: &Path, workspace: Option<&Path>, (folder, rel): (Option<&Path>, &Path), old: Option<&[u8]>, new: Option<&[u8]>) -> Result<Vec<u8>, String> {
     let mut record = read(path)?.unwrap_or_default();
     if record.files.is_empty() { record.workspace = workspace.map(Path::to_path_buf); }
     if record.workspace.as_deref() != workspace {
         return Err("This reply's checkpoint belongs to a different workspace.".into());
     }
-    let previous = old.map(|text| hash(text.as_bytes()));
-    let intended = hash(new.as_ref());
-    if let Some(change) = record.files.iter_mut().find(|change| change.path == rel) {
-        if previous != change.previous && previous != Some(change.intended) {
-            return Err("This file changed outside this turn. No file was changed.".into());
-        }
+    let previous = old.map(hash);
+    let (intended, deleted) = (new.map(hash).unwrap_or_default(), new.is_none());
+    if let Some(change) = record.files.iter_mut().find(|change| change.path == rel && change.folder.as_deref() == folder) {
+        // Back to what it was before the reply, it starts over.
+        if previous == change.original_hash() { change.mixed = false; }
+        else if previous != change.previous && previous != change.left() { change.mixed = true; }
         change.previous = previous;
-        change.intended = intended;
+        (change.intended, change.deleted) = (intended, deleted);
     } else {
+        let (original, original_b64) = match old {
+            None => (None, None),
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => (Some(text.to_owned()), None),
+                Err(_) => {
+                    use base64::Engine as _;
+                    (None, Some(base64::engine::general_purpose::STANDARD.encode(bytes)))
+                }
+            },
+        };
         record.files.push(Change {
             path: rel.into(),
-            original: old.map(str::to_owned),
+            folder: folder.map(Path::to_owned),
+            original,
+            original_b64,
             previous,
             intended,
+            mixed: false,
+            deleted,
         });
     }
     serde_json::to_vec(&record).map_err(|e| e.to_string())
 }
 
 pub(super) fn before_write(path: &Path, old: Option<&str>, new: impl AsRef<[u8]>) -> Result<(), String> {
+    before_change(path, old.map(str::as_bytes), Some(new.as_ref()))
+}
+
+
+pub(super) fn before_delete(path: &Path, old: &[u8]) -> Result<(), String> {
+    before_change(path, Some(old), None)
+}
+
+pub(super) fn before_change(path: &Path, old: Option<&[u8]>, new: Option<&[u8]>) -> Result<(), String> {
     let Ok(reply) = REPLY.try_with(Clone::clone) else {
         return Ok(());
     }; // direct, unadmitted test calls
@@ -178,7 +255,10 @@ pub(super) fn before_write(path: &Path, old: Option<&str>, new: impl AsRef<[u8]>
     let rel = path
         .strip_prefix(&root)
         .map_err(|_| "Path leaves the project.")?;
-    let data = prepare(&target, Some(&root), rel, old, new)?;
+    let beside = super::OTHER.try_with(Clone::clone).ok();
+    let name = beside.as_ref().map(|b| PathBuf::from(super::other_name(&b.alias, &shown(rel))));
+    let (workspace, folder, rel) = match (&beside, &name) { (Some(b), Some(name)) => (&b.project, Some(root.as_path()), name.as_path()), _ => (&root, None, rel) };
+    let data = prepare_bytes(&target, Some(workspace), (folder, rel), old, new)?;
     make_room(
         &dir,
         &target,
@@ -207,26 +287,54 @@ pub struct UndoFile {
     pub(crate) kept: Option<String>,
 }
 
+/// Where the files of a chat's records are: its own folder, and the other folders of its project.
+struct Places<'a> {
+    project: &'a str,
+    root: &'a Path,
+    ignores: crate::agent_files::ProjectIgnores,
+}
+
+/// One of them, with the path of a file in it.
+struct Place {
+    root: PathBuf,
+    rel: PathBuf,
+    ignores: crate::agent_files::ProjectIgnores,
+}
+
+impl Places<'_> {
+    fn of(&self, change: &Change) -> Result<Place, String> {
+        let Some(folder) = &change.folder else { return Ok(Place { root: self.root.into(), rel: change.path.clone(), ignores: self.ignores.clone() }) };
+        let rel = change.path.to_str().and_then(super::other_path).ok_or("Invalid checkpoint path.")?;
+        // Undo is the user's own act, so a folder that Gemini may only read by now does too.
+        if !other_folder(self.project, folder) { return Err("Its folder does not belong to this project any more. Add it again under Other folders to undo this.".into()); }
+        Ok(Place { root: folder.clone(), rel: rel.into(), ignores: crate::agent_files::ProjectIgnores::for_context(folder)? })
+    }
+}
+
+/// Whether `folder` is one of the project's other folders, still the same one on the disk.
+fn other_folder(project: &str, folder: &Path) -> bool {
+    store::project_context_folders(project).iter().any(|f| crate::files::saved_context_folder_root(&f.path).is_ok_and(|root| root == folder))
+}
+
 struct RestoreTarget {
+    root: PathBuf,
+    rel: PathBuf,
     path: PathBuf,
     file: Option<fs::File>,
     current: Option<[u8; 32]>,
     known: bool,
 }
 
-fn open_restore(
-    root: &Path,
-    ignores: &crate::agent_files::ProjectIgnores,
-    change: &Change,
-) -> Result<RestoreTarget, String> {
-    let path = super::resolve_at(root, &change.path, true)?;
+fn open_restore(places: &Places<'_>, change: &Change) -> Result<RestoreTarget, String> {
+    let Place { root, rel, ignores } = places.of(change)?;
+    let path = super::resolve_at(&root, &rel, true)?;
     ignores.check(&path, false)?;
     let mut opts = fs::File::options();
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
-        if change.original.is_none() {
+        if !change.has_original() {
             opts.access_mode(FILE_GENERIC_READ.0 | DELETE.0)
                 .share_mode(1);
         } else {
@@ -253,47 +361,44 @@ fn open_restore(
     };
     // Oversize contents have an unknown hash and can never pass any hash comparison.
     let known = file.is_none() || current.is_some();
-    Ok(RestoreTarget { path, file, current, known })
+    Ok(RestoreTarget { root, rel, path, file, current, known })
 }
 
 type RestoreOutcome = (&'static str, Option<String>);
 
 fn restore(
-    root: &Path,
-    ignores: &crate::agent_files::ProjectIgnores,
+    places: &Places<'_>,
     change: &Change,
     force: bool,
     removal: removed::Owner<'_>,
     before_change: impl FnOnce() -> Result<(), String>,
 ) -> Result<RestoreOutcome, String> {
-    let target = open_restore(root, ignores, change)?;
-    if target.known && target.current == change.original.as_ref().map(|s| hash(s.as_bytes())) {
+    let target = open_restore(places, change)?;
+    if target.known && target.current == change.original_hash() {
         return Ok(("unchanged", None));
     }
-    if !force && (!target.known || (target.current != change.previous && target.current != Some(change.intended))) {
+    if !force && (!target.known || change.mixed || (target.current != change.previous && target.current != change.left())) {
         return Ok(("conflict", None));
     }
     before_change()?;
-    apply_restore(root, change, target, removal)
+    apply_restore(change, target, removal)
 }
 
-fn apply_restore(
-    root: &Path, change: &Change, target: RestoreTarget, removal: removed::Owner<'_>,
-) -> Result<RestoreOutcome, String> {
-    let RestoreTarget { path, file, current, known } = target;
-    if known && current == change.original.as_ref().map(|s| hash(s.as_bytes())) {
+fn apply_restore(change: &Change, target: RestoreTarget, removal: removed::Owner<'_>) -> Result<RestoreOutcome, String> {
+    let RestoreTarget { root, rel, path, file, current, known } = target;
+    if known && current == change.original_hash() {
         return Ok(("unchanged", None));
     }
-    if super::resolve_at(root, &change.path, true)? != path {
+    if super::resolve_at(&root, &rel, true)? != path {
         return Err("The folder of a file changed while it was put back.".into());
     }
-    match (change.original.as_deref(), file) {
-        (Some(original), Some(file)) => super::commit_edit(&path, &file, original)?,
+    match (change.original_bytes()?, file) {
+        (Some(original), Some(file)) => super::commit_edit(&path, &file, &original)?,
         (Some(original), None) => {
             let parent = path.parent().ok_or("File has no parent.")?;
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            let path = super::resolve_at(root, &change.path, true)?;
-            super::commit_new(&path, original.as_bytes())?;
+            super::make_parents(&root, parent)?;
+            let path = super::resolve_at(&root, &rel, true)?;
+            super::commit_new(&path, &original)?;
         }
         (None, Some(mut file)) => {
             if !known {
@@ -307,7 +412,7 @@ fn apply_restore(
             if bytes.len() > MAX_UNDO_BYTES || Some(hash(&bytes)) != current {
                 return Err("The file changed before its copy could be kept.".into());
             }
-            let kept = removed::keep(removal, root, &change.path, &bytes, || {
+            let kept = removed::keep(removal, &root, &change.path, &bytes, || {
                 delete_verified(&path, file)
             })?;
             super::forget_file_version(&path);
@@ -319,7 +424,7 @@ fn apply_restore(
     Ok(("restored", None))
 }
 
-fn delete_verified(path: &Path, file: fs::File) -> Result<(), String> {
+pub(super) fn delete_verified(path: &Path, file: fs::File) -> Result<(), String> {
     super::check_file_handle(path, &file).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
@@ -351,6 +456,16 @@ fn delete_verified(path: &Path, file: fs::File) -> Result<(), String> {
 
 /// A changed file's path as `Message::undone` keeps it.
 fn shown(path: &Path) -> String { path.to_string_lossy().replace('\\', "/") }
+
+/// The chat worked in a copy of the project that is gone now, so its records there can put nothing back.
+pub(crate) fn forget_workspace(chat: &str, root: &Path) {
+    let Ok(dir) = directory() else { return };
+    for entry in records(&dir).into_iter().flatten() {
+        let path = entry.path();
+        if entry.file_name().to_str().and_then(ids).is_none_or(|(owner, _)| owner != chat) { continue; }
+        if read(&path).is_ok_and(|record| record.is_some_and(|r| r.workspace.as_deref() == Some(root))) { let _ = fs::remove_file(&path); }
+    }
+}
 
 /// Files (each with the reply whose undo record put it back) are as they were before `from`: so the edits
 /// of that reply and of every later one are gone from them. An edit undone earlier keeps its own mark.
@@ -462,6 +577,7 @@ pub async fn chat_rewind_preview(webview: tauri::Webview, chat: String) -> Resul
 }
 
 struct Rollback<'a> {
+    project: &'a str,
     root: &'a Path,
     dir: &'a Path,
     worktree: Option<&'a str>,
@@ -495,27 +611,30 @@ fn preflight(
         // What Undo already took back is not on the disk: what the file holds now came after it.
         for change in checkpoint.files.into_iter().filter(|c| !msg.undone.contains_key(&shown(&c.path))) {
             if let Some((newest, chain_broken, _)) = net.get_mut(&change.path) {
-                if newest.original.as_ref().map(|text| hash(text.as_bytes())) != Some(change.intended) {
+                if newest.original_hash() != change.left() {
                     *chain_broken = true;
                 }
+                *chain_broken |= change.mixed;
                 newest.original = change.original;
+                newest.original_b64 = change.original_b64;
             } else {
-                net.insert(change.path.clone(), (change, false, &msg.id));
+                let mixed = change.mixed;
+                net.insert(change.path.clone(), (change, mixed, &msg.id));
             }
         }
     }
-    let ignores = crate::agent_files::ProjectIgnores::new(workspace.root);
+    let places = Places { project: workspace.project, root: workspace.root, ignores: crate::agent_files::ProjectIgnores::new(workspace.root) };
     let mut ready = Vec::new();
     for (_, (change, chain_broken, reply)) in net {
         let path = if super::check_rel(&change.path, false).is_ok() { change.path.clone() }
             else { PathBuf::from("[protected path]") };
-        let (status, error) = match open_restore(workspace.root, &ignores, &change) {
+        let (status, error) = match open_restore(&places, &change) {
             Ok(target) if !target.known => ("error", Some("This file exceeds the checkpoint size limit.".into())),
-            Ok(target) if target.current == change.original.as_ref().map(|s| hash(s.as_bytes())) => {
+            Ok(target) if target.current == change.original_hash() => {
                 ready.push((change, target, reply.to_owned()));
                 ("unchanged", None)
             }
-            Ok(target) if !force && (chain_broken || (target.current != Some(change.intended)
+            Ok(target) if !force && (chain_broken || (target.current != change.left()
                 && target.current != change.previous)) => ("conflict", None),
             Ok(target) => {
                 ready.push((change, target, reply.to_owned()));
@@ -614,7 +733,7 @@ fn rewind(workspace: &Rollback<'_>, saved: &store::Chat, target: RewindTarget<'_
         let data = workspace.dir.parent().ok_or("The app data folder is unavailable.")?;
         for ((change, target, reply), row) in plan.ready.into_iter().zip(&mut result.files) {
             let removal = removed::Owner { data, chat: &saved.id, reply: &reply };
-            match apply_restore(root, &change, target, removal) {
+            match apply_restore(&change, target, removal) {
                 Ok((status, kept)) => {
                     row.status = status;
                     row.kept = kept;
@@ -677,7 +796,7 @@ pub async fn chat_rewind(
             let root = crate::files::workspace_root(&saved.project, Some(&chat))?;
             let (_, worktree) = store::workspace(&saved.project, Some(&chat))?;
             rewind(
-                &Rollback { root: &root, dir: &directory()?, worktree: worktree.as_deref() },
+                &Rollback { project: &saved.project, root: &root, dir: &directory()?, worktree: worktree.as_deref() },
                 &saved, RewindTarget { reply: &reply, inclusive, mode, force: force.unwrap_or(false) },
             )
         };
@@ -707,7 +826,7 @@ pub async fn chat_rewind(
 pub(crate) fn go_back_for_test(chat: &str, reply: &str) -> Option<String> {
     let saved = store::owner_chat(chat).unwrap();
     let root = crate::files::workspace_root(&saved.project, Some(chat)).unwrap();
-    let done = chat::while_idle(|owner, _| owner == chat, "busy", || rewind(&Rollback { root: &root, dir: &directory().unwrap(), worktree: None },
+    let done = chat::while_idle(|owner, _| owner == chat, "busy", || rewind(&Rollback { project: &saved.project, root: &root, dir: &directory().unwrap(), worktree: None },
         &saved, RewindTarget { reply, inclusive: false, mode: RewindMode::Both, force: false })).unwrap().unwrap();
     assert!(done.ok && done.applied, "{:?}", done.message);
     done.message
@@ -719,7 +838,7 @@ pub(crate) fn rewind_for_test(chat: &str, reply: &str) {
     let saved = store::owner_chat(chat).unwrap();
     let root = crate::files::workspace_root(&saved.project, Some(chat)).unwrap();
     let dir = crate::test_dir::test_dir();
-    let done = chat::while_idle(|owner, _| owner == chat, "busy", || rewind(&Rollback { root: &root, dir: dir.path(), worktree: None },
+    let done = chat::while_idle(|owner, _| owner == chat, "busy", || rewind(&Rollback { project: &saved.project, root: &root, dir: dir.path(), worktree: None },
         &saved, RewindTarget { reply, inclusive: false, mode: RewindMode::ConversationOnly, force: false })).unwrap().unwrap();
     assert!(done.applied);
 }
@@ -783,7 +902,7 @@ pub(crate) async fn undo_edits(chat: String, reply: String, replace: Option<Vec<
                 ) {
                     return Err("This reply's checkpoint belongs to a different workspace.".into());
                 }
-                let ignores = crate::agent_files::ProjectIgnores::new(&root);
+                let places = Places { project: &project, root: &root, ignores: crate::agent_files::ProjectIgnores::new(&root) };
                 let data = store::data_dir()?;
                 let removal = removed::Owner { data: &data, chat: &chat, reply: &reply };
                 // An edit that is undone already is left alone: a later reply may have changed that file again.
@@ -792,7 +911,7 @@ pub(crate) async fn undo_edits(chat: String, reply: String, replace: Option<Vec<
                     .files
                     .into_iter()
                     .filter(|change| !undone.contains_key(&shown(&change.path)) && replace.as_ref().is_none_or(|files| files.contains(&change.path)))
-                    .map(|change| undo_file(&root, &ignores, change, replace.is_some(), removal,
+                    .map(|change| undo_file(&places, change, replace.is_some(), removal,
                         || crate::checks::invalidate_workspace(&project, workspace_chat.as_deref())))
                     .collect();
                 let gone: Vec<_> = files.iter().filter(|f| matches!(f.status, "restored" | "removed" | "unchanged"))
@@ -807,10 +926,10 @@ pub(crate) async fn undo_edits(chat: String, reply: String, replace: Option<Vec<
 }
 
 fn undo_file(
-    root: &Path, ignores: &crate::agent_files::ProjectIgnores, change: Change,
+    places: &Places<'_>, change: Change,
     force: bool, removal: removed::Owner<'_>, before_change: impl FnOnce() -> Result<(), String>,
 ) -> UndoFile {
-    let (status, kept, error) = match restore(root, ignores, &change, force, removal, before_change) {
+    let (status, kept, error) = match restore(places, &change, force, removal, before_change) {
         Ok((status, kept)) => (status, kept, None),
         Err(error) => ("error", None, Some(error)),
     };
@@ -885,7 +1004,7 @@ mod tests {
         let chat = add_turn(None, "first");
         add_turn(Some(&chat), "second");
         let queued = store::update_chat_atomic(&chat, |c| Ok(c.input.queue_for_test("Waiting"))).unwrap();
-        let work = Rollback { root: &root, dir: &dir, worktree: None };
+        let work = Rollback { project: "p", root: &root, dir: &dir, worktree: None };
         let result = rewind(&work, &store::chat(&chat).unwrap(),
             RewindTarget { reply: "first", inclusive: true, mode: RewindMode::ConversationOnly, force: false }).unwrap();
         assert!(result.ok && result.applied);
@@ -925,7 +1044,7 @@ mod tests {
         let record = |reply| record_path(&dir, &chat, reply).unwrap();
         let save = |reply, rel, old, new| {
             let path = record(reply);
-            let bytes = prepare(&path, Some(&root), Path::new(rel), old, new).unwrap();
+            let bytes = prepare(&path, Some(&root), (None, Path::new(rel)), old, Some(str::as_bytes(new))).unwrap();
             store::write_atomic(&path, &bytes).unwrap();
         };
         save("first", "A.txt", None, "one");
@@ -934,7 +1053,7 @@ mod tests {
         fs::write(root.join("A.txt"), "two").unwrap();
         fs::write(root.join("B.txt"), "outside edit").unwrap();
         fs::write(main.join("A.txt"), "main checkout").unwrap();
-        let work = Rollback { root: &root, dir: &dir, worktree: Some(&chat) };
+        let work = Rollback { project: "p", root: &root, dir: &dir, worktree: Some(&chat) };
         let run = |reply, inclusive, mode, force| rewind(&work, &store::chat(&chat).unwrap(),
             RewindTarget { reply, inclusive, mode, force }).unwrap();
 
@@ -997,23 +1116,22 @@ mod tests {
         let journal = root.join("chat-reply.json");
         let rel = Path::new("test.txt");
         let path = root.join(rel);
-        let ignores = crate::agent_files::ProjectIgnores::new(&root);
+        let places = Places { project: "p", root: &root, ignores: crate::agent_files::ProjectIgnores::new(&root) };
         let removal = removed::Owner { data: &dir, chat: "chat", reply: "reply" };
         let restore_status = |change: &Change, force| {
-            restore(&root, &ignores, change, force, removal, || Ok(())).map(|outcome| outcome.0)
+            restore(&places, change, force, removal, || Ok(())).map(|outcome| outcome.0)
         };
         store::write_atomic(
             &journal,
-            &prepare(&journal, None, rel, Some("original"), "first").unwrap(),
+            &prepare(&journal, None, (None, rel), Some("original"), Some("first".as_bytes())).unwrap(),
         )
         .unwrap();
         fs::write(&path, "first").unwrap();
         store::write_atomic(
             &journal,
-            &prepare(&journal, None, rel, Some("first"), "second").unwrap(),
+            &prepare(&journal, None, (None, rel), Some("first"), Some("second".as_bytes())).unwrap(),
         )
         .unwrap();
-        assert!(prepare(&journal, None, rel, Some("outside"), "third").is_err());
         let record = read(&journal).unwrap().unwrap();
         for disk in ["first", "second"] {
             fs::write(&path, disk).unwrap();
@@ -1038,8 +1156,19 @@ mod tests {
             "restored"
         );
 
+        // A formatter or the user changed it between two edits: the edit goes on, and Undo asks before it takes both back.
+        store::write_atomic(&journal, &prepare(&journal, None, (None, rel), Some("outside"), Some("third".as_bytes())).unwrap()).unwrap();
+        fs::write(&path, "third").unwrap();
+        let mixed = read(&journal).unwrap().unwrap();
+        assert_eq!(restore_status(&mixed.files[0], false).unwrap(), "conflict");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "third");
+        assert_eq!(restore_status(&mixed.files[0], true).unwrap(), "restored");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        // Put back to what it was before the reply, nothing of another is in it any more.
+        assert!(!serde_json::from_slice::<Checkpoint>(&prepare(&journal, None, (None, rel), Some("original"), Some("fourth".as_bytes())).unwrap()).unwrap().files[0].mixed);
+
         let created = Path::new("created.txt");
-        store::write_atomic(&journal, &prepare(&journal, None, created, None, "new").unwrap()).unwrap();
+        store::write_atomic(&journal, &prepare(&journal, None, (None, created), None, Some("new".as_bytes())).unwrap()).unwrap();
         let record = read(&journal).unwrap().unwrap();
         assert_eq!(
             restore_status(&record.files[1], false).unwrap(),
@@ -1049,11 +1178,26 @@ mod tests {
         assert!(restore_status(&record.files[1], true).is_err());
         let forbidden = Change {
             path: ".env.local".into(),
+            folder: None,
             original: None,
+            original_b64: None,
             previous: None,
             intended: hash(b"new"),
+            deleted: false,
+            mixed: false,
         };
         assert!(restore_status(&forbidden, true).is_err());
+
+        // A file that a reply deleted: it comes back, unless somebody made it anew.
+        let gone = Path::new("gone.txt");
+        store::write_atomic(&journal, &prepare(&journal, None, (None, gone), Some("kept"), None).unwrap()).unwrap();
+        let record = read(&journal).unwrap().unwrap();
+        assert_eq!(restore_status(&record.files[2], false).unwrap(), "restored");
+        assert_eq!(fs::read_to_string(root.join(gone)).unwrap(), "kept");
+        fs::write(root.join(gone), "made anew").unwrap();
+        assert_eq!(restore_status(&record.files[2], false).unwrap(), "conflict");
+        let again = serde_json::from_slice::<Checkpoint>(&prepare(&journal, None, (None, gone), None, Some(b"again")).unwrap()).unwrap();
+        assert!(!again.files[2].mixed && !again.files[2].deleted);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1094,9 +1238,9 @@ mod tests {
         ];
         // Case 1: file already matches earliest original -> preflight succeeds as unchanged.
         fs::write(&file, "v0").unwrap();
-        store::write_atomic(&j1, &prepare(&j1, Some(&root), rel, Some("v0"), "v1").unwrap()).unwrap();
+        store::write_atomic(&j1, &prepare(&j1, Some(&root), (None, rel), Some("v0"), Some("v1".as_bytes())).unwrap()).unwrap();
         let mut out = vec![];
-        let ws = Rollback { root: &root, dir: &journals, worktree: None };
+        let ws = Rollback { project: "p", root: &root, dir: &journals, worktree: None };
         let plan = preflight(&ws, "chat1", &msgs[..1], false, &mut out).unwrap();
         assert_eq!(plan.ready.len(), 1);
         assert_eq!(out[0].status, "unchanged");
@@ -1104,7 +1248,7 @@ mod tests {
 
         // Case 2: manual edit occurred between r1 ("v1") and r2 ("v1-manual" -> "v2").
         fs::write(&file, "v2").unwrap();
-        store::write_atomic(&j2, &prepare(&j2, Some(&root), rel, Some("v1-manual"), "v2").unwrap()).unwrap();
+        store::write_atomic(&j2, &prepare(&j2, Some(&root), (None, rel), Some("v1-manual"), Some("v2".as_bytes())).unwrap()).unwrap();
         let mut out = vec![];
         assert!(preflight(&ws, "chat1", &msgs, false, &mut out).is_err());
         assert_eq!(out[0].status, "conflict");
@@ -1118,11 +1262,61 @@ mod tests {
         // A second edit in one turn updates the journal's previous hash. That hash
         // is valid if the final edit never committed, but is not the start of the turn.
         fs::remove_file(&j2).unwrap();
-        store::write_atomic(&j2, &prepare(&j2, Some(&root), rel, Some("v1"), "v2").unwrap()).unwrap();
-        store::write_atomic(&j2, &prepare(&j2, Some(&root), rel, Some("v2"), "v3").unwrap()).unwrap();
+        store::write_atomic(&j2, &prepare(&j2, Some(&root), (None, rel), Some("v1"), Some("v2".as_bytes())).unwrap()).unwrap();
+        store::write_atomic(&j2, &prepare(&j2, Some(&root), (None, rel), Some("v2"), Some("v3".as_bytes())).unwrap()).unwrap();
         let mut out = vec![];
         let plan = preflight(&ws, "chat1", &msgs, false, &mut out).unwrap();
         assert_eq!(out[0].status, "ready");
         assert_eq!(plan.ready[0].0.original.as_deref(), Some("v0"));
+    }
+
+    #[test]
+    fn undo_restores_deleted_text_and_binary_files_and_reverts_moves() {
+        let _store = store::TEST_STORE.lock().unwrap();
+        let dir = crate::test_dir::test_dir();
+        let root = dir.path().join("project");
+        let journals = dir.path().join("checkpoints");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&journals).unwrap();
+        let root = root.canonicalize().unwrap();
+        store::load(dir.path().join("chats.json")).unwrap();
+        let project = store::add_project(root.to_string_lossy().into_owned());
+        let chat = store::start_turn_for_account(
+            None, &[], None, &project.id, "Undo test",
+            [store::Message { role: "user".into(), ..Default::default() },
+             store::Message { role: "gemini".into(), id: "r1".into(), ..Default::default() }],
+            (None, crate::accounts::DEFAULT),
+        ).unwrap();
+        let j = record_path(&journals, &chat, "r1").unwrap();
+
+        // Deleted UTF-8 file
+        let text_rel = Path::new("gone.txt");
+        let text_bytes = b"hello before delete\n";
+        store::write_atomic(&j, &prepare_bytes(&j, Some(&root), (None, text_rel), Some(text_bytes), None).unwrap()).unwrap();
+
+        // Deleted binary file
+        let bin_rel = Path::new("pic.bin");
+        let bin_bytes = [0xffu8, 0x00, 0x89, 0x50, 0x4e, 0x47];
+        store::write_atomic(&j, &prepare_bytes(&j, Some(&root), (None, bin_rel), Some(&bin_bytes), None).unwrap()).unwrap();
+
+        // Moved file: old.txt deleted + moved/new.txt created
+        let from_rel = Path::new("old.txt");
+        let to_rel = Path::new("moved/new.txt");
+        let moved_bytes = b"moved content";
+        fs::create_dir_all(root.join("moved")).unwrap();
+        fs::write(root.join(to_rel), moved_bytes).unwrap();
+        store::write_atomic(&j, &prepare_bytes(&j, Some(&root), (None, from_rel), Some(moved_bytes), None).unwrap()).unwrap();
+        store::write_atomic(&j, &prepare_bytes(&j, Some(&root), (None, to_rel), None, Some(moved_bytes)).unwrap()).unwrap();
+
+        let record = read(&j).unwrap().unwrap();
+        let owner = removed::Owner { data: dir.path(), chat: &chat, reply: "r1" };
+        let statuses: Vec<&str> = record.files.iter().map(|c| {
+            restore(&Places { root: &root, project: &project.id, ignores: crate::agent_files::ProjectIgnores::new(&root) }, c, false, owner, || Ok(())).unwrap().0
+        }).collect();
+        assert_eq!(statuses, vec!["restored", "restored", "restored", "removed"]);
+        assert_eq!(fs::read(root.join(text_rel)).unwrap(), text_bytes);
+        assert_eq!(fs::read(root.join(bin_rel)).unwrap(), bin_bytes);
+        assert_eq!(fs::read(root.join(from_rel)).unwrap(), moved_bytes);
+        assert!(!root.join(to_rel).exists());
     }
 }

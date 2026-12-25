@@ -126,11 +126,14 @@ These features describe the source in this branch. See the [changelog](CHANGELOG
 
 Click a project name to open its **Main chat**. The arrow folds the chat list. You can make an existing conversation the main one from its menu. Set a project goal to tell Gemini what matters. It gives context to this chat without starting work. Use **Goal mode** if you want Gemini to keep working toward an outcome.
 
-The main chat can delegate substantial tasks. For larger jobs, review the proposed workers and press **Start** to run the ones you select. In an ordinary chat, ask for subagents or parallel work when you want them.
+The main chat can delegate substantial tasks. For larger jobs, review the proposed workers and press **Start** to run the ones you select. In an ordinary chat, ask for subagents or parallel work when you want them. Open a subagent to see its work and write to it yourself, also when it is done. A pull request it worked on is linked on its row.
 
 ### Work on your code
 
-- Read, search, change and create files anywhere in the project
+- Read and search project files. Press **Ctrl+K** to find a file by name. Gemini can return matching lines, paths or counts.
+- Review a batch of edits in one approval. `edit_file` can create or edit up to 20 files together. `edit_many_files` handles up to 16 existing files.
+- Move, rename or delete individual files with Undo, including binary files up to 16 MB. For a rename that changes only the letter case on Windows, use an intermediate name.
+- Gemini can use `run_script` to combine dependent tool calls into one round. Each call follows your permission settings and appears in the chat.
 - Run builds, tests and scripts, with live output and a time limit
 - Attach files to a message: pictures, PDFs, Word and Excel files, code, audio and video. Large files, such as a long video, upload in small pieces with a progress line, so the app stays light
 - Ask Gemini for images, short videos and music for your project while it works, such as a logo, a hero clip or a game theme, saved as new files (or type `/imagine`, `/video` or `/music`). It makes them only when you ask
@@ -138,13 +141,14 @@ The main chat can delegate substantial tasks. For larger jobs, review the propos
 - **Chats without a project:** ask anything under **Without a project**, no folder needed. Files such a chat makes stay in a folder of its own, and **Move to project** takes them into a project later
 - Let Gemini take screenshots of your app to check its own work
 - **Web research:** Gemini searches Google by itself when a question needs current facts. A line above the answer says how many pages it found, each claim gets a small number, and the pages it used are listed under the answer. It can also read a web page or a PDF you give it, such as documentation, a paper or an error message
-- Add up to five read-only folders to a project, such as your docs or another project, for Gemini to read but not change
+- Add up to five other folders to a project, such as your docs or another project. Gemini only reads them until you allow changes there
 - Gemini asks you a question with choices when it needs a decision from you
-- Run a command yourself: start a message with `!`, such as `!git status`
-- **Subagents** need [instant connect](#3-turn-on-instant-connect-or-skip-it) and use your Gemini allowance. Choose up to three at once in Settings. They go on by themselves until every step of their plan is done. After an update, you may be able to chat while the other connections finish linking. You can request a different available model and thinking level for each worker. Independent workers can run together, and one can wait for another’s result. **Pause** lets active workers finish their current step. **Continue** resumes them.
+- Run a command yourself: start a message with `!`, such as `!git status`, also while Gemini works
+- **Subagents** need [instant connect](#3-turn-on-instant-connect-or-skip-it) and use your Gemini allowance. Choose up to three at once in Settings. They go on by themselves until every step of their plan is done. After an update, you may be able to chat while the other connections finish linking. You can request a different available model and thinking level for each worker. Independent workers can run together, and one can wait for another’s result. In a project with Git 2.40 or newer, additional workers can use separate copies while changing files. Progravity brings changes back automatically when they fit. If a conflict remains, review the copy before discarding it. Installed dependencies can be shared across copies. **Pause** lets active workers finish their current step. **Continue** resumes them.
 - Keep writing while workers run. Their cards show progress, and results can arrive together in one follow-up. For a read-only worker, save an agent with only reading tools.
 - Open reports, spreadsheets, PDFs and images from the reply. A file listed after a command may also have been changed by you or another program during the reply.
 - See at a glance that Gemini is working: one orange mark moves beside the reply and beside its chat in the sidebar
+- **Type errors after an edit:** Gemini hears at once what an edit broke, from the project's language server (TypeScript 7, Pyright, rust-analyzer, gopls or clangd). Off until you switch it on for a project
 - **Goal mode:** set a goal, and Gemini keeps working toward it for the number of turns you choose
 
 <picture>
@@ -162,7 +166,7 @@ If an approval for a command or edit is still waiting after 45 seconds, you can 
 | --- | --- |
 | **Plan** | Read files and make a plan. It cannot edit files or run commands. |
 | **Ask first** | Read files. It asks before each change and each command. This is the default. |
-| **Accept edits** | Read and change files. It asks before commands. |
+| **Accept edits** | Create, edit, move and delete files without asking. Commands still need approval unless already allowed. |
 | **Auto** | Most things. It asks before risky commands, before touching sensitive files, and once before a program that is new to the project. |
 | **Full access** | Project tools and screenshots run without asking. Image, video and music generation still need your confirmation. |
 
@@ -198,16 +202,20 @@ Your own **Always allow** rules count in every mode but Plan, and Gemini can sav
 ### Fit it into how you work
 
 - A live checklist of the plan: what is done and what is next
-- A list of changed files, with the exact lines, where you can leave comments for Gemini
-- **Review my changes:** Gemini checks the changes and lists what it finds. Click **Fix this one** on any finding
+- A list of changed files, with the exact lines. You can leave Gemini a comment on any line of a change or an open file
+- A plan you can change before you approve it: other words, a crossed-out step, a note
+- **Review my changes:** Gemini checks the changes and lists what it finds. Click **Fix this one** on any finding, or **Fix all**
 - Review and stage changes, commit them, or give a chat its own Git worktree.
 - For GitHub pull requests, install GitHub CLI (`gh`), sign in and click **Show** in the Git panel. You can open a pull request, read checks and reply to comments. **Fix with Gemini** sends the logs of the failed checks, or the conversation you chose, to the chat. **Keep fixing failing checks** watches for failures and runs at most in Auto mode. Review and push each fix yourself. Merge on GitHub.
-- A terminal in the app
-- **Actions:** one-click buttons for commands you run often, such as build or test
+- A project terminal with a visible cursor and keyboard navigation
+- **Actions:** commands with a name, such as build or test, that Gemini can run once you allow them. Pick one to run by itself after Gemini's edits: when it fails, Gemini gets the output and fixes it
 - **Schedules:** run a task at a set time
-- Project instructions: Progravity reads `AGENTS.md`, skills, slash commands and memory files, so Gemini follows your project's rules. Skills you added to your Google account in Gemini apply too, and the reply says when one was used
+- Project instructions: Progravity reads `AGENTS.md`, skills, slash commands and memory files, so Gemini follows your project's rules. When you correct it, it can offer a note to keep for later chats. Skills you added to your Google account in Gemini apply too, and the reply says when one was used
+- **Side questions:** type `/btw` and a question, also while Gemini works. The answer comes from the chat so far and is not added to it
+- **Answer styles:** choose how Gemini answers in a chat: short, explaining its choices, or teaching you with a small part to write yourself. Add your own in Settings
+- **Your other chats:** refer to earlier work, and Gemini finds the chat in the same project and reads it. You can switch this off
 - Add more tools through MCP servers on your PC
-- **Hooks:** run your own scripts before or after Gemini's steps, or when it finishes
+- **Hooks:** run your own scripts before and after Gemini's steps, when a chat starts, before a message goes out, when a reply or a subagent ends, and with each notification. A script can stop a step or a message, tell Gemini something, or send it back to work. **Settings › Instructions › Hooks** lists every moment
 - **Local bridge:** let other programs and coding agents on your PC work through Progravity, with the `progravity-cli` command-line tool. It is off until you turn it on under **Settings › Connection**
 
 ### Long sessions
@@ -221,8 +229,9 @@ Your own **Always allow** rules count in every mode but Plan, and Gemini can sav
 - **Long builds and tests:** Gemini can leave one running and end its reply. When it is done, Gemini reads the result and goes on by itself. It can also watch a log or a dev server and act on an error as it appears. After five times without a word from you it waits. You can turn this off in **Settings › General**.
 - **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task. Move waiting messages up or down, also ahead of another chat's.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.
+- **Ask from anywhere:** Alt+Shift+Space opens a small message box over any program and starts a new chat from it. You can change the shortcut
 - Answers show formulas as real maths, and tables, lists and code as Gemini writes them
-- Light and dark themes that follow Windows, text size, a sidebar and panel you can widen by dragging their edge, find in chat (Ctrl+F), one search for chats, messages, settings and actions (Ctrl+K), and a list of keyboard shortcuts (Ctrl+/).
+- Light and dark themes that follow Windows, text size, a sidebar and panel you can widen by dragging their edge, find in chat (Ctrl+F), one search for chats, messages, pull requests, settings and actions (Ctrl+K), and a list of keyboard shortcuts (Ctrl+/).
 - Keyboard shortcuts and support for Windows contrast themes
 - **Updates.** Check for updates in **Settings › About**. When you choose to install an update, Progravity verifies its signature before restarting.
 
@@ -235,8 +244,8 @@ Your own **Always allow** rules count in every mode but Plan, and Gemini can sav
 
 - **What Gemini receives.** Your files live on your PC. Messages, attachments, file contents read by tools, screenshots and command output can go to Google as part of your Gemini chats. Using **Fix with Gemini** can also send check logs or review comments.
 - **Your Google sign-in stays in Progravity's Gemini window.** It is not written to logs and not sent anywhere else.
-- **No Progravity account or analytics.** Automatic update checks contact GitHub at startup and once a day. Turn them off in **Settings › About**. Selecting **Show** under **Pull request** enables GitHub lookups through your signed-in GitHub CLI.
-- **Project access.** Built-in file tools use the selected project and any read-only context folders you add. Chats without a project have their own folder. Shell commands run with your normal Windows rights.
+- **No Progravity account or analytics.** Automatic update checks contact GitHub at startup, every 15 minutes while the app runs and when you come back to its window. Turn them off in **Settings › About**. Selecting **Show** under **Pull request** enables GitHub lookups through your signed-in GitHub CLI.
+- **Project access.** Built-in file tools use the selected project and any other folders you add, which are read only until you allow changes. Chats without a project have their own folder. Shell commands run with your normal Windows rights.
 - **One data folder.** Chats and settings are in `.progravity` in your user folder. To remove everything, uninstall from **Windows Settings › Apps** and tick **Delete the application data**.
 
 The full list is in the app under **Settings › Storage and privacy** and in the [privacy policy](https://maliktafheem.github.io/progravity/privacy/).
@@ -294,7 +303,7 @@ No. Gemini runs in a hidden window inside Progravity.
 <details>
 <summary><b>How do I update Progravity?</b></summary>
 <br>
-Open <b>Settings › About</b> and select <b>Check now</b>. An unsuccessful check does not tell you whether a newer build exists. If the request times out, try again later. You can keep your data and current installation. When a new version is out, an <b>Update</b> button appears at the top of the window (Progravity checks when it starts and once a day). Click it to open <b>Settings › About</b>, then choose <b>Restart to update</b>. Progravity checks the update's signature, installs it and restarts. Your chats, settings and Google sign-in stay. If Gemini is still working or messages are waiting in the queue, Progravity says so and does not restart. Choose <b>Restart to update</b> again when they are done.
+Open <b>Settings › About</b> and select <b>Check now</b>. An unsuccessful check does not tell you whether a newer build exists. If the request times out, try again later. You can keep your data and current installation. When a new version is out, an <b>Update</b> button appears at the top of the window (Progravity checks when it starts and every 15 minutes). Click it to open <b>Settings › About</b>, then choose <b>Restart to update</b>. Progravity checks the update's signature, installs it and restarts. Your chats, settings and Google sign-in stay. If Gemini is still working or messages are waiting in the queue, Progravity says so and does not restart. Choose <b>Restart to update</b> again when they are done.
 
 When an update changes the tools available to Gemini, each connection refreshes in the background. You can start work as soon as the main connection is ready. A worker connection may take longer.
 
@@ -304,7 +313,7 @@ When you first upgrade from 1.0.12 or earlier, Progravity saves each chat in a s
 <details>
 <summary><b>What happens when Google changes the Gemini website?</b></summary>
 <br>
-Parts of Progravity may stop working until an update fixes them. Progravity checks for updates when it starts and once a day, so a fix reaches you soon after it is released.
+Parts of Progravity may stop working until an update fixes them. Progravity checks for updates when it starts and every 15 minutes, so a fix reaches you soon after it is released.
 </details>
 
 <details>

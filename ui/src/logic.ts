@@ -1,14 +1,17 @@
 // Pure rules of the UI, kept apart from React so they can be tested.
 import { FilePen, Map as MapIcon, ShieldCheck, ShieldOff, Zap, type LucideIcon } from 'lucide-react';
-import type { BinEntry, StorageReport, StoragePartId, ActionApproval, AgentInfo, CheckSummary, TurnReceipt, Ask, Block, ChatSummary, CommandSummary, GitFile, Inline, Input, Message, Modes, Perm, PlanStep, QueueSnapshot, QuitWork, StartupState, SuggestedRule, ToolEvent, Usage } from './tauri';
+import type { AgentCopy, PullLink, PullStanding, Queued, BinEntry, StorageReport, StoragePartId, ActionApproval, AgentInfo, AutoCheck, CheckSummary, TurnReceipt, Ask, Block, ChatSummary, CommandSummary, GitFile, Inline, Input, Message, Modes, Perm, PlanStep, QueueSnapshot, QuitWork, StartupState, SuggestedRule, ToolEvent, Usage, Wakes } from './tauri';
 
 // What Gemini may do in a turn. The backend enforces it; these are the words the user sees.
 /** Each mode in full (`text`) and in one line for the mode menu (`short`; the menu shows the full text of
  *  each mode in its tooltip, from the ⓘ beside its name). */
+/** What the user knows an answer style by. */
+export const styleName = (name: string) => ({ short: 'Short', explaining: 'Explaining', teaching: 'Teaching' } as Record<string, string>)[name] ?? name;
+
 export const PERMS: Record<Perm, { label: string; short: string; text: string }> = {
   plan: { label: 'Plan', short: 'Reads and plans, changes nothing', text: 'Gemini can list and read files, update the plan and save notes about the project. File changes and commands are blocked.' },
   ask: { label: 'Ask first', short: 'Asks before every change or command', text: 'Gemini asks before changing files, running commands, reading web pages or taking screenshots, unless one of your rules allows it.' },
-  accept_edits: { label: 'Accept edits', short: 'Edits files, asks before commands', text: "Gemini edits files without asking, and you can undo a reply's edits. It asks before commands, web pages and screenshots. If this project has approved hooks or MCP servers, an edit can change what they run." },
+  accept_edits: { label: 'Accept edits', short: 'Edits, moves and deletes files', text: "Gemini can create, edit, move and delete files without asking. You can undo these changes. It asks before commands, web pages and screenshots. If this project has approved hooks or MCP servers, an edit can change what they run." },
   auto: { label: 'Auto', short: 'Asks before risks and new programs', text: 'Gemini works without asking, except before screenshots, notes for every project and commands that may delete or overwrite files, discard Git changes, push, publish, deploy, install software, change system or Git settings, touch secrets or Progravity\'s own settings, or do something unclear. It asks once about each program that is new to the project.' },
   full_access: { label: 'Full access', short: 'Runs commands without asking', text: 'Gemini can delete files, discard changes, push and take screenshots without asking. Media generation still needs your confirmation.' },
 };
@@ -84,21 +87,21 @@ export function connView(s: string): ConnView {
 // A step's verb. A call that failed did not happen, so it gets the plain verb ("Write README.md, denied").
 const DONE: Record<string, string> = {
   list_context_folders: 'Listed other folders',
-  list_files: 'Listed', read_file: 'Read', view_media: 'Asked to see', edit_file: 'Edited', write_file: 'Wrote', exec_command: 'Ran', write_stdin: 'Command', update_plan: 'Plan',
+  list_files: 'Listed', read_file: 'Read', view_media: 'Asked to see', edit_file: 'Edited', edit_many_files: 'Edited', write_file: 'Wrote', delete_file: 'Deleted', move_file: 'Moved', exec_command: 'Ran', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Found', grep_search: 'Searched', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Asked you', exit_plan_mode: 'Plan sent',
   start_agent: 'Started subagent', propose_agents: 'Proposed', wait_agent: 'Waited for', cancel_agent: 'Stopped subagent', list_agents: 'Listed subagents',
   use_skill: 'Used skill', remember: 'Remembered', screenshot: 'Looked at', generate_image: 'Generated image', generate_video: 'Generated video', generate_music: 'Generated music', deep_research: 'Deep research', save_image: 'Saved image',
   mcp_list_tools: 'Listed MCP tools', mcp_call: 'Called MCP tool',
-  run_action: 'Ran action', list_actions: 'Listed actions', recall: 'Looked back', step_for_you: 'Asked you to do',
+  run_action: 'Ran action', run_script: 'Ran a script', list_actions: 'Listed actions', recall: 'Looked back', step_for_you: 'Asked you to do',
 };
 const FAILED: Record<string, string> = {
   list_context_folders: 'List other folders',
-  list_files: 'List', read_file: 'Read', view_media: 'Ask to see', edit_file: 'Edit', write_file: 'Write', exec_command: 'Run', write_stdin: 'Command', update_plan: 'Plan',
+  list_files: 'List', read_file: 'Read', view_media: 'Ask to see', edit_file: 'Edit', edit_many_files: 'Edit', write_file: 'Write', delete_file: 'Delete', move_file: 'Move', exec_command: 'Run', write_stdin: 'Command', update_plan: 'Plan',
   glob: 'Find', grep_search: 'Search', read_many_files: 'Read', web_fetch: 'Read page', ask_user: 'Ask you', exit_plan_mode: 'Send plan',
   start_agent: 'Start subagent', propose_agents: 'Propose', wait_agent: 'Wait for', cancel_agent: 'Stop subagent', list_agents: 'List subagents',
   use_skill: 'Use skill', remember: 'Remember', screenshot: 'Look at', generate_image: 'Generate image', generate_video: 'Generate video', generate_music: 'Generate music', deep_research: 'Deep research', save_image: 'Save image',
   mcp_list_tools: 'List MCP tools', mcp_call: 'Call MCP tool',
-  run_action: 'Run action', list_actions: 'List actions', recall: 'Look back', step_for_you: 'Ask you to do',
+  run_action: 'Run action', run_script: 'Run a script', list_actions: 'List actions', recall: 'Look back', step_for_you: 'Ask you to do',
 };
 /** view_media answers now (a look), unless Gemini asked for the real file with the next message. */
 const looks = (t: ToolEvent) => t.name === 'view_media' && t.args?.attach !== true
@@ -111,35 +114,64 @@ export function pendingGeneration(t?: ToolEvent): string | undefined {
   if (t.name === 'generate_music') return 'Generating music';
 }
 export const stepVerb = (t: ToolEvent) => pendingGeneration(t) ?? (looks(t) ? (t.ok ? 'Looked at' : 'Look at')
+  : t.name === 'recall' && t.args?.chat ? 'Read chat' : t.name === 'recall' && t.args?.scope === 'project' ? (t.ok ? 'Searched other chats' : 'Search other chats')
+  : t.name === 'remember' && t.args?.suggest ? (t.ok ? 'Suggested a note' : 'Suggest a note')
   : t.ok && t.created ? 'Created' : (t.ok ? DONE : FAILED)[t.name] ?? t.name);
+
+/** The note a reply offers for memory, which only the user's Keep saves. */
+export function offeredNote(m: Message): { text: string; everywhere: boolean } | null {
+  const a = m.tools?.find(t => t.name === 'remember' && t.ok && t.args?.suggest === true)?.args;
+  return typeof a?.text === 'string' ? { text: a.text.trim(), everywhere: a.scope === 'global' } : null;
+}
 
 /** A URL as host and path, without the scheme ("example.com/docs/a"). */
 export const shortUrl = (u: string) => u.replace(/^https?:\/\//i, '').replace(/\/$/, '');
+
+/** A file of a folder beside the project, as the core names it too (tools.rs `other_name`): "[web] src/a.ts". */
+const inFolder = (folder: unknown, path: string) => (typeof folder === 'string' && folder ? (path ? `[${folder}] ${path}` : `[${folder}]`) : path);
+const isOutside = (path: string) => /^\[[\w.-]+\] /.test(path);
+/** A step as one step for each file it changed, under the name that sets files of other folders apart. A step that
+ *  changed one in the project, and any other, is itself. */
+export const perFile = (t: ToolEvent): ToolEvent[] => {
+  const folder = t.args?.context_folder;
+  if (t.files) return t.files.map(({ path, summary, detail, created }) => ({ name: created ? 'write_file' : 'edit_file', ok: t.ok, args: { path: inFolder(folder, path) }, summary, detail, created }));
+  return folder && (t.name === 'edit_file' || t.name === 'write_file') && typeof t.args?.path === 'string' ? [{ ...t, args: { path: inFolder(folder, t.args.path) } }] : [t];
+};
+/** "a.ts, b.ts, c.ts and 2 more" */
+const listed = (names: string[]) => (names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', '));
 
 export function stepArg(t: ToolEvent): string {
   const a = t.args ?? {};
   const s = (v: unknown) => (typeof v === 'string' ? v : '');
   const ctx = s(a.context_folder);
-  const withCtx = (text: string) => (ctx ? (text ? `[${ctx}] ${text}` : `[${ctx}]`) : text);
+  const withCtx = (text: string) => inFolder(ctx, text);
   const where = (dir: unknown) => (s(dir) && s(dir) !== '.' ? ` in ${s(dir)}` : '');
   switch (t.name) {
     case 'list_context_folders': return '';
-    case 'exec_command': return s(a.cmd);
+    case 'exec_command': return withCtx(s(a.cmd));
     case 'write_stdin': return `${a.kill ? 'stop' : 'session'} ${a.session_id ?? ''}${s(a.watch) && !a.kill ? `, watch for ${s(a.watch)}` : ''}`;
     case 'update_plan': return s(a.explanation);
     case 'glob': return withCtx(s(a.pattern) + where(a.dir_path));
     case 'grep_search': return withCtx(s(a.pattern) + where(a.dir_path));
     case 'read_many_files': {
       const items = [...(Array.isArray(a.files) ? a.files.map(f => s((f as { path?: unknown })?.path)) : []), ...(Array.isArray(a.include) ? a.include.map(s) : [])].filter(Boolean);
-      const joined = items.length > 3 ? `${items.slice(0, 3).join(', ')} and ${items.length - 3} more` : items.join(', ');
-      return withCtx(joined);
+      return withCtx(listed(items));
     }
+    case 'edit_many_files': {
+      const items = (Array.isArray(a.files) ? a.files.map(f => s((f as { path?: unknown })?.path)) : []).filter(Boolean);
+      return items.length > 3 ? `${items.slice(0, 3).join(', ')} and ${items.length - 3} more` : items.join(', ');
+    }
+    case 'move_file': {
+      const from = s(a.from), to = s(a.to);
+      return from && to ? `${from} → ${to}` : from || to;
+    }
+    case 'edit_file': if (Array.isArray(a.files)) return withCtx(listed(a.files.map(f => s((f as { path?: unknown })?.path)).filter(Boolean))); break;
     case 'web_fetch': return shortUrl(s(a.url));
     case 'ask_user': case 'exit_plan_mode': return '';
     case 'start_agent': return s(a.name) || s(a.agent) || s(a.brief);
     case 'propose_agents': {
       const names = Array.isArray(a.agents) ? a.agents.map(x => s((x as { name?: unknown })?.name)).filter(Boolean) : [];
-      return names.length > 3 ? `${names.slice(0, 3).join(', ')} and ${names.length - 3} more` : names.join(', ') || 'subagents';
+      return listed(names) || 'subagents';
     }
     case 'wait_agent': return Array.isArray(a.handles) ? a.handles.map(s).join(', ') : 'subagents';
     case 'cancel_agent': return s(a.handle);
@@ -149,8 +181,10 @@ export function stepArg(t: ToolEvent): string {
     case 'generate_image': case 'generate_video': case 'generate_music': return s(a.path) || s(a.prompt);
     case 'deep_research': return s(a.path) || s(a.question);
     case 'run_action': return s(a.name);
+    case 'run_script': return s(a.purpose) || (a.script ? 'waited for it' : '');
     case 'list_actions': return '';
-    case 'recall': return s(a.query);
+    // Which chat it read stands in the summary.
+    case 'recall': return a.chat ? '' : s(a.query);
     case 'step_for_you': return s(a.title) || s(a.step);
     case 'mcp_list_tools': return s(a.server) || 'configured servers';
     case 'mcp_call': return [s(a.server), s(a.tool)].filter(Boolean).join('/');
@@ -215,11 +249,48 @@ export function stepSummary(t: ToolEvent, open = false, allowed = false): string
   return appWorded(t) ? forYou(s) : s;
 }
 
+const plainLines = (text: unknown): Line[] => (typeof text === 'string' && text ? text.replace(/\n$/, '').split('\n').map(line => ({ kind: null, text: line })) : []);
+export const scriptCode = (t: ToolEvent) => plainLines(t.args?.code);
+/** An error keeps its lines, which say where in the script it came from. */
+export const scriptResult = (t: ToolEvent) => plainLines(t.detail).map(l => (t.ok ? l : { ...l, text: forYou(l.text) }));
+
+/** A script and the steps of its calls. `steps` are those of the calls in `tools`. */
+export interface ScriptRun { steps: number[]; own: number[] }
+/** What its row says. It runs until a step of its own says how it ended. */
+export function scriptView(r: ScriptRun, tools: ToolEvent[], live: boolean): { verb: string; what: string; mono: boolean; summary: string; bad: boolean; step: ToolEvent | null } {
+  const own = r.own.map(i => tools[i]), end = own.find(t => t.summary !== 'still running'), code = own.find(t => t.args?.code);
+  const running = !end && live, last = tools[r.steps.at(-1) ?? -1], n = r.steps.length;
+  const calls = `${n} ${n === 1 ? 'call' : 'calls'}`, failed = r.steps.filter(i => !tools[i].ok && !tools[i].waits && !deniedStep(tools[i])).length;
+  const purpose = stepArg({ name: 'run_script', ok: true, args: { purpose: own.map(t => t.args?.purpose).find(p => typeof p === 'string' && p) } });
+  return {
+    verb: running ? 'Running a script' : end?.ok ? 'Ran a script' : 'Script', mono: running && !!last,
+    what: running && last ? `${stepVerb(last)} ${stepArg(last)}` : purpose, bad: !!end && !end.ok,
+    summary: `${calls}${end && !end.ok ? ', then an error' : !end && !live ? ', then stopped' : failed ? `, ${failed} failed` : ''}`,
+    // Its code and its result, also when a later call heard the result.
+    step: code || end ? { name: 'run_script', ok: end?.ok ?? true, args: { code: code?.args?.code }, detail: end?.detail } : null,
+  };
+}
+
 /** A step's detail as the thread shows it: an edit without the file names and line counts a patch carries (the step
  *  itself names the file), only where each part of it begins. */
 export function stepLines(t: ToolEvent): Line[] {
+  if (t.files) return perFile(t).flatMap(f => [{ kind: 'hunk' as const, text: stepArg(f) }, ...stepLines(f)]);
+  if (t.name === 'run_script') return [...scriptCode(t), ...(t.detail ? [{ kind: 'hunk' as const, text: t.ok ? 'Result' : 'Error' }, ...scriptResult(t)] : [])];
   const lines = detailLines(t);
-  if (t.name !== 'edit_file' && t.name !== 'write_file') return lines;
+  if (t.name !== 'edit_file' && t.name !== 'edit_many_files' && t.name !== 'write_file' && t.name !== 'delete_file') return lines;
+  if (t.name === 'edit_many_files') {
+    const out: Line[] = [];
+    for (const l of lines) {
+      if (!l.kind && l.text.startsWith('--- ')) continue;
+      if (!l.kind && l.text.startsWith('+++ ')) {
+        out.push({ kind: 'hunk', text: l.text.replace(/^\+\+\+ b\//, '').replace(/^\+\+\+ /, '') });
+        continue;
+      }
+      const at = l.kind === 'hunk' && /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(l.text);
+      out.push(at ? { kind: 'hunk', text: `Line ${at[1]}` } : l);
+    }
+    return out;
+  }
   return lines.filter(l => l.kind || !/^(\+\+\+|---) /.test(l.text)).map(l => {
     const at = l.kind === 'hunk' && /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(l.text);
     return at ? { kind: 'hunk', text: `Line ${at[1]}` } : l;
@@ -227,7 +298,7 @@ export function stepLines(t: ToolEvent): Line[] {
 }
 
 export function detailLines(t: ToolEvent): Line[] {
-  const diff = t.name === 'edit_file' || t.name === 'write_file';
+  const diff = t.name === 'edit_file' || t.name === 'edit_many_files' || t.name === 'write_file' || t.name === 'delete_file';
   return String(appWorded(t) ? forYou(String(t.detail ?? '')) : t.detail ?? '').replace(/\n$/, '').split('\n').map(text => {
     let kind: LineKind = null;
     if (diff && !/^(\+\+\+|---) /.test(text)) kind = text[0] === '+' ? 'add' : text[0] === '-' ? 'del' : text.startsWith('@@') ? 'hunk' : null;
@@ -235,7 +306,7 @@ export function detailLines(t: ToolEvent): Line[] {
   });
 }
 
-const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', write_file: 'write a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image', generate_video: 'generate a video', generate_music: 'generate music', deep_research: 'run a deep research and save its report into a file', save_image: 'save an image into a file',
+const ASK_TEXT: Record<string, string> = { edit_file: 'edit a file', edit_many_files: 'edit files', write_file: 'write a file', delete_file: 'delete a file', move_file: 'move a file', exec_command: 'run a command', write_stdin: 'send input to a command', web_fetch: 'read a web page', screenshot: 'take a screenshot', mcp_call: 'call an MCP tool', generate_image: 'generate an image', generate_video: 'generate a video', generate_music: 'generate music', deep_research: 'run a deep research and save its report into a file', save_image: 'save an image into a file',
   // A project's own notes are never asked about.
   remember: 'save a note for every project',
   // Listing may start the local MCP servers (programs on this computer), so the card says so.
@@ -277,7 +348,13 @@ export const commandLine = (program: string, args: string[]) =>
 const ruleScope = (plain: boolean) => (plain ? 'in chats without a project' : 'in this project');
 /** The button that saves the rule. */
 export const ruleLabel = ({ kind, pattern }: SuggestedRule, plain: boolean): string =>
-  `Always allow ${kind !== 'tool' ? `“${pattern}”` : pattern === 'write_file' ? 'writing files' : pattern === 'edit_file' ? 'edits' : pattern} ${ruleScope(plain)}`;
+  `Always allow ${kind !== 'tool' ? `“${pattern}”`
+    : pattern === 'write_file' ? 'writing files'
+    : pattern === 'edit_file' ? 'edits'
+    : pattern === 'edit_many_files' ? 'multi-file edits'
+    : pattern === 'delete_file' ? 'deleting files'
+    : pattern === 'move_file' ? 'moving files'
+    : pattern} ${ruleScope(plain)}`;
 
 /** What an "Always allow" rule will let through, said exactly (permissions.rs: command rules match the
  *  words given plus any further arguments; web rules one exact host; MCP rules one tool). */
@@ -293,6 +370,9 @@ export function ruleCoverage(rule: SuggestedRule, plain: boolean): string {
     default:
       return rule.pattern === 'write_file' ? `“Always allow” lets Gemini create and overwrite any file ${ruleScope(plain)}.${tail}`
         : rule.pattern === 'edit_file' ? `“Always allow” lets Gemini change any file ${ruleScope(plain)}.${tail}`
+        : rule.pattern === 'edit_many_files' ? `“Always allow” lets Gemini edit multiple files at once ${ruleScope(plain)}.${tail}`
+        : rule.pattern === 'delete_file' ? `“Always allow” lets Gemini delete any file ${ruleScope(plain)}.${tail}`
+        : rule.pattern === 'move_file' ? `“Always allow” lets Gemini move or rename any file ${ruleScope(plain)}.${tail}`
         : `“Always allow” covers ${rule.pattern} ${ruleScope(plain)}.${tail}`;
   }
 }
@@ -368,6 +448,18 @@ function purposeLine(text: string): string | null {
   return line.length > 240 ? `${line.slice(0, 239)}…` : line || null;
 }
 
+/** The replacements in one file as lines, numbered in the order they apply when there are several. Null when the
+ *  arguments are something else, which the card then shows as they are. */
+function editText(a: Record<string, unknown>): { lines: Line[]; every: boolean } | null {
+  type Edit = { old_string?: unknown; new_string?: unknown; replace_all?: unknown };
+  const several = Array.isArray(a.edits), edits: Edit[] = several ? a.edits as Edit[] : [a];
+  if (!edits.length || !edits.every(e => typeof e?.old_string === 'string')) return null;
+  return { every: edits.some(e => e.replace_all === true), lines: edits.flatMap((e, i) => [
+    ...(several ? [{ kind: 'hunk' as const, text: `Edit ${i + 1} of ${edits.length}${e.replace_all === true ? ', every occurrence' : ''}` }] : []),
+    ...askLines('del', '-', e.old_string as string), ...askLines('add', '+', String(e.new_string ?? '')),
+  ]) };
+}
+
 function askFields(ask: Ask, name?: string): AskView {
   const who = ask.worker ? `${name ? 'the ' : ''}subagent ${name || ask.worker}` : 'Gemini';
   const tool = (ask.tool || '').replace(/ /g, '_');
@@ -375,14 +467,17 @@ function askFields(ask: Ask, name?: string): AskView {
   const shown = new Set<string>(['yield_ms']); // yield_ms is only how long to wait for output
   const take = (k: string) => { shown.add(k); return a[k]; };
   const lines = askLines;
+  const files = tool === 'edit_file' && Array.isArray(a.files) ? a.files as Record<string, unknown>[] : null;
   const v: AskView = {
-    title: ASK_TEXT[tool] ? `Allow ${who} to ${ASK_TEXT[tool]}?`
+    title: files && files.length > 1 ? `Allow ${who} to change ${files.length} files?` : files && 'content' in (files[0] ?? {}) ? `Allow ${who} to write a file?` : ASK_TEXT[tool] ? `Allow ${who} to ${ASK_TEXT[tool]}?`
       : ask.worker ? `Allow ${who} to use a tool?` : ask.title || 'Allow Gemini to use a tool?',
     path: null, workdir: null, session: null, preview: [], notes: [], starts: null, limit: null, rest: [], held: ask.kind === 'call', purpose: null, remember: false, suggestRule: ask.suggest_rule ?? null, args: a,
   };
   if (typeof a.purpose === 'string') v.purpose = purposeLine(take('purpose') as string);
   const action = tool === 'run_action' && (a.action as ActionApproval['action'] | undefined)?.definition ? (a as unknown as ActionApproval) : null;
-  if (typeof a.path === 'string') v.path = take('path') as string;
+  // A folder beside the project: its name stands before each path.
+  const folder = ['edit_file', 'write_file', 'exec_command'].includes(tool) && typeof a.context_folder === 'string' ? take('context_folder') : '';
+  if (typeof a.path === 'string') v.path = inFolder(folder, take('path') as string);
   if (action) {
     // The resolved program and arguments, exactly as the app starts them; why it asks again, if it does.
     const { definition: d, program_path, launch_args } = action.action;
@@ -395,17 +490,49 @@ function askFields(ask: Ask, name?: string): AskView {
     const changes = Array.isArray(action.changes) ? action.changes : [];
     if (changes.length) v.notes.push(changedSince(changes));
     v.remember = v.held;
-  } else if (tool === 'edit_file' && typeof a.old_string === 'string') {
-    v.preview = [...lines('del', '-', take('old_string') as string), ...lines('add', '+', String(take('new_string') ?? ''))];
-    if (take('replace_all') === true) v.notes.push('Replaces every occurrence in the file, not just one.');
-  } else if (tool === 'edit_file' && Array.isArray(a.edits) && a.edits.every(e => e && typeof e === 'object' && typeof (e as Record<string, unknown>).old_string === 'string')) {
-    // Several replacements, applied in order: each one shown, numbered as the file will see them.
-    const edits = take('edits') as { old_string: string; new_string?: unknown; replace_all?: unknown }[];
-    v.preview = edits.flatMap((e, i) => [
-      { kind: 'hunk' as const, text: `Edit ${i + 1} of ${edits.length}${e.replace_all === true ? ', every occurrence' : ''}` },
-      ...lines('del', '-', e.old_string), ...lines('add', '+', String(e.new_string ?? '')),
-    ]);
-    if (edits.some(e => e.replace_all === true)) v.notes.push('Some edits replace every occurrence in the file, not just one.');
+  } else if (files && files.every(f => typeof f?.path === 'string' && (typeof f.content === 'string' || editText(f)))) {
+    take('files');
+    // One yes covers all of them: each is named above, and shown whole.
+    v.path = inFolder(folder, files.map(f => f.path).join(', '));
+    v.preview = files.flatMap(f => {
+      const edit = editText(f);
+      if (edit?.every) v.notes.push(`Replaces every occurrence in ${f.path}.`);
+      return [{ kind: 'hunk' as const, text: `${f.path}${edit ? '' : ' (new file)'}` }, ...(edit?.lines ?? lines('add', '+', f.content as string))];
+    });
+  } else if (tool === 'edit_file' && editText(a)) {
+    const edit = editText(a)!;
+    ['old_string', 'new_string', 'replace_all', 'edits'].forEach(take);
+    v.preview = edit.lines;
+    if (edit.every) v.notes.push(a.edits ? 'Some edits replace every occurrence in the file, not just one.' : 'Replaces every occurrence in the file, not just one.');
+  } else if (tool === 'edit_many_files' && Array.isArray(a.files)) {
+    const files = take('files') as { path?: unknown; old_string?: unknown; new_string?: unknown; replace_all?: unknown; edits?: { old_string: string; new_string?: unknown; replace_all?: unknown }[] }[];
+    let anyAll = false;
+    v.preview = files.flatMap(f => {
+      const label = typeof f?.path === 'string' ? f.path : '';
+      if (Array.isArray(f?.edits)) {
+        return f.edits.flatMap((e, i) => {
+          if (e.replace_all === true) anyAll = true;
+          return [
+            { kind: 'hunk' as const, text: `${label} (${i + 1} of ${f.edits!.length}${e.replace_all === true ? ', every occurrence' : ''})` },
+            ...lines('del', '-', String(e.old_string ?? '')),
+            ...lines('add', '+', String(e.new_string ?? '')),
+          ];
+        });
+      }
+      if (f?.replace_all === true) anyAll = true;
+      return [
+        { kind: 'hunk' as const, text: `${label}${f?.replace_all === true ? ' (every occurrence)' : ''}` },
+        ...lines('del', '-', String(f?.old_string ?? '')),
+        ...lines('add', '+', String(f?.new_string ?? '')),
+      ];
+    });
+    if (anyAll) v.notes.push('Some edits replace every occurrence in a file, not just one.');
+  } else if (tool === 'delete_file') {
+    v.notes.push('Deletes this file from the project. You can undo it afterwards.');
+  } else if (tool === 'move_file') {
+    const from = take('from'), to = take('to');
+    if (typeof from === 'string' && typeof to === 'string') v.path = `${from} → ${to}`;
+    v.notes.push('Moves or renames this file inside the project. You can undo it afterwards.');
   } else if (tool === 'screenshot') {
     // The question is what the user decides on; and Gemini sees the whole picture, so say what it can hold.
     const q = take('question'), w = take('window');
@@ -425,7 +552,7 @@ function askFields(ask: Ask, name?: string): AskView {
     v.notes.push('Gemini will read this note in every new chat, in all your projects.');
   } else if (tool === 'exec_command' && typeof a.cmd === 'string') {
     v.preview = lines(null, '> ', take('cmd') as string);
-    if (a.workdir) v.workdir = String(take('workdir'));
+    if (a.workdir || folder) v.workdir = inFolder(folder, a.workdir ? String(take('workdir')) : '');
     v.notes.push(...watchNotes(take, a));
     if (a.background === true && !a.watch) { take('background'); v.notes.push('Runs on after the reply, for 60 minutes at most. Its end can start the next reply.'); }
   } else if (tool === 'mcp_call' && typeof a.server === 'string' && typeof a.tool === 'string') {
@@ -495,6 +622,15 @@ export function replyMeta(label: string): { model: string; perm: Perm | null } {
  *  Shift+Enter and Alt+Enter never do. */
 export function enterSends(k: { ctrl: boolean; shift: boolean; alt: boolean }, enterOn: boolean): boolean {
   return !k.alt && (k.ctrl || (enterOn && !k.shift));
+}
+
+/** The combination a key press makes, as the core writes it (ask.rs), or null for a modifier alone. `keyCode` is the one
+ *  value that names the key whatever Ctrl and Alt make of it on this keyboard. */
+export function comboOf(e: { ctrlKey: boolean; altKey: boolean; shiftKey: boolean; keyCode: number }): string | null {
+  const k = e.keyCode;
+  if ([16, 17, 18, 91, 92].includes(k)) return null;
+  const key = k === 32 ? 'Space' : k >= 112 && k <= 123 ? `F${k - 111}` : (k >= 48 && k <= 57) || (k >= 65 && k <= 90) ? String.fromCharCode(k) : '?';
+  return [e.ctrlKey && 'Ctrl', e.altKey && 'Alt', e.shiftKey && 'Shift', key].filter(Boolean).join('+');
 }
 
 /** A file size as Windows shows it (1 KB = 1024 bytes): "820 bytes", "182 KB", "3.4 MB", "1.2 GB". */
@@ -592,16 +728,26 @@ export function pickRange(shown: string[], anchor: string | null, id: string): s
   return shown.slice(Math.min(a, b), Math.max(a, b) + 1);
 }
 
+/** Under a reply that worked in a copy of the project (chat/apart.rs): where its changes are. Nothing when it changed none. */
+export function apartText(a: AgentCopy): string | null {
+  if (a.state === 'branch') return `Gemini worked in its own copy of the project. Its commits are on the branch ${a.branch}, not in the project folder.`;
+  if (a.state === 'kept') return 'Gemini worked in its own copy of the project, and you deleted that copy with its changes.';
+  if (a.state !== 'back' || !(a.files.length || a.left.length || a.commits)) return null;
+  return ['Gemini worked in its own copy of the project, because another chat worked in the folder.', a.files.length && 'Its changes are in the project now.',
+    a.commits && `The commits it made are on the branch ${a.commits}.`, a.left.length && `Left out, because only you change such files: ${a.left.join(', ')}.`].filter(Boolean).join(' ');
+}
+
 /** What the picked chats' Archive or Move does: the chats it acts on and how many it leaves (a chat Gemini is
  *  working in, or one in a worktree, cannot move; Archive restores them instead when every one is archived). */
-export function bulkPlan(chats: ChatSummary[], picked: string[], running: string | null, to: 'archive' | 'move', project?: string) {
+export function bulkPlan(chats: ChatSummary[], picked: string[], working: string[], to: 'archive' | 'move', project?: string) {
   const mine = picked.map(id => chats.find(c => c.id === id)).filter((c): c is ChatSummary => !!c);
   if (to === 'archive') {
     const restore = mine.length > 0 && mine.every(c => c.archived);
     return { restore, ids: mine.filter(c => !!c.archived === restore).map(c => c.id), left: 0 };
   }
-  const ids = mine.filter(c => c.id !== running && !c.worktree && c.project !== project).map(c => c.id);
-  const left = mine.filter(c => c.id === running || !!c.worktree).length;
+  const stays = (c: ChatSummary) => working.includes(c.id) || !!c.worktree || !!c.copy;
+  const ids = mine.filter(c => !stays(c) && c.project !== project).map(c => c.id);
+  const left = mine.filter(stays).length;
   return { restore: false, ids, left };
 }
 
@@ -676,6 +822,18 @@ export function queueMove(items: QueueKey[], key: QueueKey, dir: -1 | 1, own = f
   return after ? pick(after) : null;
 }
 
+/** How many waiting messages of a chat can go as one: the first of the user's own in a row for one model and mode.
+ *  The app joins the same ones (`joinable` in chat/interaction.rs). */
+export function joinable(queue: Queued[]): number {
+  const own = (q: Queued) => q.kind === 'message' && !q.background && !q.alone && !q.confirmed_media;
+  const same = (a: Queued, b: Queued) => own(a) && own(b) && a.account === b.account
+    && a.config.mode === b.config.mode && a.config.level === b.config.level && a.config.permission === b.config.permission;
+  const start = queue.findIndex((q, i) => i + 1 < queue.length && same(q, queue[i + 1]));
+  if (start < 0) return 0;
+  const end = queue.findIndex((q, i) => i > start && !same(queue[start], q));
+  return (end < 0 ? queue.length : end) - start;
+}
+
 // ---------- usage ----------
 export const hasUsage = (u: Usage | null | undefined): u is Usage & { current: { used: number } } => (u?.current?.used ?? -1) >= 0;
 export function resetText(resets: string | null | undefined): string | null {
@@ -706,12 +864,22 @@ export function followScroll(f: { scrollHeight: number; viewHeight: number; answ
   return end > start ? { top: start, anchor: true } : { top: end, anchor: false };
 }
 
-/** Up in an empty message box: the chat's last sent message as it was typed, to change and send again. Never over a draft
- *  (Claude's VS Code extension changed Up to keep the draft), and null when nothing was sent yet. */
-export function recallLast(messages: Message[], draft: string): string | null {
-  if (draft.trim()) return null;
-  const text = messages.findLast(m => m.role === 'user' && !m.wake && !!m.text?.trim())?.text;
-  return text == null ? null : typedText(text);
+/** Up and Down in the message box go through the chat's sent messages, as they were typed: `step` 1 is an older one, -1 a
+ *  newer one, and after the newest comes the empty box. Never over a draft, so a message that was changed stays. `null`:
+ *  the key does what it always does. */
+export function recallSent(messages: Message[], draft: string, step: 1 | -1): string | null {
+  const sent: string[] = [];
+  for (const m of messages) {
+    if (m.role !== 'user' || m.wake || !m.text?.trim()) continue;
+    const text = typedText(m.text);
+    const earlier = sent.indexOf(text);
+    if (earlier >= 0) sent.splice(earlier, 1);
+    sent.unshift(text);
+  }
+  const at = draft.trim() ? sent.indexOf(draft) : -1;
+  if (draft.trim() && at < 0) return null;
+  const to = at + step;
+  return to === -1 ? (at < 0 ? null : '') : sent[to] ?? null;
 }
 
 /** Where a key press lands: a text field keeps Ctrl+Z for its own text, so the app's Undo answers only elsewhere. */
@@ -827,25 +995,92 @@ export function columnName(i: number): string {
   return (i >= 26 ? columnName(Math.floor(i / 26) - 1) : '') + String.fromCharCode(65 + i % 26);
 }
 
+/** Split a multi-file unified diff (`--- a/path` / `+++ b/path`) into per-file sections and line counts. */
+function splitUnifiedDiff(detail: string): Map<string, { diff: string; add: number; del: number }> {
+  const out = new Map<string, { diff: string; add: number; del: number }>();
+  if (!detail) return out;
+  let path = '';
+  let buf: string[] = [];
+  let add = 0;
+  let del = 0;
+  const flush = () => {
+    if (!path || !buf.length) return;
+    const prev = out.get(path);
+    const text = buf.join('\n');
+    if (prev) {
+      prev.diff += `\n${text}`;
+      prev.add += add;
+      prev.del += del;
+    } else {
+      out.set(path, { diff: text, add, del });
+    }
+    buf = [];
+    add = 0;
+    del = 0;
+  };
+  const lines = detail.replace(/\n$/, '').split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('--- ') && lines[i + 1]?.startsWith('+++ ')) {
+      flush();
+      const next = lines[i + 1];
+      path = next.replace(/^\+\+\+ b\//, '').replace(/^\+\+\+ /, '');
+      buf.push(line, next);
+      i++;
+      continue;
+    }
+    if (!path) continue;
+    buf.push(line);
+    if (line.startsWith('+') && !line.startsWith('+++ ')) add++;
+    else if (line.startsWith('-') && !line.startsWith('--- ')) del++;
+  }
+  flush();
+  return out;
+}
+
 /** Files this chat changed, in the order first changed, with their +/− from each edit's summary ("+9 −2").
  *  An image or video Gemini saved (save_image, generate_image, generate_video) has no lines: it is marked as one. */
 export function changedFiles(messages: Message[], liveTools: ToolEvent[] = []): Changed[] {
   const out = new Map<string, Changed>();
+  const touch = (path: string, add: number, del: number, m?: Message, fresh?: boolean) => {
+    if (isUndone(m, path)) return;
+    const first = !out.has(path);
+    const c = out.get(path) ?? { path, add: 0, del: 0 };
+    c.add += add;
+    c.del += del;
+    if (first && fresh) c.fresh = true;
+    out.set(path, c);
+  };
   const step = (t: ToolEvent, m?: Message) => {
     if (t.ok && t.saved) { if (!isUndone(m, t.saved)) out.set(t.saved, { path: t.saved, add: 0, del: 0, image: true }); return; }
-    if (!editsFile(t) || typeof t.args?.path !== 'string' || isUndone(m, t.args.path)) return;
-    const first = !out.has(t.args.path);
-    const c = out.get(t.args.path) ?? { path: t.args.path, add: 0, del: 0 };
+    if (!editsFile(t)) return;
+    if (t.name === 'edit_many_files') {
+      const parts = splitUnifiedDiff(String(t.detail ?? ''));
+      if (parts.size) {
+        for (const [path, info] of parts) touch(path, info.add, info.del, m);
+      } else if (Array.isArray(t.args?.files)) {
+        for (const item of t.args.files as { path?: unknown }[]) {
+          if (typeof item?.path === 'string') touch(item.path, 0, 0, m);
+        }
+      }
+      return;
+    }
+    if (t.name === 'move_file') {
+      if (typeof t.args?.to === 'string') touch(t.args.to, 0, 0, m);
+      return;
+    }
+    if (typeof t.args?.path !== 'string') return;
     const lines = /^\+(\d+)\s*[−-](\d+)/.exec(t.summary ?? '');
-    if (lines) { c.add += +lines[1]; c.del += +lines[2]; }
-    if (first && t.name === 'write_file' && lines && +lines[2] === 0 && documentKind(c.path)) c.fresh = true;
-    out.set(c.path, c);
+    const add = lines ? +lines[1] : 0;
+    const del = lines ? +lines[2] : 0;
+    const fresh = t.name === 'write_file' && !!lines && del === 0 && !!documentKind(t.args.path) && !isOutside(t.args.path);
+    touch(t.args.path, add, del, m, fresh);
   };
   for (const m of messages) {
-    m.tools?.forEach(t => step(t, m));
+    m.tools?.flatMap(perFile).forEach(t => step(t, m));
     for (const path of m.made ?? []) if (!out.has(path)) out.set(path, { path, add: 0, del: 0, made: true });
   }
-  liveTools.forEach(t => step(t));
+  liveTools.flatMap(perFile).forEach(t => step(t));
   return [...out.values()];
 }
 
@@ -869,10 +1104,17 @@ export const chatDiff = (messages: Message[], path: string): string =>
 
 /** What one reply did to one file, from its own edit and write steps, in order (no Git needed). */
 export function replyDiff(m: Message, path: string): string {
-  return (m.tools ?? [])
-    .filter(t => t.ok && (t.name === 'edit_file' || t.name === 'write_file') && t.args?.path === path && t.detail)
-    .map(t => String(t.detail).replace(/\n$/, ''))
-    .join('\n');
+  const out: string[] = [];
+  for (const t of (m.tools ?? []).flatMap(perFile)) {
+    if (!t.ok || !t.detail) continue;
+    if ((t.name === 'edit_file' || t.name === 'write_file' || t.name === 'delete_file') && t.args?.path === path) {
+      out.push(String(t.detail).replace(/\n$/, ''));
+    } else if (t.name === 'edit_many_files') {
+      const part = splitUnifiedDiff(String(t.detail)).get(path);
+      if (part) out.push(part.diff);
+    }
+  }
+  return out.join('\n');
 }
 
 /** Commands whose exit code says whether the project still works: a test, build, lint or type check. */
@@ -888,13 +1130,40 @@ const parts = (cmd: string) => cmd.split(/&&|\|\||[;\n]/).map(p => p.trim()).fil
 export const isCheckCommand = (cmd: string) => parts(cmd).some(p => CHECK_COMMAND.test(p) && !HELP.test(p));
 /** Commands that only look, or only move work that is done: they say nothing about whether it works. */
 const looksOnly = (cmd: string) => parts(cmd).every(p => HELP.test(p) || /^(?:git|cd|ls|dir|cat|type|head|tail|echo|pwd|rg|grep|find|where|which|Get-\w+)\b/i.test(p));
+/** What a command step ran, without the folder it ran in. */
+const commandOf = (t: ToolEvent) => String(t.args?.cmd ?? '');
 /** Whether an edit left a file other than it was. */
-const editsFile = (t: ToolEvent) => t.ok && (t.name === 'edit_file' || t.name === 'write_file') && (!!t.created || !/^\+0 [−-]0$/.test(t.summary ?? ''));
+const editsFile = (t: ToolEvent) => t.ok && (
+  ((t.name === 'edit_file' || t.name === 'edit_many_files' || t.name === 'write_file') && (!!t.created || !/^\+0 [−-]0$/.test(t.summary ?? '')))
+  || t.name === 'delete_file'
+  || (t.name === 'move_file' && t.summary !== 'unchanged')
+);
 
 /** One test or build of a reply, and how it stands. `check`: the saved result it opens. `step`: where it ran. */
 export interface CheckedLine { text: string; tone: 'ok' | 'bad' | 'hold'; said: string; step: number; check?: string;
   /** It was still running, was stopped or ran out of time: it says nothing about the work. */
-  unfinished?: boolean }
+  unfinished?: boolean;
+  /** The app ran it by itself after the reply. */
+  auto?: AutoCheck['state'] }
+/** Why a check did not run: what changed about it, one change to a line, or an error. */
+const refusedWhy = (why: string) => { const lines = why.split('\n'); return lines.every(l => /^Action \w+ changed|^Project input changed: /.test(l)) ? changedSince(lines) : why; };
+/** How the automatic check of a reply stands. */
+function autoLine(a: AutoCheck, saved: CheckSummary | undefined, now: number): CheckedLine {
+  const at = saved?.ended_at ? `, ${ago(saved.ended_at, now)}` : '';
+  const line = { text: a.name, step: -1, check: a.id, auto: a.state };
+  switch (a.state) {
+    case 'running': return { ...line, tone: 'hold', unfinished: true, said: 'runs by itself after the edits' };
+    case 'passed': return saved?.state !== 'passed' ? { ...line, tone: 'hold', said: saved?.state === 'stale' ? 'passed before files changed' : 'passed earlier, current result unavailable' } : { ...line, tone: 'ok', said: `passed, after the last edit${at}` };
+    case 'failed': return { ...line, tone: 'bad', said: `${a.why}. ${a.fix ? `Gemini goes on to fix it (${a.fix} of 3)` : 'Gemini hears of it with your next message'}` };
+    case 'stopped': return { ...line, tone: 'hold', unfinished: true, said: `was stopped${a.why ? `: ${a.why}` : ''}` };
+    case 'refused': return { ...line, tone: 'hold', unfinished: true, said: `did not run. ${a.why ? refusedWhy(a.why) : 'It needs your approval.'}` };
+  }
+}
+/** The type errors that an edit brought: how many, and one line for each. Null when nothing was found or looked. */
+export function typeErrors(t: ToolEvent): { count: number; lines: string[] } | null {
+  const count = [...(t.type_errors ?? '').matchAll(/ finds (\d+) new errors? after this edit\./g)].reduce((n, m) => n + +m[1], 0);
+  return count ? { count, lines: t.type_errors!.split('\n').filter(l => /^\S.*:\d+ |^and \d+ more$/.test(l)) } : null;
+}
 /** What a reply left behind, from recorded facts only: never from what Gemini says it did. */
 export interface ReplyReceipt {
   files: Changed[]; add: number; del: number; checks: CheckedLine[];
@@ -928,7 +1197,7 @@ export function replyReceipt(m: Message, saved: CheckSummary[] | null | undefine
         said: `${lowerFirst(v.word)}${v.detail && `, ${v.detail}`}, ${ago(c.ended_at ?? c.started_at, now)}` });
       return;
     }
-    if (t.name !== 'run_action' && !isCheckCommand(text)) { ran.delete(text); ran.set(text, step); return; }
+    if (t.name !== 'run_action' && !isCheckCommand(commandOf(t))) { ran.delete(text); ran.set(text, step); return; }
     // After a pipe, a semicolon, a new line, "|| true" or in the background, the exit code need not be the test's.
     const own = !/[|;\n]|(?<![&>])&(?!&)/.test(text);
     const said = stopped ? 'was stopped' : code == null ? 'was still running when the reply ended' : code === '0' ? (own ? 'passed' : 'ended with exit code 0') : `failed, exit code ${code}`;
@@ -936,11 +1205,13 @@ export function replyReceipt(m: Message, saved: CheckSummary[] | null | undefine
     checks.delete(text);
     checks.set(text, { text, step, unfinished: code == null, said: said + late, tone: code == null ? 'hold' : code !== '0' ? 'bad' : own && start(step) >= lastEdit && !undone ? 'ok' : 'hold' });
   });
-  const lines = [...checks.values()], others = [...ran].map(([text, step]) => ({ text, step }));
+  const a = m.auto_check;
+  if (a) checks.delete(a.name);
+  const lines = [...checks.values(), ...(a ? [autoLine(a, undone ? undefined : saved?.find(c => c.id === a.id), now)] : [])], others = [...ran].map(([text, step]) => ({ text, step }));
   const code = left.some(f => !f.image && !f.made && !documentKind(f.path));
   return {
     files, add: left.reduce((n, f) => n + f.add, 0), del: left.reduce((n, f) => n + f.del, 0), checks: lines, ran: others,
-    unchecked: code && !lines.length && !others.some(o => start(o.step) >= lastEdit && !(tools[o.step].name === 'exec_command' && looksOnly(o.text))),
+    unchecked: code && !lines.length && !others.some(o => start(o.step) >= lastEdit && !(tools[o.step].name === 'exec_command' && looksOnly(commandOf(tools[o.step])))),
   };
 }
 
@@ -995,9 +1266,73 @@ export function extractHunkPatch(path: string, diff: string, hunkIndex: number):
   return `${from}\n${to}\n${hunkHeader}\n${body.join('\n')}\n`;
 }
 
+/** Builds all single-hunk unified patches in one O(L) scan instead of rescanning the diff per hunk. */
+export function extractAllHunkPatches(path: string, diff: string): Map<number, string> {
+  const map = new Map<number, string>();
+  if (!diff) return map;
+  const lines = diff.replace(/\n$/, '').split('\n');
+  let oldHeader: string | null = null;
+  let newHeader: string | null = null;
+  let currentHunk = -1;
+  let hunkHeader: string | null = null;
+  let body: string[] = [];
+  let hasChange = false;
+  const flush = () => {
+    if (currentHunk < 0 || !hunkHeader || !hasChange) return;
+    if (oldHeader?.startsWith('--- /dev/null') || newHeader?.startsWith('+++ /dev/null')) return;
+    const from = oldHeader ?? `--- a/${path}`;
+    const to = newHeader ?? `+++ b/${path}`;
+    map.set(currentHunk, `${from}\n${to}\n${hunkHeader}\n${body.join('\n')}\n`);
+  };
+  for (const line of lines) {
+    if (currentHunk < 0) {
+      if (line.startsWith('--- ')) { oldHeader = line; continue; }
+      if (line.startsWith('+++ ')) { newHeader = line; continue; }
+    }
+    if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line)) {
+      flush();
+      currentHunk += 1;
+      hunkHeader = line;
+      body = [];
+      hasChange = false;
+      continue;
+    }
+    if (currentHunk >= 0) {
+      if (/^diff --git /.test(line)) break;
+      if (line.startsWith('+') || line.startsWith('-')) hasChange = true;
+      body.push(line);
+    }
+  }
+  flush();
+  return map;
+}
+
+/** Computes the exact changed substring range `[start, end)` within a paired removed/added diff line
+ *  (excluding the leading `-`/`+` sign) so intra-line edits stand out clearly. Returns null when the two
+ *  lines share no meaningful context or are too long to compare cheaply. */
+export function inlineDiffRange(delText: string, addText: string): { del: [number, number]; add: [number, number] } | null {
+  if (!delText || !addText || delText.length > 600 || addText.length > 600) return null;
+  let start = 0;
+  const minLen = Math.min(delText.length, addText.length);
+  while (start < minLen && delText[start] === addText[start]) start++;
+  let delEnd = delText.length;
+  let addEnd = addText.length;
+  while (delEnd > start && addEnd > start && delText[delEnd - 1] === addText[addEnd - 1]) {
+    delEnd--;
+    addEnd--;
+  }
+  // If almost nothing matched (< 15% of the shorter line), whole-line tint is cleaner than highlighting everything.
+  const common = start + (delText.length - delEnd);
+  if (common === 0 || common < Math.min(3, minLen * 0.15)) return null;
+  if (start === delEnd && start === addEnd) return null;
+  return { del: [start, delEnd], add: [start, addEnd] };
+}
+
 /** A comment on one line of a diff, sent with the next message of its chat. A new chat has no id
  *  yet (null) in any project, so the project tells those apart. */
-export interface DiffComment { id: number; project: string | null; chat: string | null; path: string; line: number; removed: boolean; code: string; text: string }
+export interface DiffComment { id: number; project: string | null; chat: string | null; path: string; line: number; removed: boolean; code: string; text: string;
+  /** On a line of the file as it stands, not of a change. */
+  file?: boolean }
 
 /** Whether a comment belongs to the open chat of the open project. */
 export const ownComment = (c: DiffComment, at: { project: string | null; chat: string | null }) => c.project === at.project && c.chat === at.chat;
@@ -1006,10 +1341,10 @@ export const ownComment = (c: DiffComment, at: { project: string | null; chat: s
 export function withComments(text: string, comments: DiffComment[]): string {
   if (!comments.length) return text;
   const lines = comments.map(c => {
-    const code = c.code.replace(/^[+\- ]/, '').trim().slice(0, 120);
+    const code = (c.file ? c.code : c.code.replace(/^[+\- ]/, '')).trim().slice(0, 120);
     return `- \`${c.path}\` ${c.removed ? 'removed line' : 'line'} ${c.line}${code ? ` (\`${code}\`)` : ''}: ${c.text.trim()}`;
   });
-  return `${text ? text + '\n\n' : ''}My comments on the changes:\n${lines.join('\n')}`;
+  return `${text ? text + '\n\n' : ''}My comments${comments.some(c => c.file) ? '' : ' on the changes'}:\n${lines.join('\n')}`;
 }
 
 /** The branch line under the project: its name (or the detached commit) and how it stands
@@ -1075,11 +1410,12 @@ type LiveAsks = { ask?: unknown; offer?: { automatic: boolean; answered?: string
 const liveAsks = (live: LiveAsks) => !!live && (!!live.ask || (!!live.offer && !live.offer.automatic && !live.offer.answered));
 
 /** The chats that wait for the user, in list order: an undecided question, plan or step, a subagent's
- *  approval (`asks`, by chat), and the running turn when it waits. */
-export function waitingChats(chats: ChatSummary[], running: string | null, live: LiveAsks, asks: Record<string, unknown[]> = {}): string[] {
+ *  approval (`asks`, by chat), and each running turn that waits. */
+export function waitingChats(chats: ChatSummary[], running: string | null, live: LiveAsks, asks: Record<string, unknown[]> = {}, others: Record<string, { live: LiveAsks }> = {}): string[] {
   const ids = chats.filter(c => c.waiting || asks[c.id]?.length).map(c => c.id);
-  if (running && liveAsks(live) && !ids.includes(running)) ids.push(running);
-  return ids;
+  if (running && liveAsks(live)) ids.push(running);
+  for (const [id, t] of Object.entries(others)) if (liveAsks(t.live)) ids.push(id);
+  return [...new Set(ids)];
 }
 
 /** How a command stands, in a word or two, and its tone. */
@@ -1226,8 +1562,57 @@ export function liveSegments(seg: Message['segments'] | null | undefined, tools:
   return { work: [...seg.work, ...(seg.answer.length ? [{ blocks: seg.answer }] : []), ...rest], answer: [] };
 }
 
+type Work = NonNullable<Message['segments']>['work'];
+/** Everything of a reply in order, its last words included: progress, when the task went on after it. */
+const allWork = (m: Message): Work => {
+  const text = (blocks: Block[]) => (blocks.length ? [{ blocks }] : []);
+  return m.segments ? [...m.segments.work, ...text(m.segments.answer)] : [...(m.tools ?? []).map((_, tool) => ({ tool })), ...text(Array.isArray(m.blocks) ? m.blocks : [])];
+};
+
+/** A reply that ran out of steps, which the app went on with by itself: its words are progress, so they fold with its steps. */
+export const asProgress = <T extends Message>(m: T): T => ({ ...m, segments: { work: allWork(m), answer: [] } });
+
+/** Whether the app went on from a reply with its open plan: `next` is the message after it. */
+export const wentOn = (next?: Message): boolean => !!next?.wake?.some(n => n.plan);
+
+/** A subagent's replies as the one they are to the user. Gemini ends a reply after about ten rounds of steps, and the app
+ *  goes on with the task in a new one: what the earlier ones say is progress, and the last one has the answer. `live`: the
+ *  last one is being written. `more`: it is not the end either. Without a plan each one can hold a part of the answer. */
+export function oneReply<T extends Message>(replies: T[], live: boolean, more: boolean): T | null {
+  const last = replies.at(-1);
+  if (!last) return null;
+  const tools = replies.flatMap(m => m.tools ?? []);
+  const planned = tools.some(t => t.ok && t.name === 'update_plan' && !!t.args?.plan?.length);
+  const work: Work = [], answer: Block[] = [];
+  let from = 0;
+  for (const m of replies) {
+    const own = m.tools?.length ?? 0;
+    const seg = (live && m === last ? liveSegments(m.segments, own) : m.segments) ?? undefined;
+    const progress = more || live || (planned && m !== last);
+    const part = progress ? allWork({ ...m, segments: seg }) : seg?.work ?? (m.tools ?? []).map((_, tool) => ({ tool }));
+    work.push(...part.map(w => ('tool' in w ? { tool: w.tool + from } : w)));
+    if (!progress) answer.push(...(seg?.answer ?? (Array.isArray(m.blocks) ? m.blocks : [])));
+    // It went on after an error too, which is no answer.
+    if (m !== last && m.error) work.push({ blocks: [{ t: 'p', c: [{ s: forYou(m.error) }] }] });
+    from += own;
+  }
+  return { ...last, time: replies[0].time, tools, segments: { work, answer }, ...(live ? {} : { blocks: answer }) };
+}
+
 /** The handles of those that the user started from a list Gemini proposed ("agent-1, agent-2 started"). */
 const fromList = (t: ToolEvent): string[] => (t.ok && t.name === 'propose_agents' && / started$/.test(t.summary ?? '') && t.summary!.match(/agent-\d+/g)) || [];
+
+export const pullKey = (l: PullLink) => `${l.repo}#${l.number}`;
+/** A linked pull request in a word. What needs somebody goes before what does not. */
+export function standingWord(s: PullStanding): { word: string; tone: 'bad' | 'ok' | 'calm' } {
+  if (s.state === 'merged') return { word: 'Merged', tone: 'ok' };
+  if (s.state === 'closed') return { word: 'Closed', tone: 'calm' };
+  if (s.conflicts) return { word: 'Has conflicts', tone: 'bad' };
+  if (s.checks === 'failed' || s.checks === 'cancelled') return { word: 'Checks fail', tone: 'bad' };
+  if (s.checks === 'running') return { word: 'Checks run', tone: 'calm' };
+  if (s.state === 'draft') return { word: 'Draft', tone: 'calm' };
+  return s.checks === 'passed' ? { word: 'Checks passed', tone: 'ok' } : { word: 'Open', tone: 'calm' };
+}
 
 /** The handles of the subagents that a reply started, from its steps ("agent-2 queued"). */
 export function startedThreads(tools: ToolEvent[]): string[] {
@@ -1238,6 +1623,10 @@ export function startedThreads(tools: ToolEvent[]): string[] {
 export type ThreadTone = 'work' | 'you' | 'ok' | 'line' | 'hold' | 'off' | 'bad';
 /** A subagent's state in a word, with what the user may want to know about it now. `asks`: one of its steps waits for the user. */
 export function threadState(a: AgentInfo, asks: boolean): { tone: ThreadTone; word: string; line: string } {
+  const st = stateOf(a, asks);
+  return a.copy?.state === 'kept' && !asks ? { ...st, tone: st.tone === 'bad' ? 'bad' : 'you', line: 'its changes are not in the project' } : st;
+}
+function stateOf(a: AgentInfo, asks: boolean): { tone: ThreadTone; word: string; line: string } {
   const took = a.ms ? `after ${elapsed(a.ms)}` : '';
   if (asks) return { tone: 'you', word: 'Needs you', line: 'open the question in this chat' };
   if (a.paused) return a.status === 'running' ? { tone: 'work', word: 'Pausing', line: 'after this step' } : { tone: 'hold', word: 'Paused', line: '' };
@@ -1257,7 +1646,7 @@ export function threadGroups(agents: AgentInfo[], asking: string[]): { title: st
   const place = (a: AgentInfo) => {
     if (asking.includes(a.handle)) return 'Needs you';
     if (a.paused || ['queued', 'running', 'stopping'].includes(a.status)) return 'Working';
-    if (a.status === 'failed' || a.status === 'interrupted') return 'Needs you';
+    if (a.status === 'failed' || a.status === 'interrupted' || a.copy?.state === 'kept') return 'Needs you';
     return a.status === 'done' && !a.looked ? 'Ready to look at' : 'Done';
   };
   return ['Needs you', 'Working', 'Ready to look at', 'Done'].map(title => ({ title, agents: agents.filter(a => place(a) === title) })).filter(g => g.agents.length);
@@ -1270,7 +1659,7 @@ function queuedFor(why?: string): string {
   return lowerFirst(forYou(why).replace(/^Waiting: /, '').replace(/^Waiting for /, 'for ').replace(/\.$/, ''));
 }
 
-const lowerFirst = (s: string) => (/^(?!Gemini|Progravity|Google|Windows)[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s);
+export const lowerFirst = (s: string) => (/^(?!Gemini|Progravity|Google|Windows)[A-Z][a-z]/.test(s) ? s[0].toLowerCase() + s.slice(1) : s);
 
 /** "exec_command npm test: exit 0" (agents.rs `progress`) as the thread says a step: "Ran npm test". */
 function lastStep(step?: string): string {
@@ -1293,19 +1682,23 @@ export function agentsLeft(agents: Pick<AgentInfo, 'status' | 'paused'>[]): { te
   return { text, stop: them === 1 ? 'Stop it' : 'Stop them' };
 }
 
+/** The last reply ran out of steps with its plan open, and the next one goes out by itself. */
+export const goingOn = (w?: Wakes): boolean => !!w?.plan && w.pending && !w.held;
+
 /** What a screen reader needs to know about the open chat, sampled from the store. */
-export interface Spoken { chat: string | null; turn: number | null; running: boolean; /** Approvals waiting. */ asks: number; waits: boolean; error: string | null; /** The user stopped the last reply: that is no failure. */ stopped?: boolean }
+export interface Spoken { chat: string | null; turn: number | null; running: boolean; /** Approvals waiting. */ asks: number; waits: boolean; error: string | null; /** The user stopped the last reply: that is no failure. */ stopped?: boolean; /** Gemini goes on with its open plan at once: nothing has finished. */ goesOn?: boolean }
 
 /** Samples the store for `announcement`. A chat counts as opened only once its messages are read:
  *  opening one clears them, and a question that loads with them is not news. */
 export function spokenOf(s: { chat: string | null; turn: number | null; running: string | null; input: Input | null; messages: Message[];
-  live: LiveAsks; asks: Record<string, unknown[]> }): Spoken {
+  live: LiveAsks; asks: Record<string, unknown[]>; wakes?: Record<string, Wakes> }): Spoken {
   const here = s.chat != null && s.running === s.chat;
   const last = s.messages.findLast(m => m.role === 'gemini');
   return {
     chat: s.messages.length ? s.chat : null, turn: s.turn, running: here, waits: inputWaits(s.input),
     asks: (here && liveAsks(s.live) ? 1 : 0) + ((s.chat && s.asks[s.chat]?.length) || 0),
     error: here ? null : failureOf(last, !!s.messages.findLast(m => m.role === 'user')?.wake), stopped: !here && last?.error === STOPPED_BY_USER,
+    goesOn: !here && !!s.chat && goingOn(s.wakes?.[s.chat]),
   };
 }
 
@@ -1320,7 +1713,7 @@ export function announcement(prev: Spoken, now: Spoken): string | null {
   if (prev.chat !== now.chat) return started ? 'Gemini started.' : null;
   const say: string[] = [];
   if (started) say.push('Gemini started.');
-  if (prev.running && !now.running) say.push(now.stopped ? 'You stopped this reply.' : now.error?.startsWith('Delivery uncertain') ? now.error : now.error ? `Gemini failed: ${now.error}` : 'Gemini finished.');
+  if (prev.running && !now.running && !now.goesOn) say.push(now.stopped ? 'You stopped this reply.' : now.error?.startsWith('Delivery uncertain') ? now.error : now.error ? `Gemini failed: ${now.error}` : 'Gemini finished.');
   if (now.asks > prev.asks) say.push('Gemini needs your approval.');
   if (!prev.waits && now.waits) say.push('Gemini is waiting for your answer.');
   return say.length ? say.join(' ') : null;
@@ -1364,7 +1757,7 @@ export const mdLink = (text: string, url: string) => `[${text.replace(/[\\[\]]/g
 
 /** A reply's blocks as Markdown, for Copy: what Gemini wrote, in the form it would be pasted elsewhere. */
 export function blocksMarkdown(blocks: Block[], indent = ''): string {
-  return blocks.map(b => {
+  return blocks.filter(b => b.t !== 'next').map(b => {
     switch (b.t) {
       case 'p': return indent + inlineMarkdown(b.c);
       case 'quote': return (b.blocks ? blocksMarkdown(b.blocks) : inlineMarkdown(b.c)).split('\n').map(l => indent + (l ? '> ' + l : '>')).join('\n');
@@ -1598,20 +1991,22 @@ export function interruptedChats(chats: ChatSummary[]): ChatSummary[] {
 
 /** How a chat stands. `says`: in two or three words, on its mark in the sidebar. `line`: a sentence, on the start page. */
 export interface ChatMark { status: 'you' | 'bad' | 'hold' | 'work' | 'new' | 'todo'; says: string; line: string }
-/** `step`: where the working one stands. */
-export interface Around { waiting: string[]; running: string | null; step?: string | null; queue?: QueueSnapshot | null; open: string | null; now: number }
+/** `others`: the ones at work beside `running`. `step`: where a working one stands. */
+export interface Around { waiting: string[]; running: string | null; others?: Record<string, unknown>; step?: (chat: string) => string | null; queue?: QueueSnapshot | null; open: string | null; now: number }
 /** One mark says it all: the first of these that is so. An unread reply is one that ended while you were elsewhere. */
-export function chatMark(c: ChatSummary, { waiting, running, step, queue, open, now }: Around): ChatMark | null {
+export function chatMark(c: ChatSummary, { waiting, running, others, step, queue, open, now }: Around): ChatMark | null {
   const m = (status: ChatMark['status'], says: string, line = says): ChatMark => ({ status, says, line });
   if (waiting.includes(c.id)) return m('you', 'Waiting for you', 'Waits for your answer');
   if (c.id === queue?.unclear?.chat) return m('you', 'Did your message arrive?', 'It is not clear whether your message reached Gemini');
-  if (c.id === running) return m('work', 'Working', step ?? 'Gemini works in it');
+  if (c.id === running || others?.[c.id]) return m('work', 'Working', step?.(c.id) ?? 'Gemini works in it');
   if (c.unread_file) return m('bad', 'This chat could not be read');
   if (c.interrupted) return m('bad', 'Cut off when the app closed', 'Cut off when the app closed. What it did is saved.');
   const waits = !!queue?.items.some(q => q.chat === c.id);
+  const why = queue?.holds?.[c.id];
   if (waits && queue!.paused) return m('hold', 'A message waits, paused', 'A message waits here until you press Continue');
+  if (c.copy && !waits) return m('you', 'Its changes are not in the project', 'Its changes are still in its own copy of the project');
   if (c.unread && c.id !== open) return m('new', 'New reply', `Finished ${ago(c.updated, now)}`);
-  return waits ? m('todo', 'A message waits its turn', queue!.held_until ? `A message goes out ${resetTime(queue!.held_until, now)}, when the usage limit resets` : 'A message goes out when Gemini is free') : null;
+  return waits ? m('todo', 'A message waits its turn', queue!.held_until ? `A message goes out ${resetTime(queue!.held_until, now)}, when the usage limit resets` : why ? `A message waits: ${why[0].toLowerCase()}${why.slice(1).replace(/\.$/, '')}` : 'A message goes out when Gemini is free') : null;
 }
 export type OtherChat = ChatMark & { chat: ChatSummary };
 const OTHER_ORDER = ['you', 'bad', 'hold', 'work', 'new', 'todo'] as const;
@@ -1731,4 +2126,11 @@ export function columnWidth(c: Column, w: unknown): number {
 export function columnMax(c: Column, viewport: number, others: number): number {
   const { min, max } = COLUMNS[c];
   return Math.max(min, Math.min(max, viewport - others - CHAT_MIN));
+}
+
+type Noticed = NonNullable<Message['noticed']>;
+/** What a message told Gemini had changed, the first few by name. */
+export function noticedText(noticed: Noticed): string {
+  const names = noticed.map(n => n.how === 'undone' ? `${n.name} (undone)` : n.how === 'gone' ? `${n.name} (gone)` : n.name), rest = names.length - 4;
+  return `Gemini was told what changed: ${(rest > 1 ? [...names.slice(0, 4), `${rest} more`] : names).join(', ')}`;
 }

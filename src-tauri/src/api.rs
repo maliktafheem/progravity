@@ -34,7 +34,7 @@ pub async fn gemini_chats_delete_all(app: AppHandle, webview: Webview) -> Result
 pub fn state_get(app: AppHandle) -> Value {
     let relay = crate::relay::current(&app);
     json!({ "projects": store::projects(), "chats": store::chat_list(), "connection": connect::current(),
-            "relay": relay.relay, "relayNotice": relay.relay_notice, "tokenKept": relay.token_kept,
+            "relay": relay.relay, "relayNotice": relay.relay_notice, "tokenKept": relay.token_kept, "signIn": relay.sign_in,
             "developer": harness(), "running": crate::chat::running_reply() })
 }
 
@@ -44,10 +44,9 @@ pub(crate) fn expose_message(m: &mut store::Message) {
         crate::tools::check_plan_event(event);
         crate::research::expose(event);
     }
-    if m.format < crate::gemini::blocks::FORMAT {
-        crate::gemini::blocks::upgrade(&mut m.blocks);
-        if let Some(segments) = m.segments.as_mut() { crate::gemini::blocks::upgrade(segments); }
-    }
+    m.knows.clear();
+    crate::gemini::blocks::refresh(&mut m.blocks, m.format);
+    if let Some(segments) = m.segments.as_mut() { crate::gemini::blocks::refresh(segments, m.format); }
 }
 
 #[tauri::command(async)]
@@ -59,10 +58,16 @@ pub fn chat_get(id: String) -> Result<Value, String> {
     for m in chat.messages.iter_mut().filter(|m| m.partial && m.error.is_none() && !crate::chat::reply_is_running(&m.id)) {
         m.error = Some("The app closed before Gemini finished this reply.".into());
     }
+    for m in &mut chat.messages {
+        if let Some(check) = m.auto_check.as_mut().filter(|c| c.state == crate::chat::autocheck::State::Running && !crate::chat::autocheck::runs(&m.id)) {
+            (check.state, check.why) = (crate::chat::autocheck::State::Stopped, "the app closed while it ran".into());
+        }
+    }
     // Internal hollow-origin continuation state stays strictly on disk and never reaches the UI.
     chat.hollow_token = None;
     chat.hollow_reply_id = None;
     chat.hollow_turn_index = 0;
+    chat.context_told = None;
     let unread = chat.unread();
     let input = chat.input.shown();
     chat.background.clear();
@@ -177,17 +182,19 @@ pub async fn chat_delete(app: AppHandle, webview: Webview, id: String) -> Result
     let _git = crate::git::mutation()?;
     if store::chat_harness(&id).is_some() { return Err("Harness runs manage their own chats.".into()); }
     let saved = store::inspect_chats(|chats, _| chats.iter().find(|c| c.id == id)
-        .map(|c| (c.project.clone(), c.worktree.clone())));
+        .map(|c| (c.project.clone(), c.worktree.clone().filter(|w| c.parent.is_none() && !w.is_copy()))));
     let Some((project, worktree)) = saved else { return Ok(()) };
     let _idle = crate::chat::reserve_workspace(&project, Some(&id))?;
     if project == store::PLAIN { crate::terminal::close_for_removal(&project, Some(&id))?; }
     let chat = worktree.map(|worktree| (id.clone(), worktree)).into_iter().collect();
     let checkouts = crate::git::prepare_chat_deletion(&project, chat).await?;
+    let copies = crate::agents::copy::leaving(|chat, parent, _| chat == id || parent == id).await?;
     let conversations = store::conversations(|c| c.id == id || c.parent.as_deref() == Some(id.as_str()));
     let dropped = crate::notebooks::forget(&app, conversations, &[], || store::bin_chat(&id))?;
     crate::notebooks::kick(&app);
     crate::chat::interaction::withdrawn(&app, &dropped);
     crate::agents::forget(|job| job.parent == id);
+    crate::agents::copy::gone(copies).await;
     crate::git::cleanup_deleted_chats(&project, checkouts).await;
     crate::chat::interaction::queue_changed(&app);
     crate::chat::attention_changed(&app);
@@ -267,9 +274,12 @@ pub async fn project_remove(app: AppHandle, webview: Webview, id: String) -> Res
     if id == store::PLAIN { return Err("Delete chats without a project one by one.".into()); }
     crate::terminal::close_for_removal(&id, None)?;
     let chats = store::inspect_chats(|chats, _| chats.iter()
-        .filter(|c| c.project == id && c.harness_run.is_none())
-        .filter_map(|c| c.worktree.clone().map(|worktree| (c.id.clone(), worktree))).collect());
+        .filter(|c| c.project == id && c.harness_run.is_none() && c.parent.is_none())
+        .filter_map(|c| c.worktree.clone().filter(|w| !w.is_copy()).map(|worktree| (c.id.clone(), worktree))).collect());
     let checkouts = crate::git::prepare_chat_deletion(&id, chats).await?;
+    let copies = crate::agents::copy::leaving(|_, _, project| project == id).await?;
+    // Its folder is known only while the project is.
+    crate::agents::copy::gone(copies).await;
     let conversations = store::conversations(|c| c.project == id);
     #[cfg(harness)]
     let conversations = [conversations, left].concat();
@@ -317,6 +327,12 @@ pub fn project_context_folder_remove(webview: Webview, project: String, id: Stri
 }
 
 #[tauri::command]
+pub fn project_context_folder_write(webview: Webview, project: String, id: String, write: bool) -> Result<store::Project, String> {
+    crate::attach::main_only(&webview)?;
+    store::set_context_folder_write(&project, &id, write)
+}
+
+#[tauri::command]
 pub fn project_context_folder_open(app: AppHandle, webview: Webview, project: String, id: String) -> Result<(), String> {
     crate::attach::main_only(&webview)?;
     let folder = store::project_context_folders(&project).into_iter().find(|folder| folder.id == id)
@@ -337,10 +353,11 @@ pub fn data_folder_open(app: AppHandle, webview: Webview) -> Result<(), String> 
 /// Open a link from Gemini's answer in the system browser (http and https only).
 #[tauri::command]
 pub fn open_link(app: AppHandle, url: String) -> Result<(), String> {
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    let parsed = url::Url::parse(&url).map_err(|_| "Only web links can be opened.")?;
+    if !matches!(parsed.scheme(), "https" | "http") || parsed.host_str().is_none() {
         return Err("Only web links can be opened.".into());
     }
-    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+    app.opener().open_url(parsed.as_str(), None::<&str>).map_err(|e| e.to_string())
 }
 
 /// Settings the core needs before any window opens, in settings.json beside chats.json.
@@ -356,6 +373,8 @@ pub struct Settings {
     #[serde(deserialize_with = "notification_settings")]
     pub notifications: Notifications,
     pub keep_awake: bool,
+    /// For how many minutes what still runs after a reply keeps the computer awake (awake.rs). None: until it ends.
+    pub awake_after: Option<u32>,
     /// Start a fresh Gemini conversation at this upper token estimate. None turns it off.
     pub compact_at: Option<u32>,
     pub compact_snapshot: bool,
@@ -394,6 +413,17 @@ pub struct Settings {
     pub wake_chats: bool,
     /// A reply that Gemini's usage limit ended goes on by itself after the reset (chat/wake.rs).
     pub go_on_after_limit: bool,
+    /// Subagents that change files at the same time each work in a copy of the project (agents/copy.rs).
+    pub own_copies: bool,
+    /// Gemini may search the other chats of a project and read one (chat/recall.rs).
+    pub look_in_chats: bool,
+    /// Gemini may offer a note for memory, which the user keeps or not (agent_files/memory.rs).
+    pub suggest_notes: bool,
+    /// A shortcut that works in every program opens a message box (ask.rs).
+    pub ask_anywhere: bool,
+    pub ask_shortcut: String,
+    /// How Gemini answers in new chats (prompts.rs `styles`). None: without a style.
+    pub answer_style: Option<String>,
 }
 
 fn made() -> bool { true }
@@ -421,11 +451,13 @@ pub struct Notifications {
     pub replies: ReplyNotifications,
     pub approvals: bool,
     pub questions: bool,
+    /// The notice that Gemini finished shows how its answer starts.
+    pub preview: bool,
 }
 
 impl Default for Notifications {
     fn default() -> Self {
-        Self { replies: ReplyNotifications::Background, approvals: true, questions: true }
+        Self { replies: ReplyNotifications::Background, approvals: true, questions: true, preview: false }
     }
 }
 
@@ -438,12 +470,12 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
     Ok(match Saved::deserialize(deserializer)? {
         Saved::Choices(settings) => settings,
         Saved::Legacy(true) => Notifications::default(),
-        Saved::Legacy(false) => Notifications { replies: ReplyNotifications::Never, approvals: false, questions: false },
+        Saved::Legacy(false) => Notifications { replies: ReplyNotifications::Never, approvals: false, questions: false, preview: false },
     })
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true } }
+    fn default() -> Self { Settings { answer_style: None, hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, awake_after: None, compact_at: Some(400_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true, own_copies: true, look_in_chats: true, suggest_notes: true, ask_anywhere: true, ask_shortcut: crate::ask::DEFAULT.into() } }
 }
 
 /// The most subagents at once: one per extra relay entry (`gemini::PAGES` is the main page and three
@@ -530,6 +562,15 @@ pub(crate) fn save_bridge_settings(enabled: bool, allow_full_access: bool) -> Re
     let mut next = current.clone().ok_or("Settings have not loaded.")?;
     next.local_bridge_enabled = enabled;
     next.local_bridge_allow_full_access = allow_full_access;
+    store::save_critical(&settings_path()?, &next, |_| true)?;
+    *current = Some(next);
+    Ok(())
+}
+
+pub(crate) fn update_settings(change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+    let mut current = SETTINGS.lock().unwrap();
+    let mut next = current.clone().ok_or("Settings have not loaded.")?;
+    change(&mut next);
     store::save_critical(&settings_path()?, &next, |_| true)?;
     *current = Some(next);
     Ok(())
@@ -623,6 +664,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     if settings.compact_at.is_some_and(|n| !(50_000..=900_000).contains(&n)) {
         return Err("Context handoff must be off or between 50,000 and 900,000 tokens.".into());
     }
+    if settings.awake_after.is_some_and(|minutes| minutes > 12 * 60) { return Err("The computer can stay awake for up to 12 hours after a reply.".into()); }
     let previous = self::settings();
     let notebooks_on = settings.notebooks && !previous.notebooks;
     let more_workers = settings.subagents > previous.subagents;
@@ -633,6 +675,10 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
         settings.permission_rules = current.as_ref().map(|saved| saved.permission_rules.clone()).unwrap_or_default();
         (settings.local_bridge_enabled, settings.local_bridge_allow_full_access) = current.as_ref()
             .map_or((false, false), |saved| (saved.local_bridge_enabled, saved.local_bridge_allow_full_access));
+        // Only their own commands change the shortcut, which has to be free first (ask.rs), and the style.
+        if let Some(saved) = current.as_ref() {
+            (settings.ask_anywhere, settings.ask_shortcut, settings.answer_style) = (saved.ask_anywhere, saved.ask_shortcut.clone(), saved.answer_style.clone());
+        }
         store::save_critical(&settings_path()?, &settings, |_| true)?;
         *current = Some(settings);
     }

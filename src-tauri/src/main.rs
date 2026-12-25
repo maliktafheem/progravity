@@ -7,6 +7,7 @@ mod awake;
 mod accounts;
 mod agents;
 mod api;
+mod ask;
 mod attach;
 #[cfg(windows)]
 mod bridge_proto;
@@ -54,6 +55,7 @@ mod quit;
 mod relay;
 mod server;
 mod schedules;
+mod script;
 mod shell;
 mod startup;
 mod storage;
@@ -65,6 +67,7 @@ mod tokens;
 mod tools;
 mod tray;
 mod tunnel;
+mod type_errors;
 mod update;
 mod notebooks;
 mod research;
@@ -82,15 +85,16 @@ use tauri::{AppHandle, Manager, WindowEvent};
 fn allows_app_command(label: &str, command: &str, initialized: bool) -> bool {
     match label {
         "main" if matches!(command, "startup_get" | "startup_quit" | "startup_restart" | "startup_without_file" | "data_folder_open" | "diagnostic_report") => true,
-        "main" => initialized && !tray::allows(command),
+        "main" => initialized && !tray::allows(command) && !ask::allows(command),
         "tray" => initialized && tray::allows(command),
+        "ask" => initialized && ask::allows(command),
         _ => false,
     }
 }
 
 #[test]
 fn app_commands_are_scoped_to_the_local_ui_surface() {
-    for command in ["state_get", "chat_get", "chat_delete", "chat_stop", "chat_set_permission", "relay_setup", "startup_retry", "update_status", "update_check", "update_install"] {
+    for command in ["state_get", "chat_get", "chat_delete", "chat_stop", "chat_set_permission", "relay_setup", "relay_sign_in", "startup_retry", "update_status", "update_check", "update_install"] {
         assert!(allows_app_command("main", command, true));
         for label in ["tray", "gemini", "gemini-2", ""] {
             assert!(!allows_app_command(label, command, true));
@@ -112,9 +116,15 @@ fn app_commands_are_scoped_to_the_local_ui_surface() {
     assert!(allows_app_command("tray", "tray_waiting", true));
     assert!(!allows_app_command("main", "tray_waiting", true));
     assert!(!allows_app_command("tray", "tray_waiting", false));
+    for command in ["ask_state", "ask_send", "ask_open", "ask_resize", "ask_close"] {
+        assert!(allows_app_command("ask", command, true) && !allows_app_command("ask", command, false));
+        for label in ["main", "tray", "gemini", ""] { assert!(!allows_app_command(label, command, true), "{label} {command}"); }
+    }
+    for command in ["chat_send", "settings_set", "chat_approve", "ask_shortcut_set", "files_open"] { assert!(!allows_app_command("ask", command, true)); }
 }
 
 fn main() {
+    if script::engine::ran() { return; }
     #[cfg(windows)]
     let restart_browser = gemini::restart_marker();
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
@@ -126,8 +136,8 @@ fn main() {
         startup::startup_retry,
         accounts::accounts_get, accounts::account_add, accounts::account_switch, accounts::account_remove, accounts::account_limit_reply,
         agents::agents_list,
-        agents::agents_go_on, agents::agents_cancel, agents::order::agents_pause, agents::order::agents_looked, agents::proposal::chat_agents_decide,
-        api::chat_get, api::chat_seen, chat::recall::chat_earlier, chat::search::chat_find,
+        agents::agents_go_on, agents::copy::agents_bring_back, agents::copy::agents_drop_copy, chat::apart::chat_copy_back, chat::apart::chat_copy_drop, agents::words::agents_write, agents::words::agents_unwrite, agents::agents_cancel, agents::order::agents_pause, agents::order::agents_looked, agents::proposal::chat_agents_decide,
+        api::chat_get, api::chat_seen, chat::recall::chat_earlier, chat::aside::aside_ask, chat::aside::aside_list, chat::aside::aside_stop, chat::search::chat_find,
         api::chat_context,
         tools::checkpoints::chat_checkpoints, tools::checkpoints::chat_undo_edits, tools::checkpoints::checkpoints_clear,
         tools::checkpoints::chat_rewind_preview, tools::checkpoints::chat_rewind,
@@ -144,9 +154,10 @@ fn main() {
         actions::action_delete, actions::action_revoke, actions::actions_suggest,
         checks::checks_list, checks::check_get, checks::checks_running,
         api::project_add,
-        main_chat::project_main, main_chat::project_main_set, main_chat::project_goal,
+        main_chat::project_main, main_chat::project_main_set, main_chat::project_goal, chat::autocheck::project_auto_check, chat::autocheck::chat_check_allow, chat::autocheck::chat_goal_check, chat::autocheck::goal_check_allow, type_errors::type_errors_state, type_errors::project_type_errors, agent_files::memory::memory_suggested,
         api::project_context_folder_add,
         api::project_context_folder_remove,
+        api::project_context_folder_write,
         api::project_context_folder_open,
         browse::browse_places, browse::browse_list, browse::browse_create_dir,
         api::project_remove,
@@ -160,13 +171,13 @@ fn main() {
         git::git_status, git::git_diff, git::git_review_bundle, git::git_commit, git::git_commit_stop, git::git_suggest_message, git::git_push,
         git::git_stage_file, git::git_unstage_file, git::git_stage_hunk, git::git_unstage_hunk,
         git::git_worktree_create, git::git_worktree_handoff, git::git_worktree_remove,
-        git::prs::pr_status, git::prs::git_branch_create, git::prs::pr_open, git::prs::pr_comment, git::prs::pr_collect, git::prs::watch::pr_watch,
+        git::prs::pr_status, git::prs::links::pr_states, git::prs::git_branch_create, git::prs::pr_open, git::prs::pr_comment, git::prs::pr_collect, git::prs::watch::pr_watch,
         agent_files::instructions_get_global, agent_files::instructions_set_global,
         agent_files::instructions_open_global, agent_files::instructions_get_local,
         agent_files::instructions_set_local, agent_files::context::agent_files_status,
         agent_files::agent_files_set_project_enabled, agent_files::project_config_trust,
         agent_files::memory::memory_get, agent_files::memory::memory_set,
-        prompts::prompts_list, prompts::prompts_save, prompts::prompts_delete, prompts::prompts_expand,
+        prompts::prompts_list, prompts::prompts_save, prompts::prompts_delete, prompts::prompts_expand, prompts::styles_list, prompts::styles_save, prompts::styles_delete, prompts::chat_style,
         api::settings_get,
         api::settings_set,
         permissions::permission_rules_list, permissions::permission_rule_add, permissions::permission_rule_remove, permissions::permission_program_forget,
@@ -212,12 +223,13 @@ fn main() {
         chat::interaction::chat_step_decide,
         chat::interaction::chat_request_dismiss,
         chat::interaction::chat_queue, chat::interaction::chat_steer,
-        chat::interaction::chat_queue_edit, chat::wake::chat_wake_go, chat::interaction::chat_queue_move, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
+        chat::interaction::chat_queue_edit, chat::wake::chat_wake_go, chat::interaction::chat_queue_move, chat::interaction::chat_queue_join, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
         chat::models_get,
         attach::attach_pick, attach::attach_add, attach::attach_paste, attach::attach_read, attach::attach_remove,
         chrome::chrome_snap, chrome::context_menu_pick, chrome::spell_suggest, chrome::spell_add,
-        tray::tray_action, tray::tray_resize, tray::tray_waiting, quit::quit_answer,
-        relay::relay_setup, relay::relay_forget_token,
+        tray::tray_action, tray::tray_resize, tray::tray_waiting,
+        ask::ask_state, ask::ask_send, ask::ask_open, ask::ask_resize, ask::ask_close, ask::ask_shortcut_get, ask::ask_shortcut_set, quit::quit_answer,
+        relay::relay_setup, relay::relay_sign_in, relay::relay_sign_in_cancel, relay::relay_forget_token,
         gemini::gemini_open,
         gemini::gemini_set_visible,
     ];
@@ -270,6 +282,8 @@ fn main() {
                 }
                 return;
             }
+            // The message box over other programs stays while the user copies something there.
+            if window.label() == "ask" { return; }
             if window.label() == "main" {
                 if let WindowEvent::Focused(focused) = event { notifications::set_main_focused(*focused); }
                 if !startup::initialized(window.app_handle()) {
@@ -281,6 +295,7 @@ fn main() {
                 }
                 if matches!(event, WindowEvent::Focused(true)) {
                     notifications::stop_flash(window);
+                    update::came_back();
                     api::seen_on_focus(window.app_handle());
                 }
                 if let WindowEvent::ThemeChanged(theme) = event { gemini::update_captions(window.app_handle(), *theme); }
@@ -319,6 +334,7 @@ fn main() {
                 store::close();
                 terminal::close_all();
                 mcp_client::shutdown_all();
+                type_errors::shutdown_all();
                 #[cfg(windows)]
                 local_bridge::shutdown();
                 awake::exit();
@@ -466,6 +482,11 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     // Both windows share a browser and WebView2 requires the same arguments and folder for both.
     let profiles: Vec<_> = conn.lock().unwrap().saved.accounts().map(|account| account.profile).collect();
     for profile in profiles { gemini::trim_code_cache(&data, profile); }
+    if let Err(e) = std::fs::remove_dir_all(data.join("startup-ui")) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::add(format!("startup: could not remove stale startup-ui: {e}"));
+        }
+    }
     build_main_window(app, data.clone(), None).map_err(|_| ("Could not open Progravity", Reason::MainWindowFailed))?;
     tray::install(app).map_err(|_| ("Could not start the Progravity tray", Reason::MainWindowFailed))?;
 
@@ -474,19 +495,19 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     app.manage(accounts::Requests(requests));
     notifications::init(app, &data);
     attach::init(data.clone());
-    // Chats whose 30 days in the bin are over: by their own dates, so also when no other chat is left.
-    std::thread::spawn(chat::bin::sweep);
-    // What chats left that are gone from the history and the bin. With no chat at all the history may be
-    // lost, and then this is all that remains of it.
-    if store::has_chats() {
-        std::thread::spawn(store::bring_beside);
-        std::thread::spawn(vision::preview::sweep);
-        std::thread::spawn(|| {
+    // Defer maintenance sweeps off the cold-startup critical path (1 thread instead of 5 competing at t=0).
+    let has_chats = store::has_chats();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        chat::bin::sweep();
+        if has_chats {
+            store::bring_beside();
+            vision::preview::sweep();
             tools::checkpoints::sweep();
             tools::checkpoints::removed::startup_sweep();
-        });
-        std::thread::spawn(chat::recall::sweep);
-    }
+            chat::recall::sweep();
+        }
+    });
     chat::init(app);
     #[cfg(harness)]
     harness::init(app);
@@ -505,7 +526,7 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
         }
     }
     startup::mark_initialized(app);
-    #[cfg(not(debug_assertions))]
+    ask::install(app);
     update::schedule(app.clone());
     update::schedule_cleanup();
     tray::wake(app);
@@ -555,7 +576,7 @@ fn build_main_window(app: &AppHandle, data: std::path::PathBuf, visible: Option<
             let result = async {
                 let window = app.get_webview_window("main").ok_or("The main window is missing")?;
                 let visible = window.is_visible().unwrap_or(true);
-                if let Some(tray) = app.get_webview_window("tray") { let _ = tray.destroy(); }
+                for small in ["tray", "ask"] { if let Some(w) = app.get_webview_window(small) { let _ = w.destroy(); } }
                 gemini::destroy_window(&window).await?;
                 build_main_window(&app, store::data_dir()?, Some(visible)).map_err(|_| "Could not reopen the main window")?;
                 Ok::<_, String>(())
@@ -604,7 +625,7 @@ fn build_startup_window(app: &AppHandle) -> Result<(), Box<dyn std::error::Error
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
         other => other?,
     }
-    main_builder(app)?.data_directory(profile).incognito(true).build()?;
+    main_builder(app)?.additional_browser_args(gemini::browser_args()).data_directory(profile).incognito(true).build()?;
     Ok(())
 }
 
@@ -768,11 +789,19 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
             }
             let mut entries = entries.into_iter();
             let (_, first, up) = entries.next().expect("entry 1");
-            // The other entries' trouble is their own: logged, never the app's connection status.
+            // The other entries' trouble is their own: logged, never the app's connection status,
+            // except RelayOutdated which triggers the shared worker update.
+            let other_outdated = Arc::new(tokio::sync::Notify::new());
             let others: Vec<_> = entries.map(|(i, r, up)| {
-                let (app, conn) = (app.clone(), conn.clone());
+                let (app, conn, outdated) = (app.clone(), conn.clone(), other_outdated.clone());
                 tokio::spawn(async move {
-                    if let Err(reason) = run_relay(&app, &conn, i, r, up).await { report_connection_issue(&app, i, reason); }
+                    if let Err(reason) = run_relay(&app, &conn, i, r, up).await {
+                        if reason == Reason::RelayOutdated {
+                            outdated.notify_one();
+                        } else {
+                            report_connection_issue(&app, i, reason);
+                        }
+                    }
                 })
             }).collect();
             let mut account_change = None;
@@ -788,6 +817,7 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
                     Ok(())
                 },
                 _ = std::future::ready(()), if update_pending => Err(Reason::RelayOutdated),
+                _ = other_outdated.notified() => Err(Reason::RelayOutdated),
                 result = run_relay(app, &conn, 0, first, up) => result,
             };
             // Dropping the status receivers stops the old transports before the next upgrade.
@@ -801,7 +831,7 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
             }
             if let Some(request) = account_change {
                 // Wait for detached requests authenticated under the old account to finish.
-                for slot in &slots { let _ = slot.acquire_many(8).await; }
+                for slot in &slots { let _ = slot.acquire_many(relay::SLOTS as u32).await; }
                 accounts::apply(app, &conn, request).await;
             } else if let Err(reason) = result {
                 if reason == Reason::RelayOutdated {
@@ -1025,9 +1055,23 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
         wanted.wait_for(|want| *want).await.map_err(|_| Reason::ConnectionStopped)?;
     }
     if i == 0 {
-        wait_up(app, i, &mut up).await?;
-        startup::set(app, Step::Connection, Progress::Done);
-        sign_in(app).await?;
+        if !crate::accounts::needs_sign_in(app) {
+            // Overlap relay WebSocket handshake with hollow WebView2 bootstrap on normal startup.
+            let (up_res, sign_res) = tokio::join!(
+                async {
+                    wait_up(app, i, &mut up).await?;
+                    startup::set(app, Step::Connection, Progress::Done);
+                    Ok::<(), Reason>(())
+                },
+                sign_in(app),
+            );
+            up_res?;
+            sign_res?;
+        } else {
+            wait_up(app, i, &mut up).await?;
+            startup::set(app, Step::Connection, Progress::Done);
+            sign_in(app).await?;
+        }
         // Recheck after the user finishes. No transport event can interrupt sign-in.
     }
     let mut retry = startup::retries(app, Step::Tools);

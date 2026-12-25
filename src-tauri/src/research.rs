@@ -7,7 +7,7 @@
 //! they asked with /deepresearch or the chat is in Ask first, and starts at once
 //! otherwise. Each stage lives in that reply's saved step, so a restart
 //! goes on from it, and the next message in the chat tells Gemini where the report is.
-use crate::{chat::{self, Admit, Permission}, gemini::hollow, log, notifications, store};
+use crate::{chat::{self, beside::{Kind, Slot}, Admit, Permission}, gemini::hollow, log, notifications, store};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
 use tauri::{AppHandle, Emitter, Webview};
@@ -108,7 +108,7 @@ pub async fn call(a: &Admit, args: &Value) -> Result<Value, String> {
     // The files, checked and copied now, so a bad path fails before Google's research starts.
     let staged = stage(a.project.clone(), files.clone()).await?;
     let app = chat::app().ok_or("The Gemini engine is not initialized.")?;
-    let lent = chat::lend_page().ok_or("All extra Gemini pages are busy. Try again when a page is free.")?;
+    let slot = Slot::now(Kind::Long)?;
     let mut job = Job {
         id: crate::server::random_token(), chat: a.dest.chat.clone(), reply: a.dest.msg.clone(), root: a.project.clone(),
         path: path.clone(), account: crate::accounts::active_id(&app), question: question.clone(), files, ..Default::default()
@@ -147,7 +147,7 @@ pub async fn call(a: &Admit, args: &Value) -> Result<Value, String> {
             return;
         }
         if review {
-            drop(lent);
+            drop(slot);
             let result = json!({
                 "planned": true, "path": job.path, "summary": "Research plan ready", "research": job.record("plan"),
                 "note": "Gemini's research plan is on a card under your reply, where the user starts, changes or cancels it. Do not wait for it or call deep_research again; tell the user in one sentence that the plan is ready to review.",
@@ -158,7 +158,7 @@ pub async fn call(a: &Admit, args: &Value) -> Result<Value, String> {
             notifications::show(&app, &job.chat, notifications::Event::ResearchPlan);
             return;
         }
-        let begun = { let _keep_lent = lent; start_turn(&app, &mut job, &stop).await };
+        let begun = { let _slot = slot; start_turn(&app, &mut job, &stop).await };
         match begun {
             Ok(_) if stop.load(Ordering::SeqCst) => forget(&app, &job),
             Ok(said) => {
@@ -318,15 +318,15 @@ fn begin(app: &AppHandle, job: &Job, state: &str, summary: &str) -> Result<(), S
     Ok(())
 }
 
-/// The turns of a waiting plan need the account it was made on, a page and no other turn of it.
-fn ready(app: &AppHandle, job: &Job) -> Result<(Claim, chat::Lent), String> {
+/// The turns of a waiting plan need the account it was made on, a place for it and no other turn of it.
+fn ready(app: &AppHandle, job: &Job) -> Result<(Claim, Slot), String> {
     check_root(job)?;
     let claim = Claim::take(&job.chat).ok_or("This research is busy. Wait for its card to change.")?;
-    let lent = chat::lend_page().ok_or("All extra Gemini pages are busy. Try again in a moment.")?;
+    let slot = Slot::now(Kind::Long)?;
     if crate::accounts::active_id(app) != job.account {
         return Err("This plan was made on another Google account. Switch back to it to go on.".into());
     }
-    Ok((claim, lent))
+    Ok((claim, slot))
 }
 
 /// Start a planned research (its card's Start research).
@@ -334,12 +334,12 @@ fn ready(app: &AppHandle, job: &Job) -> Result<(Claim, chat::Lent), String> {
 pub async fn research_start(app: AppHandle, webview: Webview, chat: String, reply: String, id: String) -> Result<(), String> {
     crate::attach::main_only(&webview)?;
     let mut job = find(&chat, &reply, &id, &["plan"])?;
-    let (claim, lent) = ready(&app, &job)?;
+    let (claim, slot) = ready(&app, &job)?;
     begin(&app, &job, "starting", "Starting the research")?;
     tauri::async_runtime::spawn(async move {
         let _claim = claim;
         let stop = AtomicBool::new(false);
-        let begun = { let _keep_lent = lent; start_turn(&app, &mut job, &stop).await };
+        let begun = { let _slot = slot; start_turn(&app, &mut job, &stop).await };
         match begun {
             Ok(said) => {
                 log::add("research: started from its plan".into());
@@ -359,13 +359,13 @@ pub async fn research_change(app: AppHandle, webview: Webview, chat: String, rep
     let text = text.trim().to_string();
     if text.is_empty() || text.len() > MAX_CHANGE { return Err("Say in a few words what to change in the plan.".into()); }
     let mut job = find(&chat, &reply, &id, &["plan"])?;
-    let (claim, lent) = ready(&app, &job)?;
+    let (claim, slot) = ready(&app, &job)?;
     begin(&app, &job, "changing", "Changing the plan")?;
     tauri::async_runtime::spawn(async move {
         let _claim = claim;
         let stop = AtomicBool::new(false);
         let mut revised = job.clone();
-        let changed = { let _keep_lent = lent; plan_turn(&app, &mut revised, &text, vec![], &stop).await };
+        let changed = { let _slot = slot; plan_turn(&app, &mut revised, &text, vec![], &stop).await };
         match changed {
             Ok(()) => {
                 job = revised;

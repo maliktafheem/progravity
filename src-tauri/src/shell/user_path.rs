@@ -26,12 +26,34 @@ fn gained(current: &str, saved: &[String]) -> String {
 
 #[cfg(windows)]
 pub(crate) fn refresh(vars: &mut [(std::ffi::OsString, std::ffi::OsString)]) {
+    use std::sync::{LazyLock, Mutex};
+    use std::time::{Duration, Instant};
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    type UserPathCache = Option<(Instant, Vec<String>)>;
+    static CACHE: LazyLock<Mutex<UserPathCache>> = LazyLock::new(|| Mutex::new(None));
     let Some((_, path)) = vars.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case("PATH")) else { return };
-    let saved: Vec<_> = [
-        (HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
-        (HKEY_CURRENT_USER, "Environment"),
-    ].into_iter().filter_map(|(root, key)| saved(root, key)).collect();
+    let saved = {
+        let mut cache = CACHE.lock().unwrap();
+        if let Some((at, entries)) = cache.as_ref() {
+            if at.elapsed() < Duration::from_secs(30) {
+                entries.clone()
+            } else {
+                let fresh: Vec<_> = [
+                    (HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                    (HKEY_CURRENT_USER, "Environment"),
+                ].into_iter().filter_map(|(root, key)| saved(root, key)).collect();
+                *cache = Some((Instant::now(), fresh.clone()));
+                fresh
+            }
+        } else {
+            let fresh: Vec<_> = [
+                (HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+                (HKEY_CURRENT_USER, "Environment"),
+            ].into_iter().filter_map(|(root, key)| saved(root, key)).collect();
+            *cache = Some((Instant::now(), fresh.clone()));
+            fresh
+        }
+    };
     let added = gained(&path.to_string_lossy(), &saved);
     path.push(added);
 }

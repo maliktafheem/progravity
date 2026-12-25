@@ -27,7 +27,7 @@ function install() {
 
 /** Renders the app for a mock scene (`?s=chat`, `?s=ask`, …; see mock.ts) and waits for its timers.
  *  `core(cmd, answer)` replaces the mock core's answer to one command; `emit` sends an event as the core would. */
-export async function renderApp(search: string, opts: { width?: number } = {}) {
+export async function renderApp(search: string, opts: { width?: number; ask?: boolean } = {}) {
   width = opts.width ?? 1280;
   install();
   document.body.innerHTML = '';
@@ -49,8 +49,15 @@ export async function renderApp(search: string, opts: { width?: number } = {}) {
   host.id = 'root';
   document.body.append(host);
   const root = createRoot(host);
-  await act(async () => { root.render(<App />); void store.start(); });
-  await settle(1000);
+  if (opts.ask) {
+    // The message box over other programs, alone as in its own window.
+    const { Ask } = await import('../Ask');
+    await act(async () => { root.render(<Ask />); });
+    await settle(50);
+  } else {
+    await act(async () => { root.render(<App />); void store.start(); });
+    await settle(1000);
+  }
   return { store, core: (cmd: string, answer: (args: never) => unknown) => { answers.set(cmd, answer); },
     emit: (event: string, payload: unknown) => act(async () => { heard.get(event)?.forEach(h => h(payload as never)); }),
     unmount: () => act(() => root.unmount()) };

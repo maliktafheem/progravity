@@ -1,0 +1,6 @@
+{
+  "identifier": "ask",
+  "description": "The message box that a shortcut opens over any program.",
+  "windows": ["ask"],
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
+}

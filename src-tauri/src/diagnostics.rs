@@ -133,8 +133,8 @@ fn write_app_state(
         let compact_at = settings
             .compact_at
             .filter(|n| (50_000..=900_000).contains(n));
-        writeln!(report, "Settings: hardware acceleration={}, keep awake={}, simultaneous subagents={}, automatic account switch={}",
-            settings.hardware_acceleration, settings.keep_awake, settings.subagents.clamp(1, crate::api::MAX_SUBAGENTS), settings.auto_switch_account).unwrap();
+        writeln!(report, "Settings: hardware acceleration={}, keep awake={}, after a reply={}, simultaneous subagents={}, automatic account switch={}",
+            settings.hardware_acceleration, settings.keep_awake, settings.awake_after.map_or_else(|| "until it ends".into(), |m| format!("{m} min")), settings.subagents.clamp(1, crate::api::MAX_SUBAGENTS), settings.auto_switch_account).unwrap();
         writeln!(report, "Reply notifications={:?}, approval notifications={}, question notifications={}, context handoff tokens={}",
             settings.notifications.replies, settings.notifications.approvals, settings.notifications.questions,
             compact_at.map_or_else(|| "off".into(), |n| n.to_string())).unwrap();

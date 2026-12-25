@@ -160,6 +160,15 @@ export function extractFindings(blocks: Block[]): { findings: ReviewFinding[]; b
 }
 
 /** Builds a focused prompt for the "Fix this one" button on a review finding card. */
+/** All findings of a review in one request, the worst first. */
+export function buildFixAllPrompt(findings: ReviewFinding[]): string {
+  const rank = { high: 0, medium: 1, low: 2 };
+  const each = findings.toSorted((a, b) => rank[a.severity] - rank[b.severity]).map((f, i) =>
+    `${i + 1}. \`${f.line ? `${f.file}:${f.line}` : f.file}\`: **${f.title}** (${f.severity} severity). ${f.detail}${f.fix ? ` Suggested approach: ${f.fix}` : ''}`);
+  return [`Fix these ${findings.length} review findings:`, each.join('\n'),
+    'Check each one against the code first, and leave out one that is wrong: say which and why. Keep the changes minimal, add or update tests that cover them, and run the checks at the end.'].join('\n\n');
+}
+
 export function buildFixPrompt(f: ReviewFinding): string {
   const where = f.line ? `${f.file}:${f.line}` : f.file;
   const lines = [

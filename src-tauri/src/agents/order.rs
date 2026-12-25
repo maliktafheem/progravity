@@ -61,7 +61,7 @@ pub(crate) fn pauses(job: &str) -> bool {
 }
 
 /// Pause the subagents of `parent`, or let them go on.
-pub(super) fn hold(parent: &str, paused: bool) -> Result<(), String> {
+pub(crate) fn hold(parent: &str, paused: bool) -> Result<(), String> {
     if !paused && !worker_relay_configured() { return Err("Subagents need the stable address with its subagent entries. Set it up in Settings, Connection.".into()); }
     let now = store::chat(parent).ok_or("That chat no longer exists.")?.permission;
     let mut g = JOBS.lock().unwrap();

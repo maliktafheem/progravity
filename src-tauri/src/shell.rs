@@ -442,6 +442,9 @@ impl Completions {
     pub(crate) fn untold(&mut self) { self.told = false; }
 }
 
+/// A script read how this command ended, so it is no news any more.
+pub(crate) fn heard(id: &str) { COMMANDS.lock().unwrap().completions.retain(|c| c.id != id); }
+
 impl Drop for Completions {
     fn drop(&mut self) {
         if !self.told && !self.items.is_empty() {
@@ -548,8 +551,16 @@ pub(crate) fn background_chats() -> BTreeSet<String> {
     // Nor does a goal go on past a step that waits for the user.
     chats.append(&mut crate::chat::late::chats());
     chats.append(&mut crate::agents::parents());
+    chats.append(&mut crate::chat::autocheck::chats());
+    chats.extend(crate::hooks::stopping());
     chats.extend(COMMANDS.lock().unwrap().running.iter().filter(|s| s.background() && !s.keep_running || s.is_watched()).map(|s| s.owner.clone()));
     chats
+}
+
+/// Something runs that ends by itself, and the user or Gemini waits for it (awake.rs). Not a server that just stays up.
+pub(crate) fn work_alone() -> bool {
+    let commands = COMMANDS.lock().unwrap().running.iter().any(|s| !s.keep_running || s.is_watched());
+    commands || !crate::git::prs::watch::chats().is_empty() || !crate::chat::autocheck::chats().is_empty() || !crate::hooks::stopping().is_empty()
 }
 
 /// What no command says: the checks of a pull request (git/prs/watch.rs), a step the user answered late (chat/late.rs).
@@ -651,6 +662,9 @@ pub fn command_stop(webview: Webview, chat: String, id: u32) -> Result<(), Strin
     stop(&chat, id)
 }
 
+/// What runs, or ran a moment ago, in one of the chat's sessions.
+pub(crate) fn command_of(chat: &str, id: u32) -> Option<String> { COMMANDS.lock().unwrap().get(id, chat).map(|s| s.command.clone()) }
+
 pub(crate) fn stop(chat: &str, id: u32) -> Result<(), String> {
     let session = COMMANDS.lock().unwrap().get(id, chat).ok_or(UNKNOWN_COMMAND)?;
     session.stop(StopReason::User)
@@ -668,6 +682,7 @@ pub(crate) fn check_background(tool: &str, args: &Value, helper: bool) -> Result
 }
 
 pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yield_ms: Option<u64>, options: RuntimeOptions) -> Result<Value, String> {
+    crate::type_errors::before_command(project, cmd);
     if cmd.trim().is_empty() { return Err("cmd is empty.".into()); }
     if cmd.len() > 32 * 1024 || cmd.contains('\0') {
         return Err("Use a command of up to 32 KiB without NUL characters.".into());
@@ -889,6 +904,81 @@ pub(crate) async fn run_action(
     Ok(result)
 }
 
+/// The project's automatic check while it runs (chat/autocheck.rs). No call of Gemini stands behind it.
+#[derive(Clone)]
+pub(crate) struct Checking(Arc<Session>);
+
+/// How it ended.
+pub(crate) struct Ended {
+    pub check: String,
+    pub unverified: Option<String>,
+    /// Not by itself, nor at its time limit.
+    pub stopped: bool,
+    /// Empty when it passed.
+    pub how: String,
+    pub tail: String,
+    /// The sentence that says where Gemini finds the whole output.
+    pub recall: String,
+}
+
+impl Checking {
+    pub(crate) fn check_id(&self) -> String { self.0.check_id.clone().unwrap_or_default() }
+
+    pub(crate) fn stop(&self) { let _ = self.0.stop(StopReason::User); }
+
+    pub(crate) async fn ended(self) -> Ended {
+        let s = self.0;
+        loop {
+            let done = s.done.notified();
+            tokio::pin!(done);
+            done.as_mut().enable();
+            if s.state.lock().unwrap().finished.is_some() { break; }
+            done.await;
+        }
+        let scrub = action_scrub(&s.project);
+        let (whole, tail, exit, reason, recorded) = {
+            let state = s.state.lock().unwrap();
+            (state.output.recall(&scrub), recent_lines(&state.output, Some(&scrub), true), state.finished.as_ref().and_then(|f| f.exit_code), state.stop_reason, state.finished.as_ref().and_then(|f| f.check.clone()))
+        };
+        let how = match (reason, exit) {
+            (Some(StopReason::Timeout), _) => format!("it was stopped after {}, its time limit", ran(s.started.elapsed())),
+            (_, Some(0)) => String::new(),
+            (_, Some(code)) => format!("exit code {code}"),
+            (_, None) => "its exit code is unknown".into(),
+        };
+        let recall = if !how.is_empty() && !whole.is_empty() && crate::chat::recall::save_output(&s.owner, &s.recall_id, &whole).is_ok() {
+            format!("\nUse recall with id command-{} for more output.", s.recall_id)
+        } else { String::new() };
+        let unverified = match recorded {
+            Some(Ok(checks::CheckState::Stale)) => Some("the files changed or could not be verified".into()),
+            Some(Err(_)) | None => Some("the result could not be saved".into()),
+            _ => None,
+        };
+        Ended { unverified, check: s.check_id.clone().unwrap_or_default(), stopped: reason.is_some_and(|r| r != StopReason::Timeout), how, tail, recall }
+    }
+}
+
+/// Start a check the user allowed for this project. `limit_ms` is for an action without its own.
+pub(crate) async fn run_check(prepared: &crate::actions::Prepared, chat: &str, reply: &str, root: &Path, limit_ms: u64) -> Result<Checking, String> {
+    let _files = tools::FILES.lock().await;
+    let (_, scope) = crate::store::workspace(prepared.project(), Some(chat))?;
+    let workspace = checks::snapshot(root, Duration::from_secs(3)).await;
+    crate::chat::while_idle(|id, _| id == chat, "The chat is busy.", || {
+        crate::chat::autocheck::admit(chat, reply, prepared.project(), root)?;
+        crate::actions::launch(prepared, root, crate::actions::Approval::Granted, |program, args, dir, name, timeout_ms, pins| {
+        let check = checks::begin((prepared.project(), scope), name, program, args, dir, prepared.check_fingerprint(), workspace)?;
+        let job = ActionJob { timeout_ms: Some(timeout_ms.unwrap_or(limit_ms)), pins, check: check.clone() };
+        start(&format!("Check after the reply: {name}"), dir, chat, root, None, Some(job), RuntimeOptions { background: true, ..Default::default() },
+            || platform::spawn_program(program, args, dir).map_err(|e| format!("Could not start the action (Windows error {e}).")))
+            .map(Checking)
+            .inspect_err(|error| {
+                let _ = check.finish(checks::Finished { ended_at: Some(crate::store::now()), exit_code: None, stop_reason: checks::StopReason::FailedToStart,
+                    output_bytes: 0, output_tail: String::new(), error: Some(error.clone()) }, None);
+            })
+        })
+    })?
+}
+
 struct ActionJob {
     timeout_ms: Option<u64>,
     pins: Vec<File>,
@@ -951,6 +1041,8 @@ fn start(
         }
     });
     session.event("started");
+    drop(registry);
+    if let Some(app) = crate::chat::app() { crate::awake::look(&app); }
     tokio::spawn(monitor(session.clone(), process, reader, action));
     Ok(session)
 }
@@ -959,8 +1051,21 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
     let mut tick = tokio::time::interval(UPDATE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut published = 0;
+    let mut reader_done = false;
+    let mut drained = false;
     let exit_code = loop {
-        tick.tick().await;
+        if !reader_done {
+            tokio::select! {
+                biased;
+                res = &mut reader => {
+                    reader_done = true;
+                    drained = res.is_ok();
+                }
+                _ = tick.tick() => {}
+            }
+        } else {
+            tick.tick().await;
+        }
         let expired = session.state.lock().unwrap().expires.filter(|e| Instant::now() >= e.at);
         if let Some(expiry) = expired { let _ = session.stop(expiry.reason); }
         session.tell_watch();
@@ -988,7 +1093,9 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
     let at = crate::store::now();
     let took = session.started.elapsed();
     let elapsed = took.as_secs();
-    let drained = matches!(tokio::time::timeout(Duration::from_secs(2), &mut reader).await, Ok(Ok(())));
+    if !reader_done {
+        drained = matches!(tokio::time::timeout(Duration::from_secs(2), &mut reader).await, Ok(Ok(())));
+    }
     let check = if let Some(check) = check {
         let _files = tools::FILES.lock().await;
         let mut finished = {
@@ -1160,6 +1267,7 @@ pub(crate) fn forget_owned(owner: &str) {
     stop_owned(owner);
     wake::forget(owner);
     crate::chat::late::forget(owner);
+    crate::chat::autocheck::forget(owner);
     COMMANDS.lock().unwrap().completions.retain(|c| c.owner != owner);
 }
 
@@ -1461,7 +1569,7 @@ pub(crate) async fn run_bang(command: &str, root: &Path) -> Result<crate::store:
     Ok(crate::store::BangEntry {
         id: crate::store::new_id(), command: private_output(root)(command), exit_code: result.exit_code,
         output, truncated, duration_ms: started.elapsed().as_millis() as u64,
-        time: crate::store::now(), included: true, page: None,
+        time: crate::store::now(), included: true, page: None, later: false, told: false,
     })
 }
 

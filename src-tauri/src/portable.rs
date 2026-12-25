@@ -121,12 +121,14 @@ fn clean_message(m: Message) -> Result<Message, String> {
         time: m.time, done: m.done, id: m.id, role: m.role, text: m.text, blocks: m.blocks, partial: m.partial, format: m.format, tools: m.tools,
         segments: m.segments, error: m.error, continued: m.continued, skills: m.skills, sources: m.sources, searched: m.searched, searches: m.searches,
         mode: m.mode, mentions: m.mentions, instructions: m.instructions, user_responses: m.user_responses, tokens: m.tokens,
-        tokens_estimated: m.tokens_estimated, bang_context: m.bang_context, wake: m.wake, made: m.made, undone: m.undone,
+        tokens_estimated: m.tokens_estimated, bang_context: m.bang_context, wake: m.wake, said: m.said, made: m.made, undone: m.undone,
         files: m.files.iter().filter_map(|f| Some(json!({ "name": f["name"].as_str()?, "size": f["size"].as_u64().unwrap_or(0), "image": f["image"] == true }))).collect(),
         ..Default::default()
     };
     without_pictures(&mut m.blocks);
     for step in &mut m.tools { clean_step(step)?; }
+    // A note offered on another computer is no offer here.
+    m.note_answer = m.suggested_note().map(|_| false);
     let steps = m.tools.len() as u64;
     let segments = m.segments.take().and_then(|mut s| Some((s.get_mut("answer")?.take(), std::mem::take(s.get_mut("work")?.as_array_mut()?))));
     m.segments = segments.and_then(|(mut answer, work)| {
@@ -168,7 +170,7 @@ fn clean_step(step: &mut Value) -> Result<(), String> {
 /// user may undo an edit.
 fn prints(saved: &SavedChat) -> Vec<[u8; 32]> {
     saved.earlier.iter().chain(&saved.chat.messages).map(|m| {
-        let m = Message { tokens: None, tokens_estimated: false, made: vec![], undone: Default::default(), ..recall::plain(m) };
+        let m = Message { tokens: None, tokens_estimated: false, made: vec![], undone: Default::default(), knows: Default::default(), noticed: vec![], auto_check: None, note_answer: None, ..recall::plain(m) };
         Sha256::digest(json!(m).to_string()).into()
     }).collect()
 }

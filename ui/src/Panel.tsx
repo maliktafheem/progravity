@@ -1,32 +1,34 @@
 // The panel on the right: Overview (the plan, subagents, what changed, the pull request), Changes (Changes.tsx) and
 // Files. A subagent, a whole file, a command's output or a check result opens in it, over the tab it came from.
 // Commands and checks have no list here: each is a step in the conversation.
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { ArrowLeft, AtSign, ChevronRight, Clock, ExternalLink, FileText, Folder, FolderOpen, GitBranchPlus, PanelRight, Play, Plus, Search, Square, X } from 'lucide-react';
+import { ArrowLeft, ArrowUp, AtSign, ChevronRight, Clock, CornerDownRight, ExternalLink, FileText, Folder, FolderOpen, GitBranchPlus, PanelRight, Play, Plus, Search, Square, X } from 'lucide-react';
 import type { AgentInfo, AgentStatus, CheckResult, CheckSummary, CommandSummary, ContextFolder, DirEntry, Message, ToolEvent } from './tauri';
 import {
-  ago, changedFiles, chatDiff, chatRoot, checkView, cleanOutput, COLUMNS, commandFolder, commandLimit, commandLine, commandState, documentKind, elapsed, fileCount, fileSize, filesText,
-  findChat, forYou, heldText, mediaLabel, outputParts, PLAIN, planState, STOPPED_BY_USER, threadGroups, threadState, type CheckTone,
+  ago, changedFiles, chatDiff, chatRoot, checkView, cleanOutput, COLUMNS, commandFolder, commandLimit, commandLine, commandState, documentKind, elapsed, enterSends, fileCount, fileSize, filesText,
+  findChat, forYou, heldText, mediaLabel, oneReply, outputParts, PLAIN, planState, STOPPED_BY_USER, threadGroups, threadState, type CheckTone,
 } from './logic';
 import { waitText } from './beside';
 import { PauseAction, usePause } from './QueuePause';
 import {
   activeWorktreeChat, addContextFolder, editQueued, findFiles, goOnAgent, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand,
-  openContextFolder, openFile, openOutside, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, pauseAgents, removeContextFolder, selectChat, selectProject,
-  setChangesOf, setPanelOpen, setPanelTab, showDiff, showNotice, stopAgents, stopCommand, useApp, wideView, type PanelTab,
+  openContextFolder, openFile, openOutside, openProjectFolder, openSettings, openWorktreeCreate, openWorktreeHandoff, pauseAgents, removeContextFolder, writeContextFolder, selectChat, selectProject,
+  setChangesOf, setPanelOpen, setPanelTab, showDiff, showNotice, stopAgents, stopCommand, unwriteToAgent, useApp, wideView, writeToAgent, type PanelTab, worksIn,
 } from './store';
-import { BranchRow, Changes, GitTrouble, workspaceKey, type Workspace } from './Changes';
+import { BranchRow, Changes, CommentableDiff, GitTrouble, workspaceKey, type Workspace } from './Changes';
 import { Bar } from './Chrome';
 import { documentView } from './Document';
 import { DocumentIcon } from './Looks';
 import { Lined, PathName } from './Receipt';
-import { goesOn, ThreadIcon, ThreadRow, useAsking } from './Threads';
+import { CopyRow, goesOn, PullRows, ThreadIcon, ThreadRow, useAsking } from './Threads';
 import { GeminiTurn, PlanList, WrapToggle } from './Thread';
 import { MoveButtons, useQueueMove } from './Input';
-import { Button, IconButton, cx, onTabKeys, Safe, StatusMark, Tip, type Status } from './ui';
-import { HarnessSection, HarnessView, IfDeveloper } from './HarnessViews';
-import { PullRequestSection } from './PullRequest';
+import { Button, IconButton, IfDeveloper, cx, onTabKeys, Safe, StatusMark, Tip, type Status } from './ui';
+
+const HarnessSection = lazy(() => import('./HarnessViews').then(m => ({ default: m.HarnessSection })));
+const HarnessView = lazy(() => import('./HarnessViews').then(m => ({ default: m.HarnessView })));
+const PullRequestSection = lazy(() => import('./PullRequest').then(m => ({ default: m.PullRequestSection })));
 
 const ACTIVE: AgentStatus[] = ['queued', 'running', 'stopping'];
 
@@ -84,7 +86,7 @@ function Agents() {
 
 /** Messages waiting across all chats, in the order they go out; a click opens the chat. Hidden when empty. */
 function UpNext() {
-  const { queue, chat, projects, waits } = useApp(useShallow(s => ({ queue: s.queue, chat: s.chat, projects: s.projects, waits: s.running ? null : waitText(s.queue, null) })));
+  const { queue, chat, projects, waits } = useApp(useShallow(s => ({ queue: s.queue, chat: s.chat, projects: s.projects, waits: s.running || s.queue?.holds ? null : waitText(s.queue, null) })));
   const here = useApp(s => s.project);
   const mover = useQueueMove(false);
   const paused = usePause();
@@ -189,7 +191,7 @@ const SHOWN_FILES = 6;
 function ChangesSection({ workspace }: { workspace: Workspace }) {
   const { messages, git, wt, running, plain } = useApp(useShallow(s => {
     const c = findChat(s, s.chat);
-    return { messages: s.messages, git: s.git?.repo ? s.git : null, wt: c && c.project === s.project ? c.worktree ?? null : null, running: !!c && s.running === c.id, plain: s.project === PLAIN };
+    return { messages: s.messages, git: s.git?.repo ? s.git : null, wt: c && c.project === s.project ? c.worktree ?? null : null, running: worksIn(s, c?.id), plain: s.project === PLAIN };
   }));
   const live = useLiveTools() ?? NO_TOOLS;
   const files = useMemo(() => changedFiles(messages, live), [messages, live]);
@@ -333,7 +335,7 @@ const Nothing = ({ icon, title, children, className }: { icon: ReactNode; title:
 
 const EMPTY_CONTEXT_FOLDERS: ContextFolder[] = [];
 
-/** Folders outside the project that Gemini may read, never write to. */
+/** Folders outside the project: Gemini reads them, and changes those the user opens for that. */
 function OtherFolders() {
   const { projectId, folders } = useApp(useShallow(s => {
     const p = s.projects.find(x => x.id === s.project);
@@ -344,10 +346,10 @@ function OtherFolders() {
   return (
     <section className="border-t border-line px-4 pt-3.5 pb-4">
       <h2 className="mb-1.5 flex min-h-6 items-center gap-2 text-sm font-semibold">
-        <span className="min-w-0 flex-1">Other folders Gemini may read</span>
+        <span className="min-w-0 flex-1">Other folders</span>
         {folders.length < MAX_CONTEXT_FOLDERS && <Button variant="ghost" className="btn-sm -mr-2" onClick={() => void addContextFolder(projectId)}><Plus size={13} aria-hidden="true" />Add</Button>}
       </h2>
-      {!folders.length ? <p className="text-sm text-muted">Shared code or documents outside this project. Gemini cannot change them.</p> : (
+      {!folders.length ? <p className="text-sm text-muted">Shared code or documents outside this project. Gemini only reads them, until you allow changes.</p> : (
         <ul className="-mx-2 flex flex-col">
           {folders.map(f => (
             <li key={f.id} className="group flex h-8 items-center gap-2.5 rounded-lg pr-0.5 pl-2 text-sm hover:bg-fill">
@@ -357,6 +359,10 @@ function OtherFolders() {
                 onClick={() => void openContextFolder(projectId, f.id)}><FolderOpen size={13} aria-hidden="true" /></IconButton>
               <IconButton label={`Remove ${f.name}`} tipSide="left" className="size-7 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100 hover:text-bad"
                 onClick={() => void removeContextFolder(projectId, f.id)}><X size={13} aria-hidden="true" /></IconButton>
+              <Tip label={f.write ? 'Gemini may change files and run commands here, and asks as it does in the project. Click for read only.' : 'Gemini only reads here. Click to let it change files and run commands too.'}>
+                <button type="button" aria-pressed={!!f.write} aria-label={`Gemini may change ${f.name}`} onClick={() => void writeContextFolder(projectId, f.id, !f.write)}
+                  className={cx('shrink-0 rounded-md px-1.5 py-0.5 text-xs hover:underline', f.write ? 'font-medium text-text' : 'text-muted')}>{f.write ? 'May change' : 'Read only'}</button>
+              </Tip>
             </li>
           ))}
         </ul>
@@ -377,20 +383,12 @@ function ViewBar({ onBack, back = 'Back', children }: { onBack: () => void; back
 
 /** A project file, read-only, in the widened panel. */
 function FileView({ f }: { f: NonNullable<ReturnType<typeof useApp.getState>['panelFile']> }) {
-  const wrap = useApp(s => s.wrap);
   // Opened at a line (from a check's output): that line is marked and scrolled into view.
-  const at = useMemo(() => {
-    if (!f.line || f.loading) return null;
-    const lines = f.text.split('\n');
-    if (f.line > lines.length) return null;
-    return { before: lines.slice(0, f.line - 1).map(l => `${l}\n`).join(''), line: lines[f.line - 1], after: lines.slice(f.line).map(l => `\n${l}`).join('').replace(/^\n/, '') };
-  }, [f.text, f.line, f.loading]);
+  const at = !!f.line && !f.loading && f.line <= f.text.split('\n').length;
   // A line asked for is a line of the text. Otherwise the file shows as what it is, with its text at hand.
   const [source, setSource] = useState(false);
   const view = f.loading || f.line ? null : documentView(f.path, f);
   const shown = source ? null : view;
-  const target = useRef<HTMLSpanElement>(null);
-  useLayoutEffect(() => { target.current?.scrollIntoView({ block: 'center' }); }, [at]);
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <ViewBar back={f.check ? 'Back to the check' : 'Back'} onBack={() => void (f.check ? openCheck(f.check) : openFile(null))}>
@@ -409,9 +407,7 @@ function FileView({ f }: { f: NonNullable<ReturnType<typeof useApp.getState>['pa
         {f.loading ? <p className="px-4 py-3 text-sm text-muted">Reading</p> : shown ?? (
           <>
             {f.line && !at && <p className="px-4 pt-3 text-xs text-muted">{f.truncated ? `Line ${f.line} is past the part shown.` : `The file has no line ${f.line} now.`}</p>}
-            <pre className={cx('px-4 py-3 font-mono text-[12.5px] leading-[1.55] text-text', wrap ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : 'w-max min-w-full whitespace-pre')}>
-              {at ? <>{at.before}<span ref={target} className="-mx-4 block bg-(--find) px-4">{at.line || ' '}</span>{at.after}</> : f.text}
-            </pre>
+            {f.text ? <CommentableDiff file path={f.path} text={f.text} line={at ? f.line : undefined} /> : <p className="px-4 py-3 text-sm text-muted">This file is empty.</p>}
             {f.truncated && <p className="px-4 pb-3 text-xs text-muted">Only the first 256 KB is shown.</p>}
           </>
         )}
@@ -525,14 +521,22 @@ function AgentView({ a }: { a: AgentInfo }) {
   const agentChat = useApp(s => s.agentChat);
   const msgs = agentChat?.messages ?? [];
   const live = agentChat?.live ?? null;
-  const brief = msgs.find(m => m.role === 'user')?.text ?? a.task;
-  const replies = msgs.filter(m => m.role === 'gemini');
+  // Its task and each message of the user, with everything it did after that. The app's own messages in between are left out.
+  const parts: { text: string; replies: Message[] }[] = [];
+  for (const m of msgs) {
+    if (m.role === 'gemini') parts.at(-1)?.replies.push(m);
+    else if (!parts.length || m.said) parts.push({ text: m.text ?? '', replies: [] });
+  }
+  if (!parts.length) parts.push({ text: a.task, replies: [] });
+  const last = parts.at(-1)!;
   // While it runs, the last saved reply (if any) carries on live; before any is saved, a live one stands alone.
-  const turns: { m: Message; live: boolean }[] = replies.map((m, i) => {
-    const isLive = !!live && i === replies.length - 1 && msgs.at(-1)?.role === 'gemini';
-    return { m: isLive ? { ...m, ...live, tools: [...(m.tools ?? []), ...live.tools], blocks: live.blocks.length ? live.blocks : m.blocks } : m, live: isLive };
-  });
-  if (live && msgs.at(-1)?.role !== 'gemini') turns.push({ m: { role: 'gemini', ...live }, live: true });
+  if (live) {
+    const saved = last.replies.pop();
+    last.replies.push(saved ? { ...saved, ...live, tools: [...(saved.tools ?? []), ...live.tools], blocks: live.blocks.length ? live.blocks : saved.blocks } : { role: 'gemini', ...live });
+  }
+  // The replies to one message are one to the user. Between two of them, the task is not at its end either.
+  const more = !live && ACTIVE.includes(a.status);
+  const turns = parts.map(p => oneReply(p.replies, p === last && !!live, p === last && more));
   const st = threadState(a, useAsking().includes(a.handle));
   const again = goesOn(a);
   return (
@@ -546,13 +550,63 @@ function AgentView({ a }: { a: AgentInfo }) {
         {ACTIVE.includes(a.status) && a.status !== 'stopping' && <Button className="btn-sm shrink-0" onClick={() => void stopAgents(a.handle)}><Square size={11} fill="currentColor" />Stop</Button>}
         {again && <Button className="btn-sm shrink-0" onClick={() => void goOnAgent(a.handle)}><Play size={12} aria-hidden="true" />Continue</Button>}
       </ViewBar>
+      <CopyRow key={a.handle} a={a} />
+      <PullRows a={a} />
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-6">
-        <p className="mb-6 text-base whitespace-pre-wrap text-text-2"><span className="block text-xs text-muted">The task it was given</span>{brief}</p>
+        {parts.map((p, i) => (
+          <Fragment key={i}>
+            {i === 0 ? <p className="mb-6 text-base whitespace-pre-wrap text-text-2"><span className="block text-xs text-muted">The task it was given</span>{p.text}</p>
+              : <p data-said className="mt-6 mb-5 ml-auto w-fit max-w-[90%] rounded-[14px] rounded-br-[4px] bg-raised px-3 py-2 text-base break-words whitespace-pre-wrap">{p.text}</p>}
+            {turns[i] && <GeminiTurn key={agentChat?.id} m={turns[i]!} live={p === last && !!live} subagent progress={p === last && more} />}
+          </Fragment>
+        ))}
         {a.status === 'queued' && <p className="flex items-center gap-2.5 text-sm text-text-2"><StatusMark status="hold" />{forYou(a.waiting || 'Waiting for a free Gemini page')}</p>}
-        {turns.map((t, i) => <GeminiTurn key={`${agentChat?.id}:${i}`} m={t.m} live={t.live} subagent />)}
-        {!turns.length && a.result && <p className="text-sm whitespace-pre-wrap">{a.result}</p>}
+        {!turns.some(Boolean) && a.result && <p className="text-sm whitespace-pre-wrap">{a.result}</p>}
         {a.error && !ACTIVE.includes(a.status) && <p className="mt-2 flex items-start gap-2.5 text-sm"><StatusMark status="bad" className="mt-px" />{forYou(a.error)}</p>}
       </div>
+      <WriteToAgent key={a.handle} a={a} />
+    </div>
+  );
+}
+
+/** What was written to a subagent and not sent, by chat and handle, for as long as the window is open. */
+const written = new Map<string, string>();
+
+/** The user's own message to the subagent on show. What it has not read yet can be taken back. */
+function WriteToAgent({ a }: { a: AgentInfo }) {
+  const { chat, enterOn } = useApp(useShallow(s => ({ chat: s.chat, enterOn: s.enterSends })));
+  const place = `${chat}/${a.handle}`;
+  const [text, setText] = useState(() => written.get(place) ?? '');
+  const box = useRef<HTMLTextAreaElement>(null);
+  const write = (t: string) => { setText(t); if (t) written.set(place, t); else written.delete(place); };
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 160)}px`; }
+  }, [text]);
+  const send = async () => { const t = text; if (t.trim() && await writeToAgent(a.handle, t) && written.get(place) === t) write(''); };
+  const hint = a.paused ? 'It reads this when you press Continue' : a.status === 'running' ? 'It reads this with its next step' : a.status === 'queued' ? 'It starts with this too' : 'It goes on with this';
+  return (
+    <div className="shrink-0 border-t border-line px-4 py-3">
+      {!!a.said?.length && (
+        <ul aria-label="Not read yet" className="mb-2 flex flex-col gap-1">
+          {a.said.map(s => (
+            <li key={s.id} className="flex items-center gap-2 text-sm">
+              <CornerDownRight size={13} className="shrink-0 text-muted" aria-hidden="true" />
+              <Tip label={s.text}><span className="min-w-0 flex-1 truncate text-text">{s.text}</span></Tip>
+              <span className="shrink-0 text-xs text-muted">Not read yet</span>
+              <IconButton label="Take it back" className="size-7" onClick={() => void unwriteToAgent(a.handle, s.id)}><X size={13} /></IconButton>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form className="flex items-end gap-1.5" onSubmit={e => { e.preventDefault(); void send(); }}>
+        <label htmlFor="to-agent" className="sr-only">Message to this subagent</label>
+        <textarea id="to-agent" ref={box} rows={1} value={text} maxLength={20_000} disabled={a.status === 'stopping'} onChange={e => write(e.target.value)}
+          onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && enterSends({ ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey }, enterOn)) { e.preventDefault(); void send(); } }}
+          placeholder={a.status === 'stopping' ? 'It is stopping' : `Write to it. ${hint}`}
+          className="min-h-8 min-w-0 flex-1 resize-none rounded-lg border border-line-2 bg-surface px-2.5 py-[5px] text-sm leading-5 text-text outline-none placeholder:text-muted focus:border-accent disabled:opacity-60" />
+        <IconButton type="submit" label={`Send. ${hint}`} disabled={!text.trim() || a.status === 'stopping'}><ArrowUp size={15} /></IconButton>
+      </form>
     </div>
   );
 }
@@ -568,12 +622,12 @@ function Overview({ workspace }: { workspace: Workspace }) {
       {/* Each section is there only while it has something to show; without any, the line below says what comes here. */}
       <div className="peer">
         <Safe what="queue"><UpNext /></Safe>
-        <IfDeveloper><Safe what="harness run"><HarnessSection /></Safe></IfDeveloper>
+        <IfDeveloper><Safe what="harness run"><Suspense fallback={null}><HarnessSection /></Suspense></Safe></IfDeveloper>
         <Safe what="plan"><Plan /></Safe>
         <Safe what="subagents list"><Agents /></Safe>
         <Safe what="list of changes"><ChangesSection workspace={workspace} /></Safe>
         <GitTrouble className="border-t border-line px-4 py-3.5 first:border-t-0" />
-        {git?.repo && <Safe key={`pr:${place}`} what="pull request"><PullRequestSection git={git} workspace={workspace} /></Safe>}
+        {git?.repo && <Safe key={`pr:${place}`} what="pull request"><Suspense fallback={null}><PullRequestSection git={git} workspace={workspace} /></Suspense></Safe>}
       </div>
       <Nothing className="hidden peer-empty:flex" icon={<StatusMark status="todo" size={20} />} title="Nothing here yet">Gemini's plan, its subagents and the files it changes show here while it works.</Nothing>
     </div>
@@ -663,7 +717,7 @@ export function Panel() {
       <Safe what="tabs"><Tabs over={over} /></Safe>
       {over ? (
         <Safe key={view} what="view">
-          {file ? <FileView f={file} /> : agent ? <AgentView a={agent} /> : command ? <CommandView c={command} /> : check ? <CheckView c={check} result={checkResult} /> : <HarnessView />}
+          {file ? <FileView f={file} /> : agent ? <AgentView a={agent} /> : command ? <CommandView c={command} /> : check ? <CheckView c={check} result={checkResult} /> : <Suspense fallback={null}><HarnessView /></Suspense>}
         </Safe>
       ) : (
         <Safe key={tab} what="panel">{tab === 'changes' ? <Changes workspace={workspace} /> : tab === 'files' ? <FilesTab key={workspaceKey(workspace)} workspace={workspace} /> : <Overview workspace={workspace} />}</Safe>

@@ -19,8 +19,10 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+pub(crate) mod copy;
 pub(crate) mod order;
 pub(crate) mod proposal;
+pub(crate) mod words;
 
 /// The tools the parent chat uses. Allowed in every mode: a subagent works in the parent's mode,
 /// so starting one gains nothing the parent does not have.
@@ -52,9 +54,9 @@ const WAIT_RESULT_BYTES: usize = 1 << 20;
 /// At the usage limit jobs wait for Gemini's reset with the queued messages (`interaction::holding`).
 /// When Gemini does not say when that is, a job is tried again after this long.
 const QUOTA_PAUSE: Duration = Duration::from_secs(30 * 60);
-/// Free physical memory needed to open a subagent page: a busy page measured about 400 MB commit
-/// and 550 MB after a turn.
-const MIN_FREE_MB: u64 = 600;
+/// Free physical memory needed to start a subagent turn: with the Zero-Angular hollow host,
+/// parallel subagents share the single hollow process and add minimal RAM overhead.
+const MIN_FREE_MB: u64 = 150;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -125,6 +127,15 @@ pub struct Job {
     /// How the reply was asked for that started it: its news goes to the parent chat the same way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     asked: Option<chat::interaction::Config>,
+    /// The pull requests it worked on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pulls: Vec<crate::git::prs::links::Link>,
+    /// What the user wrote to it and it read, for the chat that hears of its result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    heard: Vec<String>,
+    /// What the user wrote to it and it has not read yet (words.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    said: Vec<words::Said>,
     /// A prompt of it was given to Gemini, so it may have reached Gemini: never sent again.
     #[serde(default)]
     pub sent: bool,
@@ -139,6 +150,12 @@ pub struct Job {
     /// The parent turn that started it: the same call again in that turn is this job.
     #[serde(skip)]
     turn: u64,
+    /// What its next reply has to settle: the user's SubagentStop hooks are not satisfied, or its changes clash. And how
+    /// often it was sent back.
+    #[serde(skip)]
+    back: Option<String>,
+    #[serde(skip)]
+    sent_back: u32,
     /// Asked to stop: it ends as cancelled.
     #[serde(skip)]
     cancel: bool,
@@ -157,9 +174,14 @@ pub struct Job {
     /// After an error it does not go on before this time.
     #[serde(skip)]
     rest: Option<Instant>,
-    /// The files its recorded steps created or changed.
+    /// The files its recorded steps created or changed, and those that came back from its copy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     files: Vec<String>,
+    /// Gemini said that it changes no file, so it needs no copy (copy.rs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reads_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy: Option<copy::Fate>,
     /// Its chat is paused.
     #[serde(skip)]
     held: bool,
@@ -202,10 +224,10 @@ const NOT_SET_UP: &str = "Subagents need the stable address with its subagent en
 impl Job {
     /// A new one that waits for its turn.
     fn queued(handle: String, parent: &str, project: &str, brief: String, permission: Permission) -> Self {
-        Self { id: store::new_id(), handle, parent: parent.into(), project: project.into(), key: None, name: None, brief, definition: None, permission,
+        Self { pulls: vec![], heard: vec![], said: vec![], id: store::new_id(), handle, parent: parent.into(), project: project.into(), key: None, name: None, brief, definition: None, permission,
             mode: None, level: None, seen: None, status: Status::Queued, chat: None, result: None, error: None, steps: 0, recent: vec![],
             created: store::now(), started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false,
-            restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], held: false }
+            restartable: false, told: false, noted: false, turn: 0, back: None, sent_back: 0, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], reads_only: false, copy: None, held: false }
     }
 }
 
@@ -265,10 +287,10 @@ pub fn definitions() -> Value {
         {
             "name": "start_agent",
             "title": "Start subagent",
-            "description": "Only when the user asks for subagents or parallel work, or when a message says that this is the project's main conversation: start a subagent chat for the brief in this project. Work with independent parts is no such request: do it yourself. For more than three tasks or lengthy work, use propose_agents first. Give each a name of a few words that the user sees, such as Fix checkout. For a task that changes the same files as another subagent's or needs its result, set after to that one's handle: it starts when that one is done and gets its answer. Optional agent names a saved definition with instructions, defaults and a tool allowlist. The subagent does not see this chat. The result says how its answer reaches you. Explicit model and level override the definition's defaults. Optional key makes a repeated call return the same subagent.",
+            "description": "Only when the user asks for subagents or parallel work, or when a message says that this is the project's main conversation: start a subagent chat for the brief in this project. Work with independent parts is no such request: do it yourself. For more than three tasks or lengthy work, use propose_agents first. Give each a name of a few words that the user sees, such as Fix checkout. For a task that changes the same files as another subagent's or needs its result, set after to that one's handle: it starts when that one is done and gets its answer. Subagents that change files at the same time each work in a copy of the project, and the app brings their changes back when they finish. Set reads_only to true for one that only looks, such as a search or a review, so it needs no copy. Optional agent names a saved definition with instructions, defaults and a tool allowlist. The subagent does not see this chat. The result says how its answer reaches you. Explicit model and level override the definition's defaults. Optional key makes a repeated call return the same subagent.",
             "inputSchema": { "type": "object", "required": ["brief"], "properties": {
                 "brief": { "type": "string" }, "name": { "type": "string" }, "agent": { "type": "string" }, "model": { "type": "string" }, "level": { "type": "string" }, "key": { "type": "string" },
-                "after": { "type": "array", "items": { "type": "string" } } } },
+                "after": { "type": "array", "items": { "type": "string" } }, "reads_only": { "type": "boolean" } } },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         },
         proposal::definition(),
@@ -322,17 +344,44 @@ pub fn load(path: PathBuf) -> Result<(), String> {
 
 pub fn init(app: &AppHandle) {
     if !enabled() { return; }
+    tauri::async_runtime::spawn(copy::sweep());
     tauri::async_runtime::spawn(run(app.clone()));
+}
+
+/// Earliest scheduled wakeup for paused models or resting retries, capped at 15 s.
+fn next_wakeup() -> Duration {
+    let now = Instant::now();
+    let max_wait = Duration::from_secs(15);
+    let mut best = max_wait;
+    for until in PAUSED.lock().unwrap().values() {
+        if let Some(rem) = until.checked_duration_since(now) {
+            best = best.min(rem);
+        } else {
+            return Duration::from_millis(50);
+        }
+    }
+    for j in &JOBS.lock().unwrap().list {
+        if j.status == Status::Queued {
+            if let Some(until) = j.rest {
+                if let Some(rem) = until.checked_duration_since(now) {
+                    best = best.min(rem);
+                } else {
+                    return Duration::from_millis(50);
+                }
+            }
+        }
+    }
+    best.max(Duration::from_millis(50))
 }
 
 /// Start queued jobs as pages come free.
 pub(crate) async fn run(app: AppHandle) {
     loop {
         dispatch(&app);
-        // A paused model, a page coming free or memory are re-checked now and then too.
+        // Wake immediately on WAKE or at the exact next retry/pause boundary (max 15 s).
         tokio::select! {
             _ = WAKE.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+            _ = tokio::time::sleep(next_wakeup()) => {}
         }
     }
 }
@@ -401,8 +450,16 @@ fn changed() {
 fn emit(job: &Job) {
     changed();
     if let Some(app) = chat::app() {
-        let _ = app.emit("agent", json!({ "parent": job.parent, "agent": describe(job, false) }));
+        let _ = app.emit("agent", json!({ "parent": job.parent, "agent": seen(job, false) }));
     }
+}
+
+/// As the window shows it: also with what the user wrote and it has not read yet.
+fn seen(j: &Job, full: bool) -> Value {
+    let mut v = describe(j, full);
+    if !j.said.is_empty() { v["said"] = json!(j.said); }
+    if !j.pulls.is_empty() { v["pulls"] = json!(j.pulls); }
+    v
 }
 
 fn title(brief: &str) -> String {
@@ -436,6 +493,7 @@ fn describe(j: &Job, full: bool) -> Value {
     if let Some(e) = &j.error { v["error"] = json!(e); }
     if j.paused || (j.held && j.status.active()) { v["paused"] = json!(true); }
     if j.looked { v["looked"] = json!(true); }
+    if let Some(copy) = copy::shown(j) { v["copy"] = json!(copy); }
     if full {
         if let Some(r) = &j.result { v["result"] = json!(r); }
     }
@@ -596,7 +654,7 @@ fn start(info: &chat::RunInfo, turn: u64, args: &Value) -> Result<Value, String>
     let after = order::after_arg(args, &g, &info.chat)?;
     let definition = name.zip(definition).map(|(name, d)| SelectedAgent { name: name.into(), body: d.body, tools: d.tools });
     let job = Job { key, name: called, definition, mode, level, after, held: g.held.contains(&info.chat), turn, asked: Some(info.config.clone()),
-                    ..Job::queued(format!("agent-{}", g.next_number(&info.chat)), &info.chat, &info.project_id, brief, info.permission) };
+                    reads_only: args["reads_only"] == true, ..Job::queued(format!("agent-{}", g.next_number(&info.chat)), &info.chat, &info.project_id, brief, info.permission) };
     let ahead = g.list.iter().filter(|j| j.status == Status::Queued).count();
     g.add(vec![job.clone()])?;
     drop(g);
@@ -774,7 +832,7 @@ pub fn agents_cancel(chat: String, handle: Option<String>) -> Result<(), String>
 pub fn agents_list(chat: String) -> Value {
     let g = JOBS.lock().unwrap();
     json!(g.list.iter().filter(|j| j.parent == chat).map(|j| {
-        let mut v = describe(j, true);
+        let mut v = seen(j, true);
         v["chat"] = json!(j.chat);
         v
     }).collect::<Vec<_>>())
@@ -838,12 +896,14 @@ pub fn progress(job: &str, ev: &Value) {
     let Some(j) = g.list.iter_mut().find(|j| j.id == job) else { return };
     j.steps += 1;
     let name: String = ev["name"].as_str().unwrap_or("").chars().take(80).collect();
-    let what = ["path", "cmd"].iter().find_map(|k| ev["args"][*k].as_str()).map(|s| {
+    let files = (ev["name"] == "edit_file" && ev["args"]["files"].is_array()).then(|| crate::tools::changes::names(&ev["args"]));
+    let what = files.as_deref().or_else(|| ["path", "cmd"].iter().find_map(|k| ev["args"][*k].as_str())).map(|s| {
         let s: String = s.chars().take(60).collect();
         format!(" {s}")
     }).unwrap_or_default();
     let ok = if ev["ok"] == true { "" } else { " (failed)" };
     let summary: String = ev["summary"].as_str().unwrap_or("").chars().take(160).collect();
+    for link in chat::pulls_of(ev) { if !j.pulls.contains(&link) { j.pulls.push(link); } }
     j.recent.push(format!("{name}{what}: {summary}{ok}"));
     if j.recent.len() > RECENT { j.recent.remove(0); }
     emit(j);
@@ -862,7 +922,14 @@ fn recorded(j: &Job) -> String {
         format!("files created or changed with the file tools: {}{}", j.files.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", "),
             if more > 0 { format!(" and {more} more") } else { String::new() })
     };
-    format!("Recorded by the app: {} tool steps; {files}. Where its answer says something else, this record is right.", j.steps)
+    let mut text = format!("Recorded by the app: {} tool steps; {files}. Where its answer says something else, this record is right.", j.steps);
+    if let Some(copy) = copy::recorded(j) { text.push_str(&format!("\n{copy}")); }
+    if !j.pulls.is_empty() { text.push_str(&format!("\nPull requests it worked on: {}", j.pulls.iter().map(|p| p.url()).collect::<Vec<_>>().join(" "))); }
+    if !j.heard.is_empty() {
+        let newest = &j.heard[j.heard.len().saturating_sub(5)..];
+        text.push_str(&format!("\nThe user wrote to it directly, and that counts more than the task you gave it: {}", newest.iter().map(|w| format!("\"{}\"", one_line(w, 300))).collect::<Vec<_>>().join(" ")));
+    }
+    text
 }
 
 /// The name of a job's news in the chat's list of what Gemini has not read (shell.rs `tell`).
@@ -915,7 +982,7 @@ fn again(j: &mut Job, now: Option<Permission>) {
     j.permission = [Some(j.permission), now].into_iter().flatten().min_by_key(|p| p.rank()).unwrap_or(Permission::Ask);
     (j.status, j.error, j.result, j.finished, j.told, j.noted) = (Status::Queued, None, None, None, false, false);
     (j.turn, j.cancel, j.restartable, j.again, j.paused, j.held, j.looked) = (0, false, false, true, false, false, false);
-    (j.idle, j.rest, j.started) = (0, None, None);
+    (j.idle, j.rest, j.started, j.sent_back) = (0, None, None, 0);
     // One from before the app kept how its chat was asked.
     if j.asked.is_none() { j.asked = Some(chat::interaction::Config::of(j.mode.clone(), j.level.clone(), now)); }
 }
@@ -945,7 +1012,7 @@ fn go_on(parent: &str, handle: &str) -> Result<(), String> {
 pub(crate) fn limit_off() {
     let waiting: Vec<String> = JOBS.lock().unwrap().list.iter().filter(|j| j.status == Status::Queued && j.limited).map(|j| j.id.clone()).collect();
     for id in waiting {
-        finished(&id, Outcome { blocks: Value::Null, error: Some(format!("{}it cut this subagent off.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: true, seen: None });
+        finished(&id, Outcome { blocks: Value::Null, error: Some(format!("{}it cut this subagent off.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: true, seen: None }, None);
     }
 }
 
@@ -976,8 +1043,34 @@ fn next(work: &chat::Work, failed: bool, idle: u32) -> Next {
     if idle < IDLE { Next::GoesOn(idle) } else { Next::Unfinished }
 }
 
+/// Where a subagent's own replies leave its task. `failed`: the last one ended with an error.
+fn outlook(j: &Job, work: &chat::Work, failed: bool) -> Next {
+    // One that may use no tool at all has no steps to run out of.
+    let toolless = j.definition.as_ref().is_some_and(|d| d.tools.as_ref().is_some_and(Vec::is_empty));
+    if toolless && !failed { Next::Done } else { next(work, failed, j.idle) }
+}
+
+/// Its type, for the user's hooks.
+pub(crate) fn agent_name(job: &str) -> String {
+    JOBS.lock().unwrap().list.iter().find(|j| j.id == job).and_then(|j| j.definition.as_ref()).map_or_else(|| "general".into(), |d| d.name.clone())
+}
+
+/// The user's SubagentStop hooks look at a result before the app takes it. Some: what they have against it.
+pub(crate) async fn hooks_say(job: &str, scope: &crate::hooks::Scope, o: &Outcome) -> Option<String> {
+    if o.error.is_some() || o.stopped || o.crashed { return None; }
+    let work = store::glance(&scope.chat, |c| chat::work(&c.messages)).unwrap_or_default();
+    let sent_back = JOBS.lock().unwrap().list.iter().find(|j| j.id == job)
+        .filter(|j| !j.cancel && outlook(j, &work, false) == Next::Done).map(|j| j.sent_back)?;
+    let ended = crate::hooks::Ended { status: "finished", answer: blocks_text(&o.blocks), sent_back };
+    crate::hooks::subagent_stop(scope, &agent_name(job), &ended).await
+}
+
+/// Why a finished subagent has to go on: what the user's hooks have against its result, or its changes `clash` with the
+/// project (copy.rs).
+pub(crate) struct Back { pub text: String, pub clash: bool }
+
 /// A subagent's turn ended: save its result before anyone can read that it finished.
-pub fn finished(job: &str, o: Outcome) {
+pub(crate) fn finished(job: &str, o: Outcome, back: Option<Back>) {
     let mut deleted_chat = None;
     let place = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).map(|j| (j.project.clone(), j.parent.clone()));
     let own = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).and_then(|j| j.chat.clone());
@@ -997,10 +1090,11 @@ pub fn finished(job: &str, o: Outcome) {
         let j = &mut g.list[i];
         if o.seen.is_some() { j.seen = o.seen; }
         j.sent |= o.sent;
-        // One that may use no tool at all has no steps to run out of.
-        let toolless = j.definition.as_ref().is_some_and(|d| d.tools.as_ref().is_some_and(Vec::is_empty));
-        let next = if toolless && o.error.is_none() { Next::Done } else { next(&work, o.error.is_some(), j.idle) };
-        j.files = work.files;
+        let next = outlook(j, &work, o.error.is_some());
+        (j.files, j.heard, j.pulls) = (work.files, work.said, work.pulls);
+        // Commands change files too: what came back from its copy is all of it.
+        let came = j.copy.as_ref().and_then(|f| f.came.clone()).unwrap_or_default();
+        for file in came { if !j.files.contains(&file) { j.files.push(file); } }
         let text = blocks_text(&o.blocks);
         let held = g.held.contains(&g.list[i].parent);
         let j = &mut g.list[i];
@@ -1042,6 +1136,11 @@ pub fn finished(job: &str, o: Outcome) {
                 if !j.cancel { j.error = Some(error.unwrap_or_else(|| "Stopped before it finished.".into())); }
                 j.result = (!text.is_empty()).then(|| cut(text));
             }
+            // The user wrote to it while it finished: it goes on with that.
+            error if !j.said.is_empty() && can && !limit && (back.is_none() || error.is_some()) => {
+                j.rest = error.as_ref().map(|_| Instant::now() + REST);
+                (j.status, j.again, j.idle) = (Status::Queued, true, u32::from(next == Next::Done));
+            }
             Some(e) => {
                 j.status = Status::Failed;
                 j.error = Some(e);
@@ -1055,10 +1154,21 @@ pub fn finished(job: &str, o: Outcome) {
                 });
                 j.result = Some(cut(text));
             }
+            None if back.is_some() && can && j.sent_back < crate::hooks::SENT_BACK => {
+                log::add(format!("agents: {} was sent back", j.handle));
+                (j.status, j.again) = (Status::Queued, true);
+                j.back = back.map(|b| if b.clash { b.text } else { format!("{SENT_BACK}\n\n{}", b.text) });
+                j.sent_back += 1;
+            }
             None => {
                 j.status = Status::Done;
                 // Without a plan the last reply can be a word about the ones before it, which have the answer.
-                let text = if work.open.is_none() && !answers.is_empty() { answers + "\n\n" + &text } else { text };
+                let mut text = if work.open.is_none() && !answers.is_empty() { answers + "\n\n" + &text } else { text };
+                match back {
+                    Some(b) if b.clash => copy::gave_up(j),
+                    Some(b) => text.push_str(&format!("\n\n(From the app: the user's SubagentStop hook is still not satisfied with this result.)\n{}", b.text)),
+                    None => {}
+                }
                 j.result = Some(cut(text));
             }
         }
@@ -1071,8 +1181,18 @@ pub fn finished(job: &str, o: Outcome) {
             g.list[i].error = Some(e);
         }
         let turn = g.list[i].turn;
-        let others = asks || g.list.iter().any(|j| j.parent == parent && j.turn == turn && j.status.active());
+        // Only hold this finished report for siblings actively running or queued to run soon;
+        // never stall 180 s waiting on a sibling that is paused by the user or waiting on a usage limit.
+        let others = asks
+            || g.list.iter().any(|j| {
+                j.parent == parent
+                    && j.turn == turn
+                    && j.status.active()
+                    && !j.held
+                    && !j.limited
+            });
         report(&mut g.list[i], root.as_deref(), others);
+        copy::after_end(&g.list[i]);
         emit(&g.list[i]);
     }
     if let Some(c) = deleted_chat {
@@ -1115,6 +1235,11 @@ pub fn blocks_text(blocks: &Value) -> String {
             "math" => format!("$$\n{}\n$$", b["s"].as_str().unwrap_or("")),
             "quote" => if b["blocks"].is_array() { blocks_text(&b["blocks"]).lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n") } else { format!("> {}", spans(&b["c"])) },
             "hr" => "---".into(),
+            // A question with its answers to choose from. Suggestions alone say nothing about the task.
+            "next" => match b["message"].as_str().filter(|m| !m.is_empty()) {
+                Some(message) => std::iter::once(message.to_owned()).chain(b["items"].as_array().into_iter().flatten().filter_map(|i| Some(format!("- {}", i["label"].as_str()?)))).collect::<Vec<_>>().join("\n"),
+                None => continue,
+            },
             // A nested list comes back indented under its item, so the Markdown keeps the outline.
             t @ ("ul" | "ol") => b["items"].as_array().into_iter().flatten().enumerate().map(|(i, item)| {
                 let mark = if t == "ul" { "- ".to_string() } else { format!("{}. ", b["start"].as_u64().unwrap_or(1) + i as u64) };
@@ -1184,12 +1309,16 @@ Settle ordinary choices from context and return a decision that is not yours to 
 The app knows only by update_plan whether your task is finished. Call it first with the steps of the task and keep it current. \
 When everything is done and checked, make update_plan with every step completed your last tool call, then reply. Never complete a step that is not done. \
 One reply has only about ten rounds of tool calls, so send independent calls together in one round. \
-If they run out, leave the open steps open and stop there: the app lets you go on with new ones. \
-End with the files you changed, the checks you ran with their results, and what is unfinished.)";
+If they run out, leave the open steps open and stop with one short line: the app lets you go on with new ones, and that chat gets \
+only your last reply. Once every step is completed, that reply gives the whole result: what you found, the files you changed, the checks \
+you ran with their results, and what is unfinished.)";
 
 const GO_ON: &str = "Go on with your task from where it stopped. The app has no record that it is finished, and this reply has new tool calls. \
 First call update_plan with all steps of the task and where each stands. Do not repeat steps that ran. \
-When everything is done and checked, make update_plan with every step completed your last tool call, then answer for the whole task, not only for this reply.";
+When everything is done and checked, make update_plan with every step completed your last tool call, then answer for the whole task, not only for this reply: that chat gets this answer alone.";
+/// For one whose result the user's own hook did not take.
+const SENT_BACK: &str = "The user set up a hook that looks at your result, and it is not satisfied: what it says stands below. Settle that within your task. \
+Then make update_plan with every step completed your last tool call and answer for the whole task, not only for this reply: that chat gets this answer alone.";
 /// For a subagent that starts over in a new chat.
 const TRIED: &str = "\n(An earlier try of this task was interrupted, and its chat cannot go on. Check which steps it already did before you repeat one.)";
 
@@ -1263,18 +1392,35 @@ fn dispatch(app: &AppHandle) {
             set_waiting(&job.id, why);
             continue;
         }
-        let worker = Worker { job: job.id.clone(), handle: job.handle.clone(), parent: job.parent.clone(),
-            tools: job.definition.as_ref().and_then(|definition| definition.tools.clone()) };
+        let said = words::waiting(&job).filter(|_| job.back.is_none());
         // An interrupted one goes on in its own chat, unless nobody knows whether its message arrived there.
         let own = job.chat.as_deref().filter(|_| job.again).and_then(store::chat).filter(chat::can_go_on).map(|c| c.id);
-        let text = if own.is_some() { GO_ON.into() } else { job.brief.clone() };
+        let (copy, shared) = match copy::place(&job, own.is_some(), n) {
+            copy::Place::Project(shared) => (None, shared),
+            copy::Place::Copy(copy) => (Some(copy), None),
+            copy::Place::Wait(why) => { set_waiting(&job.id, why); continue; }
+        };
+        let worker = Worker { copy: copy.clone(), job: job.id.clone(), handle: job.handle.clone(), parent: job.parent.clone(), said: said.as_ref().map_or(0, |(_, n)| *n),
+            tools: job.definition.as_ref().and_then(|definition| definition.tools.clone()) };
+        let text = match (&job.back, &said) {
+            (Some(back), _) => back.clone(),
+            (None, Some((words, _))) if own.is_some() => words.clone(),
+            (None, Some((words, _))) => format!("{}\n\nThe user adds:\n{words}", job.brief),
+            (None, None) if own.is_some() => GO_ON.into(),
+            (None, None) => job.brief.clone(),
+        };
         let t = NewTurn { chat: own.clone(), project: job.project.clone(), text, files: vec![], media: vec![], mode: job.mode.clone(),
                           level: job.level.clone(), permission: job.permission, worker: Some(worker), confirmed_media: None, resend: None };
         match chat::start_turn(app, t, Pick::Worker(n)) {
             Ok(started) => {
+                let came_back = copy.is_none() && job.copy.as_ref().is_some_and(|f| f.came.is_some());
+                copy::started(&job.id, shared);
                 let mut note = worker_instructions(job.definition.as_ref());
+                if job.reads_only { note.push_str("\n("); note.push_str(copy::ONLY_READS); note.push(')'); }
+                if let Some(copy) = &copy { note.push_str(&copy::told(copy)); } else if own.is_some() && came_back { note.push_str(copy::BACK); }
                 if job.again && own.is_none() && job.sent { note.push_str(TRIED); }
                 if own.is_none() { note.push_str(&order::earlier(&job).unwrap_or_default()); }
+                if own.is_some() && said.is_some() { note.push_str(words::FROM_USER); }
                 tauri::async_runtime::spawn(chat::drive(app.clone(), started, Some(note)));
                 // The message box shows whether a message can go out beside the subagents that work now.
                 chat::interaction::queue_changed(app);
@@ -1282,10 +1428,11 @@ fn dispatch(app: &AppHandle) {
             Err(Refused::Wait(why)) => set_waiting(&job.id, why),
             // Its parent chat hears of it as of any that failed.
             Err(Refused::Fail(e)) => if JOBS.lock().unwrap().list.iter().any(|j| j.id == job.id && j.status == Status::Queued) {
-                finished(&job.id, Outcome { blocks: Value::Null, error: Some(e), stopped: false, sent: false, crashed: false, seen: None });
+                finished(&job.id, Outcome { blocks: Value::Null, error: Some(e), stopped: false, sent: false, crashed: false, seen: None }, None);
             },
         }
     }
+    copy::tidy();
 }
 
 /// A dispatcher snapshot may precede a change to the parent's permission, or the user's Pause.
@@ -1304,8 +1451,8 @@ pub fn restrict(parent: &str, permission: Permission) {
 }
 
 /// Called under RUN. Cancellation and deletion cannot slip between creating the chat,
-/// persisting the running marker and registering the turn.
-pub fn claim<T>(id: &str, create: impl FnOnce() -> Result<(String, T), String>) -> Result<(String, T), String> {
+/// persisting the running marker and registering the turn. `said`: how many of the user's messages the turn starts with.
+pub fn claim<T>(id: &str, said: usize, create: impl FnOnce() -> Result<(String, T), String>) -> Result<(String, T), String> {
     let mut g = JOBS.lock().unwrap();
     let i = g.list.iter().position(|j| j.id == id && j.status == Status::Queued)
         .ok_or("This subagent is no longer queued.")?;
@@ -1313,9 +1460,12 @@ pub fn claim<T>(id: &str, create: impl FnOnce() -> Result<(String, T), String>) 
     let before = g.list[i].chat.replace(chat.clone());
     g.list[i].status = Status::Running;
     g.list[i].started.get_or_insert(store::now());
+    let back = g.list[i].back.take();
+    let unread = g.list[i].said.clone();
+    g.list[i].said.drain(..said.min(unread.len()));
     (g.list[i].waiting, g.list[i].limited) = (None, false);
     if let Err(e) = save(&g) {
-        g.list[i].status = Status::Queued;
+        (g.list[i].status, g.list[i].back, g.list[i].said) = (Status::Queued, back, unread);
         let new = before.as_ref() != Some(&chat);
         g.list[i].chat = before;
         // On a full disk this fails too: the empty chat then stays, and the app goes on.
@@ -1358,7 +1508,7 @@ pub(crate) fn test_start(app: &AppHandle, parent: &str, project: &str, brief: &s
         g.list.push(Job { id: id.clone(), handle: "agent-1".into(), parent: parent.into(), project: project.into(), key: None, name: None,
             brief: brief.into(), definition: None, permission, mode: Some(mode.into()), level: None, seen: None,
             status: Status::Queued, chat: None, result: None, error: None, steps: 0, recent: vec![], created: store::now(),
-            started: None, finished: None, after: vec![], paused: false, looked: false, asked: Some(chat::interaction::Config::of(Some(mode.into()), None, Some(permission))), sent: false, restartable: false, told: false, noted: false, turn: 0, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], held: false });
+            started: None, finished: None, after: vec![], paused: false, looked: false, asked: Some(chat::interaction::Config::of(Some(mode.into()), None, Some(permission))), pulls: vec![], heard: vec![], said: vec![], sent: false, restartable: false, told: false, noted: false, turn: 0, back: None, sent_back: 0, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], reads_only: false, copy: None, held: false });
     }
     dispatch(app);
     id
@@ -1370,7 +1520,7 @@ pub(crate) fn test_add(like: &str, handle: &str, brief: &str) -> String {
     let mut g = JOBS.lock().unwrap();
     let first = g.list.iter().find(|j| j.id == like).unwrap().clone();
     let id = format!("{}/{handle}", first.parent);
-    g.list.push(Job { id: id.clone(), handle: handle.into(), brief: brief.into(), status: Status::Queued, chat: None, waiting: None, ..first });
+    g.list.push(Job { id: id.clone(), handle: handle.into(), brief: brief.into(), status: Status::Queued, chat: None, waiting: None, error: None, finished: None, cancel: false, ..first });
     id
 }
 
@@ -1419,6 +1569,10 @@ pub(crate) fn test_look(parent: &str, handle: &str) { order::look(parent, handle
 pub(crate) fn test_job(id: &str) -> Option<Job> {
     JOBS.lock().unwrap().list.iter().find(|j| j.id == id).cloned()
 }
+
+/// Tests only: `job` was started with reads_only.
+#[cfg(test)]
+pub(crate) fn test_only_reads(id: &str) { JOBS.lock().unwrap().list.iter_mut().find(|j| j.id == id).unwrap().reads_only = true; }
 
 /// Tests only: why a job is still queued.
 #[cfg(test)]
@@ -1502,9 +1656,9 @@ mod tests {
     }
 
     fn job(parent: &str, handle: &str, status: Status) -> Job {
-        Job { id: format!("{parent}/{handle}"), handle: handle.into(), parent: parent.into(), project: "p".into(), key: None, name: None, brief: "b".into(), definition: None,
+        Job { pulls: vec![], heard: vec![], said: vec![], back: None, sent_back: 0, id: format!("{parent}/{handle}"), handle: handle.into(), parent: parent.into(), project: "p".into(), key: None, name: None, brief: "b".into(), definition: None,
               permission: Permission::Ask, mode: None, level: None, seen: None, status, chat: None, result: None, error: None, steps: 0,
-              recent: vec![], created: 0, started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false, restartable: false, told: false, noted: false, turn: 1, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], held: false }
+              recent: vec![], created: 0, started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false, restartable: false, told: false, noted: false, turn: 1, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], reads_only: false, copy: None, held: false }
     }
 
     #[test]
@@ -1520,7 +1674,7 @@ mod tests {
     /// Its record decides, and no word of its answer goes in.
     #[test]
     fn a_subagent_is_done_when_its_plan_is_and_ends_unfinished_without_progress() {
-        let work = |open: Option<usize>, new: bool| chat::Work { open, total: 3, new, files: vec![] };
+        let work = |open: Option<usize>, new: bool| chat::Work { open, total: 3, new, files: vec![], said: vec![], pulls: vec![] };
         for (open, new, failed, idle, then) in [
             (Some(0), true, false, 0, Next::Done), (Some(0), false, false, 2, Next::Done),
             // Out of steps: it goes on as long as every reply brings something new.
@@ -1555,7 +1709,7 @@ mod tests {
         std::fs::write(dir.join("ordinary"), "").unwrap();
         *JOBS.lock().unwrap() = Jobs { path: Some(dir.join("ordinary/agents.json")), list: vec![queued], next: BTreeMap::new(), held: BTreeSet::new() };
         let mut child = None;
-        let dispatch = claim(&id, || {
+        let dispatch = claim(&id, 0, || {
             let chat = store::start_turn(None, &[], Some(&parent), &project.id, "child", messages(), None)?;
             child = Some(chat.clone());
             Ok((chat, ()))
@@ -1564,7 +1718,7 @@ mod tests {
         assert!(store::chat(&child.unwrap()).is_none());
         assert!(queued_with(&id, Permission::Ask));
         // The disk fills up in between, so removing the chat fails as well: still an ordinary error.
-        let dispatch = claim(&id, || {
+        let dispatch = claim(&id, 0, || {
             let chat = store::start_turn(None, &[], Some(&parent), &project.id, "child", messages(), None)?;
             store::refuse_saves_for_test(&history, true);
             Ok((chat, ()))
@@ -1602,13 +1756,13 @@ mod tests {
         assert_eq!(start(&info, 10, &args).unwrap()["agent"]["handle"], handle);
         assert!(queued_with(&id, Permission::Plan));
         cancel(&info.chat, &handle).unwrap();
-        assert!(claim::<()>(&id, || panic!("created a cancelled chat")).is_err());
+        assert!(claim::<()>(&id, 0, || panic!("created a cancelled chat")).is_err());
         let mut g = JOBS.lock().unwrap();
         g.list[1].status = Status::Running;
         g.list[1].cancel = true;
         let other = g.list[1].id.clone();
         drop(g);
-        finished(&other, Outcome { blocks: json!([]), error: None, stopped: false, crashed: false, sent: true, seen: None });
+        finished(&other, Outcome { blocks: json!([]), error: None, stopped: false, crashed: false, sent: true, seen: None }, None);
         assert_eq!(JOBS.lock().unwrap().list[1].status, Status::Cancelled);
         // Handles count up per chat and are not reused when a job leaves the history.
         assert_eq!((handle.as_str(), first["agent"]["handle"].as_str().unwrap()), ("agent-1", "agent-2"));
@@ -1671,12 +1825,12 @@ mod tests {
         let j = JOBS.lock().unwrap().list[0].clone();
         assert_eq!((j.steps, j.recent.len(), j.recent[4].as_str()), (7, RECENT, "read_file f6: 3 lines"));
         // A usage limit before any step requeues and pauses the model; one after a step does not.
-        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: false, seen: None });
+        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: false, seen: None }, None);
         assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Queued);
         assert!(PAUSED.lock().unwrap().contains_key(""));
         PAUSED.lock().unwrap().clear();
         JOBS.lock().unwrap().list[0].status = Status::Running;
-        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: true, seen: None });
+        finished("t1/agent-1", Outcome { blocks: json!([]), error: Some(format!("{}Limit resets at 5 PM.", chat::USAGE_LIMIT)), stopped: false, crashed: false, sent: true, seen: None }, None);
         assert_eq!(JOBS.lock().unwrap().list[0].status, Status::Failed, "work that already ran is not started again");
         // Notes name a finished job once; queued ones every time.
         let (n, ids) = note_for("t1", false);
@@ -1697,7 +1851,7 @@ mod tests {
         // A stopped run ends as cancelled only when it was cancelled.
         JOBS.lock().unwrap().list[0] = job("t1", "agent-1", Status::Running);
         JOBS.lock().unwrap().list[0].cancel = true;
-        finished("t1/agent-1", Outcome { blocks: json!([{ "t": "p", "c": [{ "s": "partial" }] }]), error: Some("Stopped.".into()), stopped: true, crashed: false, sent: true, seen: None });
+        finished("t1/agent-1", Outcome { blocks: json!([{ "t": "p", "c": [{ "s": "partial" }] }]), error: Some("Stopped.".into()), stopped: true, crashed: false, sent: true, seen: None }, None);
         let j = JOBS.lock().unwrap().list[0].clone();
         assert_eq!((j.status, j.result.as_deref()), (Status::Cancelled, Some("partial")));
         forget(|j| j.parent == "t1");

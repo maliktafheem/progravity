@@ -1,19 +1,28 @@
 // Lifecycle hooks (hooks.rs) & external local stdio MCP servers (mcp_client.rs) in Settings -> Instructions.
 import { useEffect, useState } from 'react';
-import type { ConfigReview, HooksConfigView, HookView, ProjectConfigName } from './tauri';
+import { ChevronRight } from 'lucide-react';
+import type { ConfigReview, HookMoment, HooksConfigView, ProjectConfigName } from './tauri';
 import { loadHooksStatus, loadMcpServers, refreshMcpServer, trustProjectConfig, useApp } from './store';
 import { showUnseen } from './logic';
-import { Group } from './Settings';
+import { Group } from './settingsUi';
 import { Button, StatusMark } from './ui';
 
-const WHEN = { PreToolUse: 'Before a step', PostToolUse: 'After a step', Stop: 'When a reply ends' } as const;
+/** Each moment, in the order of a chat, and what a hook can do there. */
+const WHEN: Record<HookMoment, [when: string, does: string]> = {
+  SessionStart: ['When a chat starts', 'What it prints goes to Gemini. Matcher: startup, or compact when a chat goes on from a summary.'],
+  UserPromptSubmit: ['Before your message goes out', 'Exit code 2 keeps the message here. What it prints goes along.'],
+  PreToolUse: ['Before a step', 'Exit code 2 stops the step. Matcher: the tool.'],
+  PostToolUse: ['After a step', 'Exit code 2 gives Gemini what it wrote. Matcher: the tool.'],
+  PostToolUseFailure: ['After a step that failed', 'Exit code 2 gives Gemini what it wrote. Matcher: the tool.'],
+  Stop: ['When a reply ends', 'Exit code 2 sends Gemini back to work, up to three times in a row.'],
+  SubagentStart: ['When a subagent starts', 'What it prints goes to the subagent. Matcher: its type, or general.'],
+  SubagentStop: ['When a subagent is done', 'Exit code 2 sends it back, up to three times. Matcher: its type, or general.'],
+  Notification: ['When the app tells you something', 'For a message to your phone, for example. Matcher: finished, failed, check_failed, approval, question, plan, step, waits, research or checks.'],
+};
+const MOMENTS = Object.keys(WHEN) as HookMoment[];
 
 function HookGroupRows({ label, hooks }: { label: string; hooks: HooksConfigView }) {
-  const events: { key: keyof typeof WHEN; items: HookView[] }[] = [
-    { key: 'PreToolUse', items: hooks.PreToolUse },
-    { key: 'PostToolUse', items: hooks.PostToolUse },
-    { key: 'Stop', items: hooks.Stop },
-  ];
+  const events = MOMENTS.map(key => ({ key, items: hooks[key] }));
   const total = events.reduce((n, e) => n + e.items.length, 0);
   if (!total) return null;
   return (
@@ -22,7 +31,7 @@ function HookGroupRows({ label, hooks }: { label: string; hooks: HooksConfigView
       <ul className="flex flex-col gap-1.5">
         {events.flatMap(({ key, items }) => items.map((h, i) => (
           <li key={`${key}-${i}`} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <span className="text-text-2">{WHEN[key]}</span>
+            <span className="text-text-2">{WHEN[key][0]}</span>
             {h.matcher && <code className="font-mono text-[12.5px] text-text-2 [overflow-wrap:anywhere]">{h.matcher}</code>}
             <code className="font-mono text-[12.5px] [overflow-wrap:anywhere]">{h.command_label}</code>
             <span className="ml-auto text-xs text-muted tabular-nums">at most {Math.round(h.timeout_ms / 1000)} s</span>
@@ -93,13 +102,13 @@ export function HooksSection({ project, enabled }: { project: string | null; ena
   };
 
   const count = (cfg?: HooksConfigView) =>
-    cfg ? cfg.PreToolUse.length + cfg.PostToolUse.length + cfg.Stop.length : 0;
+    cfg ? MOMENTS.reduce((n, key) => n + cfg[key].length, 0) : 0;
   const total = count(status?.global) + count(status?.project);
 
   return (
     <Group
       title="Hooks"
-      note="Your own scripts that run before a step, after a step, or when a reply ends. One that runs before a step can stop it, in Full access too."
+      note="Your own scripts that run at set moments. One that runs before a step or a message can stop it, in Full access too."
     >
       <div className="flex items-start gap-4 px-4 py-3 text-sm">
         <div className="min-w-0 flex-1">
@@ -109,6 +118,20 @@ export function HooksSection({ project, enabled }: { project: string | null; ena
         </div>
         <Button className="btn-sm" onClick={() => void reload()} disabled={busy}>{busy ? 'Reading' : 'Read again'}</Button>
       </div>
+      <details className="group px-4 py-3 text-sm">
+        <summary className="flex list-none items-center gap-2 text-text-2 [&::-webkit-details-marker]:hidden">
+          <ChevronRight size={12} className="shrink-0 transition-transform group-open:rotate-90" />
+          When a hook can run
+        </summary>
+        <dl className="mt-2.5 flex flex-col gap-2">
+          {MOMENTS.map(key => (
+            <div key={key}>
+              <dt className="flex flex-wrap items-baseline gap-x-2"><code className="font-mono text-[12.5px]">{key}</code><span className="text-text-2">{WHEN[key][0]}</span></dt>
+              <dd className="text-muted">{WHEN[key][1]}</dd>
+            </div>
+          ))}
+        </dl>
+      </details>
       <ProjectTrust project={project} name="hooks.json" review={status?.project_trust} />
       {status && <HookGroupRows label="For every project" hooks={status.global} />}
       {status && <HookGroupRows label="For this project" hooks={status.project} />}

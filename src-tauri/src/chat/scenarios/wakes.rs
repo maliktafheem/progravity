@@ -88,7 +88,7 @@ async fn a_background_command_that_ends_after_the_reply_wakes_its_chat_once() {
     assert_eq!(store::chat(&w.id).unwrap().background.len(), 1, "remembered in case the app closes");
     store::update_chat(&w.id, |chat| {
         chat.pending_bangs.push(store::BangEntry { id: "local".into(), command: "echo test".into(),
-            exit_code: Some(0), output: "reserved-output".into(), truncated: false, duration_ms: 1, time: 1, included: true, page: None });
+            exit_code: Some(0), output: "reserved-output".into(), truncated: false, duration_ms: 1, time: 1, included: true, page: None, later: false, told: false });
         Ok(())
     }).unwrap();
     w.sim.push(answer(CONV, "Two tests fail."));
@@ -427,6 +427,27 @@ async fn a_subagent_cannot_leave_work_in_the_background() {
     d.end().await;
 }
 
+/// What still runs after a reply keeps the computer awake while somebody waits for it (awake.rs).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_ends_keeps_the_computer_awake_and_a_server_does_not() {
+    use crate::shell::work_alone;
+    let w = Working::new(Permission::FullAccess, &[build("go")]).await;
+    assert!(work_alone(), "the reply is over and the build runs");
+    w.sim.push(answer(CONV, "Two tests fail."));
+    w.tell("go");
+    w.replied(4).await;
+    until("the build is over", || !work_alone()).await;
+
+    drop(w);
+    let server = Working::new(Permission::FullAccess, &[("exec_command", json!({ "cmd": follow(), "keep_running": true }))]).await;
+    assert!(!work_alone(), "a server only stays up");
+    let id = server.command()["id"].as_u64().unwrap();
+    crate::shell::set_watch(id, &server.id, &server.scene.root.canonicalize().unwrap(), crate::shell::watch::Asked::of(&json!({ "watch": "error" })).unwrap()).unwrap();
+    assert!(work_alone(), "Gemini waits for a line of it");
+    crate::shell::end_watch(&server.id, id as u32);
+    until("the watch is over", || !work_alone()).await;
+}
+
 /// A command that goes on and prints each line written to `app.log`.
 fn follow() -> String {
     if cfg!(windows) { "if (-not (Test-Path app.log)) { New-Item app.log | Out-Null }; Get-Content app.log -Wait".into() } else { "touch app.log; tail -n +1 -F app.log".into() }
@@ -716,7 +737,7 @@ async fn a_removed_worktree_does_not_leave_news_that_wakes_again_and_again() {
     let root = root.canonicalize().unwrap();
     let path = root.to_str().unwrap().to_owned();
     store::create_worktree_chat(id.clone(), &scene.project, "Worktree", crate::accounts::DEFAULT,
-        store::ChatWorktree { root: path.clone(), path, branch: "b".into(), base: "0".repeat(40) }).unwrap();
+        store::ChatWorktree { root: path.clone(), path, branch: "b".into(), base: "0".repeat(40), ..Default::default() }).unwrap();
     let sim = Sim::install(vec![calls_then(&entry_title(&scene, 0), &[build("one")], "Started.")]);
     scene.send(Some(&id), "Build it", Permission::FullAccess).await;
     // Its result waits because little of the window is left.

@@ -1,4 +1,5 @@
-//! Windows toasts and their activation arguments. Only the chat title and fixed text leave the app.
+//! Windows toasts and their activation arguments. Only the chat title and fixed text leave the app, and the start of
+//! an answer when the user switched that on (`Notifications::preview`).
 use crate::api::{Notifications, ReplyNotifications};
 use std::{path::Path, sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}}};
 use tauri::{AppHandle, Emitter, Manager, UserAttentionType};
@@ -119,8 +120,10 @@ pub fn show_tray_note(_app: &AppHandle) {
             return;
         }
         // Close runs on the main thread after hiding the window, so there is no taskbar flash.
-        match win::show(
-            &_app.config().identifier,
+        // Dispatch WinRT toast off the UI thread so COM activation never blocks the message loop.
+        let id = _app.config().identifier.clone();
+        std::thread::spawn(move || match win::show(
+            &id,
             OPEN_MAIN_URI,
             "Progravity is still running",
             "Open it from the tray icon. To quit, use Quit in the tray menu, or change this in Settings, General.",
@@ -128,7 +131,22 @@ pub fn show_tray_note(_app: &AppHandle) {
             Ok(true) => {}
             Ok(false) => record(Event::Code(Code::TrayNoteDisabled)),
             Err(_) => record(Event::Code(Code::TrayNoteFailed)),
-        }
+        });
+    }
+}
+
+/// A new version of the app is out. The title bar offers it, so this is only for a user who looks at something else.
+pub fn show_update(_app: &AppHandle, _version: &str) {
+    #[cfg(windows)]
+    {
+        if main_focused() || !tray_note_enabled(crate::api::settings().notifications) { return; }
+        let id = _app.config().identifier.clone();
+        let title = format!("Progravity {_version} is out");
+        std::thread::spawn(move || {
+            if win::show(&id, OPEN_MAIN_URI, &title, "Open Progravity and press Update at the top to install it.").is_err() {
+                crate::log::add("notifications: the update could not be shown".into());
+            }
+        });
     }
 }
 
@@ -149,11 +167,20 @@ pub enum Event<'a> {
     Waits,
     /// Every check of a pull request passed that Gemini was to fix (git/prs/watch.rs).
     Checks,
+    /// The project's automatic check failed, and Gemini does not go on with it (chat/autocheck.rs).
+    CheckFailed,
+}
+
+/// A text as it may stand in a toast's XML.
+#[cfg(any(windows, test))]
+fn xml_text(text: &str) -> String {
+    let text: String = text.chars().filter(|ch| !ch.is_control() && !matches!(ch, '\u{fffe}' | '\u{ffff}')).collect();
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, viewed: bool) -> bool {
     match event {
-        Event::Finished | Event::Failed(_) | Event::Research(_) | Event::Checks => match settings.replies {
+        Event::Finished | Event::Failed(_) | Event::Research(_) | Event::Checks | Event::CheckFailed => match settings.replies {
             ReplyNotifications::Never => false,
             ReplyNotifications::Background => !foreground,
             ReplyNotifications::Always => !foreground || !viewed,
@@ -164,9 +191,26 @@ fn should_show(event: Event<'_>, settings: Notifications, foreground: bool, view
     }
 }
 
+/// What a Notification hook's matcher is compared with.
+fn kind(event: Event<'_>) -> &'static str {
+    match event {
+        Event::Finished => "finished",
+        Event::Failed(_) => "failed",
+        Event::CheckFailed => "check_failed",
+        Event::Approval(_) => "approval",
+        Event::Question => "question",
+        Event::Plan | Event::ResearchPlan => "plan",
+        Event::Step => "step",
+        Event::Waits => "waits",
+        Event::Research(_) => "research",
+        Event::Checks => "checks",
+        Event::AccountLimit => "account_limit",
+    }
+}
+
 fn attention(event: &Event<'_>) -> UserAttentionType {
     match event {
-        Event::Finished | Event::Failed(_) | Event::Research(_) | Event::Checks => UserAttentionType::Informational,
+        Event::Finished | Event::Failed(_) | Event::Research(_) | Event::Checks | Event::CheckFailed => UserAttentionType::Informational,
         _ => UserAttentionType::Critical,
     }
 }
@@ -202,14 +246,51 @@ fn body(event: Event<'_>) -> Option<&'static str> {
         Event::Research(true) => "Deep research finished. The report is in the project.",
         Event::Research(false) => "Deep research ended without a report.",
         Event::ResearchPlan => "Your research plan is ready. Start it or change it.",
-        Event::Waits => "Background work ended. Its result waits for you.",
+        Event::Waits => "Gemini waits for you before it goes on.",
         Event::Checks => "All checks of the pull request passed.",
+        Event::CheckFailed => "Gemini finished, but the check after its edits failed.",
         Event::AccountLimit => return None,
     })
 }
 
-pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
+/// Tests only: every notice, whatever the settings say.
+#[cfg(test)]
+pub(crate) static SHOWN: std::sync::Mutex<Vec<(String, Option<&'static str>)>> = std::sync::Mutex::new(vec![]);
+/// Tests only: the start of the answer that the newest "finished" notice of a chat took along.
+#[cfg(test)]
+pub(crate) static PREVIEWED: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(vec![]);
+
+/// The start of an answer for a notification: on one line, cut at a word, nothing that Windows would refuse.
+fn preview(lines: &[String]) -> Option<String> {
+    const MOST: usize = 140;
+    let text: String = lines.join(" ").chars().filter(|c| !matches!(c, '\u{fffe}' | '\u{ffff}')).map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() { return None; }
+    let Some((end, _)) = text.char_indices().nth(MOST) else { return Some(text) };
+    let cut = &text[..end];
+    // A language without spaces is cut where the room ends.
+    Some(format!("{}…", cut.rfind(' ').filter(|at| *at > end / 2).map_or(cut, |at| &cut[..at]).trim_end()))
+}
+
+/// Gemini finished. With the user's yes in Settings, the notice shows how its answer starts.
+pub fn show_finished(app: &AppHandle, chat: &str, answer: impl FnOnce() -> Vec<String>) {
+    let start = crate::api::settings().notifications.preview.then(|| preview(&answer())).flatten();
+    show_with(app, chat, Event::Finished, start);
+}
+
+pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) { show_with(app, chat, event, None); }
+
+fn show_with(app: &AppHandle, chat: &str, event: Event<'_>, start: Option<String>) {
     if crate::store::chat_harness(chat).is_some() { return; }
+    #[cfg(test)]
+    {
+        SHOWN.lock().unwrap().push((chat.into(), body(event)));
+        if let Some(start) = &start { PREVIEWED.lock().unwrap().push((chat.into(), start.clone())); }
+    }
+    // The user's own way of being told, for example on a phone. It has the words of the notice and no more.
+    if let (false, Some(text)) = (main_focused(), body(event)) {
+        crate::hooks::notified(chat, kind(event), start.as_ref().map_or_else(|| text.into(), |start| format!("{text} {start}")));
+    }
     #[cfg(windows)]
     {
         // Copy only the safe summary before crossing to the UI thread.
@@ -228,6 +309,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
             Event::ResearchPlan => Event::ResearchPlan,
             Event::Waits => Event::Waits,
             Event::Checks => Event::Checks,
+            Event::CheckFailed => Event::CheckFailed,
         };
         let handle = app.clone();
         let chat = chat.to_owned();
@@ -259,9 +341,14 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
                 return;
             };
             if valid_id(&chat) {
-                if let Err(e) = win::show(&handle.config().identifier, &format!("{CHAT_URI}{chat}"), &title, message) {
-                    crate::log::add(format!("notifications: toast failed ({e})"));
-                }
+                let id = handle.config().identifier.clone();
+                let launch = format!("{CHAT_URI}{chat}");
+                let body = start.unwrap_or_else(|| message.to_owned());
+                std::thread::spawn(move || {
+                    if let Err(e) = win::show(&id, &launch, &title, &body) {
+                        crate::log::add(format!("notifications: toast failed ({e})"));
+                    }
+                });
             }
         });
     }
@@ -269,6 +356,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) {
     let _ = (
         app,
         chat,
+        start,
         body(event),
         should_show(event, Notifications::default(), false, false),
     );
@@ -287,8 +375,8 @@ mod win {
         Win32::{
             System::{
                 Registry::{
-                    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-                    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+                    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+                    KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
                 },
                 WinRT::{RoInitialize, RoUninitialize, RO_INIT_SINGLETHREADED},
             },
@@ -314,9 +402,37 @@ mod win {
         }
     }
 
+    fn value_matches(key: &HSTRING, name: &str, expected: &[u16]) -> bool {
+        let mut buf = vec![0u16; expected.len().max(64)];
+        let mut bytes = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                &HSTRING::from(name),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+            .is_ok()
+        };
+        if !ok { return false; }
+        let units = (bytes as usize) / 2;
+        units == expected.len() && buf[..units] == *expected
+    }
+
     fn set_values(key: &str, values: &[(&str, &OsStr)]) -> windows::core::Result<()> {
-        let mut handle = HKEY::default();
         let key = HSTRING::from(key);
+        let encoded: Vec<(&str, Vec<u16>)> = values
+            .iter()
+            .map(|(name, value)| (*name, value.encode_wide().chain([0]).collect()))
+            .collect();
+        // Skip HKCU writes on startup when every value is already registered verbatim.
+        if encoded.iter().all(|(name, wide)| value_matches(&key, name, wide)) {
+            return Ok(());
+        }
+        let mut handle = HKEY::default();
         unsafe {
             RegCreateKeyExW(
                 HKEY_CURRENT_USER,
@@ -330,12 +446,8 @@ mod win {
                 None,
             )
             .ok()?;
-            let result = values.iter().try_for_each(|(name, value)| {
-                let bytes: Vec<u8> = value
-                    .encode_wide()
-                    .chain([0])
-                    .flat_map(u16::to_le_bytes)
-                    .collect();
+            let result = encoded.iter().try_for_each(|(name, wide)| {
+                let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
                 RegSetValueExW(handle, &HSTRING::from(*name), None, REG_SZ, Some(&bytes)).ok()
             });
             let _ = RegCloseKey(handle);
@@ -384,22 +496,19 @@ mod win {
     }
 
     pub fn show(id: &str, launch: &str, title: &str, body: &str) -> windows::core::Result<bool> {
-        unsafe {
-            RoInitialize(RO_INIT_SINGLETHREADED)?;
-        }
+        let init_hr = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
+        let initialized = match init_hr {
+            Ok(()) => true,
+            // RPC_E_CHANGED_MODE (0x80010106): thread already has a WinRT/COM apartment; reuse it without uninitializing.
+            Err(e) if e.code().0 as u32 == 0x80010106 => false,
+            Err(e) => return Err(e),
+        };
         let result = (|| {
             let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))?;
             if launch == OPEN_MAIN_URI && notifier.Setting()? != NotificationSetting::Enabled {
                 return Ok(false);
             }
-            let title: String = title
-                .chars()
-                .filter(|ch| !ch.is_control() && !matches!(ch, '\u{fffe}' | '\u{ffff}'))
-                .collect();
-            let title = title
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
+            let (title, body) = (super::xml_text(title), super::xml_text(body));
             let xml = XmlDocument::new()?;
             xml.LoadXml(&HSTRING::from(format!(
                 r#"<toast activationType="protocol" launch="{launch}"><visual><binding template="ToastGeneric"><text>{title}</text><text>{body}</text></binding></visual></toast>"#
@@ -408,8 +517,10 @@ mod win {
             notifier.Show(&toast)?;
             Ok(true)
         })();
-        unsafe {
-            RoUninitialize();
+        if initialized {
+            unsafe {
+                RoUninitialize();
+            }
         }
         result
     }
@@ -484,6 +595,22 @@ mod tests {
         assert!(
             serde_json::from_str::<crate::api::Settings>(r#"{"notifications":"false"}"#).is_err()
         );
+    }
+
+    #[test]
+    fn a_preview_is_one_short_line_that_windows_can_show() {
+        let lines = |t: &[&str]| t.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(preview(&lines(&["The build works.", "  Two\ttests\u{7} were wrong."])).unwrap(), "The build works. Two tests were wrong.");
+        assert_eq!(preview(&lines(&["", " \u{ffff}"])), None);
+        let long = preview(&[format!("{} end", "word ".repeat(60))]).unwrap();
+        assert!(long.ends_with("word…") && long.chars().count() <= 141, "{long}");
+        // Without spaces it is cut where the room ends, never inside a character.
+        assert_eq!(preview(&["日".repeat(200)]).unwrap().chars().count(), 141);
+        assert_eq!(xml_text("a <b> & \u{1b}[1m\"c\""), "a &lt;b&gt; &amp; [1m\"c\"");
+        // Nobody gets it without having switched it on.
+        assert!(!Notifications::default().preview);
+        let saved: crate::api::Settings = serde_json::from_str(r#"{"notifications":{"replies":"always","approvals":true,"questions":true}}"#).unwrap();
+        assert!(!saved.notifications.preview);
     }
 
     #[test]

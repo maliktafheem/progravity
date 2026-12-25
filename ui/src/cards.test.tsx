@@ -323,6 +323,53 @@ describe('an answer half written', () => {
     expect(box()).toBeNull();
   }, 20_000);
 
+  it('a plan goes out as the user changed it, and keeps the changes while another chat is open', async () => {
+    const { store, core } = await open('?s=plan');
+    const sent: { steps?: { text: string; out?: boolean; note?: string }[] }[] = [];
+    core('chat_plan_decide', a => { sent.push(a); throw 'Not now.'; });
+    const rows = () => [...card().querySelectorAll('ol > li')];
+    const was = rows().map(r => r.querySelector('span span')!.textContent);
+    // As Gemini wrote it, the plan carries no steps of its own.
+    await click(button(/^Approve and continue/));
+    expect(sent[0].steps).toBeUndefined();
+    await click(button('Edit steps'));
+    await click(button('Change step 1'));
+    const field = () => card().querySelector<HTMLTextAreaElement>('ol textarea')!;
+    await type(field(), 'Read the parser');
+    expect(button(/^Approve and continue/)?.hasAttribute('disabled')).toBe(true);
+    expect(button('Done')?.hasAttribute('disabled')).toBe(true);
+    await press('Enter', {}, field());
+    await settle(50);
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Change step 1');
+    await click(button('Cross out step 2'));
+    await click(button('Add a note to step 3'));
+    await type(field(), 'Only the fast ones');
+    await click(button('Save'));
+    // An empty step is no step.
+    await click(button('Change step 3'));
+    await type(field(), '  ');
+    await press('Enter', {}, field());
+    await store.selectChat('c2');
+    await settle();
+    await store.selectChat('c1');
+    await settle();
+    expect(rows()[0].textContent).toContain('Read the parser');
+    await click(button('Done'));
+    expect(button('Change step 1')).toBeNull();
+    await click(button(/^Approve with your changes/));
+    expect(sent[1].steps!.slice(0, 3)).toEqual([{ text: 'Read the parser' }, { text: expect.any(String), out: true }, { text: expect.any(String), note: 'Only the fast ones' }]);
+    expect(sent[1].steps).toHaveLength(was.length);
+    await click(button('Edit steps'));
+    // Back to Gemini's words, and the last step left cannot be crossed out.
+    await click(button('Step 1 as Gemini wrote it'));
+    await click(button('Step 3 as Gemini wrote it'));
+    await click(button('Put step 2 back'));
+    await click(button(/^Approve and continue/));
+    expect(sent[2].steps).toBeUndefined();
+    for (let i = 1; i < was.length; i++) await click(button(`Cross out step ${i}`));
+    expect(button(`Cross out step ${was.length}`)).toBeNull();
+  }, 20_000);
+
   it('a denial keeps its reason while another chat is open, and a new call starts without one', async () => {
     const { store, emit } = await open('?s=ask');
     const field = () => card().querySelector<HTMLInputElement>('form input');
@@ -377,6 +424,30 @@ it('two interrupted chats resumed before Gemini is connected both wait, and say 
   expect(document.body.textContent).toContain('your 2 messages go out once it connects');
   await click(button('Take them back'));
   expect(button(/^Continue: /)).not.toBeNull();
+});
+
+it('saves a note Gemini offers only on Keep, and says so', async () => {
+  const { core } = await open('?s=chat&chat=c2&offers');
+  const offer = () => document.querySelector<HTMLElement>('[data-offered-note]');
+  expect(offer()!.textContent).toContain('Remember this for this project?');
+  core('memory_suggested', () => { throw 'Memory is full (25 KiB per file).'; });
+  await click(button('Keep'));
+  expect([offer() != null, button('Keep')!.disabled]).toEqual([true, false]);
+  expect(document.body.textContent).toContain('Memory is full');
+  const sent: unknown[] = [];
+  core('memory_suggested', a => { sent.push(a); });
+  await click(button('Keep'));
+  expect(sent).toEqual([{ chat: 'c2', reply: 'r5', keep: true }]);
+  expect(offer()).toBeNull();
+  expect(document.body.textContent).toContain('Kept. Gemini reads this note in new chats of this project.');
+});
+
+it('a note answered with No leaves nothing behind', async () => {
+  const { core } = await open('?s=chat&chat=c2&offers');
+  core('memory_suggested', () => {});
+  await click(button('No'));
+  expect(document.querySelector('[data-offered-note]')).toBeNull();
+  expect(document.body.textContent).not.toContain('Kept.');
 });
 
 it('Try again on a failed /imagine asks first again, with the words as they were typed', async () => {

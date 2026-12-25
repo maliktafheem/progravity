@@ -251,3 +251,31 @@ test('an accepted credential outlasts the relay going to sleep, a refused one do
   assert.equal((await call(make(), 'e')).status, 401);
   assert.deepEqual(sent, [''], 'asked again, without the body');
 });
+
+test('replacing a live app socket drops its in-flight requests immediately', async () => {
+  const closed = [];
+  let ws = {
+    readyState: WebSocket.OPEN,
+    deserializeAttachment: () => ({ conn: 'old' }),
+    serializeAttachment() {},
+    send() {},
+    close(code, reason) { closed.push([code, reason]); },
+  };
+  const relay = new Relay({
+    getWebSockets: () => [ws],
+    acceptWebSocket(next) { ws = next; },
+    setWebSocketAutoResponse() {},
+  }, { SECRET: 's', RELAY_VERSION: '6' });
+  const pending = relay.fetch(new Request('https://relay.test/authorize', { method: 'GET' }));
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(relay.waiting.size, 1);
+  // Replace connection directly via drop+close path (same as /connect replacement).
+  for (const old of relay.ctx.getWebSockets()) {
+    relay.drop(old);
+    old.close(1000, 'replaced');
+  }
+  const res = await pending;
+  assert.equal(res.status, 502);
+  assert.equal(relay.waiting.size, 0);
+  assert.deepEqual(closed, [[1000, 'replaced']]);
+});

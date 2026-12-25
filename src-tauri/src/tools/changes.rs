@@ -1,0 +1,271 @@
+//! `edit_file`: exact replacements in one file, or a change to several files at once. A change to several files is
+//! all or nothing: every file is checked before the first one is written, and when a write fails after that, the
+//! files already written go back to what they were.
+use super::*;
+
+/// The most files one call changes.
+pub(super) const MAX_FILES: usize = 20;
+/// What the files of one call may hold together, before and after.
+const MAX_TOTAL: usize = 16 * 1024 * 1024;
+
+pub(super) enum Change {
+    Edits(Vec<Replacement>),
+    /// A new file with this text.
+    New(String),
+}
+
+/// What a call asks for, in order. An error says which file it is about.
+pub(super) fn asked(args: &Value) -> Result<Vec<(String, Change)>, String> {
+    let Some(files) = args.get("files") else {
+        return Ok(vec![(args["path"].as_str().unwrap_or("").into(), Change::Edits(replacements(args)?))]);
+    };
+    if args.as_object().is_none_or(|a| a.keys().any(|k| k != "files" && k != "context_folder")) { return Err("Send either path with its replacements, or files.".into()); }
+    let files = files.as_array().filter(|a| (1..=MAX_FILES).contains(&a.len())).ok_or_else(|| format!("files must list 1 to {MAX_FILES} files."))?;
+    files.iter().enumerate().map(|(i, file)| {
+        let one = || {
+            if file.get("context_folder").is_some() { return Err("Give context_folder once, beside files.".into()); }
+            let Some(content) = file.get("content") else { return replacements(file).map(Change::Edits) };
+            if file.as_object().is_none_or(|f| f.keys().any(|k| k != "path" && k != "content")) {
+                return Err("Send content for a new file, or replacements for one that exists, not both.".into());
+            }
+            Ok(Change::New(content.as_str().ok_or("content must be text.")?.into()))
+        };
+        let path = file["path"].as_str().unwrap_or("");
+        if path.is_empty() { return Err(format!("File {}: path is required.", i + 1)); }
+        Ok((path.to_owned(), one().map_err(|e| format!("{path}: {e}"))?))
+    }).collect()
+}
+
+/// An edit call for several files as the calls for one file that would do the same: rules and hooks name those.
+/// Any other call is itself.
+pub(crate) fn as_single_calls<'a>(tool: &'a str, args: &Value) -> Vec<(&'a str, Value)> {
+    match args["files"].as_array().filter(|_| tool == "edit_file") {
+        Some(files) => files.iter().map(|f| {
+            let mut one = f.clone();
+            if let Some(folder) = args.get("context_folder").filter(|_| one.is_object()) { one["context_folder"] = folder.clone(); }
+            (if f.get("content").is_some() { "write_file" } else { tool }, one)
+        }).collect(),
+        None => vec![(tool, args.clone())],
+    }
+}
+
+/// Whether an edit call makes new files, which is what the rules about `write_file` are for too.
+pub(crate) fn makes_files(tool: &str, args: &Value) -> bool {
+    tool == "edit_file" && args["files"].as_array().is_some_and(|files| files.iter().any(|f| f.get("content").is_some()))
+}
+
+/// An edit's or a write's arguments without the text it wrote: the files have that.
+pub(crate) fn without_text(args: &Value) -> Value {
+    let kept = |args: &Value| args.as_object().map(|a| a.iter().filter(|(key, _)| matches!(key.as_str(), "path" | "context_folder"))
+        .map(|(key, value)| (key.clone(), value.clone())).collect::<serde_json::Map<_, _>>()).unwrap_or_default();
+    let mut slim = kept(args);
+    if let Some(files) = args["files"].as_array() { slim.insert("files".into(), files.iter().map(kept).collect()); }
+    slim.into()
+}
+
+/// The files that an edit's or a write's arguments name.
+fn paths(args: &Value) -> Vec<&str> {
+    args["path"].as_str().into_iter().chain(args["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str())).collect()
+}
+
+/// They in a few words: "a.rs, b.rs and 3 more". Files of another folder: "[web] a.ts, b.ts".
+pub(crate) fn names(args: &Value) -> String {
+    let paths = paths(args);
+    let said = match paths.len() { 0..=3 => paths.join(", "), n => format!("{} and {} more", paths[..2].join(", "), n - 2) };
+    match args["context_folder"].as_str().filter(|alias| !alias.is_empty()) { Some(alias) => other_name(alias, &said), None => said }
+}
+
+/// One file of a saved step.
+pub(crate) struct Edited<'a> { pub path: std::borrow::Cow<'a, str>, pub summary: &'a str, pub detail: &'a str }
+
+/// The files that a saved `edit_file` or `write_file` step changed. None of a step that did not run, or of another tool.
+pub(crate) fn edited(step: &Value) -> Vec<Edited<'_>> {
+    if step["ok"] != true || !matches!(step["name"].as_str(), Some("edit_file" | "write_file")) { return vec![]; }
+    fn text<'a>(of: &'a Value, key: &str) -> &'a str { of[key].as_str().unwrap_or("") }
+    let alias = step["args"]["context_folder"].as_str().filter(|alias| !alias.is_empty());
+    let one = |path, of| Edited { path: alias.map_or(std::borrow::Cow::Borrowed(path), |alias| other_name(alias, path).into()),
+        summary: text(of, "summary"), detail: text(of, "detail") };
+    match step["files"].as_array() {
+        Some(files) => files.iter().map(|f| one(text(f, "path"), f)).collect(),
+        None => step["args"]["path"].as_str().map(|path| one(path, step)).into_iter().collect(),
+    }
+}
+
+/// One file's change, worked out in full and not written yet. The open file keeps others from changing it meanwhile (Windows).
+struct Plan {
+    path: String,
+    file: PathBuf,
+    /// None: a new file.
+    old: Option<(std::fs::File, String)>,
+    new: String,
+    replaced: usize,
+    /// Names the replacements, for a call that comes twice.
+    key: Option<[u8; 32]>,
+    /// Gemini had read the whole file, or wrote it.
+    seen: bool,
+    /// The file has this change already, and what Gemini hears of it.
+    there: Option<&'static str>,
+}
+
+/// The change to one file. `batch`: its replacements came as a list, so an error counts them.
+async fn plan(path: String, change: Change, batch: bool) -> Result<Plan, String> {
+    let owner = OWNER.with(String::clone);
+    refuse_ignore_rules(Path::new(&path))?;
+    refuse_dependency_write(Path::new(&path))?;
+    let changes = match change {
+        Change::Edits(changes) => changes,
+        Change::New(new) => {
+            if new.len() > MAX_EDIT_BYTES { return Err("File exceeds the 2 MB write limit.".into()); }
+            let file = resolve_new(&path)?;
+            refuse_dependency_write(&file)?;
+            if file.is_dir() { return Err("That path is a folder.".into()); }
+            if !file.exists() { return Ok(Plan { path, file, old: None, new, replaced: 0, key: None, seen: true, there: None }); }
+            // The same call again finds its own file.
+            let (guard, text, _) = open_text(&file, MAX_EDIT_BYTES as u64, SHARE_EDIT).await?;
+            if text != new { return Err("This file exists already. Change it with replacements, or replace all of it with write_file.".into()); }
+            return Ok(Plan { path, file, old: Some((guard, text)), new, replaced: 0, key: None, seen: true,
+                there: Some("This file has exactly this text already.") });
+        }
+    };
+    let file = resolve(&path)?;
+    refuse_ignore_rules(&file)?;
+    refuse_dependency_write(&file)?;
+    // A repeated identical call (a retry) must not apply twice: "foo" -> "foobar" would
+    // still match and give "foobarbar". The entire ordered batch is the retry key.
+    let key: [u8; 32] = Sha256::digest(serde_json::to_vec(&changes).map_err(|e| e.to_string())?).into();
+    let previous = LAST_EDIT.lock().unwrap().iter()
+        .find(|edit| edit.owner == owner && edit.file == file && edit.replacements == key)
+        .map(|edit| edit.output);
+    let (guard, text, modified) = open_text(&file, MAX_EDIT_BYTES as u64, SHARE_EDIT).await?;
+    let seen = seen_version(&file, FileVersion::of(modified, &text));
+    if previous.is_some_and(|hash| hash == <[u8; 32]>::from(Sha256::digest(text.as_bytes()))) {
+        return Ok(Plan { path, file, new: text.clone(), old: Some((guard, text)), replaced: 0, key: None, seen,
+            there: Some("This exact edit was already applied.") });
+    }
+    let mut out = std::borrow::Cow::Borrowed(text.as_str());
+    let mut replaced = 0;
+    for (i, change) in changes.iter().enumerate() {
+        let (next, count) = edit::replace(&out, change).map_err(|e| if batch { format!("Edit {}: {e}", i + 1) } else { e })?;
+        out = std::borrow::Cow::Owned(next);
+        replaced += count;
+    }
+    let new = out.into_owned();
+    Ok(Plan { path, file, old: Some((guard, text)), new, replaced, key: Some(key), seen, there: None })
+}
+
+impl Plan {
+    fn text(&self) -> Option<&str> { self.old.as_ref().map(|(_, text)| text.as_str()) }
+
+    fn writes(&self) -> bool { self.text() != Some(&self.new) }
+
+    fn write(&self) -> Result<(), String> {
+        match &self.old {
+            Some((guard, _)) => commit_edit(&self.file, guard, &self.new),
+            None => commit_new(&self.file, self.new.as_bytes()),
+        }
+    }
+
+    /// Back to what it was, unless somebody else changed the file since.
+    fn take_back(&self) -> Result<(), String> {
+        use std::io::Read;
+        let (mut now, _) = match open_plain_file(&self.file, SHARE_EDIT) {
+            Ok(open) => open,
+            Err(_) if self.old.is_none() && !self.file.exists() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let mut text = Vec::new();
+        now.by_ref().take(MAX_EDIT_BYTES as u64 * 2).read_to_end(&mut text).map_err(|e| e.to_string())?;
+        if self.text().is_some_and(|old| old.as_bytes() == text) { return Ok(()); }
+        if text != self.new.as_bytes() { return Err("The file changed since.".into()); }
+        match self.text() {
+            Some(old) => commit_edit(&self.file, &now, old),
+            None => { drop(now); std::fs::remove_file(&self.file).map_err(|e| e.to_string()) }
+        }
+    }
+
+    /// Note what Gemini knows of the file now. Returns what it is told, with the diff for the user's trace.
+    fn done(self) -> Value {
+        let version = FileVersion::of(mtime(&self.file), &self.new);
+        if self.seen { mark_seen(&self.file, version); }
+        if let Some(note) = self.there { return json!({ "path": self.path, "replaced": 0, "note": note }); }
+        touch(&self.file, version);
+        let diff = diff(&self.path, self.text().unwrap_or(""), &self.new);
+        if let Some(key) = self.key {
+            let owner = OWNER.with(String::clone);
+            let mut edits = LAST_EDIT.lock().unwrap();
+            edits.retain(|edit| edit.owner != owner || edit.file != self.file);
+            if edits.len() == MAX_RECENT_EDITS { edits.pop_front(); }
+            edits.push_back(Edit { owner, file: self.file, replacements: key, output: Sha256::digest(self.new.as_bytes()).into() });
+        }
+        if self.old.is_none() { json!({ "path": self.path, "bytes": self.new.len(), "created": true, "diff": diff }) }
+        else { json!({ "path": self.path, "replaced": self.replaced, "diff": diff }) }
+    }
+}
+
+/// The folders of `file` that are not there yet, the deepest first.
+pub(super) fn missing_folders(file: &Path) -> Vec<PathBuf> {
+    file.ancestors().skip(1).take_while(|dir| !dir.exists()).map(Path::to_owned).collect()
+}
+
+/// Run `edit_file`. Gemini gets one result per file when it asked for several.
+pub(super) async fn run(args: &Value) -> Result<Value, String> {
+    let several = args.get("files").is_some();
+    let batch = several || args.get("edits").is_some();
+    let mut plans: Vec<Plan> = Vec::new();
+    let mut total = 0;
+    for (path, change) in asked(args)? {
+        let named = |e: String| if several { format!("{path}: {e} No file was changed.") } else { e };
+        let next = plan(path.clone(), change, batch).await.map_err(named)?;
+        if plans.iter().any(|p| p.file == next.file) { return Err(named("This file is listed twice. Put all of its replacements in one entry.".into())); }
+        total += next.new.len() + next.text().map_or(0, str::len);
+        if total > MAX_TOTAL { return Err("These files are too large to change in one call. Send fewer of them. No file was changed.".into()); }
+        plans.push(next);
+    }
+    write(&mut plans).map_err(|(path, e)| if several { format!("{path}: {e}") } else { e })?;
+    let owner = OWNER.with(String::clone);
+    for p in plans.iter().filter(|p| p.writes()) {
+        // Only now does a new file have the name that the others have (links, letter case).
+        let file = if p.old.is_none() { p.file.canonicalize().unwrap_or_else(|_| p.file.clone()) } else { p.file.clone() };
+        crate::type_errors::wrote(&owner, &file, p.text(), &p.new);
+    }
+    let mut results: Vec<Value> = plans.into_iter().map(Plan::done).collect();
+    Ok(if several { json!({ "files": results }) } else { results.remove(0) })
+}
+
+/// Write every file or none. The error names the file that failed, and says what stands now.
+fn write(plans: &mut [Plan]) -> Result<(), (String, String)> {
+    let root = project_root().map_err(|e| (String::new(), e))?;
+    let mut made: Vec<PathBuf> = Vec::new();
+    let several = plans.len() > 1;
+    let result = (|| {
+        for p in plans.iter_mut().filter(|p| p.old.is_none()) {
+            let failed = |e| (p.path.clone(), e);
+            if let Some(dir) = p.file.parent() {
+                made.extend(missing_folders(&p.file).into_iter().rev());
+                make_parents(&root, dir).map_err(failed)?;
+            }
+            p.file = resolve_new(&p.path).map_err(failed)?;
+        }
+        let writes: Vec<&Plan> = plans.iter().filter(|p| p.writes()).collect();
+        let Some(first) = writes.first() else { return Ok(()) };
+        // All records for Undo come before the first change.
+        for p in &writes { checkpoints::before_write(&p.file, p.text(), &p.new).map_err(|e| (p.path.clone(), e))?; }
+        invalidate_checks().map_err(|e| (first.path.clone(), e))?;
+        for (i, p) in writes.iter().enumerate() {
+            #[cfg(test)]
+            tests::before(&p.file);
+            let Err(e) = p.write() else { continue };
+            if !several { return Err((p.path.clone(), e)); }
+            let stay: Vec<&str> = writes[..=i].iter().rev().filter(|p| p.take_back().is_err()).map(|p| p.path.as_str()).collect();
+            let now = if stay.is_empty() { "No file was changed.".into() } else { format!("The other files were not changed, but look at {} again: it may have changed.", stay.join(", ")) };
+            return Err((p.path.clone(), format!("{e} {now}")));
+        }
+        Ok(())
+    })();
+    // Only empty ones go.
+    if result.is_err() { for dir in made.iter().rev() { let _ = std::fs::remove_dir(dir); } }
+    result
+}
+
+#[cfg(test)]
+mod tests;

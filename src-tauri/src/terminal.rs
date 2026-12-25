@@ -22,7 +22,7 @@ const BUFFER_CAP: usize = 128 * 1024;
 const MAX_WRITE_BYTES: usize = 64 * 1024;
 const WRITE_QUEUE_DEPTH: usize = 64;
 const OUTPUT_QUEUE_DEPTH: usize = 128;
-const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(16);
 const OUTPUT_FLUSH_BYTES: usize = 16 * 1024;
 const MIN_COLS: i16 = 20;
 const MAX_COLS: i16 = 300;
@@ -84,7 +84,14 @@ impl Utf8Carry {
     }
 
     fn decode(&mut self, input: &[u8]) -> String {
-        let mut out = String::new();
+        // Fast path: when no incomplete trailing bytes are carried over and the chunk is valid UTF-8,
+        // avoid an intermediate Vec<u8> copy completely.
+        if self.pending.is_empty() {
+            if let Ok(valid) = std::str::from_utf8(input) {
+                return valid.to_owned();
+            }
+        }
+        let mut out = String::with_capacity(input.len());
         let mut buf: Vec<u8> = if self.pending.is_empty() {
             input.to_vec()
         } else {
@@ -592,13 +599,19 @@ fn spawn_session(
             };
 
             let mut pending = String::new();
+            let mut last_emit: Option<Instant> = None;
             loop {
                 if pending.is_empty() {
                     match flush_rx.recv() {
                         Ok(chunk) => {
                             pending.push_str(&chunk);
-                            if pending.len() >= OUTPUT_FLUSH_BYTES {
+                            // Flush immediately when idle (>16 ms since last emit) for <2 ms keystroke echo;
+                            // coalesce rapid bursts within the 16 ms frame budget.
+                            if pending.len() >= OUTPUT_FLUSH_BYTES
+                                || last_emit.is_none_or(|t| t.elapsed() >= OUTPUT_FLUSH_INTERVAL)
+                            {
                                 emit_chunk(&mut pending);
+                                last_emit = Some(Instant::now());
                             }
                         }
                         Err(_) => break,
@@ -609,6 +622,7 @@ fn spawn_session(
                         let remaining = deadline.saturating_duration_since(Instant::now());
                         if remaining.is_zero() || pending.len() >= OUTPUT_FLUSH_BYTES {
                             emit_chunk(&mut pending);
+                            last_emit = Some(Instant::now());
                             break;
                         }
                         match flush_rx.recv_timeout(remaining) {
@@ -616,11 +630,13 @@ fn spawn_session(
                                 pending.push_str(&chunk);
                                 if pending.len() >= OUTPUT_FLUSH_BYTES {
                                     emit_chunk(&mut pending);
+                                    last_emit = Some(Instant::now());
                                     break;
                                 }
                             }
                             Err(RecvTimeoutError::Timeout) => {
                                 emit_chunk(&mut pending);
+                                last_emit = Some(Instant::now());
                                 break;
                             }
                             Err(RecvTimeoutError::Disconnected) => {
@@ -1129,7 +1145,7 @@ mod tests {
         let path = root.to_str().unwrap().to_owned();
         store::create_worktree_chat(
             chat.clone(), &project, "Worktree", crate::accounts::DEFAULT,
-            store::ChatWorktree { root: path.clone(), path, branch: "worktree".into(), base: String::new() },
+            store::ChatWorktree { root: path.clone(), path, branch: "worktree".into(), base: String::new(), ..Default::default() },
         ).unwrap();
         let worker = store::start_turn(None, &[], Some(&chat), &project, "Worker", Default::default(), None).unwrap();
 

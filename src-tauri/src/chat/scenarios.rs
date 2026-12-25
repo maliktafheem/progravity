@@ -8,12 +8,20 @@
 use super::*;
 use crate::gemini::sim::{self, Card, Downlink, Ev, Frame, Reply, Sim};
 
+mod asides;
+mod autochecks;
+mod bangs;
+mod copies;
+mod scripts;
+mod hooks;
 mod journeys;
 mod limit;
+mod several;
 mod steps;
 mod threads;
 mod waiting;
 mod wakes;
+mod words;
 
 const CONV: &str = "5c0ffee0";
 const REPLY: &str = "5e1f0001";
@@ -188,6 +196,58 @@ async fn silent_follow_up_recovers_once_in_the_same_local_turn() {
     assert_eq!(reply_text(&chat), "Recovered.");
 }
 
+/// A message Gemini took and never answers goes out again after 150 seconds, not after the four minutes that a pause
+/// in the middle of a reply may last. One with a file waits the four minutes and takes its file along again.
+#[tokio::test(start_paused = true)]
+async fn a_reply_that_never_starts_is_asked_for_again_sooner() {
+    let scene = Scene::new().await;
+    attach::init(std::path::PathBuf::from(crate::test_dir::home()).join("sim-attachments"));
+    let silent = || Reply::Stream(vec![Downlink::new().chunk(&[frame()]), Ev::Wait(Duration::from_secs(900))]);
+    let sim = Sim::install(vec![silent(), answer("5c0ffee1", "Here."), silent(), answer("5c0ffee2", "A report.")]);
+    let begun = tokio::time::Instant::now();
+    let chat = scene.send(None, "Hello", Permission::Auto).await;
+    let took = begun.elapsed().as_secs();
+    assert!((150..180).contains(&took), "{took} s");
+    assert_eq!(reply_text(&chat), "Here.");
+
+    std::fs::write(scene.root.join("report.pdf"), b"%PDF-1.7\nshort").unwrap();
+    let root = scene.root.canonicalize().unwrap();
+    let mut turn = scene.turn(None, "Summarise the report.", Permission::Auto);
+    turn.media = vec![attach::media(&root, root.join("report.pdf")).unwrap()];
+    let started = start_turn(&scene.app, turn, Pick::User).unwrap();
+    let id = started.chat.clone();
+    let begun = tokio::time::Instant::now();
+    drive(scene.app.clone(), started, None).await;
+    let took = begun.elapsed().as_secs();
+    assert!((240..270).contains(&took), "{took} s");
+    assert_eq!(reply_text(&store::chat(&id).unwrap()), "A report.");
+    let sends = sim.sends();
+    assert_eq!(sends.len(), 4);
+    assert!(sends[2].attachments.len() == 1 && sends[3].attachments.len() == 1, "the second try has the file too");
+}
+
+/// A message from the queue, such as the one that goes on after a background command, gets its second try as well.
+#[tokio::test(start_paused = true)]
+async fn a_queued_message_gemini_never_answers_is_asked_again_once() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![
+        answer(CONV, "First."),
+        Reply::Stream(vec![Downlink::new().chunk(&[Frame::of(CONV, REPLY2)]), Ev::Wait(Duration::from_secs(900))]),
+        answer("5c0ffee1", "Second."),
+    ]);
+    let chat = scene.send(None, "One", Permission::Auto).await;
+    let id = chat.id.clone();
+    let turn = |text| scene.turn(Some(&id), text, Permission::Auto);
+    let item = interaction::enqueue_send(&scene.app, turn("Two"), vec![], &mut RUN.lock().unwrap(), false).unwrap()["queued"].as_str().unwrap().to_owned();
+    // As the queue's runner starts it, but on the clock of this test.
+    let started = start_turn_locked(&scene.app, turn("Two"), Pick::User, &mut RUN.lock().unwrap(), Some(&item)).unwrap();
+    drive(scene.app.clone(), started, None).await;
+    let chat = store::chat(&id).unwrap();
+    assert_eq!((sim.sends().len(), reply_text(&chat).as_str()), (3, "Second."));
+    assert!(queued(&id).0.is_empty() && paused(&id).is_none());
+    assert_eq!(chat.messages.len(), 4);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_known_error_after_silent_recovery_is_not_success_or_a_third_send() {
     let scene = Scene::new().await;
@@ -252,6 +312,30 @@ async fn completed_reply_does_not_wait_for_a_stalled_final_drain() {
     assert_eq!(reply_text(&chat), "Done.");
     assert_eq!(chat.messages.last().unwrap().error, None);
     assert_eq!(sim.open_streams(), 0);
+}
+
+/// A message from the box over other programs (ask.rs) becomes a new chat that starts at once, or after the reply that
+/// runs now. It never starts in Auto or Full access, as no new chat does by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_from_anywhere_starts_a_new_chat() {
+    let scene = Scene::new().await;
+    let _runner = QueueRunner::start(&scene);
+    let sim = Sim::install(vec![gated(CONV, REPLY, "ask", "First."), answer("5c0ffee1", "Second.")]);
+    let ask = |text: &str, permission| ask_anywhere(&scene.app, scene.project.clone(), text.into(), Some(sim::MODEL.into()), None, permission);
+    for permission in [Permission::Auto, Permission::FullAccess] { assert!(ask("Hello", permission).is_err()); }
+    assert!(ask("  ", Permission::Ask).is_err());
+    let first = ask("What is due today?", Permission::Ask).unwrap();
+    assert_eq!(first["waits"], false);
+    until("the first starts", || sim.sends().len() == 1).await;
+    let second = ask("And tomorrow?", Permission::Plan).unwrap();
+    assert_eq!(second["waits"], true, "it says that it waits");
+    assert_ne!(first["chat"], second["chat"]);
+    sim.open("ask");
+    let done = |id: &Value| store::chat(id.as_str().unwrap()).unwrap().messages.last().is_some_and(|m| m.done.is_some());
+    until("both answered", || done(&first["chat"]) && done(&second["chat"])).await;
+    let chat = |id: &Value| store::chat(id.as_str().unwrap()).unwrap();
+    assert_eq!((chat(&first["chat"]).permission, chat(&second["chat"]).permission), (Some(Permission::Ask), Some(Permission::Plan)));
+    assert_eq!(chat(&first["chat"]).messages[0].text, "What is due today?");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -765,6 +849,79 @@ async fn a_reply_says_that_the_projects_hooks_are_paused() {
     assert!(note(&chat).unwrap().contains("hooks changed"), "{:?}", note(&chat));
     let chat = scene.send(Some(&chat.id), "Third", Permission::Auto).await;
     assert_eq!(note(&chat), None, "said once");
+}
+
+/// A folder beside the project is to read only until the user opens it. Then Gemini edits files, makes new ones and
+/// runs commands there, the user is asked as in the project, and Undo and Put back cover it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_works_in_another_folder_that_the_user_opened() {
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let web = scene._dir.path().join("web");
+    std::fs::create_dir_all(web.join("src")).unwrap();
+    std::fs::write(web.join("src/page.txt"), "old\n").unwrap();
+    // A file of the same name in the project itself stays as it is.
+    std::fs::create_dir(scene.root.join("src")).unwrap();
+    std::fs::write(scene.root.join("src/page.txt"), "old\n").unwrap();
+    let folder = store::add_context_folder(&scene.project, &web).unwrap().context_folders[0].clone();
+    let change = json!({ "context_folder": "web", "files": [{ "path": "src/page.txt", "old_string": "old", "new_string": "new" }, { "path": "src/made.txt", "content": "made\n" }] });
+    let command = json!({ "context_folder": "web", "workdir": "src", "cmd": if cfg!(windows) { "Get-Content page.txt" } else { "cat page.txt" } });
+    let calls = [("edit_file", change), ("exec_command", command)];
+    let sim = Sim::install(vec![calls_then(&title, &calls, "Refused."), calls_then(&title, &calls, "Done.")]);
+
+    let chat = scene.send(None, "Change the page", Permission::Auto).await;
+    let steps = |chat: &store::Chat| chat.messages.last().unwrap().tools.clone();
+    assert!(steps(&chat).iter().all(|s| s["ok"] == false && s["summary"] == "You may only read this folder"), "{:?}", steps(&chat));
+    assert!(refusal(&sim.calls()[0].1).contains("Other folders"));
+
+    let project = store::set_context_folder_write(&scene.project, &folder.id, true).unwrap();
+    assert!(crate::agent_files::first_message(&scene.root, &project, false, None).0.contains("may also change when the task needs it: `web`"));
+    let chat = scene.send(Some(&chat.id), "I opened it, go on", Permission::Auto).await;
+    let done = steps(&chat);
+    assert!(done.iter().all(|s| s["ok"] == true) && done[1]["detail"].as_str().unwrap().contains("new"), "{done:?}");
+    let read = |root: &std::path::Path, file: &str| std::fs::read_to_string(root.join(file)).unwrap_or_default();
+    assert_eq!((read(&web, "src/page.txt").as_str(), read(&web, "src/made.txt").as_str(), read(&scene.root, "src/page.txt").as_str()), ("new\n", "made\n", "old\n"));
+    assert_eq!(super::work(&chat.messages[2..]).files, ["[web] src/page.txt", "[web] src/made.txt"]);
+
+    // Also once Gemini may only read it again: Undo is the user's.
+    store::set_context_folder_write(&scene.project, &folder.id, false).unwrap();
+    let reply = chat.messages[3].id.clone();
+    let undone = crate::tools::checkpoints::undo_edits(chat.id.clone(), reply, None).await.unwrap();
+    assert_eq!((read(&web, "src/page.txt").as_str(), web.join("src/made.txt").exists(), read(&scene.root, "src/page.txt").as_str()), ("old\n", false, "old\n"));
+    assert_eq!(store::chat(&chat.id).unwrap().messages[3].undone.keys().collect::<Vec<_>>(), ["[web] src/made.txt", "[web] src/page.txt"]);
+    let kept = undone.iter().find_map(|f| f.kept.clone()).unwrap();
+    crate::tools::checkpoints::removed::put_back(chat.id.clone(), kept.clone()).await.unwrap();
+    assert_eq!((read(&web, "src/made.txt").as_str(), scene.root.join("src/made.txt").exists()), ("made\n", false));
+    assert_eq!(store::chat(&chat.id).unwrap().messages[3].undone.keys().collect::<Vec<_>>(), ["[web] src/page.txt"]);
+
+    // A folder that left the project is out of reach, for Undo too.
+    store::remove_context_folder(&scene.project, &folder.id).unwrap();
+    let undone = crate::tools::checkpoints::undo_edits(chat.id.clone(), chat.messages[3].id.clone(), Some(vec!["[web] src/made.txt".into()])).await.unwrap();
+    assert!(undone[0].status == "error" && web.join("src/made.txt").exists());
+}
+
+/// A rule about new files counts for a new file among several edits too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_to_several_files_keeps_to_the_rules_of_each() {
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    std::fs::write(scene.root.join("notes.txt"), "first\n").unwrap();
+    let edit = json!({ "path": "notes.txt", "old_string": "first", "new_string": "1st" });
+    let both = json!({ "files": [edit, { "path": "new.txt", "content": "hello" }] });
+    let _sim = Sim::install(vec![calls_then(&title, &[("edit_file", both.clone())], "Blocked."), calls_then(&title, &[("edit_file", both)], "Done.")]);
+    let same = |text: &str| assert_eq!((std::fs::read_to_string(scene.root.join("notes.txt")).unwrap().as_str(), scene.root.join("new.txt").exists()), (text, text == "1st\n"));
+    let summary = |chat: &store::Chat| { let step = &chat.messages.last().unwrap().tools[0]; (step["ok"] == true, step["summary"].as_str().unwrap().to_owned()) };
+
+    let rule = |id: &str| crate::permissions::PermissionRule { id: id.into(), effect: crate::permissions::RuleEffect::Deny, kind: crate::permissions::RuleKind::Tool, pattern: "write_file".into() };
+    store::update_project_rules(&scene.project, |rules| { rules.push(rule("rule00000001")); Ok(true) }).unwrap();
+    let chat = scene.send(None, "Change both", Permission::Auto).await;
+    assert!(!summary(&chat).0 && summary(&chat).1.contains("Blocked by permission rule"), "{:?}", summary(&chat));
+    same("first\n");
+
+    store::update_project_rules(&scene.project, |rules| { rules.clear(); Ok(true) }).unwrap();
+    let chat = scene.send(Some(&chat.id), "Now", Permission::Auto).await;
+    assert_eq!(summary(&chat), (true, "+2 −1".into()));
+    same("1st\n");
 }
 
 /// A first turn that is due a context snapshot when it ends (`snapshot::reserve`).
@@ -1528,8 +1685,70 @@ async fn a_profile_change_excludes_model_and_post_turn_usage_reads() {
     assert!(sim.steps().iter().any(|s| s == "fetch_usage"));
 }
 
+/// The figures move while Gemini works, with one small read for new steps and none while nothing happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_moves_while_gemini_works() {
+    let scene = Scene::new().await;
+    std::fs::write(scene.root.join("notes.txt"), "one line").unwrap();
+    let (title, mut down, base) = (entry_title(&scene, 0), Downlink::new(), Frame::of(CONV, REPLY));
+    let mut events = vec![down.chunk(&[base.clone().model(sim::MODEL)]), Ev::Gate("start")];
+    events.extend(tool_call(&mut down, &base, 0, &title, "read_file", json!({ "path": "notes.txt" })));
+    events.push(Ev::Gate("read"));
+    events.push(down.chunk(&[base.text("Done.").token("t1").done()]));
+    let sim = Sim::install(vec![Reply::Stream(events)]);
+    let reads = || sim.steps().iter().filter(|s| *s == "fetch_usage").count();
+    let used = || USAGE.lock().unwrap()["current"]["used"].clone();
+    let started = scene.start(None, "Read it", Permission::Auto);
+    let turn = scene.spawn(started);
+    until("the reply runs", || sim.waiting_at("start")).await;
+    sim.set_usage(sim::usage(12, None));
+    follow_usage(&scene.app, true).await;
+    assert_eq!((reads(), used()), (1, json!(12)));
+    follow_usage(&scene.app, true).await;
+    assert_eq!(reads(), 1, "no step ended since");
+    sim.open("start");
+    until("the step ran", || sim.waiting_at("read")).await;
+    sim.set_usage(sim::usage(15, None));
+    follow_usage(&scene.app, false).await;
+    assert_eq!((reads(), used()), (1, json!(12)), "the window is hidden, and the last read is new");
+    follow_usage(&scene.app, true).await;
+    assert_eq!((reads(), used()), (2, json!(15)));
+    sim.set_usage(sim::usage(16, None));
+    sim.open("read");
+    turn.await.unwrap();
+    assert_eq!((reads(), used()), (3, json!(16)), "the end of a reply is always read");
+    follow_usage(&scene.app, true).await;
+    assert_eq!(reads(), 3, "nothing runs any more");
+}
+
 /// Live check: an account switch while messages wait. The queued message never goes on the
 /// other account; switching back and resuming sends it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn waiting_messages_go_out_as_one() {
+    let scene = Scene::new().await;
+    let _runner = QueueRunner::start(&scene);
+    let sim = Sim::install(vec![gated(CONV, REPLY, "ask", "Done."), answer(CONV, "Both done."), answer(CONV, "And that.")]);
+    let started = scene.start(None, "Begin", Permission::Auto);
+    let (id, turn_id) = (started.chat.clone(), started.turn);
+    let turn = scene.spawn(started);
+    until("the reply reached the gate", || sim.waiting_at("ask")).await;
+    assert!(interaction::join_queued(&id).is_err(), "nothing waits");
+    for text in ["Fix the title", "Then the footer"] { interaction::queue_message(turn_id, text).unwrap(); }
+    // Another mode keeps its own reply.
+    {
+        let mut runs = RUN.lock().unwrap();
+        interaction::enqueue_send(&scene.app, scene.turn(Some(&id), "Only look", Permission::Plan), vec![], &mut runs, false).unwrap();
+    }
+    interaction::join_queued(&id).unwrap();
+    assert_eq!(queued(&id).0, ["Fix the title\n\nThen the footer", "Only look"]);
+    assert!(interaction::join_queued(&id).is_err());
+    sim.open("ask");
+    turn.await.unwrap();
+    until("both went", || store::chat(&id).unwrap().messages.len() == 6 && idle()).await;
+    let asked: Vec<_> = store::chat(&id).unwrap().messages.iter().filter(|m| m.role == "user").map(|m| m.text.clone()).collect();
+    assert_eq!((asked[1].as_str(), sim.sends().len()), ("Fix the title\n\nThen the footer", 3));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_queued_on_another_account_waits_for_a_switch_back() {
     let scene = Scene::new().await;
@@ -2814,7 +3033,7 @@ struct Delegated {
     jobs: Vec<String>,
     dispatcher: tokio::task::JoinHandle<()>,
     _runner: QueueRunner,
-    _relays: [crate::server::TestRelay; 2],
+    _relays: Vec<crate::server::TestRelay>,
     _settings: Box<dyn std::any::Any>,
     /// Last: it holds the locks.
     scene: Scene,
@@ -2828,21 +3047,22 @@ impl Delegated {
     async fn with(mode: Permission, reports: bool, replies: impl FnOnce(&Scene) -> Vec<Reply>) -> Delegated {
         let scene = Scene::new().await;
         let state = scene.app.state::<crate::server::Shared>().inner().clone();
-        let _relays = [crate::server::test_relay(&state, 1), crate::server::test_relay(&state, 2)];
-        let _settings = Box::new(crate::api::test_settings(move |s| (s.subagents, s.wake_chats) = (2, reports)));
+        let replies = replies(&scene);
+        let pages = replies.len().max(2);
+        let _relays = (1..=pages).map(|entry| crate::server::test_relay(&state, entry)).collect();
+        let _settings = Box::new(crate::api::test_settings(move |s| (s.subagents, s.wake_chats) = (pages as _, reports)));
         let sim = Sim::install(vec![answer(CONV, "I'll ask subagents.")]);
         let chat = scene.send(None, "Use subagents", mode).await.id;
         let _runner = QueueRunner::start(&scene);
         let mut jobs: Vec<String> = vec![];
-        let replies = replies(&scene);
         let dispatcher = tokio::spawn(agents::run(scene.app.clone()));
         for (i, reply) in replies.into_iter().enumerate() {
             sim.push(reply);
             jobs.push(match jobs.first() {
                 None => agents::test_start(&scene.app, &chat, &scene.project, "First task", mode, sim::MODEL),
-                Some(first) => { let id = agents::test_add(first, "agent-2", "Second task"); agents::wake(); id }
+                Some(first) => { let id = agents::test_add(first, ["agent-2", "agent-3"][i - 1], ["Second task", "Third task"][i - 1]); agents::wake(); id }
             });
-            until("the subagent runs", || sim.waiting_at(["one", "two"][i])).await;
+            until("the subagent runs", || sim.waiting_at(["one", "two", "three"][i])).await;
         }
         Delegated { scene, sim, chat, jobs, dispatcher, _runner, _relays, _settings }
     }
@@ -2933,7 +3153,7 @@ async fn only_the_chats_own_message_in_their_mode_goes_beside_subagents() {
 
     let other_parent = store::start_turn(None, &[], None, &d.scene.project, "Other", Default::default(), None).unwrap();
     let mut foreign = d.scene.turn(None, "Foreign worker", Permission::Auto);
-    foreign.worker = Some(Worker { job: "other/agent-1".into(), handle: "agent-1".into(), parent: other_parent, tools: None });
+    foreign.worker = Some(Worker { job: "other/agent-1".into(), handle: "agent-1".into(), parent: other_parent, tools: None, said: 0, copy: None });
     let other = start_turn(&d.scene.app, foreign, Pick::Worker(3)).map(|s| s.chat);
     assert!(matches!(&other, Err(Refused::Wait(why)) if why.contains("another chat")), "{other:?}");
 
@@ -3159,6 +3379,55 @@ async fn a_remember_step_shows_the_saved_text() {
     assert_eq!((&tools[1]["ok"], &tools[1]["args"]), (&json!(false), &json!({ "scope": "nowhere", "bytes": 9 })), "a refused note is not kept");
 }
 
+/// A note the user did not ask for is only offered: nothing is saved before Keep, also in Full access and for every
+/// project. After No the same note is not offered again, and a reply offers one at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_suggested_note_is_saved_only_when_the_user_keeps_it() {
+    use crate::agent_files::memory::answer_suggested;
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let (kept, no) = (format!("Use pnpm {}", store::new_id()), format!("Never use emoji {}", store::new_id()));
+    let reply = |notes: &[&str], scope: &str, suggest: Value| {
+        let mut d = Downlink::new();
+        let mut events = vec![d.chunk(&[frame().model(sim::MODEL)])];
+        for text in notes { events.extend(tool_call(&mut d, &frame(), 0, &title, "remember", json!({ "scope": scope, "text": text, "suggest": suggest }))); }
+        events.push(d.chunk(&[frame().text("Done.").token("t1").done()]));
+        Reply::Stream(events)
+    };
+    let sim = Sim::install(vec![reply(&[&kept, "A second one"], "global", json!(true))]);
+    let chat = scene.send(None, "No, we use pnpm", Permission::FullAccess).await;
+    let id = chat.id.clone();
+    let last = |c: &store::Chat| { let m = c.messages.last().unwrap(); (m.id.clone(), m.tools.clone(), m.note_answer) };
+    let (first, tools, answer) = last(&chat);
+    assert_eq!((&tools[0]["ok"], &tools[0]["args"]["text"], &tools[0]["args"]["suggest"], answer), (&json!(true), &json!(kept), &json!(true), None));
+    assert_eq!(tools[1]["ok"], json!(false), "one offer in a reply");
+    assert!(!global_memory().contains(&kept), "nothing is saved without the user's press");
+    answer_suggested(&id, &first, true).unwrap();
+    assert!(global_memory().contains(&kept));
+    assert!(answer_suggested(&id, &first, false).is_err(), "it is answered once");
+    assert_eq!(store::chat(&id).unwrap().messages.last().unwrap().note_answer, Some(true));
+
+    sim.push(reply(&[&kept, &no], "global", json!(true)));
+    let other = scene.send(None, "And no emoji", Permission::Plan).await;
+    let (second, tools, _) = last(&other);
+    assert_eq!((&tools[0]["ok"], &tools[1]["ok"]), (&json!(false), &json!(true)), "one that is saved already is not offered");
+    answer_suggested(&other.id, &second, false).unwrap();
+    assert!(!global_memory().contains(&no));
+
+    sim.push(reply(&[&no], "global", json!(true)));
+    let (_, tools, _) = last(&scene.send(None, "Go on", Permission::FullAccess).await);
+    assert_eq!(tools[0]["ok"], json!(false), "after No it does not come back");
+    // A reply without an offer has nothing to keep.
+    sim.push(reply(&[], "global", json!(true)));
+    let again = scene.send(None, "Again", Permission::FullAccess).await;
+    assert!(answer_suggested(&again.id, &last(&again).0, true).is_err());
+
+    let _off = crate::api::test_settings(|s| s.suggest_notes = false);
+    sim.push(reply(&["Tabs everywhere"], "project", json!(true)));
+    let (_, tools, _) = last(&scene.send(None, "Tabs", Permission::FullAccess).await);
+    assert_eq!(tools[0]["ok"], json!(false), "switched off in Settings");
+}
+
 /// The notes Gemini reads in every project.
 fn global_memory() -> String {
     std::fs::read_to_string(store::data_dir().unwrap().join("memory").join("MEMORY.md")).unwrap_or_default()
@@ -3278,7 +3547,7 @@ async fn auto_asks_once_per_new_program_and_remembers_it_for_the_project() {
     let ran = |call: tokio::task::JoinHandle<Result<(), String>>| async { tokio::time::timeout(Duration::from_secs(5), call).await.expect("not held").unwrap() };
     let known = || store::known_programs(&scene.project);
     put(Page::MAIN, run(1, "a", &scene.project, &scene.root, Permission::Auto));
-    let as_worker = Worker { job: "a/agent-1".into(), handle: "agent-1".into(), parent: "a".into(), tools: None };
+    let as_worker = Worker { job: "a/agent-1".into(), handle: "agent-1".into(), parent: "a".into(), tools: None, said: 0, copy: None };
     put(worker, Run { worker: Some(as_worker), ..run(2, "w", &scene.project, &scene.root, Permission::Auto) });
 
     // Everyday work runs at once. A new program waits, and a Deny refuses this call only.

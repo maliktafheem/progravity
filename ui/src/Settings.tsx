@@ -1,10 +1,9 @@
 // Settings: its own page with a section list and a search on the left, so the sidebar keeps only projects and chats.
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { ArrowLeft, BookOpen, ChevronRight, Clock, Eye, EyeOff, Globe, HardDrive, Info, Minus, Monitor, Moon, Play, Plus, Search, ShieldCheck, SlidersHorizontal, Sun, Users } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Eye, EyeOff, Minus, Monitor, Moon, Plus, Search, Sun } from 'lucide-react';
 import { AccountsSettings } from './Accounts';
 import { Instructions } from './AgentFiles';
-import { HarnessLimits, IfDeveloper } from './HarnessViews';
 import { ProjectActions } from './Actions';
 import { Notice } from './Composer';
 import { PermissionRulesSettings } from './PermissionRules';
@@ -12,45 +11,19 @@ import { PrivacyFacts } from './Privacy';
 import { SchedulesSettings } from './Schedules';
 import { StorageSettings } from './Storage';
 import { Blocks } from './Thread';
-import type { Block, Theme } from './tauri';
-import { connView, hasUsage, keyRowsFor, NEW_CHAT_PERMS, PERM_ICON, permTone, PERMS, resetText, settingsFor, tokenCount, type SettingEntry } from './logic';
+import type { AskShortcut, Block, Theme } from './tauri';
+import { comboOf, connView, hasUsage, keyRowsFor, NEW_CHAT_PERMS, PERM_ICON, permTone, PERMS, resetText, settingsFor, tokenCount } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode, type SettingsSection } from './store';
+import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setOwnCopies, setLookInChats, setSuggestNotes, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setAwakeAfter, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, signInCloudflare, cancelCloudflare, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode } from './store';
 import { Bar } from './Chrome';
-import { Button, cx, FIELD, IconButton, Link, Mark, Safe, Segmented, Sheet, StatusMark, Toggle, type Segment } from './ui';
+import { Button, cx, FIELD, IconButton, IfDeveloper, Link, Mark, Safe, Segmented, Sheet, StatusMark, Toggle, type Segment } from './ui';
 import { REPORT_NOTE, ReportProblem } from './Launch';
+import { SECTIONS, SETTINGS, sectionName } from './settingsMeta';
+import { Group, Line, Row } from './settingsUi';
 
-export const SECTIONS: { id: SettingsSection; label: string; subtitle: string; icon: typeof Info }[] = [
-  { id: 'general', label: 'General', subtitle: 'The look, notifications, and how Gemini works for you.', icon: SlidersHorizontal },
-  { id: 'accounts', label: 'Accounts and usage', subtitle: 'The Google accounts Gemini runs on, how much of their limits is used, and what happens when one is reached.', icon: Users },
-  { id: 'permissions', label: 'Permissions', subtitle: 'What Gemini may always do without asking, and what it may never do.', icon: ShieldCheck },
-  { id: 'instructions', label: 'Instructions', subtitle: 'What Gemini reads in every chat, what it remembers, and your own commands, hooks and tools.', icon: BookOpen },
-  { id: 'actions', label: 'Actions', subtitle: 'Build, test and lint commands with a name, which Gemini can run once you approve them.', icon: Play },
-  { id: 'schedules', label: 'Schedules', subtitle: 'Tasks that run again and again while Progravity is open.', icon: Clock },
-  { id: 'connection', label: 'Connection', subtitle: 'How Gemini reaches this app, and how other programs on this computer can use it.', icon: Globe },
-  { id: 'storage', label: 'Storage and privacy', subtitle: 'Deleted chats, your data in one file, how much room it takes, and where it goes.', icon: HardDrive },
-  { id: 'about', label: 'About', subtitle: 'Version, updates, keyboard shortcuts and help.', icon: Info },
-];
+export { Group, Line, Row, SECTIONS, SETTINGS };
 
-/** What the search finds: each setting by its name on the page, with other words people use for it. */
-export const SETTINGS: SettingEntry<SettingsSection>[] = [
-  ['general', 'Theme', 'appearance dark light colour color system'], ['general', 'Text size', 'zoom larger smaller font'],
-  ['general', 'Enter sends the message', 'ctrl enter new line keyboard'], ['general', 'Mode for new chats', 'permission default plan ask first accept edits'],
-  ['general', 'When a reply ends', 'notifications finished done windows'], ['general', 'When Gemini asks for permission', 'notifications approval'], ['general', 'When Gemini has a question', 'notifications plan step'],
-  ['general', 'Continue by itself', 'by itself wake build test watch'], ['general', 'Keep the computer awake', 'sleep power'], ['general', 'Subagents at once', 'parallel how many'],
-  ['general', 'Shorten a chat at', 'chat memory compact tokens context long fresh conversation'], ['general', 'Let Gemini write notes first', 'chat memory compact snapshot summary'],
-  ['general', 'Keep chats in Gemini notebooks', 'history google notebook'], ['general', 'Keep running when the window is closed', 'tray close quit background'], ['general', 'Hardware acceleration', 'performance graphics card gpu memory smooth'],
-  ['accounts', 'Google accounts', 'add switch remove sign in profile'], ['accounts', 'Usage', 'limit quota weekly current percent reset'], ['accounts', 'Switch accounts by itself', 'limit automatic'], ['accounts', 'Continue by itself after the reset', 'usage limit continue'],
-  ['permissions', 'Rules', 'allow deny always never command web mcp tool'], ['permissions', 'Add a rule', 'allow deny new'],
-  ['instructions', 'For every project', 'global instructions agents.md custom'], ['instructions', 'Sent with the next new chat', 'files agents.md claude.md gemini.md skills'],
-  ['instructions', 'Memory', 'remember notes'], ['instructions', 'Commands', 'slash prompts saved'], ['instructions', 'Hooks', 'pretooluse posttooluse stop scripts lifecycle'], ['instructions', 'MCP servers', 'tools external local stdio'],
-  ['actions', 'Actions', 'checks scripts build test lint'], ['schedules', 'Schedules', 'automations cron recurring daily weekly tasks'],
-  ['connection', 'Gemini', 'connected show window sign in'], ['connection', 'Stable address', 'relay cloudflare tunnel token url'], ['connection', 'Other programs on this computer', 'local agent bridge cli mcp acp tui pipe'],
-  ['storage', 'Deleted chats', 'bin restore bring back trash'], ['storage', 'Export and import', 'backup move computer file'], ['storage', 'Space on this computer', 'disk size folder data'],
-  ['storage', 'Remove leftovers', 'clean free up space'], ['storage', 'Clear undo history', 'free up space checkpoints'], ['storage', 'Where your data goes', 'privacy google cloudflare telemetry reviewers risk notice'],
-  ['about', 'Updates', 'version new check automatically release'], ['about', 'Keyboard shortcuts', 'keys hotkeys'], ['about', 'Report a problem', 'bug help diagnostics log'],
-];
-const sectionName = (id: SettingsSection) => SECTIONS.find(s => s.id === id)!.label;
+const HarnessLimits = lazy(() => import('./HarnessViews').then(m => ({ default: m.HarnessLimits })));
 
 export function SettingsNav() {
   const section = useApp(s => s.section);
@@ -97,39 +70,6 @@ export function SettingsNav() {
     </aside>
   );
 }
-
-/** Settings that belong together: a name, what there is to know about them, and one row each. */
-export function Group({ title, name = title, children, note, action }: { title: string; name?: string; children: ReactNode; note?: ReactNode; action?: ReactNode }) {
-  return (
-    <section data-setting={name} className="mb-9">
-      <div className="mb-3 flex flex-wrap items-end gap-x-4 gap-y-2 px-0.5">
-        <div className="min-w-0 flex-[1_1_260px]">
-          <h2 className="text-base font-semibold">{title}</h2>
-          {note && <p className="mt-0.5 max-w-[80ch] text-sm text-muted">{note}</p>}
-        </div>
-        {action}
-      </div>
-      <div className="card-surface divide-y divide-line overflow-hidden rounded-xl">{children}</div>
-    </section>
-  );
-}
-
-export function Row({ label, text, children }: { label: string; text?: ReactNode; children?: ReactNode }) {
-  return (
-    <div data-setting={label} className="flex flex-wrap items-center gap-x-8 gap-y-2.5 px-4 py-3.5">
-      {/* The label keeps 220 px; a control that does not fit beside it moves below. */}
-      <div className="min-w-0 flex-[1_1_220px]">
-        <div className="text-sm font-medium">{label}</div>
-        {text && <div className="mt-0.5 text-sm text-muted">{text}</div>}
-      </div>
-      {children}
-    </div>
-  );
-}
-
-/** A line in a group that says how things are, or that there is nothing yet. */
-export const Line = ({ children, bad, ...p }: { children: ReactNode; bad?: boolean; tabIndex?: number; role?: string }) =>
-  <p {...p} role={p.role ?? (bad ? 'alert' : undefined)} className={cx('px-4 py-3.5 text-sm outline-none', bad ? 'text-bad' : 'text-muted')}>{children}</p>;
 
 /** A switch with its row. */
 function Switch({ label, text, on, set }: { label: string; text?: ReactNode; on: boolean; set: (on: boolean) => void }) {
@@ -186,12 +126,13 @@ const REPLIES: Segment<NotificationChoices['replies']>[] = [
 function Notifications() {
   const n = useApp(s => s.core!.settings.notifications) ?? NOTIFY_DEFAULT;
   return (
-    <Group title="Notifications" note="A Windows notification shows only the chat's title. Click it to open the chat.">
+    <Group title="Notifications" note={n.preview ? 'Click a Windows notification to open its chat.' : "A Windows notification shows only the chat's title. Click it to open the chat."}>
       <Row label="When a reply ends" text={n.replies === 'always' ? 'Also while Progravity is open on another chat.' : n.replies === 'background' ? 'Only while Progravity is minimized, hidden or behind other windows.' : 'The sidebar still marks the chat.'}>
         <Segmented label="When a reply ends" value={n.replies} items={REPLIES} onChange={v => void setNotifications({ replies: v })} />
       </Row>
       <Switch label="When Gemini asks for permission" text="While Progravity is in the background." on={n.approvals} set={v => void setNotifications({ approvals: v })} />
       <Switch label="When Gemini has a question" text="Also when a plan or a step waits for you, while Progravity is in the background." on={n.questions} set={v => void setNotifications({ questions: v })} />
+      <Switch label="Show how the answer starts" text="In the notification when a reply ends. Windows can show it on the lock screen too." on={!!n.preview} set={v => void setNotifications({ preview: v })} />
     </Group>
   );
 }
@@ -199,17 +140,27 @@ function Notifications() {
 /** Whether work that ends may start a reply (chat/wake.rs), and how many subagents work at once. */
 function OnItsOwn() {
   const { core, note } = useApp(useShallow(s => ({ core: s.core!, note: s.subagentNote })));
-  const wakes = core.settings.wakeChats ?? true;
+  const wakes = core.settings.wakeChats ?? true, awake = core.settings.keepAwake ?? true, after = core.settings.awakeAfter;
+  const items = [{ value: '0', label: 'No' }, { value: '15', label: '15 min' }, { value: '60', label: '1 hour' }, { value: 'end', label: 'Until it ends' }];
+  // A time that the settings file has and no button.
+  if (after != null && !items.some(i => i.value === String(after))) items.splice(-1, 0, { value: String(after), label: `${after} min` });
   return (
     <Group title="While Gemini works">
       <Switch label="Continue by itself" on={wakes} set={v => void setWakeChats(v)}
         text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 5 such replies in a row it waits for you. It also goes on when a reply ran out of steps before its plan was done.' : 'A result waits and goes with your next message, and a long task waits for you when a reply runs out of steps.'} />
-      <Switch label="Keep the computer awake" text="Windows does not go to sleep during a reply. The screen can still turn off." on={core.settings.keepAwake ?? true} set={v => void setKeepAwake(v)} />
+      <Switch label="Keep the computer awake" text="Windows does not go to sleep during a reply. The screen can still turn off, and closing the lid still lets it sleep." on={awake} set={v => void setKeepAwake(v)} />
+      <Row label="Also after a reply" text={awake ? 'While a build, a test or the checks of a pull request still run. A server that only stays up does not count.' : 'Works only with “Keep the computer awake” on.'}>
+        <Segmented label="Also after a reply" value={after == null ? 'end' : String(after)} items={items} onChange={v => void setAwakeAfter(v === 'end' ? null : Number(v))} />
+      </Row>
       {core.subagentsAvailable && (
         <Row label="Subagents at once" text="More at once is faster and uses your Gemini limit faster too.">
           <Segmented label="Subagents at once" value={String(Math.min(core.settings.subagents ?? 1, 3)) as '1' | '2' | '3'} onChange={v => void setSubagents(Number(v))}
             items={(['1', '2', '3'] as const).map(v => ({ value: v, label: v }))} />
         </Row>
+      )}
+      {core.subagentsAvailable && (
+        <Switch label="Own copies for subagents" on={core.settings.ownCopies ?? true} set={v => void setOwnCopies(v)}
+          text="When several of them change files at the same time, each works in a copy of the project. Their changes come back when they are done, and Undo works as before. Needs Git in the project." />
       )}
       {note && <p role="status" className="px-4 py-3 text-sm text-text-2">{note}</p>}
     </Group>
@@ -224,7 +175,7 @@ const TOKEN_FORM = 'https://dash.cloudflare.com/profile/api-tokens?permissionGro
 const COMPACT_AT = [200_000, 400_000, 600_000, 800_000];
 /** When a chat's Gemini conversation is handed over to a fresh one (chat/handoff.rs). */
 function ChatMemory() {
-  const { compactAt, compactSnapshot } = useApp(s => s.core!.settings);
+  const { compactAt, compactSnapshot, lookInChats, suggestNotes } = useApp(s => s.core!.settings);
   const at = compactAt === undefined ? 400_000 : compactAt;
   const values = at == null || COMPACT_AT.includes(at) ? COMPACT_AT : [...COMPACT_AT, at].sort((a, b) => a - b);
   const items = [{ value: 'off', label: 'Never' }, ...values.map(n => ({ value: String(n), label: tokenCount(n) }))];
@@ -235,7 +186,44 @@ function ChatMemory() {
       </Row>
       <Switch label="Let Gemini write notes first" on={compactSnapshot ?? true} set={v => void setCompactSnapshot(v)}
         text="It writes down the goal, decisions, files and next steps for itself. This takes a minute or two and counts toward your usage." />
+      <Switch label="Look in other chats" on={lookInChats ?? true} set={v => void setLookInChats(v)}
+        text="When you refer to something from another chat of the same project, Gemini can search them and read one. What it reads goes to Google like the rest of the chat." />
+      <Switch label="Offer notes to remember" on={suggestNotes ?? true} set={v => void setSuggestNotes(v)}
+        text="When you correct Gemini, it can offer a note for later chats under its reply. Nothing is saved until you press Keep." />
     </Group>
+  );
+}
+
+/** The message box over other programs, and the combination that opens it. The core refuses one that takes a shortcut
+ *  from Windows or from most programs, or that another program has (ask.rs). */
+function AskAnywhere() {
+  const [now, setNow] = useState<AskShortcut | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => { bridge.invoke('ask_shortcut_get').then(setNow, () => {}); }, []);
+  const save = async (on: boolean, shortcut: string) => {
+    try { setNow(await bridge.invoke('ask_shortcut_set', { on, shortcut })); setError(''); setAsking(false); }
+    catch (e) { setError(String(e)); }
+  };
+  const problem = error || now?.problem;
+  return (
+    <>
+      <Switch label="Ask from anywhere" on={now?.on ?? true} set={v => void save(v, now?.shortcut ?? 'Alt+Shift+Space')}
+        text="A shortcut opens a small message box over any program and starts a new chat from it, while Progravity runs." />
+      <Row label="Shortcut for it" text={problem ? <span role="alert" className="text-bad">{problem}</span> : asking ? 'Press the new combination, such as Ctrl+Alt+G. Esc keeps the old one.' : 'While Progravity runs, other programs do not get this combination.'}>
+        <Button aria-label={asking ? 'Press the new combination' : `Change the shortcut, now ${now?.shortcut ?? ''}`} disabled={!now?.on} aria-pressed={asking}
+          onClick={() => { setAsking(a => !a); setError(''); }} onBlur={() => setAsking(false)}
+          onKeyDown={e => {
+            if (!asking || e.key === 'Tab') return;
+            e.preventDefault(); e.stopPropagation();
+            if (e.key === 'Escape') { setAsking(false); setError(''); return; }
+            const combo = comboOf(e);
+            if (combo) void save(true, combo);
+          }}>
+          {asking ? 'Press a combination' : now?.shortcut ?? ''}
+        </Button>
+      </Row>
+    </>
   );
 }
 
@@ -246,6 +234,7 @@ function ThisComputer() {
     <Group title="This computer">
       <Switch label="Keep running when the window is closed" on={tray} set={v => void setCloseToTray(v)}
         text={tray ? 'Replies, commands and the connection go on. Quit from the icon in the taskbar corner.' : 'Closing the window quits Progravity.'} />
+      <AskAnywhere />
       <Switch label="Hardware acceleration" text="Draws the app with the graphics card. It can feel smoother, and uses about 190 MB more memory." on={gpu} set={v => void setHardwareAcceleration(v)} />
       {(pending || note) && (
         <div className="flex items-center gap-4 px-4 py-3">
@@ -257,8 +246,32 @@ function ThisComputer() {
   );
 }
 
-/** How to get a Cloudflare token, and the field to paste it: Settings, Connection and the first run's step 2. */
+/** Both ways to the user's Cloudflare account: a sign-in in their browser, where this version has it, and a token.
+ *  In Settings, Connection and the first run's step 2. */
 export function RelaySteps({ again }: { again?: boolean }) {
+  const { signIn, busy, signing } = useApp(useShallow(s => ({ signIn: s.signIn, busy: s.relayBusy, signing: s.relaySigning })));
+  if (!signIn) return <TokenSteps again={again} />;
+  return (
+    <div className="mt-3">
+      <p>Your browser opens Cloudflare. Sign in there, choose your account and allow Progravity to set up its relays. It does so once and keeps no access.</p>
+      <p className="mt-2">No account yet? <Link href="https://dash.cloudflare.com/sign-up" className="text-accent underline underline-offset-2">Make a free one</Link> first, and open <b className="font-medium text-text">Workers &amp; Pages</b> in its dashboard once; any name works if it asks for one.</p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <Button variant="primary" disabled={busy} onClick={() => void signInCloudflare()}>Sign in with Cloudflare</Button>
+        {signing && <Button variant="ghost" onClick={cancelCloudflare}>Cancel</Button>}
+      </div>
+      <details className="group mt-3">
+        <summary className="flex w-fit list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
+          <ChevronRight size={14} className="text-muted transition-transform group-open:rotate-90" />Use a token instead
+        </summary>
+        <p className="mt-2">With a token kept here, updates of the relay install by themselves.</p>
+        <TokenSteps again={again} />
+      </details>
+    </div>
+  );
+}
+
+/** How to get a Cloudflare token, and the field to paste it. */
+function TokenSteps({ again }: { again?: boolean }) {
   const busy = useApp(s => s.relayBusy);
   const [token, setToken] = useState('');
   const [shown, setShown] = useState(false);
@@ -322,8 +335,8 @@ function RelayForm() {
             <details className="group mt-2">
               <summary className="flex w-fit list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
                 <ChevronRight size={14} className="text-muted transition-transform group-open:rotate-90" />
-                {relayNotice === 'rename' ? 'Finish the rename: set it up again with a Cloudflare token'
-                  : relayNotice === 'update' ? 'The relay has an update: set it up again' : 'Set it up again with a new token'}
+                {relayNotice === 'rename' ? 'Finish the rename: set it up again'
+                  : relayNotice === 'update' ? 'The relay has an update: set it up again' : 'Set it up again'}
               </summary>
               {steps}
             </details>
@@ -482,7 +495,7 @@ function Updates() {
   const { update, note, core, whatsNew } = useApp(useShallow(s => ({ update: s.update, note: s.updateNote, core: s.core, whatsNew: s.whatsNew })));
   const state = update?.state ?? 'idle';
   const auto = core?.settings.updateCheck ?? true;
-  let label = 'Not checked yet', text = auto ? 'Progravity checks at start and once a day.' : 'Progravity checks only when you choose.';
+  let label = 'Not checked yet', text = auto ? 'Progravity checks at start and every 15 minutes while it runs.' : 'Progravity checks only when you choose.';
   let action = <Button onClick={() => void checkUpdate()}>Check now</Button>;
   if (state === 'current') label = 'Progravity is up to date';
   // Not disabled while checking: a disabled button would drop keyboard focus. A second check is refused.
@@ -591,7 +604,7 @@ export function SettingsPage() {
         </header>
         <Safe key={section} what="page">
           {section === 'general' && <General />}
-          {section === 'accounts' && <><AccountsAndUsage /><IfDeveloper><HarnessLimits /></IfDeveloper></>}
+          {section === 'accounts' && <><AccountsAndUsage /><IfDeveloper><Suspense fallback={null}><HarnessLimits /></Suspense></IfDeveloper></>}
           {section === 'permissions' && <PermissionRulesSettings />}
           {section === 'instructions' && <Instructions />}
           {section === 'actions' && <ProjectActions />}

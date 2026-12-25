@@ -1,17 +1,18 @@
 // Settings → Instructions: the files the app sends Gemini with each new chat (global AGENTS.md, the
 // project's own files), the memory Gemini keeps with `remember`, and saved slash commands. Everything
 // is a plain file the user can also edit elsewhere; the app saves exactly what is typed here.
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { Check, ExternalLink, Plus, Trash2, TriangleAlert } from 'lucide-react';
+import { Check, ExternalLink, Pencil, Plus, Trash2, TriangleAlert } from 'lucide-react';
 import type { AgentFilesStatus, FileScope, PromptInfo, TextFile } from './tauri';
 import { bridge, FILE_CHANGED } from './tauri';
-import { fileSize, plainPath } from './logic';
-import { keep, kept, loadPrompts, refresh, showNotice, useApp } from './store';
-import { Group, Line, Row } from './Settings';
+import { fileSize, plainPath, styleName } from './logic';
+import { keep, kept, loadPrompts, loadStyles, refresh, showNotice, useApp } from './store';
+import { Group, Line, Row } from './settingsUi';
 import { HooksSection, McpServersSection } from './Integrations';
-import { HarnessLibrarySection, IfDeveloper } from './HarnessViews';
-import { Button, cx, FIELD, IconButton, Segmented, Tip, Toggle, useKept } from './ui';
+import { Button, cx, FIELD, IconButton, IfDeveloper, Segmented, Tip, Toggle, useKept } from './ui';
+
+const HarnessLibrarySection = lazy(() => import('./HarnessViews').then(m => ({ default: m.HarnessLibrarySection })));
 
 const err = (e: unknown) => String(e);
 
@@ -138,67 +139,94 @@ function Included({ status }: { status: AgentFilesStatus | null }) {
   );
 }
 
-type CommandDraft = { scope: FileScope; name: string; description: string; text: string };
-const COMMAND = 'settings:command';
+type FileDraft = { scope: FileScope; name: string; description: string; text: string };
+/** Commands and answer styles: Markdown files of the same shape, in the project or for every one. */
+const KINDS = {
+  command: {
+    draft: 'settings:command', title: 'Commands', one: 'command', list: 'prompts_list', save: 'prompts_save', remove: 'prompts_delete', reserved: 'compact', reservedText: '/compact is reserved.',
+    note: 'Type / and a name at the start of a message, and Gemini gets the text saved here.',
+    text: 'The message it sends. $ARGUMENTS stands for what you type after the command.',
+  },
+  style: {
+    draft: 'settings:style', title: 'Answer styles', one: 'style', list: 'styles_list', save: 'styles_save', remove: 'styles_delete', reserved: 'normal', reservedText: 'Normal means no style.',
+    note: 'How Gemini answers in a chat. Pick one under + in the message box, or type /style. It never changes what Gemini may do.',
+    text: 'How Gemini should answer. For example: Draw a small diagram first, then explain it in three sentences.',
+  },
+} as const;
+type Kind = keyof typeof KINDS;
 
-function NewCommand({ project, onDone }: { project: string | null; onDone: () => void }) {
-  const [draft, setDraft] = useKept<CommandDraft>(COMMAND, { scope: project ? 'project' : 'global', name: '', description: '', text: '' });
+function NewFile({ kind, project, onDone }: { kind: Kind; project: string | null; onDone: () => void }) {
+  const k = KINDS[kind];
+  const [draft, setDraft] = useKept<FileDraft>(k.draft, { scope: project ? 'project' : 'global', name: '', description: '', text: '' });
   const { name, description, text } = draft;
   const scope = project ? draft.scope : 'global';
-  const close = () => { keep(COMMAND); onDone(); };
-  const valid = /^[a-z0-9-]{1,32}$/.test(name) && name !== 'compact' && !!text.trim();
+  const close = () => { keep(k.draft); onDone(); };
+  const valid = /^[a-z0-9-]{1,32}$/.test(name) && name !== k.reserved && !!text.trim();
   const save = async () => {
     try {
-      await bridge.invoke('prompts_save', { scope, ...(scope === 'project' && project ? { project } : {}), name, text, ...(description.trim() ? { description: description.trim() } : {}) });
+      await bridge.invoke(k.save, { scope, ...(scope === 'project' && project ? { project } : {}), name, text, ...(description.trim() ? { description: description.trim() } : {}) });
       close();
     } catch (e) { showNotice(err(e)); }
   };
+  const label = k.one[0].toUpperCase() + k.one.slice(1);
   return (
     <div className="flex flex-col gap-2 px-4 py-3.5">
       <div className="flex flex-wrap gap-2">
-        <input value={name} onChange={e => setDraft({ ...draft, name: e.target.value.toLowerCase() })} placeholder="name" aria-label="Command name" maxLength={32} className={cx(FIELD, 'w-40 font-mono')} />
+        <input value={name} onChange={e => setDraft({ ...draft, name: e.target.value.toLowerCase() })} placeholder="name" aria-label={`${label} name`} maxLength={32} className={cx(FIELD, 'w-40 font-mono')} />
         <input value={description} onChange={e => setDraft({ ...draft, description: e.target.value })} placeholder="What it does (optional)" aria-label="Description" maxLength={200} className={cx(FIELD, 'min-w-0 flex-[1_1_200px]')} />
         {project && (
           <Segmented<FileScope> value={scope} onChange={scope => setDraft({ ...draft, scope })} label="Where it is saved"
             items={[{ value: 'project', label: 'This project' }, { value: 'global', label: 'Every project' }]} />
         )}
       </div>
-      <textarea value={text} onChange={e => setDraft({ ...draft, text: e.target.value })} rows={5} spellCheck={false} maxLength={16384} aria-label="Command text"
-        placeholder="The message it sends. $ARGUMENTS stands for what you type after the command."
+      <textarea value={text} onChange={e => setDraft({ ...draft, text: e.target.value })} rows={5} spellCheck={false} maxLength={16384} aria-label={`${label} text`}
+        placeholder={k.text}
         className="w-full resize-y rounded-lg border border-line-2 bg-surface px-3 py-2 font-mono text-[12.5px] leading-[1.55] outline-none placeholder:font-sans placeholder:text-sm placeholder:text-muted focus:border-accent" />
       <div className="flex items-center gap-2">
-        <Button variant="primary" className="btn-sm" disabled={!valid} onClick={() => void save()}>Save command</Button>
+        <Button variant="primary" className="btn-sm" disabled={!valid} onClick={() => void save()}>Save {k.one}</Button>
         <Button variant="ghost" className="btn-sm" onClick={close}>Cancel</Button>
         {name && !/^[a-z0-9-]{1,32}$/.test(name) && <span className="text-sm text-bad">Use lowercase letters, digits and hyphens.</span>}
-        {name === 'compact' && <span className="text-sm text-bad">/compact is reserved.</span>}
+        {name === k.reserved && <span className="text-sm text-bad">{k.reservedText}</span>}
       </div>
     </div>
   );
 }
 
-function Commands({ project }: { project: string | null }) {
-  const prompts = useApp(s => s.prompts);
-  const [adding, setAdding] = useState(() => kept(COMMAND) !== undefined);
-  useEffect(() => { void loadPrompts(); }, [project]);
+function OwnFiles({ kind, project }: { kind: Kind; project: string | null }) {
+  const k = KINDS[kind];
+  const files = useApp(s => (kind === 'style' ? s.styles : s.prompts));
+  const load = kind === 'style' ? loadStyles : loadPrompts;
+  const [adding, setAdding] = useState(() => kept(k.draft) !== undefined);
+  // Another one to edit starts the form afresh.
+  const [form, setForm] = useState(0);
+  useEffect(() => { void load(); }, [project, load]);
   const remove = async (p: PromptInfo) => {
     if (p.scope === 'builtin') return;
-    try { await bridge.invoke('prompts_delete', { scope: p.scope, ...(p.scope === 'project' && project ? { project } : {}), name: p.name }); void loadPrompts(); } catch (e) { showNotice(err(e)); }
+    try { await bridge.invoke(k.remove, { scope: p.scope, ...(p.scope === 'project' && project ? { project } : {}), name: p.name }); void load(); } catch (e) { showNotice(err(e)); }
   };
+  const edit = (p: PromptInfo) => {
+    if (p.scope === 'builtin') return;
+    keep(k.draft, { scope: p.scope, name: p.name, description: p.description ?? '', text: p.text ?? '' } satisfies FileDraft);
+    setForm(n => n + 1);
+    setAdding(true);
+  };
+  const shown = (p: PromptInfo) => (kind === 'command' ? `/${p.name}` : p.scope === 'builtin' ? styleName(p.name) : p.name);
   return (
-    <Group title="Commands" note="Type / and a name at the start of a message, and Gemini gets the text saved here.">
-      {(prompts ?? []).map(p => (
+    <Group title={k.title} note={k.note}>
+      {(files ?? []).map(p => (
         <div key={`${p.scope}:${p.name}`} className="group flex items-center gap-3 px-4 py-2 text-sm">
-          <span className="font-mono text-[12.5px]">/{p.name}</span>
+          <span className={kind === 'command' ? 'font-mono text-[12.5px]' : undefined}>{shown(p)}</span>
           <span className="min-w-0 flex-1 truncate text-muted">{p.description}</span>
           <span className="shrink-0 text-xs text-muted">{p.scope === 'builtin' ? 'built in' : p.scope === 'global' ? 'every project' : 'this project'}</span>
+          {kind === 'style' && p.scope !== 'builtin' && <IconButton label={`Edit ${p.name}`} onClick={() => edit(p)}><Pencil size={14} aria-hidden="true" /></IconButton>}
           {p.scope !== 'builtin' && (
-            <IconButton label={`Delete /${p.name}`} onClick={() => void remove(p)}><Trash2 size={14} aria-hidden="true" /></IconButton>
+            <IconButton label={`Delete ${shown(p)}`} onClick={() => void remove(p)}><Trash2 size={14} aria-hidden="true" /></IconButton>
           )}
         </div>
       ))}
-      {adding ? <NewCommand project={project} onDone={() => { setAdding(false); void loadPrompts(); }} /> : (
+      {adding ? <NewFile key={form} kind={kind} project={project} onDone={() => { setAdding(false); void load(); }} /> : (
         <button type="button" onClick={() => setAdding(true)} className="flex w-full items-center gap-2 px-4 py-2.5 text-left text-sm font-medium text-text-2 hover:bg-fill hover:text-text focus-visible:-outline-offset-2">
-          <Plus size={14} aria-hidden="true" />New command
+          <Plus size={14} aria-hidden="true" />New {k.one}
         </button>
       )}
     </Group>
@@ -226,7 +254,7 @@ export function Instructions() {
   const open = async () => { try { await bridge.invoke('instructions_open_global', {}); } catch (e) { showNotice(err(e)); } };
   return (
     <>
-      <Group title="For every project" note="Sent at the start of every new chat, before the project's own files. Chats that are already open keep what they started with.">
+      <Group title="For every project" note="Sent at the start of every new chat, before the project's own files. An open chat hears of a change with your next message.">
         <FileEditor id="global" rows={12} placeholder="How Gemini should work for you: your conventions, tools you prefer, things to avoid."
           load={() => bridge.invoke('instructions_get_global', {})} save={(text, version) => bridge.invoke('instructions_set_global', { text, version }).then(saved)}
           extra={<Button variant="ghost" className="btn-sm" onClick={() => void open()}><ExternalLink size={13} aria-hidden="true" />Open in your editor</Button>} />
@@ -253,8 +281,9 @@ export function Instructions() {
           </>
         )}
       </Group>
-      <Commands project={project} />
-      <IfDeveloper><HarnessLibrarySection project={project} /></IfDeveloper>
+      <OwnFiles kind="style" project={project} />
+      <OwnFiles kind="command" project={project} />
+      <IfDeveloper><Suspense fallback={null}><HarnessLibrarySection project={project} /></Suspense></IfDeveloper>
       <HooksSection project={project} enabled={enabled} />
       <McpServersSection project={project} enabled={enabled} />
     </>

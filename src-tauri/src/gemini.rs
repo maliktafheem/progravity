@@ -280,21 +280,29 @@ fn visibility_changed(app: &AppHandle, page: Page, visible: bool) {
 /// Empty the browser's code cache when it outgrew `CACHE_CAP`. Call before the first window is
 /// created, so no browser process has the folder open; Chromium rebuilds it as pages load.
 pub fn trim_code_cache(data: &std::path::Path, profile: Option<[u8; 16]>) {
-    fn size(p: &std::path::Path) -> u64 {
-        std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| match e.metadata() {
-            Ok(m) if m.is_dir() && crate::tools::check_link(&e.path(), &m).is_ok() => size(&e.path()),
-            Ok(m) => m.len(),
-            Err(_) => 0,
-        }).sum()
+    fn exceeds(p: &std::path::Path, cap: u64, acc: &mut u64) -> bool {
+        for e in std::fs::read_dir(p).into_iter().flatten().flatten() {
+            match e.metadata() {
+                Ok(m) if m.is_dir() && crate::tools::check_link(&e.path(), &m).is_ok() => {
+                    if exceeds(&e.path(), cap, acc) { return true; }
+                }
+                Ok(m) => {
+                    *acc = acc.saturating_add(m.len());
+                    if *acc > cap { return true; }
+                }
+                Err(_) => {}
+            }
+        }
+        false
     }
     let Ok(root) = data.canonicalize() else { return };
     let profile = profile.map_or_else(|| "Default".to_string(), |id| format!("WV2Profile_{}", crate::accounts::profile_id(id)));
     let relative = std::path::Path::new("EBWebView").join(profile).join("Code Cache");
     let Ok(Some(dir)) = crate::tools::resolve_existing(&root, &relative) else { return };
-    let used = size(&dir);
-    if used > CACHE_CAP {
+    let mut used = 0u64;
+    if exceeds(&dir, CACHE_CAP, &mut used) {
         match std::fs::remove_dir_all(&dir) {
-            Ok(()) => crate::log::add(format!("engine: emptied the code cache ({} MB)", used >> 20)),
+            Ok(()) => crate::log::add(format!("engine: emptied the code cache (>{} MB)", used >> 20)),
             Err(e) => crate::log::add(format!("engine: code cache: {e}")),
         }
     }
@@ -654,6 +662,12 @@ pub async fn cdp_on(app: &AppHandle, page: Page, method: String, params: serde_j
 /// `cdp` on any of the app's windows (the dev bridge also uses it on "main").
 pub async fn cdp_in(app: &AppHandle, label: &str, method: String, params: serde_json::Value) -> Result<serde_json::Value, String> {
     cdp_request(app, label, method, params, true).await
+}
+
+/// Non-retrying `cdp` for non-idempotent mutations (`start_turn`, `create_notebook`, `upload_part`)
+/// where replaying after E_INVALIDARG could duplicate a remote side effect.
+pub async fn cdp_in_no_retry(app: &AppHandle, label: &str, method: String, params: serde_json::Value) -> Result<serde_json::Value, String> {
+    cdp_request(app, label, method, params, false).await
 }
 
 async fn cdp_request(app: &AppHandle, label: &str, method: String, params: serde_json::Value, retry: bool) -> Result<serde_json::Value, String> {

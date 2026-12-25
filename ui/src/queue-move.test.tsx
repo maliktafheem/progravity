@@ -46,6 +46,20 @@ describe('moving queued messages', () => {
   }, 20_000);
 });
 
+describe('waiting messages as one', () => {
+  it('joins them on a press, and the offer goes', async () => {
+    await open('?s=queue');
+    await settle(500);
+    const list = () => document.querySelector('[aria-label="Waiting messages"]')!;
+    expect(list().textContent).toContain('2 messages, 2 replies');
+    const join = [...list().querySelectorAll('button')].find(b => b.textContent === 'Send as one')!;
+    await click(join);
+    await settle(200);
+    expect(list().querySelectorAll('[data-queue-id]')).toHaveLength(2);
+    expect(list().textContent).not.toContain('Send as one');
+  }, 20_000);
+});
+
 describe('the queue and the message box in a narrow window', () => {
   it('keeps a long queued text on its label\'s line, and Stop in one group with the two ways to send', async () => {
     await open('?s=queue');

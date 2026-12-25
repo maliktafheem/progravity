@@ -493,16 +493,19 @@ it('counts overlapping paste and drop results and removes a sent chip whose prev
   await flush();
 });
 
-it('keeps newer input events when an older thread read finishes', async () => {
+it('keeps newer input and check events when an older thread read finishes', async () => {
   const input = { queue: [], steering: [], paused: 'Stopped.', request: null };
   let finish!: (value: unknown) => void;
   holdChat = new Promise(resolve => { finish = resolve; });
   const opened = store.selectChat('c');
   emit('chat-input', { input });
-  finish({ messages: [], input: null });
+  const check = { name: 'test', state: 'refused', why: 'Project input changed: package.json', fingerprint: 'shown' };
+  emit('chat-check', { reply: 'reply', check });
+  finish({ messages: [{ id: 'reply', role: 'gemini', auto_check: { name: 'test', state: 'running' } }], input: null });
   await opened;
   holdChat = null;
   expect(store.useApp.getState().input).toEqual(input);
+  expect(store.useApp.getState().messages[0].auto_check).toEqual(check);
 });
 
 it('steers only the open chat and keeps a newer draft while a queue call finishes', async () => {
@@ -683,9 +686,14 @@ it('expands a saved command sent while Gemini works, and keeps /rewind for after
   expect(useApp.getState().draft).toBe('/rewind');
   useApp.setState({ draft: '!npm test' });
   await store.sendWhileRunning('steer');
-  expect(calls.get('chat_steer')).toBe(steers + 1);
-  expect(useApp.getState().notice).toBe('Run a command with ! once Gemini has finished this reply.');
-  expect(useApp.getState().draft).toBe('!npm test');
+  expect(calls.get('chat_steer'), 'never to Gemini as text').toBe(steers + 1);
+  expect(args.get('chat_bang_run')).toMatchObject({ command: 'npm test' });
+  const loads = calls.get('chat_get') ?? 0;
+  pending.chat_bang_run.resolve({ chat: useApp.getState().chat, entry: { id: 'b0', command: 'npm test', exit_code: 1, output: 'one fails', truncated: false, duration_ms: 20, time: 1, included: true, later: true } });
+  await flush();
+  expect(calls.get('chat_get') ?? 0, 'the messages of the running reply stay as they are').toBe(loads);
+  expect(useApp.getState()).toMatchObject({ draft: '', bangBusy: false, pendingBangs: [{ id: 'b0', later: true }] });
+  useApp.setState({ pendingBangs: [] });
   useApp.setState({ ...before, draft: '', notice: '' });
 });
 
@@ -879,6 +887,13 @@ it('runs Review my changes in read-only plan mode, advances baseline only on acc
   await store.fixFinding(finding);
   expect(useApp.getState().draft).toMatch(/^Half a message\n\n/);
   expect(useApp.getState().draft.split('`src/a.ts:10`')).toHaveLength(2);
+
+  // Fix all puts every finding into one message, in the order of the review.
+  useApp.setState({ draft: '' });
+  await store.fixFindings([finding, { severity: 'low', file: 'src/b.ts', line: 3, title: 'Typo', detail: 'Wrong word.' }]);
+  const all = useApp.getState().draft;
+  expect(all.indexOf('`src/a.ts:10`')).toBeGreaterThan(-1);
+  expect(all.indexOf('`src/b.ts:3`')).toBeGreaterThan(all.indexOf('`src/a.ts:10`'));
 });
 
 it('records coreError if settings_get fails so the privacy gate cannot be silently bypassed', async () => {
@@ -1113,6 +1128,26 @@ it('opens Goal setup via /goal, starts a budgeted goal turn, and pauses if user 
   await removing;
   expect(useApp.getState().goals.c).toBeUndefined();
   expect(useApp.getState().archived).toEqual([]);
+});
+
+it('a goal starts only with the check that its form showed', async () => {
+  const { useApp } = store;
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, goals: {}, goalSetup: { chat: 'c', project: 'p', objective: 'Fix it', requiredCheck: 'test' } });
+  args.delete('chat_send');
+  const spec = { objective: 'Fix it', maxTurns: 3, requiredCheck: 'test', reviewed: 'shown' };
+  const refused = store.startGoal(spec);
+  expect(args.get('goal_check_allow')).toEqual({ project: 'p', chat: 'c', name: 'test', fingerprint: 'shown' });
+  pending.goal_check_allow.reject('The action changed again. Review it in Settings, Actions.');
+  await refused;
+  expect(args.has('chat_send')).toBe(false);
+  expect(useApp.getState()).toMatchObject({ goals: {}, goalSetup: { requiredCheck: 'test' }, notice: expect.stringContaining('changed again') });
+  const accepted = store.startGoal(spec);
+  pending.goal_check_allow.resolve(undefined);
+  await flush();
+  expect(args.has('chat_send')).toBe(true);
+  pending.chat_send.resolve({ chat: 'c', turn: 93 });
+  await accepted;
+  expect(useApp.getState().goals.c).toMatchObject({ requiredCheck: 'test', appChecks: true, status: 'active' });
 });
 
 it('a goal\'s next step waits for the chat\'s subagents, a goal the user starts or resumes does not', async () => {
@@ -1787,4 +1822,15 @@ it('Ctrl+Tab goes on past a chat that cannot be read', async () => {
   await store.refresh();
   useApp.setState({ notice: '' });
   expect(at).toBe('three');
+});
+
+it('keeps terminal keys in order and releases the queue after a failed write', async () => {
+  const first = store.writeTerminal('p', 12, 'r');
+  const next = store.writeTerminal('p', 12, 'i');
+  expect(args.get('terminal_write')).toMatchObject({ data: 'r' });
+  pending.terminal_write.reject('Shell closed');
+  await first;
+  expect(args.get('terminal_write')).toMatchObject({ data: 'i' });
+  pending.terminal_write.resolve(null);
+  await next;
 });

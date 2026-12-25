@@ -58,7 +58,9 @@ pub fn pipe_name(sid: &str) -> String {
 fn wide(path: &Path) -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() }
 
 fn user_security<T>(sid: &str, use_attrs: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> T) -> Result<T, String> {
-    let sddl: Vec<u16> = format!("O:{sid}D:P(A;;GA;;;{sid})").encode_utf16().chain([0]).collect();
+    // Owner-only DACL plus Medium-Integrity Mandatory Label so Low-Integrity / AppContainer
+    // processes running as the same user cannot connect to the local bridge pipe or write the token.
+    let sddl: Vec<u16> = format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)").encode_utf16().chain([0]).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), 1, &mut sd, None) }
         .map_err(|_| SECURITY_ERROR)?;

@@ -1,5 +1,5 @@
 // The sidebar: the ways to start and to find something, what waits for the user, and the projects with their chats.
-import { useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { memo, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Toolbar } from '@base-ui/react/toolbar';
@@ -7,7 +7,7 @@ import { Archive, ArchiveRestore, Bell, ChevronRight, Clock, Ellipsis, ExternalL
 import type { ChatSummary, Project } from './tauri';
 import { Bar, Brand, SidebarToggle } from './Chrome';
 import { age, bulkPlan, chatMark, COLUMNS, CONN_MARK, connView, otherChats, PERM_ICON, PERMS, pickRange, PLAIN, togglePick, waitingChats } from './logic';
-import { addProject, clearPicked, deleteChat, helpConnection, jumpToChat, newChat, openHandoffDialog, openProjectFolder, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, organizeChat, organizePicked, prefs, removeProject, selectChat, selectProject, setPalette, useApp, openHarnessStart, openMain, setMain } from './store';
+import { addProject, worksIn, clearPicked, deleteChat, helpConnection, jumpToChat, newChat, openHandoffDialog, openProjectFolder, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, organizeChat, organizePicked, prefs, removeProject, selectChat, selectProject, setPalette, useApp, openHarnessStart, openMain, setMain } from './store';
 import { Button, cx, IconButton, StatusMark, Tip } from './ui';
 import { AccountMenu } from './Accounts';
 import { StartMain } from './MainChat';
@@ -28,8 +28,22 @@ export function Confirm({ text, note, action, onDo, onCancel, className }: { tex
 }
 
 /** A chat's own menu: rename, pin, move to another project, archive, delete. A chat without a project
- *  can move into one, taking its files along; a project's chat never moves out to Chats. */
+ *  can move into one, taking its files along; a project's chat never moves out to Chats.
+ *  Popup body mounts only while open so 200 sidebar rows never mount 200 store-subscribed menu portals. */
 export function ChatMenu({ c, main, running, onRename, onDelete, className }: { c: ChatSummary; main?: boolean; running: boolean; onRename: () => void; onDelete: () => void; className?: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Menu.Root open={open} onOpenChange={setOpen}>
+      <Menu.Trigger aria-label={`More for ${c.title || 'this chat'}`}
+        className={cx('icon-btn', className)}>
+        <Ellipsis size={16} />
+      </Menu.Trigger>
+      {open && <ChatMenuBody c={c} main={main} running={running} onRename={onRename} onDelete={onDelete} />}
+    </Menu.Root>
+  );
+}
+
+function ChatMenuBody({ c, main, running, onRename, onDelete }: { c: ChatSummary; main?: boolean; running: boolean; onRename: () => void; onDelete: () => void }) {
   const others = useApp(useShallow(s => s.projects.filter(p => p.id !== c.project && !p.plain)));
   const plain = c.project === PLAIN;
   const developer = useApp(s => s.developer);
@@ -38,75 +52,69 @@ export function ChatMenu({ c, main, running, onRename, onDelete, className }: { 
   const swap = useRef(false);
   const swapTo = (f: () => void) => () => { swap.current = true; f(); };
   return (
-    <Menu.Root>
-      <Menu.Trigger aria-label={`More for ${c.title || 'this chat'}`}
-        className={cx('icon-btn', className)}>
-        <Ellipsis size={16} />
-      </Menu.Trigger>
-      <Menu.Portal>
-        <Menu.Positioner side="bottom" align="end" sideOffset={4} className="z-50 outline-none">
-          <Menu.Popup finalFocus={() => !swap.current} className="pop w-[272px] py-1.5">
-            <Menu.Item className="menu-item" style={{ gridTemplateColumns: '16px 1fr auto' }} onClick={swapTo(onRename)}><Pencil size={14} className="mt-0.5" />Rename<span className="text-xs text-muted">F2</span></Menu.Item>
-            {!c.archived && !plain && (
-              <Menu.Item className="menu-item" onClick={() => void setMain(c.project, main ? null : c.id)}>
-                <House size={14} className="mt-0.5" aria-hidden="true" />
-                <span>{main ? 'Make it an ordinary chat' : 'Make it the main chat'}{!main && <span className="block text-xs text-muted">Clicking the project opens it.</span>}</span>
-              </Menu.Item>
-            )}
-            {!c.archived && !main && (
-              <Menu.Item className="menu-item" onClick={() => void organizeChat({ pinned: !c.pinned }, c.id)}>
-                {c.pinned ? <PinOff size={14} className="mt-0.5" /> : <Pin size={14} className="mt-0.5" />}{c.pinned ? 'Unpin' : 'Pin'}
-              </Menu.Item>
-            )}
-            <Menu.SubmenuRoot>
-              <Menu.SubmenuTrigger className="menu-item" disabled={running || !!c.worktree || !others.length}
-                style={{ gridTemplateColumns: '16px 1fr auto' }}>
-                <FolderInput size={14} className="mt-0.5" />
-                <span>Move to project{(running || c.worktree || plain) && <span className="block text-xs text-muted">{running ? 'Not while Gemini works in it.' : c.worktree ? 'Remove its worktree first.' : others.length ? 'Its files go with it.' : 'Add a project first.'}</span>}</span>
-                <ChevronRight size={14} className="mt-0.5 text-muted" />
-              </Menu.SubmenuTrigger>
-              <Menu.Portal>
-                <Menu.Positioner side="right" align="start" sideOffset={2} className="z-50 outline-none">
-                  <Menu.Popup className="pop max-h-[min(360px,var(--available-height))] w-[220px] overflow-y-auto py-1.5">
-                    {others.map(p => (
-                      <Menu.Item key={p.id} className="menu-item" onClick={() => void organizeChat({ project: p.id }, c.id)}>
-                        <Folder size={14} className="mt-0.5" /><span className="truncate">{p.name}</span>
-                      </Menu.Item>
-                    ))}
-                  </Menu.Popup>
-                </Menu.Positioner>
-              </Menu.Portal>
-            </Menu.SubmenuRoot>
-            {c.worktree && (
-              <Menu.Item className="menu-item" disabled={running} onClick={() => openWorktreeHandoff(c.id)}>
-                <GitBranch size={14} className="mt-0.5" aria-hidden="true" />
-                <span>Bring the worktree back{running && <span className="block text-xs text-muted">Not while Gemini works in it.</span>}</span>
-              </Menu.Item>
-            )}
-            {developer && !plain && (
-              <Menu.Item className="menu-item" onClick={() => void openHarnessStart(c.id, c.project)}>
-                <FlaskConical size={14} className="mt-0.5" aria-hidden="true" />Tune the harness with this task
-              </Menu.Item>
-            )}
-            <Menu.Item className="menu-item" onClick={() => openRewindDialog(c.id)}>
-              <History size={14} className="mt-0.5" aria-hidden="true" />Go back to an earlier point
+    <Menu.Portal>
+      <Menu.Positioner side="bottom" align="end" sideOffset={4} className="z-50 outline-none">
+        <Menu.Popup finalFocus={() => !swap.current} className="pop w-[272px] py-1.5">
+          <Menu.Item className="menu-item" style={{ gridTemplateColumns: '16px 1fr auto' }} onClick={swapTo(onRename)}><Pencil size={14} className="mt-0.5" />Rename<span className="text-xs text-muted">F2</span></Menu.Item>
+          {!c.archived && !plain && (
+            <Menu.Item className="menu-item" onClick={() => void setMain(c.project, main ? null : c.id)}>
+              <House size={14} className="mt-0.5" aria-hidden="true" />
+              <span>{main ? 'Make it an ordinary chat' : 'Make it the main chat'}{!main && <span className="block text-xs text-muted">Clicking the project opens it.</span>}</span>
             </Menu.Item>
-            <Menu.Item className="menu-item" onClick={() => openHandoffDialog(c.id, 'fork')}>
-              <GitFork size={14} className="mt-0.5" aria-hidden="true" />Continue in a new chat
+          )}
+          {!c.archived && !main && (
+            <Menu.Item className="menu-item" onClick={() => void organizeChat({ pinned: !c.pinned }, c.id)}>
+              {c.pinned ? <PinOff size={14} className="mt-0.5" /> : <Pin size={14} className="mt-0.5" />}{c.pinned ? 'Unpin' : 'Pin'}
             </Menu.Item>
-            <Menu.Item className="menu-item" onClick={() => void organizeChat({ archived: !c.archived }, c.id)}>
-              {c.archived ? <ArchiveRestore size={14} className="mt-0.5" /> : <Archive size={14} className="mt-0.5" />}{c.archived ? 'Unarchive' : 'Archive'}
+          )}
+          <Menu.SubmenuRoot>
+            <Menu.SubmenuTrigger className="menu-item" disabled={running || !!c.worktree || !others.length}
+              style={{ gridTemplateColumns: '16px 1fr auto' }}>
+              <FolderInput size={14} className="mt-0.5" />
+              <span>Move to project{(running || c.worktree || plain) && <span className="block text-xs text-muted">{running ? 'Not while Gemini works in it.' : c.worktree ? 'Remove its worktree first.' : others.length ? 'Its files go with it.' : 'Add a project first.'}</span>}</span>
+              <ChevronRight size={14} className="mt-0.5 text-muted" />
+            </Menu.SubmenuTrigger>
+            <Menu.Portal>
+              <Menu.Positioner side="right" align="start" sideOffset={2} className="z-50 outline-none">
+                <Menu.Popup className="pop max-h-[min(360px,var(--available-height))] w-[220px] overflow-y-auto py-1.5">
+                  {others.map(p => (
+                    <Menu.Item key={p.id} className="menu-item" onClick={() => void organizeChat({ project: p.id }, c.id)}>
+                      <Folder size={14} className="mt-0.5" /><span className="truncate">{p.name}</span>
+                    </Menu.Item>
+                  ))}
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.SubmenuRoot>
+          {c.worktree && (
+            <Menu.Item className="menu-item" disabled={running} onClick={() => openWorktreeHandoff(c.id)}>
+              <GitBranch size={14} className="mt-0.5" aria-hidden="true" />
+              <span>Bring the worktree back{running && <span className="block text-xs text-muted">Not while Gemini works in it.</span>}</span>
             </Menu.Item>
-            <Menu.Separator className="mx-3 my-1.5 h-px bg-line" />
-            {/* A running chat cannot be deleted: its reply is still being saved into it. */}
-            <Menu.Item className="menu-item text-bad" disabled={running} onClick={swapTo(onDelete)}>
-              <Trash size={14} className="mt-0.5" />
-              <span>Delete{running && <span className="block text-xs text-muted">Not while Gemini works in it.</span>}</span>
+          )}
+          {developer && !plain && (
+            <Menu.Item className="menu-item" onClick={() => void openHarnessStart(c.id, c.project)}>
+              <FlaskConical size={14} className="mt-0.5" aria-hidden="true" />Tune the harness with this task
             </Menu.Item>
-          </Menu.Popup>
-        </Menu.Positioner>
-      </Menu.Portal>
-    </Menu.Root>
+          )}
+          <Menu.Item className="menu-item" onClick={() => openRewindDialog(c.id)}>
+            <History size={14} className="mt-0.5" aria-hidden="true" />Go back to an earlier point
+          </Menu.Item>
+          <Menu.Item className="menu-item" onClick={() => openHandoffDialog(c.id, 'fork')}>
+            <GitFork size={14} className="mt-0.5" aria-hidden="true" />Continue in a new chat
+          </Menu.Item>
+          <Menu.Item className="menu-item" onClick={() => void organizeChat({ archived: !c.archived }, c.id)}>
+            {c.archived ? <ArchiveRestore size={14} className="mt-0.5" /> : <Archive size={14} className="mt-0.5" />}{c.archived ? 'Unarchive' : 'Archive'}
+          </Menu.Item>
+          <Menu.Separator className="mx-3 my-1.5 h-px bg-line" />
+          {/* A running chat cannot be deleted: its reply is still being saved into it. */}
+          <Menu.Item className="menu-item text-bad" disabled={running} onClick={swapTo(onDelete)}>
+            <Trash size={14} className="mt-0.5" />
+            <span>Delete{running && <span className="block text-xs text-muted">Not while Gemini works in it.</span>}</span>
+          </Menu.Item>
+        </Menu.Popup>
+      </Menu.Positioner>
+    </Menu.Portal>
   );
 }
 
@@ -143,11 +151,11 @@ const BAR_BUTTON = 'icon-btn size-7 data-disabled:opacity-45';
 /** Shown while chats are picked: Move to project, Archive (or Unarchive when all are archived) and Clear.
  *  One Tab stop; Left and Right move between its buttons and wrap around (Base UI Toolbar). */
 function PickedBar() {
-  const { picked, all: allProjects, chats, archived, running } = useApp(useShallow(s => ({ picked: s.picked, all: s.projects, chats: s.chats, archived: s.archived, running: s.running })));
+  const { picked, all: allProjects, chats, archived } = useApp(useShallow(s => ({ picked: s.picked, all: s.projects, chats: s.chats, archived: s.archived })));
   if (!picked.length) return null;
   const projects = allProjects.filter(p => !p.plain);
   const all = [...chats, ...(archived ?? [])];
-  const restore = bulkPlan(all, picked, running, 'archive').restore;
+  const restore = bulkPlan(all, picked, [], 'archive').restore;
   const n = picked.length === 1 ? '1 chat selected' : `${picked.length} chats selected`;
   return (
     <Toolbar.Root aria-label="Selected chats" className="mx-2 mb-1 flex h-9 shrink-0 items-center gap-0.5 rounded-lg border border-line-2 bg-panel pr-1 pl-2.5 text-xs">
@@ -191,12 +199,12 @@ function LooseMode({ c }: { c: ChatSummary }) {
   );
 }
 
-function ChatRow({ c, now, withProject, main, inside }: { c: ChatSummary; now: number; withProject?: boolean; /** The main chat of its project. */ main?: boolean; /** Under its project's name. */ inside?: boolean }) {
+const ChatRow = memo(function ChatRow({ c, now, withProject, main, inside }: { c: ChatSummary; now: number; withProject?: boolean; /** The main chat of its project. */ main?: boolean; /** Under its project's name. */ inside?: boolean }) {
   // Pinned and archived chats sit outside their project, so they name it.
   const project = useApp(s => withProject ? s.projects.find(p => p.id === c.project)?.name : undefined);
   const { active, isRunning, status, says, picked } = useApp(useShallow(s => {
-    const mark = chatMark(c, { waiting: waitingChats([c], s.running, s.running === c.id ? s.live : null, s.asks), running: s.running, queue: s.queue, open: s.chat, now: 0 });
-    return { active: s.chat === c.id, isRunning: s.running === c.id, status: mark?.status, says: mark?.says ?? '', picked: s.picked.includes(c.id) };
+    const mark = chatMark(c, { waiting: waitingChats([c], s.running, s.live, s.asks, s.others), running: s.running, others: s.others, queue: s.queue, open: s.chat, now: 0 });
+    return { active: s.chat === c.id, isRunning: worksIn(s, c.id), status: mark?.status, says: mark?.says ?? '', picked: s.picked.includes(c.id) };
   }));
   const [mode, setMode] = useState<'' | 'confirm' | 'rename'>('');
   // A cut title shows in full as a tooltip; one that fits needs none.
@@ -254,7 +262,7 @@ function ChatRow({ c, now, withProject, main, inside }: { c: ChatSummary; now: n
         className="invisible absolute top-0.5 right-0.5 size-7 group-focus-within:visible group-hover:visible data-popup-open:visible" />
     </li>
   );
-}
+});
 
 /** A project's chats stand under its name, not under its icon, so that the names stand out to their left. */
 const INDENT = 'pl-[30px]';
@@ -301,7 +309,7 @@ function Fold({ open, toggle, label, icon }: { open: boolean; toggle: () => void
 const INSIDE = { you: 'A chat in it waits for you', work: 'Gemini works in it', bad: 'A chat in it was cut off when the app closed', hold: 'A message in it waits, paused', new: 'A new reply in it', todo: 'A message in it waits its turn' } as const;
 /** A folded list still says that something in it waits, works, was cut off, holds a message or is unread: the most pressing one. */
 function Inside({ chats, className }: { chats: ChatSummary[]; className?: string }) {
-  const status = useApp(s => otherChats(chats, { waiting: waitingChats(chats, s.running, chats.some(c => c.id === s.running) ? s.live : null, s.asks), running: s.running, queue: s.queue, open: null, now: 0 })[0]?.status);
+  const status = useApp(s => otherChats(chats, { waiting: waitingChats(chats, s.running, s.live, s.asks, s.others), running: s.running, others: s.others, queue: s.queue, open: null, now: 0 })[0]?.status);
   return status ? <Tip label={INSIDE[status]}><span className={cx('mr-1 flex', className)}><StatusMark status={status} label={INSIDE[status]} /></span></Tip> : null;
 }
 
@@ -333,7 +341,7 @@ function ProjectItem({ p, chats, now, open, toggle }: { p: Project; chats: ChatS
   const main = chats.find(c => c.id === p.main_chat);
   // Removing the project deletes its archived chats too.
   const all = useApp(s => s.chats.filter(c => c.project === p.id).length + (s.archived ?? []).filter(c => c.project === p.id).length);
-  const hasRunning = useApp(s => s.chats.some(c => c.id === s.running && c.project === p.id));
+  const hasRunning = useApp(s => s.chats.some(c => c.project === p.id && worksIn(s, c.id)));
   const [confirm, setConfirm] = useState(false);
   const head = useRef<HTMLButtonElement>(null);
   if (confirm) {
@@ -421,7 +429,7 @@ const NAV = 'flex h-8 w-full items-center gap-2.5 rounded-[7px] px-2 text-left t
 
 /** The chats that wait for the user, in one place. With one, a click goes there; with several, it lists them. */
 function WaitingForYou() {
-  const chats = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks).map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
+  const chats = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks, s.others).map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
   const projects = useApp(s => s.projects);
   const row = <><Bell size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">Waiting for you</span></>;
   if (chats.length === 1) {

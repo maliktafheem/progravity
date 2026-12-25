@@ -142,7 +142,7 @@ pub(super) fn reserve(
         card_error: None,
         question_keys: Default::default(),
         has_input: false,
-        steering: false, main_told: None,
+        steering: false, main_told: None, context_told: None,
     });
     refresh_awake(&runs);
     emit(app, id, turn, "running");

@@ -4,7 +4,7 @@ import { useRef, useState, type ReactNode } from 'react';
 import { Download, Upload } from 'lucide-react';
 import { chooseExport, chooseExportFolder, chooseMoved } from './Browse';
 import { fileSize } from './logic';
-import { Group, Row } from './Settings';
+import { Group, Row } from './settingsUi';
 import { exportAll, importAll } from './store';
 import { bridge, type Exported, type ImportCheck, type ImportChoices, type Imported, type ImportProject } from './tauri';
 import { Button, Choice, Sheet, StatusMark } from './ui';

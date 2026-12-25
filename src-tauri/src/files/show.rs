@@ -15,8 +15,8 @@ const PAGES: u32 = 200;
 const PAGE_WIDTH: u32 = 1400;
 const PICTURES: [&str; 9] = ["png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico"];
 /// What opens in its own program: documents, pictures and media. Nothing that runs (a program, a
-/// script, a shortcut, an Office file with macros): for those there is the folder.
-const OPENS: [&str; 41] = ["pdf", "doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "csv", "tsv", "ppt", "pptx", "odp", "epub",
+/// script, a shortcut, an Office file with macros — including legacy OLE .doc/.xls/.ppt/.rtf): for those there is the folder.
+const OPENS: [&str; 37] = ["pdf", "docx", "odt", "xlsx", "ods", "csv", "tsv", "pptx", "odp", "epub",
     "png", "jpg", "jpeg", "gif", "webp", "avif", "bmp", "svg", "ico", "tif", "tiff", "heic", "mp4", "webm", "mov", "mkv",
     "mp3", "wav", "m4a", "ogg", "flac", "html", "htm", "md", "txt", "log", "json"];
 
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn nothing_that_runs_opens() {
-        for kind in ["exe", "bat", "cmd", "ps1", "js", "vbs", "lnk", "msi", "scr", "hta", "xlsm", "docm", "pptm", "py", "url", "iso", "zip", ""] {
+        for kind in ["exe", "bat", "cmd", "ps1", "js", "vbs", "lnk", "msi", "scr", "hta", "xlsm", "docm", "pptm", "doc", "xls", "ppt", "rtf", "py", "url", "iso", "zip", ""] {
             assert!(!OPENS.contains(&kind), "{kind}");
         }
     }

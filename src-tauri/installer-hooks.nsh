@@ -53,6 +53,7 @@ Function un.RemoveProgravityData
   ${EndIf}
   IntOp $2 $1 & 0x10
   ${If} $2 == 0
+    SetFileAttributes "$0" NORMAL
     Delete "$0"
     Goto done
   ${EndIf}

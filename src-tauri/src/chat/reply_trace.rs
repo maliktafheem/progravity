@@ -23,11 +23,12 @@ pub(super) struct Anchor {
 impl Anchor {
     /// The reply's blocks as they stand now, as one response.
     fn of(blocks: &Value) -> Option<Self> {
-        let blocks = blocks.as_array()?;
+        // Gemini's suggestions always stand last, so text that comes later goes before them.
+        let blocks: Vec<_> = blocks.as_array()?.iter().filter(|b| b["t"] != "next").collect();
         Some(Self {
             reply_index: 0,
             paragraph: blocks.last().is_some_and(|block| block["t"] == "p"),
-            blocks: blocks.iter().map(plain).collect(),
+            blocks: blocks.iter().map(|b| plain(b)).collect(),
         })
     }
 
@@ -215,6 +216,7 @@ fn plain(block: &Value) -> String {
             .join("\n"),
         Some("table") => block["cells"]
             .as_array()
+            .or_else(|| block["rows"].as_array())
             .into_iter()
             .flatten()
             .map(|row| {

@@ -5,10 +5,11 @@ import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, 
 import { useShallow } from 'zustand/react/shallow';
 import { ChevronRight, FileMinus, FilePen, FilePlus, FileSymlink, FileText, FileWarning, FileSearch2, GitBranch, MessageSquareText, RefreshCw, Square, X } from 'lucide-react';
 import type { CheckState, CheckSummary, GitFile, GitStatus } from './tauri';
-import { ago, changedFiles, chatDiff, commitWords, diffLines, documentKind, extractHunkPatch, fileCount, filesText, gitBranchLine, gitTrouble, mediaLabel, ownComment, replyDiff, replyFiles, slashes, type Changed, type DiffComment, type DiffLine } from './logic';
+import { ago, changedFiles, chatDiff, commitWords, diffLines, documentKind, extractAllHunkPatches, fileCount, filesText, gitBranchLine, gitTrouble, inlineDiffRange, mediaLabel, ownComment, replyDiff, replyFiles, slashes, type Changed, type DiffComment, type DiffLine } from './logic';
+import { highlightLine } from './highlight';
 import { diffChecks } from './review';
 import {
-  addComment, gitCommit, gitCommitStop, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, loadGit, openDiff, openFile,
+  addComment, gitCommit, gitCommitStop, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, loadGit, loadGitSuggest, openDiff, openFile,
   removeComment, restoreRemoved, reviewChanges, setChangesOf, showDiff, useApp, type ChangesScope,
 } from './store';
 import { DocumentIcon } from './Looks';
@@ -23,6 +24,8 @@ export const workspaceKey = (w: Workspace) => `${w.project}:${w.chat ?? ''}`;
 // ---------- one diff ----------
 
 const NO_NOTES: DiffComment[] = [];
+/** A whole file as lines of the same shape: each stands in the file as it is. */
+const fileLines = (text: string): DiffLine[] => text.replace(/\n$/, '').split('\n').map((line, i) => ({ kind: null, text: line.replace(/\r$/, ''), prev: i + 1, next: i + 1 }));
 const lineNumber = (l: DiffLine) => l.next ?? l.prev;
 const focusDiffLine = (i: number) => requestAnimationFrame(() => document.getElementById(`cl-${i}`)?.focus());
 
@@ -32,22 +35,91 @@ interface HunkAction {
   onApply: (patch: string) => void;
 }
 
-/** A diff whose lines can take a comment for Gemini: "+" on a line (hover, or Tab into the diff and
- *  move with the arrow keys), type, Enter. The whole diff is one Tab stop, however long it is. The
- *  comments gather in the message box and go with the chat's next message. */
-const CommentableDiff = memo(function CommentableDiff({ path, text, hunkAction }: { path: string; text: string; hunkAction?: HunkAction }) {
-  const lines = useMemo(() => diffLines(text), [text]);
-  const hunkPatches = useMemo(() => {
-    const map = new Map<number, string>();
-    if (!hunkAction) return map;
-    for (const l of lines) {
-      if (l.hunk != null) {
-        const patch = extractHunkPatch(path, text, l.hunk);
-        if (patch) map.set(l.hunk, patch);
+/** Computes intra-line changed spans for adjacent paired `-`/`+` line blocks in one O(L) pass. */
+function computeInlineRanges(lines: DiffLine[]): Map<number, [number, number]> {
+  const ranges = new Map<number, [number, number]>();
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].kind !== 'del') { i++; continue; }
+    const delStart = i;
+    while (i < lines.length && lines[i].kind === 'del') i++;
+    const delCount = i - delStart;
+    const addStart = i;
+    while (i < lines.length && lines[i].kind === 'add') i++;
+    const addCount = i - addStart;
+    if (delCount > 0 && delCount === addCount && delCount <= 8) {
+      for (let k = 0; k < delCount; k++) {
+        const pair = inlineDiffRange(lines[delStart + k].text.slice(1), lines[addStart + k].text.slice(1));
+        if (pair) {
+          ranges.set(delStart + k, pair.del);
+          ranges.set(addStart + k, pair.add);
+        }
       }
     }
-    return map;
-  }, [path, text, lines, hunkAction]);
+  }
+  return ranges;
+}
+
+/** Renders syntax-highlighted code with an optional intra-line changed span overlay. */
+function HighlightedCode({ code, path, inlineRange, inlineClass }: {
+  code: string; path: string; inlineRange?: [number, number]; inlineClass?: string;
+}) {
+  const tokens = useMemo(() => highlightLine(code, path), [code, path]);
+  if (!inlineRange) {
+    if (!tokens) return <>{code || ' '}</>;
+    return <>{tokens.map((t, idx) => (t.c ? <span key={idx} className={t.c}>{t.s}</span> : t.s))}</>;
+  }
+  const [from, to] = inlineRange;
+  if (!tokens) {
+    return (
+      <>
+        {code.slice(0, from)}
+        <span className={inlineClass}>{code.slice(from, to)}</span>
+        {code.slice(to)}
+      </>
+    );
+  }
+  // Split syntax tokens at [from, to) boundaries so both syntax colours and intra-line diff tint combine cleanly.
+  const out: ReactNode[] = [];
+  let pos = 0;
+  for (let idx = 0; idx < tokens.length; idx++) {
+    const t = tokens[idx];
+    const start = pos;
+    const end = pos + t.s.length;
+    pos = end;
+    if (end <= from || start >= to) {
+      out.push(t.c ? <span key={idx} className={t.c}>{t.s}</span> : t.s);
+      continue;
+    }
+    if (start < from) {
+      const pre = t.s.slice(0, from - start);
+      out.push(t.c ? <span key={`${idx}a`} className={t.c}>{pre}</span> : pre);
+    }
+    const mid = t.s.slice(Math.max(0, from - start), Math.min(t.s.length, to - start));
+    out.push(<span key={`${idx}b`} className={cx(t.c, inlineClass)}>{mid}</span>);
+    if (end > to) {
+      const post = t.s.slice(to - start);
+      out.push(t.c ? <span key={`${idx}c`} className={t.c}>{post}</span> : post);
+    }
+  }
+  return <>{out}</>;
+}
+
+/** A diff whose lines can take a comment for Gemini: "+" on a line (hover, or Tab into the diff and
+ *  move with the arrow keys or j/k, n/p between hunks), type, Enter. The whole diff is one Tab stop,
+ *  however long it is. The comments gather in the message box and go with the chat's next message. */
+export const CommentableDiff = memo(function CommentableDiff({ path, text, hunkAction, file, line }: {
+  path: string; text: string; hunkAction?: HunkAction;
+  /** `text` is the file itself, every line of which can take a comment; `line` is marked and in view. */
+  file?: boolean; line?: number;
+}) {
+  const lines = useMemo(() => (file ? fileLines(text) : diffLines(text)), [text, file]);
+  const hasHunkAction = !!hunkAction;
+  const hunkPatches = useMemo(
+    () => (hasHunkAction ? extractAllHunkPatches(path, text) : new Map<number, string>()),
+    [path, text, hasHunkAction],
+  );
+  const inlineRanges = useMemo(() => (file ? new Map<number, [number, number]>() : computeInlineRanges(lines)), [lines, file]);
   const wrap = useApp(s => s.wrap);
   const mine = useApp(useShallow(s => s.comments.filter(c => ownComment(c, s) && c.path === path)));
   // Each line's comments, by its side of the change and its number there.
@@ -71,15 +143,40 @@ const CommentableDiff = memo(function CommentableDiff({ path, text, hunkAction }
   useLayoutEffect(() => {
     if (!document.getElementById(`cl-${active.current}`)) rove(lines.findIndex(l => lineNumber(l) != null));
     else rove(active.current);
-  });
+  }, [lines]);
   const close = useCallback((i: number) => { setOpen(null); focusDiffLine(i); }, []);
+  useLayoutEffect(() => {
+    if (!line) return;
+    rove(line - 1);
+    document.getElementById(`ct-${line - 1}`)?.scrollIntoView({ block: 'center' });
+  }, [line, lines]);
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const from = Number((e.target as HTMLElement).dataset.line ?? NaN);
     if (Number.isNaN(from)) return; // the comment form keeps its own keys
     const numbered = (i: number) => lines[i] && lineNumber(lines[i]) != null;
+    const plain = !e.ctrlKey && !e.altKey && !e.metaKey;
     let to = -1;
-    if (e.key === 'ArrowDown') { for (let i = from + 1; i < lines.length; i++) if (numbered(i)) { to = i; break; } }
-    else if (e.key === 'ArrowUp') { for (let i = from - 1; i >= 0; i--) if (numbered(i)) { to = i; break; } }
+    if (e.key === 'ArrowDown' || (plain && e.key === 'j')) { for (let i = from + 1; i < lines.length; i++) if (numbered(i)) { to = i; break; } }
+    else if (e.key === 'ArrowUp' || (plain && e.key === 'k')) { for (let i = from - 1; i >= 0; i--) if (numbered(i)) { to = i; break; } }
+    else if (plain && e.key === 'n') {
+      // Jump to the first numbered line after the next hunk header.
+      for (let i = from + 1; i < lines.length; i++) {
+        if (lines[i].hunk != null) {
+          for (let j = i + 1; j < lines.length; j++) if (numbered(j)) { to = j; break; }
+          break;
+        }
+      }
+    } else if (plain && e.key === 'p') {
+      // Jump to the first numbered line of the previous hunk.
+      let passed = false;
+      for (let i = from - 1; i >= 0; i--) {
+        if (lines[i].hunk != null) {
+          if (!passed) { passed = true; continue; }
+          for (let j = i + 1; j < lines.length; j++) if (numbered(j)) { to = j; break; }
+          break;
+        }
+      }
+    }
     else if (e.key === 'Home') to = lines.findIndex(l => lineNumber(l) != null);
     else if (e.key === 'End') to = lines.findLastIndex(l => lineNumber(l) != null);
     else return;
@@ -87,16 +184,17 @@ const CommentableDiff = memo(function CommentableDiff({ path, text, hunkAction }
     if (to >= 0) document.getElementById(`cl-${to}`)?.focus();
   };
   return (
-    <div ref={box} className={cx('mono-block max-h-none rounded-none! border-x-0! py-1.5', wrap && 'wrap')} role="group" aria-label={`Diff of ${path}`} aria-describedby="diff-keys"
+    <div ref={box} className={cx('mono-block max-h-none rounded-none! border-x-0! py-1.5', file && 'border-0! bg-transparent!', wrap && 'wrap')} role="group" aria-label={file ? path : `Diff of ${path}`} aria-describedby="diff-keys"
       onKeyDown={onKeyDown} onFocus={e => { const i = Number((e.target as HTMLElement).dataset.line ?? NaN); if (!Number.isNaN(i)) rove(i); }}>
-      <span id="diff-keys" className="sr-only">Up and Down arrows move between lines; Enter adds a comment.</span>
+      <span id="diff-keys" className="sr-only">Up, Down, j and k move between lines; n and p move between hunks; Enter adds a comment.</span>
       {lines.map((l, i) => {
         const n = lineNumber(l);
         const hunkPatch = l.hunk != null ? hunkPatches.get(l.hunk) : undefined;
         // Git's own lines about the file say nothing that its row does not.
         if (n == null && l.hunk == null && !/^\\ /.test(l.text)) return null;
         return (
-          <DiffRow key={i} l={l} i={i} path={path} wrap={wrap} editing={open === i}
+          <DiffRow key={i} l={l} i={i} path={path} wrap={wrap} editing={open === i} marked={i + 1 === line} file={file}
+            inlineRange={inlineRanges.get(i)}
             notes={n == null ? NO_NOTES : byLine.get(`${l.next == null ? '-' : '+'}${n}`) ?? NO_NOTES}
             hunkAction={hunkPatch ? hunkAction : undefined} hunkPatch={hunkPatch}
             onOpen={setOpen} onClose={close} />
@@ -114,16 +212,19 @@ function hunkText(text: string): string {
 
 /** One diff line, its comments and (when open) the form for a new one. Memoised: a long diff only
  *  re-renders the lines that change. */
-const DiffRow = memo(function DiffRow({ l, i, path, wrap, editing, notes, hunkAction, hunkPatch, onOpen, onClose }: {
-  l: DiffLine; i: number; path: string; wrap: boolean; editing: boolean; notes: DiffComment[];
+const DiffRow = memo(function DiffRow({ l, i, path, wrap, editing, marked, file, inlineRange, notes, hunkAction, hunkPatch, onOpen, onClose }: {
+  l: DiffLine; i: number; path: string; wrap: boolean; editing: boolean; marked: boolean; file?: boolean; inlineRange?: [number, number]; notes: DiffComment[];
   hunkAction?: HunkAction; hunkPatch?: string;
   onOpen: (i: number) => void; onClose: (i: number) => void;
 }) {
   const n = lineNumber(l);
   const name = `${l.next == null ? 'removed ' : ''}line ${n}`;
+  const isChanged = l.kind === 'add' || l.kind === 'del';
+  const code = isChanged ? l.text.slice(1) : (!file && l.text.startsWith(' ') ? l.text.slice(1) : l.text);
+  const inlineClass = l.kind === 'add' ? 'inline-add' : l.kind === 'del' ? 'inline-del' : undefined;
   return (
     <>
-      <div className={cx('group/line flex', wrap ? 'min-w-0' : 'min-w-max', l.kind, l.hunk != null && 'min-h-8 items-center')}>
+      <div className={cx('group/line flex', wrap ? 'min-w-0' : 'min-w-max', l.kind, l.hunk != null && 'min-h-8 items-center', marked && 'bg-(--find)')}>
         <span className="w-11 shrink-0 pr-1.5 text-right text-muted tabular-nums select-none">{n ?? ''}</span>
         {n != null ? (
           // A "+" drawn as text, not an icon: thousands of lines must stay cheap to render.
@@ -133,7 +234,13 @@ const DiffRow = memo(function DiffRow({ l, i, path, wrap, editing, notes, hunkAc
             +
           </button>
         ) : <span className="mx-0.5 w-[18px] shrink-0" />}
-        <span id={`ct-${i}`} className={cx('pr-3', l.hunk != null && 'font-sans text-xs', wrap ? 'min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre')}>{l.hunk != null ? hunkText(l.text) : <DiffText l={l} />}</span>
+        <span id={`ct-${i}`} className={cx('pr-3', l.hunk != null && 'font-sans text-xs', wrap ? 'min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre')}>
+          {l.hunk != null ? hunkText(l.text)
+            : isChanged ? <><span className="sign">{l.text[0]}</span><HighlightedCode code={code} path={path} inlineRange={inlineRange} inlineClass={inlineClass} /></>
+            : (!file && l.text.startsWith(' ')) ? <> <HighlightedCode code={code} path={path} /></>
+            : file ? <HighlightedCode code={code} path={path} />
+            : <DiffText l={l} />}
+        </span>
         {hunkAction && hunkPatch && (
           <Button className="sticky right-2 mr-2 ml-auto h-6 shrink-0 px-2 font-sans text-xs" disabled={hunkAction.disabled} onClick={() => hunkAction.onApply(hunkPatch)}>{hunkAction.label}</Button>
         )}
@@ -146,7 +253,7 @@ const DiffRow = memo(function DiffRow({ l, i, path, wrap, editing, notes, hunkAc
         </div>
       ))}
       {editing && n != null && <CommentForm name={name} onClose={() => onClose(i)}
-        onAdd={text => addComment({ path, line: n, removed: l.next == null, code: l.text, text })} />}
+        onAdd={text => addComment({ path, line: n, removed: l.next == null, code: l.text, text, ...(file ? { file } : {}) })} />}
     </>
   );
 });
@@ -206,7 +313,7 @@ function Tick({ item, busy, onToggle }: { item: Item; busy: boolean; onToggle: (
   return <Tip label={label}><input ref={box} type="checkbox" checked={item.ticked === 'all'} disabled={busy} onChange={onToggle} aria-label={`${item.path} in the commit`} /></Tip>;
 }
 
-function FileRow({ item, scope, workspace, text }: { item: Item; scope: ChangesScope; workspace: Workspace; text?: string }) {
+function FileRow({ item, scope, workspace, getText }: { item: Item; scope: ChangesScope; workspace: Workspace; getText?: () => string | undefined }) {
   const { diff, busy } = useApp(useShallow(s => ({ diff: s.panelDiff?.path === item.path ? s.panelDiff : null, busy: !!s.gitBusy })));
   const own = diff && (scope === 'uncommitted' ? diff.scope === 'staged' || diff.scope === 'unstaged' || diff.scope === 'uncommitted' : diff.scope === scope) ? diff : null;
   const git = item.status ? STATUS[item.status] ?? STATUS.M : null;
@@ -227,7 +334,7 @@ function FileRow({ item, scope, workspace, text }: { item: Item; scope: ChangesS
   const open = () => {
     if (plain) return void openFile(item.path);
     if (own) return void openDiff(null);
-    if (scope === 'reply' || scope === 'chat') return showDiff(scope, item.path, text ?? '');
+    if (scope === 'reply' || scope === 'chat') return showDiff(scope, item.path, getText?.() ?? '');
     void openDiff(item.path, scope !== 'uncommitted' ? scope : item.ticked === 'all' ? 'staged' : item.ticked ? 'unstaged' : 'uncommitted');
   };
   const toggle = async () => {
@@ -356,7 +463,7 @@ export function Changes({ workspace }: { workspace: Workspace }) {
               </Tip>
             )}
           </div>
-          <ul aria-label="Changed files" aria-busy={busy || undefined}>{items.map(f => <FileRow key={f.path} item={f} scope={scope!} workspace={workspace} text={textOf(f.path)} />)}</ul>
+          <ul aria-label="Changed files" aria-busy={busy || undefined}>{items.map(f => <FileRow key={f.path} item={f} scope={scope!} workspace={workspace} getText={() => textOf(f.path)} />)}</ul>
         </> : (
           <p className="px-4 py-3.5 text-sm text-muted">{scope === 'uncommitted' ? 'Everything is committed.' : scope === 'base' ? `Nothing differs from ${git?.base}.` : 'Gemini has not changed a file in this chat.'}</p>
         )}
@@ -422,6 +529,7 @@ function CommitBox({ git, workspace }: { git: Repo; workspace: Workspace }) {
     return () => clearTimeout(id);
   }, [busy]);
   const ticked = git.staged?.length ?? 0, all = fileCount(git.uncommitted);
+  useEffect(() => { if (all > 0) void loadGitSuggest(); }, [workspace.project, workspace.chat, all]);
   const changes = all > 0 || ticked > 0 || !!git.unstaged?.length;
   const regressed = diffChecks(checks, baseline).filter(d => d.regressed);
   const target = git.upstream ?? (git.branch ? `origin/${git.branch}` : null);

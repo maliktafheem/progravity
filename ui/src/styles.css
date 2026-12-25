@@ -91,15 +91,15 @@
     color: var(--text);
     font: 14px/22px var(--font-sans);
     -webkit-font-smoothing: antialiased;
-    text-rendering: optimizeLegibility;
     overflow: hidden;
     position: relative;
   }
   #root { isolation: isolate; }
-  html[data-view="tray"] body { background: var(--pop); }
-  html[data-view="tray"] #root { height: auto; }
+  html:is([data-view="tray"], [data-view="ask"]) body { background: var(--pop); }
+  html:is([data-view="tray"], [data-view="ask"]) #root { height: auto; }
   h1, h2, h3 { font-weight: 600; text-wrap: balance; }
   p { text-wrap: pretty; }
+  [data-live] p { text-wrap: wrap; }
   button { cursor: default; touch-action: manipulation; }
   :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
   ::selection { background: color-mix(in srgb, var(--accent) 28%, transparent); }
@@ -173,7 +173,19 @@ section[data-setting][data-found] { border-radius: 4px; box-shadow: 0 0 0 10px v
 /* ---------- Status: planet, orbit, moon (ui.tsx StatusMark) ----------
    Drawn in small steps, 14 a second: the app paints in software, and a smooth turn costs four times as much. */
 @keyframes spin { to { transform: rotate(360deg); } }
+.mark-work { contain: layout paint style; }
 .moon { transform-origin: 8px 8px; animation: spin 1.8s steps(26) infinite; }
+
+/* Skip off-screen layout/paint for settled turns in long chats; disabled while Find in chat is open so every match highlights. */
+[data-thread-body]:not([data-finding]) [data-turn]:not([data-live]) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 140px;
+}
+[data-browse-list] > [role="option"] {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 30px;
+}
+#prompt { field-sizing: content; }
 
 /* ---------- Gemini's answer ----------
    Reading first: 14 px on 23 px lines, at most about 90 characters a line; headings stand apart by size and
@@ -235,6 +247,8 @@ section[data-setting][data-found] { border-radius: 4px; box-shadow: 0 0 0 10px v
 /* A changed line keeps the colour of text, so it reads like the code it is; its tint and its sign say which way. */
 .mono-block .add { background: color-mix(in srgb, var(--ok) 13%, transparent); }
 .mono-block .del { background: color-mix(in srgb, var(--bad) 13%, transparent); }
+.mono-block .inline-add { background: color-mix(in srgb, var(--ok) 26%, transparent); border-radius: 3px; }
+.mono-block .inline-del { background: color-mix(in srgb, var(--bad) 26%, transparent); border-radius: 3px; }
 .mono-block .add .sign { color: var(--ok); } .mono-block .del .sign { color: var(--bad); }
 .mono-block .hunk { color: var(--muted); }
 

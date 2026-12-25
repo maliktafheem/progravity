@@ -7,7 +7,7 @@ import { Menu } from '@base-ui/react/menu';
 import { Check, Settings2, UserPlus } from 'lucide-react';
 import type { Account, LimitOffer } from './tauri';
 import { addAccount, answerLimit, openSettings, removeAccount, setAutoSwitchAccount, switchAccount, useApp } from './store';
-import { Group, Row } from './Settings';
+import { Group, Row } from './settingsUi';
 import { hasUsage, resetText } from './logic';
 import { Button, cx, StatusMark, Tip, Toggle, Trouble } from './ui';
 

@@ -85,6 +85,30 @@ async fn a_file_is_written_once_allowed_and_undo_takes_it_back() {
     assert!(files.len() == 1 && !a.scene.root.join("new.txt").exists(), "Undo of the reply that asked covers it");
 }
 
+/// One card for a change to several files, one step that lists them, and one Undo for all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_yes_changes_several_files_and_undo_takes_all_back() {
+    let files = json!([{ "path": "notes.txt", "old_string": "one", "new_string": "two" }, { "path": "docs/new.txt", "content": "hello\n" }]);
+    let a = Away::new(Permission::Ask, &[("edit_file", json!({ "files": files }))]).await;
+    let cards = a.cards();
+    assert_eq!((cards.len(), &cards[0]["ask"]["args"]["files"], cards[0]["ask"].get("suggest_rule")), (1, &files, None));
+    let read = |file: &str| std::fs::read_to_string(a.scene.root.join(file)).unwrap_or_default();
+    assert_eq!((read("notes.txt").as_str(), read("docs/new.txt").as_str()), ("one\n", ""));
+    a.sim.push(answer(CONV, "Both are done."));
+    a.click(true, None).unwrap();
+    let chat = a.replied(4).await;
+    assert_eq!((read("notes.txt").as_str(), read("docs/new.txt").as_str()), ("two\n", "hello\n"));
+    let step = a.step().await;
+    assert_eq!((&step["summary"], &step["args"]), (&json!("+2 −1"), &json!({ "files": [{ "path": "notes.txt" }, { "path": "docs/new.txt" }] })));
+    assert_eq!((&step["files"][0]["summary"], &step["files"][1]["created"]), (&json!("+1 −1"), &json!(true)));
+    let prompt = a.prompt(1);
+    assert!(prompt.contains("docs/new.txt") && !prompt.contains("old_string"), "{prompt}");
+    assert_eq!(chat.messages[2].wake[0].text, "You allowed it: Edit notes.txt, docs/new.txt");
+    assert_eq!(crate::chat::work(&chat.messages[..2]).files, ["notes.txt", "docs/new.txt"]);
+    let undone = crate::tools::checkpoints::undo_edits(a.id.clone(), chat.messages[1].id.clone(), None).await.unwrap();
+    assert_eq!((undone.len(), read("notes.txt").as_str(), a.scene.root.join("docs/new.txt").exists()), (2, "one\n", false));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_that_changed_while_the_step_waited_is_left_alone() {
     let a = Away::new(Permission::Ask, &[("write_file", json!({ "path": "new.txt", "content": "Gemini's\n" }))]).await;

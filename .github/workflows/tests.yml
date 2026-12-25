@@ -106,16 +106,15 @@ jobs:
       - name: UI tests
         if: success() || failure()
         run: npm --prefix ui test
-      - name: Clippy, as developed (debug) and as released
+      - name: Clippy, as developed (debug) and without harness
         if: success() || failure()
         working-directory: src-tauri
         run: |
           cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --all-targets --release --no-default-features -- -D warnings
+          cargo clippy --locked --all-targets --no-default-features -- -D warnings
       - name: Rust tests
         if: success() || failure()
-        working-directory: src-tauri
-        run: cargo test --locked
+        run: node scripts/rust-tests.mjs
       - name: Rust tests without the team's own tools, as released
         if: success() || failure()
         working-directory: src-tauri

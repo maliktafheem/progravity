@@ -413,3 +413,22 @@ async fn a_new_branch_takes_the_changes_along_and_a_bad_name_changes_nothing() {
     assert_eq!(fixture(root, &["branch", "--show-current"]).await, "fix/cart");
     assert_eq!(std::fs::read_to_string(root.join("file.txt")).unwrap(), "changed\n");
 }
+
+#[tokio::test]
+async fn a_linked_pull_request_says_how_it_stands_in_a_few_words() {
+    let hub = Hub::new(|_, path, _| match path {
+        "repos/acme/shop/pulls/18" => (0, json!({ "title": "Fix the\u{202e} cart", "state": "open", "draft": false, "merged": false, "mergeable": false, "head": { "sha": "abc" } })),
+        "repos/acme/shop/pulls/19" => (0, json!({ "title": "Docs", "state": "closed", "merged": true, "head": { "sha": "def" } })),
+        p if p.starts_with("repos/acme/shop/commits/abc/check-runs") => (0, json!({ "total_count": 2, "check_runs": [
+            { "id": 1, "name": "build", "status": "completed", "conclusion": "success" }, { "id": 2, "name": "test", "status": "completed", "conclusion": "failure" }] })),
+        p if p.starts_with("repos/acme/shop/commits/abc/status") => (0, json!({ "total_count": 0, "statuses": [] })),
+        _ => missing(),
+    }).await;
+    let link = |repo: &str, number: u64| serde_json::from_value::<links::Link>(json!({ "repo": repo, "number": number })).unwrap();
+    let all = links::states(vec![link("acme/shop", 18), link("acme/shop", 19), link("acme/secret", 4)]).await.unwrap();
+    assert_eq!(serde_json::to_value(&all).unwrap(), json!([
+        { "repo": "acme/shop", "number": 18, "title": "Fix the cart", "state": "open", "checks": "failed", "conflicts": true },
+        { "repo": "acme/shop", "number": 19, "title": "Docs", "state": "merged", "checks": null, "conflicts": false }]));
+    assert!(hub.calls.lock().unwrap().iter().all(|(method, path, _)| method == "GET" && !path.contains("commits/def")), "a merged one has no checks to wait for");
+    assert!(links::states(vec![link("acme/shop/../..", 1)]).await.is_err());
+}

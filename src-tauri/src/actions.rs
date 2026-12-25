@@ -253,7 +253,9 @@ impl Entry {
         let exe = program_path.file_stem().unwrap_or_default().to_string_lossy();
         if self.definition.program.eq_ignore_ascii_case("npm") {
             capture(&cwd.join("package.json"), Some(&self.definition.args[1]))?;
-            capture(&cwd.join(".npmrc"), None)?;
+            for dir in cwd.ancestors() {
+                capture(&dir.join(".npmrc"), None)?;
+            }
         } else if exe.eq_ignore_ascii_case("make") || exe.eq_ignore_ascii_case("gmake") {
             for file in ["GNUmakefile", "makefile", "Makefile"] { capture(&cwd.join(file), None)?; }
         } else if exe.eq_ignore_ascii_case("cargo") {
@@ -364,15 +366,28 @@ pub(crate) fn launch<T>(
     start(&program, &entry.launch_args, &dir, &entry.definition.name, entry.definition.timeout_ms, pins)
 }
 
+/// The user allows the action as it is now, to run without asking.
+pub(crate) fn allow(project: &str, root: &Path, name: &str, expected: &str) -> Result<(), String> {
+    edit(project, |entries| {
+        let entry = entries.get_mut(name).ok_or("That action no longer exists.")?;
+        let (current, _pins) = entry.fingerprint(root)?;
+        if current.key() != expected { return Err("The action changed again. Review it in Settings, Actions.".into()); }
+        entry.grant = Some(current);
+        Ok(())
+    })
+}
+
 #[tauri::command]
-pub fn actions_list(webview: Webview, project: String) -> Result<Vec<Value>, String> {
+pub fn actions_list(webview: Webview, project: String, chat: Option<String>) -> Result<Vec<Value>, String> {
     attach::main_only(&webview)?;
-    let root = files::project_root(&project)?;
+    let root = files::workspace_root(&project, chat.as_deref())?;
     let _guard = STORE.lock().unwrap();
     let data = load(&path()?)?;
     Ok(data.get(&project).into_iter().flat_map(|items| items.values()).map(|entry| {
         let mut shown = entry.shown();
-        let (state, changes) = match entry.fingerprint(&root) {
+        let fingerprint = entry.fingerprint(&root);
+        if let Ok((current, _)) = &fingerprint { shown["fingerprint"] = json!(current.key()); }
+        let (state, changes) = match fingerprint {
             Ok((current, _)) if entry.grant.as_ref() == Some(&current) => ("granted", vec![]),
             Ok((current, _)) if entry.grant.is_some() => ("changed", entry.changes(&current)),
             Ok(_) => ("ungranted", vec![]),
@@ -420,8 +435,12 @@ pub(crate) fn forget_project(project: &str) -> Result<(), String> {
 #[tauri::command]
 pub fn action_add(webview: Webview, project: String, definition: Definition) -> Result<(), String> {
     attach::main_only(&webview)?;
-    let entry = Entry::new(&files::project_root(&project)?, definition)?;
-    edit(&project, |entries| upsert(entries, None, entry))
+    add(&project, definition)
+}
+
+pub(crate) fn add(project: &str, definition: Definition) -> Result<(), String> {
+    let entry = Entry::new(&files::project_root(project)?, definition)?;
+    edit(project, |entries| upsert(entries, None, entry))
 }
 
 #[tauri::command]
@@ -433,6 +452,7 @@ pub fn action_edit(webview: Webview, project: String, name: String, definition: 
 /// Check history follows the saved actions, so it changes only after the actions file is saved:
 /// a failed save leaves both the action and its check results as they were.
 pub(crate) fn edit_action(project: &str, name: &str, definition: Definition) -> Result<(), String> {
+    let definition_name = definition.name.clone();
     let entry = Entry::new(&files::project_root(project)?, definition)?;
     let mut checks = (false, false);
     edit(project, |entries| {
@@ -445,7 +465,10 @@ pub(crate) fn edit_action(project: &str, name: &str, definition: Definition) -> 
         Ok(())
     })?;
     match checks {
-        (true, _) => crate::checks::forget_action(project, name),
+        (true, _) => {
+            store::rename_auto_check(project, name, Some(&definition_name))?;
+            crate::checks::forget_action(project, name)
+        }
         (false, true) => crate::checks::invalidate(project, Some(name)),
         _ => Ok(()),
     }
@@ -459,6 +482,7 @@ pub fn action_delete(webview: Webview, project: String, name: String) -> Result<
 
 pub(crate) fn delete_action(project: &str, name: &str) -> Result<(), String> {
     edit(project, |entries| entries.remove(name).map(drop).ok_or("That action no longer exists.".into()))?;
+    store::rename_auto_check(project, name, None)?;
     crate::checks::forget_action(project, name)
 }
 

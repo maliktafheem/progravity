@@ -80,7 +80,7 @@ function Thumb({ image, label, onOpen }: { image: string; label: string; onOpen:
       {url && tracks.has(image) ? <span className="flex h-24 w-24 items-center justify-center text-muted"><Music size={20} /></span>
         : url && videos.has(image) ? <video src={url} muted preload="metadata" className="block max-h-24 w-auto max-w-[260px] object-contain" />
         : url ? <img src={url} alt="" className="block max-h-24 w-auto max-w-[260px] object-contain" draggable={false} />
-        : <span className="block h-24 w-32 animate-pulse bg-fill" />}
+        : <span className="block h-24 w-32 bg-fill" />}
     </button>
   );
 }
@@ -133,7 +133,7 @@ export function GeneratedImage({ id, alt = 'Generated image' }: { id: string; al
         <button type="button" onClick={() => setOpen(0)} aria-label={`Show ${alt}`}
           className="block max-w-full overflow-hidden rounded-lg border border-line bg-raised transition-colors hover:border-line-2 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
           {url ? <img src={url} alt={alt} className="block max-h-[420px] w-auto max-w-full object-contain" draggable={false} />
-            : <span className="block h-48 w-64 animate-pulse bg-fill" />}
+            : <span className="block h-48 w-64 bg-fill" />}
         </button>
       </div>
       <Viewer images={[id]} at={open} onAt={setOpen} label={() => alt} />

@@ -7,7 +7,8 @@
 // (gsessionid, SID) NEVER leave this page. Rust passes only non-secret parameters
 // (stream ID, model/mode/think IDs, prompt/toolMentions/conversationId) and receives
 // only booleans, status metadata, and reply frames.
-async (step, a) => {
+(() => {
+const runStep = async (step, a) => {
   const ORIGIN = 'https://gemini.google.com';
   const ENDPOINT = 'https://geminiweb-pa.clients6.google.com/v1/processSession';
   const BATCH_ENDPOINT = 'https://gemini.google.com/_/BardChatUi/data/batchexecute';
@@ -71,9 +72,17 @@ async (step, a) => {
     if (!entry) return;
     entry.closed = true;
     try { entry.controller.abort(); } catch {}
+    if (entry.wake) { const w = entry.wake; entry.wake = null; w(); }
     streams.delete(id);
   };
-  // The host reads this narrow result ten times a second. Install it once per document.
+  const wakeEntry = entry => {
+    if (entry && entry.wake) {
+      const w = entry.wake;
+      entry.wake = null;
+      w();
+    }
+  };
+  // The host reads this narrow result; install drain + long-poll drainWait once per document.
   if (!state.drain) Object.defineProperty(state, 'drain', { value: id => {
     const entry = streams.get(String(id));
     if (!entry) return { missing: true };
@@ -84,6 +93,25 @@ async (step, a) => {
       polls: entry.polls, pollErrors: entry.pollErrors, reconnecting: !!entry.reconnecting };
     if (entry.done) streams.delete(String(id));
     return out;
+  } });
+  if (!state.drainWait) Object.defineProperty(state, 'drainWait', { value: async (id, waitMs = 250) => {
+    const key = String(id);
+    const entry = streams.get(key);
+    if (!entry) return { missing: true };
+    if (entry.chunks.length > 0 || entry.done || entry.error || !waitMs) {
+      return state.drain(key);
+    }
+    await new Promise(resolve => {
+      let timer;
+      const done = () => {
+        if (typeof clearTimeout === 'function') clearTimeout(timer);
+        if (entry.wake === done) entry.wake = null;
+        resolve();
+      };
+      entry.wake = done;
+      timer = setTimeout(done, waitMs);
+    });
+    return state.drain(key);
   } });
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -393,18 +421,39 @@ async (step, a) => {
         return { ok: false, token: '', stage: errCode(err) };
       }
     }
-    const init = await initStandaloneBotguard();
-    if (!init.ok || !state.bg || typeof state.bg.asyncSnapshot !== 'function') {
-      return { ok: false, token: '', stage: init.stage || 'bg_not_ready' };
-    }
-    try {
+    const snapStandalone = async () => {
       const token = await Promise.race([
         new Promise(resolve => state.bg.asyncSnapshot(resolve, [nod, undefined, undefined, undefined])),
         sleep(15000).then(() => { throw new Error('bg_snapshot_timeout'); }),
       ]);
       const ok = typeof token === 'string' && token.startsWith('!');
       return { ok, token: ok ? token : '', stage: ok ? 'ok' : 'invalid_token' };
+    };
+    let init = await initStandaloneBotguard();
+    if (!init.ok || !state.bg || typeof state.bg.asyncSnapshot !== 'function') {
+      return { ok: false, token: '', stage: init.stage || 'bg_not_ready' };
+    }
+    try {
+      const first = await snapStandalone();
+      if (first.ok) return first;
+      // Invalid token from an existing VM: invalidate and refresh once so BotGuard never stays wedged for 45 min.
+      state.bg.ready = false;
+      state.bg.createdAt = 0;
+    } catch {
+      state.bg.ready = false;
+      state.bg.createdAt = 0;
+    }
+    init = await initStandaloneBotguard(true);
+    if (!init.ok || !state.bg || typeof state.bg.asyncSnapshot !== 'function') {
+      return { ok: false, token: '', stage: init.stage || 'bg_not_ready' };
+    }
+    try {
+      const retry = await snapStandalone();
+      if (!retry.ok) { state.bg.ready = false; state.bg.createdAt = 0; }
+      return retry;
     } catch (err) {
+      state.bg.ready = false;
+      state.bg.createdAt = 0;
       return { ok: false, token: '', stage: errCode(err) };
     }
   };
@@ -563,22 +612,50 @@ async (step, a) => {
       if (entry.frameBuf.length < nl + 1 + len) break;
       const frame = entry.frameBuf.slice(nl + 1, nl + 1 + len);
       entry.frameBuf = entry.frameBuf.slice(nl + 1 + len);
-      entry.chunks.push(`${len}\n${frame}`);
-      // Only batch entries carry sequence numbers. Nested arrays belong to the reply.
+      // Parse BEFORE queuing for Rust so WebChannel handshake ["c", "<SID>", ...] frames never cross IPC
+      // and pure keepalive ["noop"] frames don't churn IPC. Malformed JSON still forwards so Rust reports it.
       let batch;
-      try { batch = JSON.parse(frame); } catch { continue; } // Rust reports malformed frames.
-      if (!Array.isArray(batch)) continue;
+      try { batch = JSON.parse(frame); } catch {
+        entry.chunks.push(`${len}\n${frame}`);
+        continue;
+      }
+      if (!Array.isArray(batch)) {
+        entry.chunks.push(`${len}\n${frame}`);
+        continue;
+      }
+      const forwarded = [];
+      let filtered = false;
       for (const pair of batch) {
-        if (!Array.isArray(pair) || pair.length < 2) continue;
+        if (!Array.isArray(pair) || pair.length < 2) {
+          forwarded.push(pair);
+          continue;
+        }
         const [id, payload] = pair;
         if (Number.isSafeInteger(id) && id > entry.aid) entry.aid = id;
-        if (!Array.isArray(payload)) continue;
+        if (!Array.isArray(payload)) {
+          forwarded.push(pair);
+          continue;
+        }
         const msg = payload[0];
+        // Never forward WebChannel handshake ["c", "<SID>", ...] across IPC.
+        if (msg === 'c') {
+          filtered = true;
+          continue;
+        }
+        forwarded.push(pair);
         if (msg === 'close') entry.terminal = true;
         if (!Array.isArray(msg)) continue;
         if (msg.length === 1 && Array.isArray(msg[0]) && !msg[0].length) entry.acked = true;
         if (msg.length === 4 && msg[0] === null && msg[1] === null && msg[2] === null &&
             Array.isArray(msg[3]) && !msg[3].length) entry.terminal = true;
+      }
+      if (!filtered) {
+        entry.chunks.push(`${len}\n${frame}`);
+        wakeEntry(entry);
+      } else if (forwarded.length > 0) {
+        const clean = JSON.stringify(forwarded);
+        entry.chunks.push(`${clean.length}\n${clean}`);
+        wakeEntry(entry);
       }
     }
   };
@@ -669,8 +746,19 @@ async (step, a) => {
             entry.frameBuf = '';
             const reader = res.body.getReader();
             const dec = new TextDecoder();
+            const READ_TIMEOUT = Symbol('read_timeout');
             while (true) {
-              const { value, done } = await reader.read();
+              let readTimer;
+              const got = await Promise.race([
+                reader.read(),
+                new Promise(resolve => { readTimer = setTimeout(() => resolve(READ_TIMEOUT), 75000); }),
+              ]);
+              if (typeof clearTimeout === 'function') clearTimeout(readTimer);
+              if (got === READ_TIMEOUT) {
+                await reader.cancel().catch(() => {});
+                throw Object.assign(new Error('read_timeout'), { retry: 'read_timeout' });
+              }
+              const { value, done } = got;
               if (done) break;
               if (value && value.byteLength) {
                 consecutiveErrors = 0;
@@ -707,9 +795,9 @@ async (step, a) => {
         }
       } finally {
         entry.done = true;
+        wakeEntry(entry);
       }
     })();
-    await sleep(40);
     return { ok: true, id, entry };
   };
 
@@ -1013,8 +1101,18 @@ async (step, a) => {
         }
       }
       const salt = hexNonce();
-      const bgRes = await getBotguardToken(prompt, salt, opts.conversationId || '', opts.parentResponseId || '');
+      const turnUuid = crypto.randomUUID().toUpperCase();
+      // Overlap BotGuard snapshot with the WebChannel handshake POST when tokens are present.
+      // Catch handshake errors inside Promise.all so BotGuard failures return their allowlisted stage
+      // cleanly without surfacing an unhandled rejection first.
+      const [bgRes, opened] = tokens.d2zJAe
+        ? await Promise.all([
+            getBotguardToken(prompt, salt, opts.conversationId || '', opts.parentResponseId || ''),
+            openStreamInternal(Object.assign({}, opts, { turnUuid })).catch(err => ({ ok: false, __thrown: err })),
+          ])
+        : [await getBotguardToken(prompt, salt, opts.conversationId || '', opts.parentResponseId || ''), null];
       if (!bgRes.ok) {
+        if (opened && opened.ok) dropStream(opened.id);
         return {
           ok: false,
           stage: `botguard_unavailable:${bgRes.stage}`,
@@ -1024,11 +1122,14 @@ async (step, a) => {
           bgStage: bgRes.stage,
         };
       }
-      if (start.closed) return cancelled;
-      const turnUuid = crypto.randomUUID().toUpperCase();
-      const opened = await openStreamInternal(Object.assign({}, opts, { turnUuid }));
-      if (!opened.ok) return opened;
-      const entry = opened.entry;
+      if (start.closed) {
+        if (opened && opened.ok) dropStream(opened.id);
+        return cancelled;
+      }
+      if (opened && opened.__thrown) throw opened.__thrown;
+      const streamOpened = opened || await openStreamInternal(Object.assign({}, opts, { turnUuid }));
+      if (!streamOpened.ok) return streamOpened;
+      const entry = streamOpened.entry;
       let started = false;
       const { signal } = entry.controller;
       try {
@@ -1054,7 +1155,7 @@ async (step, a) => {
           started = res.status === 200;
           return {
             ok: started,
-            id: opened.id,
+            id: streamOpened.id,
             ofs0Status: opts.batchOfs01 ? res.status : 200,
             ofs1Status: res.status,
             ofs1Attempted: true,
@@ -1075,7 +1176,7 @@ async (step, a) => {
         if (!started) {
           entry.closed = true;
           entry.controller.abort();
-          if (streams.get(opened.id) === entry) streams.delete(opened.id);
+          if (streams.get(streamOpened.id) === entry) streams.delete(streamOpened.id);
         }
       }
     }
@@ -1096,7 +1197,7 @@ async (step, a) => {
       const start = starts.get(id) || { posted: null };
       start.closed = true;
       noteStart(id, start);
-      const posted = streams.has(id) || start.posted;
+      const posted = start.posted !== null ? start.posted : streams.has(id);
       dropStream(id);
       return { ok: true, posted };
     }
@@ -1441,11 +1542,47 @@ async (step, a) => {
       } finally {
         reader.releaseLock();
       }
-      const buf = new Uint8Array(bytes);
-      let offset = 0;
-      for (const part of parts) { buf.set(part, offset); offset += part.byteLength; }
-      parts.length = 0;
-      return { ok: true, state: 'ready', bytes, base64: bytesToB64(buf), shape };
+      // Small videos (<= 8 MiB) return inline; larger videos stream to Rust in 4 MiB slices
+      // via fetch_video_part so V8 never holds a 100 MB Uint8Array + 133 MB base64 + 266 MB JSON simultaneously.
+      if (bytes <= 8 * 1024 * 1024) {
+        const buf = new Uint8Array(bytes);
+        let offset = 0;
+        for (const part of parts) { buf.set(part, offset); offset += part.byteLength; }
+        parts.length = 0;
+        return { ok: true, state: 'ready', bytes, base64: bytesToB64(buf), shape };
+      }
+      const downloads = (state.videoDownloads ||= new Map());
+      const now = Date.now();
+      for (const [k, d] of downloads) if (now - d.createdAt > 5 * 60 * 1000) downloads.delete(k);
+      const downloadId = `vd_${hexNonce()}`;
+      downloads.set(downloadId, { parts, partOff: 0, remaining: bytes, createdAt: now });
+      return { ok: true, state: 'chunked', downloadId, bytes, shape };
+    }
+
+    case 'fetch_video_part': {
+      const downloads = state.videoDownloads;
+      const id = String((a && a.downloadId) || '');
+      const dl = downloads && downloads.get(id);
+      if (!dl) return { ok: false, stage: 'missing_download' };
+      const take = Math.min(UPLOAD_PART_BYTES, dl.remaining);
+      const slice = new Uint8Array(take);
+      let written = 0;
+      while (written < take && dl.parts.length > 0) {
+        const head = dl.parts[0];
+        const avail = head.byteLength - dl.partOff;
+        const n = Math.min(avail, take - written);
+        slice.set(head.subarray(dl.partOff, dl.partOff + n), written);
+        written += n;
+        dl.partOff += n;
+        if (dl.partOff >= head.byteLength) {
+          dl.parts.shift();
+          dl.partOff = 0;
+        }
+      }
+      dl.remaining -= written;
+      const done = dl.remaining <= 0 || dl.parts.length === 0;
+      if (done) downloads.delete(id);
+      return { ok: true, base64: bytesToB64(slice.subarray(0, written)), bytes: written, done };
     }
 
     case 'fetch_research_start':
@@ -1779,4 +1916,8 @@ async (step, a) => {
     default:
       throw new Error('unknown_step');
   }
-}
+};
+const pg = (window.__pgHollow ||= { tokens: {}, streams: new Map(), reqId: 100000 });
+if (!pg.run) Object.defineProperty(pg, 'run', { value: runStep });
+return runStep;
+})()

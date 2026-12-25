@@ -159,18 +159,37 @@ pub fn stale_check_results(root: &Path, projects: &[String]) -> Vec<PathBuf> {
     }).collect()
 }
 
+/// Measure only the sweepable subdirectories (skips EBWebView, worktrees, harness, history/chats, bin).
+fn sweepable_bytes(root: &Path) -> u64 {
+    let dirs = [
+        root.join("previews"),
+        root.join("history").join("looks"),
+        root.join("checkpoints"),
+        root.join("removed"),
+        root.join("recall"),
+        root.join("history").join("recall"),
+        root.join("check-results"),
+        root.join("startup-ui"),
+    ];
+    let mut budget = MAX_ENTRIES;
+    dirs.iter()
+        .map(|d| measure_but(d, &mut budget, &|p| second_name(root, p)).0)
+        .sum()
+}
+
 /// Removes what nothing can use: previews, checkpoints and recall notes of chats that are gone for good,
-/// undo copies past their 30 days (the same sweeps as at start), and check results of removed projects.
+/// undo copies past their 30 days (the same sweeps as at start), stale startup-ui, and check results of removed projects.
 fn clean(root: &Path, projects: &[String]) -> u64 {
-    let before = report(root, projects, &[]).total;
+    let before = sweepable_bytes(root);
     crate::vision::preview::sweep();
     crate::tools::checkpoints::sweep();
     crate::tools::checkpoints::removed::startup_sweep();
     crate::chat::recall::sweep();
+    let _ = fs::remove_dir_all(root.join("startup-ui"));
     for path in stale_check_results(root, projects) {
         if let Err(e) = fs::remove_file(&path) { crate::log::add(format!("storage: could not remove old check results ({e})")); }
     }
-    before.saturating_sub(report(root, projects, &[]).total)
+    before.saturating_sub(sweepable_bytes(root))
 }
 
 fn project_ids() -> Vec<String> {

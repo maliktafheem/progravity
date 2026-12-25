@@ -84,7 +84,8 @@ fn normalize(effect: RuleEffect, kind: RuleKind, pattern: &str) -> Result<String
         RuleKind::WebFetch if dns_host(head.strip_prefix("*.").unwrap_or(head))
             && words.next().is_none() => head.to_ascii_lowercase(),
         RuleKind::Tool if words.next().is_none() && matches!(head, "exec_command" | "write_stdin"
-            | "write_file" | "edit_file" | "web_fetch" | "run_action" | "screenshot" | "mcp_call" | "mcp_list_tools")
+            | "write_file" | "edit_file" | "edit_many_files" | "delete_file" | "move_file"
+            | "web_fetch" | "run_action" | "screenshot" | "mcp_call" | "mcp_list_tools")
             && (head != "screenshot" || effect == RuleEffect::Deny) => head.to_owned(),
         RuleKind::Mcp if words.next().is_none() => {
             if let Some((server, tool)) = head.split_once('/') {
@@ -286,7 +287,8 @@ pub(crate) fn suggest_rule(mode: Permission, tool: &str, args: &Value) -> Option
                 .collect::<Vec<_>>().join(" "))
         }
         "web_fetch" => (RuleKind::WebFetch, fetch_host(args)?),
-        "write_file" | "edit_file" if mode == Permission::Ask => (RuleKind::Tool, tool.into()),
+        // One rule covers either edits or new files, so a call with both offers none.
+        "edit_many_files" | "delete_file" | "move_file" | "write_file" | "edit_file" if mode == Permission::Ask && !crate::tools::changes::makes_files(tool, args) => (RuleKind::Tool, tool.into()),
         "mcp_call" => {
             let server = args["server"].as_str()?;
             let tool = args["tool"].as_str()?;

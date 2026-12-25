@@ -230,6 +230,8 @@ describe('diff comments', () => {
     expect(withComments('Fix these.', [c, { ...c, id: 2, line: 11, removed: true, code: '-old', text: 'Why remove this?' }]))
       .toBe('Fix these.\n\nMy comments on the changes:\n- `src/x.ts` line 11 (`return a + b;`): Use the helper here.\n- `src/x.ts` removed line 11 (`old`): Why remove this?');
     expect(withComments('', [c])).toBe('My comments on the changes:\n- `src/x.ts` line 11 (`return a + b;`): Use the helper here.');
+    // On a line of the file as it stands, its own first letter stays.
+    expect(withComments('', [{ ...c, file: true, code: '- a list item' }])).toBe('My comments:\n- `src/x.ts` line 11 (`- a list item`): Use the helper here.');
     expect(withComments('Hi', [])).toBe('Hi');
   });
 });

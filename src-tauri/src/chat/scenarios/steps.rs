@@ -120,6 +120,8 @@ async fn a_chat_goes_on_with_its_open_plan_when_a_reply_ran_out_of_steps() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let chat = store::chat(&id).unwrap();
     assert_eq!((sim.sends().len(), chat.messages.len()), (3, 6), "a complete plan ends it");
+    let told = || crate::notifications::SHOWN.lock().unwrap().iter().filter(|(chat, _)| *chat == id).filter_map(|(_, body)| *body).collect::<Vec<_>>();
+    assert_eq!(told(), ["Gemini finished."], "once, at the end of the task");
     assert_eq!(chat.messages[2].wake[0].text, "The reply ran out of steps with its plan still open.");
     let prompt = &sim.sends()[1].prompt;
     assert!(prompt.contains("your plan still has open steps") && !prompt.contains("background work"), "{prompt}");
@@ -129,4 +131,12 @@ async fn a_chat_goes_on_with_its_open_plan_when_a_reply_ran_out_of_steps() {
     scene.send(Some(&id), "And now?", Permission::AcceptEdits).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(sim.sends().len() == 4 && wake::state(&id)["pending"] == false);
+    assert_eq!(told(), ["Gemini finished."; 2]);
+
+    // The rest of the plan waits for the user: this reply is the last one for now.
+    let _off = crate::api::test_settings(|s| s.wake_chats = false);
+    sim.push(full(130, "5e1f0022", "pending"));
+    scene.send(Some(&id), "Write it", Permission::AcceptEdits).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((sim.sends().len(), told().len()), (5, 3));
 }

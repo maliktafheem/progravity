@@ -17,7 +17,7 @@ use windows::{
         Graphics::Gdi::{GetStockObject, ValidateRect, HBRUSH, NULL_BRUSH},
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
-            Accessibility::{SetWinEventHook, HWINEVENTHOOK},
+            Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK},
             Input::KeyboardAndMouse::{
                 ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
                 TRACKMOUSEEVENT,
@@ -40,6 +40,7 @@ thread_local! {
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
     static MENU_ID: Cell<u64> = const { Cell::new(0) };
     static PENDING: RefCell<Option<Pending>> = const { RefCell::new(None) };
+    static WIN_EVENT_HOOKS: RefCell<Vec<HWINEVENTHOOK>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn install(window: &WebviewWindow) -> tauri::Result<()> {
@@ -59,25 +60,33 @@ pub fn install(window: &WebviewWindow) -> tauri::Result<()> {
         if let Err(error) = register() {
             crate::log::add(format!("chrome: context menu: {error}"));
         }
-        // WebView2's host is a child of our HWND. Watch the UI thread for sibling changes.
-        for (first, last) in [
-            (EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER),
-            (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
-        ] {
-            if SetWinEventHook(
-                first,
-                last,
-                None,
-                Some(children_changed),
-                std::process::id(),
-                GetCurrentThreadId(),
-                WINEVENT_OUTOFCONTEXT,
-            )
-            .is_invalid()
-            {
-                crate::log::add("chrome: could not watch child window order".into());
+        // WebView2's host is a child of our HWND. Unhook any prior hooks (e.g. main window rebuild)
+        // before installing new ones so HWINEVENTHOOK handles never leak.
+        WIN_EVENT_HOOKS.with_borrow_mut(|hooks| {
+            for hook in hooks.drain(..) {
+                let _ = UnhookWinEvent(hook);
             }
-        }
+            for (first, last) in [
+                (EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER),
+                (EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_PARENTCHANGE),
+            ] {
+                let hook = SetWinEventHook(
+                    first,
+                    last,
+                    None,
+                    Some(children_changed),
+                    std::process::id(),
+                    GetCurrentThreadId(),
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if hook.is_invalid() {
+                    crate::log::add("chrome: could not watch child window order".into());
+                } else {
+                    hooks.push(hook);
+                }
+            }
+        });
+        remove_snap();
     })
 }
 
@@ -122,6 +131,9 @@ pub fn snap(webview: &Webview, rect: Option<SnapRect>) -> Result<(), String> {
         return Ok(());
     }
     let result = || -> windows::core::Result<()> {
+        if OVERLAY.with_borrow(|overlay| overlay.as_ref().is_some_and(|o| o.parent != parent)) {
+            remove_snap();
+        }
         let child =
             match OVERLAY.with_borrow(|overlay| overlay.as_ref().map(|overlay| overlay.child)) {
                 Some(child) => child,

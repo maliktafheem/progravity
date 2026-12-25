@@ -59,6 +59,7 @@ const omitted = {
   // The LICENSE of github.com/tmke8/math-core at tag v0.9.1 (commit 9678390), both crates.
   'math-core@0.9.1': join(assets, 'math-core-LICENSE.txt'),
   'math-core-renderer-internal@0.9.1': join(assets, 'math-core-LICENSE.txt'),
+  'rquickjs-core@0.15.0': join(crateDir('rquickjs'), 'LICENSE'),
   'selectors@0.41.0': join(crateDir('cssparser'), 'LICENSE'),
   'webview2-com@0.39.1': join(assets, 'webview2-rs-LICENSE.txt'),
   'webview2-com-macros@0.8.1': join(assets, 'webview2-rs-LICENSE.txt'),
@@ -95,6 +96,8 @@ for (const pkg of crates) {
   const files = legalFiles(directory);
   if (pkg.license_file) files.push(join(directory, pkg.license_file));
   if (omitted[name]) files.push(omitted[name]);
+  // The binding carries the engine's own source.
+  if (pkg.name === 'rquickjs-sys') files.push(join(crateDir('rquickjs'), 'LICENSE'), join(directory, 'quickjs', 'LICENSE'));
   component(name, pkg.license, `https://crates.io/crates/${pkg.name}/${pkg.version}`, files);
 }
 

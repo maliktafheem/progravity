@@ -53,7 +53,7 @@ fn status(req: &Handle) -> Result<u16, String> {
     }
 }
 
-const READ_CHUNK: usize = 8192;
+const READ_CHUNK: usize = 65_536;
 type HttpEvents = tokio::sync::mpsc::UnboundedReceiver<Result<Vec<u8>, u32>>;
 
 struct HttpIo {
@@ -306,7 +306,7 @@ pub struct WebSocket {
     ws: Mutex<Option<Handle>>,
     _conn: Handle,
     _session: Handle,
-    read: Mutex<mpsc::Receiver<ReadResult>>,
+    read: Mutex<(mpsc::Receiver<ReadResult>, Vec<u8>)>,
     write: Mutex<mpsc::Receiver<Result<(), u32>>>,
 }
 
@@ -349,7 +349,7 @@ impl WebSocket {
             let context = Box::into_raw(events);
             let ws = handle(WinHttpWebSocketCompleteUpgrade(req.0, Some(context as usize)), "upgrade");
             if ws.is_err() { drop(Box::from_raw(context)); }
-            Ok(WebSocket { relay_version, ws: Mutex::new(Some(ws?)), _conn: conn, _session: session, read: Mutex::new(read), write: Mutex::new(write) })
+            Ok(WebSocket { relay_version, ws: Mutex::new(Some(ws?)), _conn: conn, _session: session, read: Mutex::new((read, vec![0u8; 64 << 10])), write: Mutex::new(write) })
         }
     }
 
@@ -366,8 +366,9 @@ impl WebSocket {
 
     /// The next text message; None when the connection closed or was aborted.
     pub fn recv(&self) -> Option<String> {
-        let (mut msg, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
-        let read = self.read.lock().unwrap();
+        let mut msg = Vec::new();
+        let mut read_guard = self.read.lock().unwrap();
+        let (read, buf) = &mut *read_guard;
         loop {
             let e = {
                 let ws = self.ws.lock().unwrap();
@@ -480,7 +481,7 @@ mod tests {
         peer.join().unwrap();
         assert_eq!(result, Ok(None));
         reader.join().unwrap();
-        assert_eq!(ws.read.lock().unwrap().recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected));
+        assert_eq!(ws.read.lock().unwrap().0.recv_timeout(Duration::from_secs(2)), Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }
 
@@ -511,8 +512,15 @@ mod unix_imp {
             secure: bool,
         ) -> Result<Self, String> {
             let scheme = if secure { "https" } else { "http" };
-            let url = format!("{scheme}://{host}{path}");
+            let default_port = if secure { 443 } else { 80 };
+            let authority = if addr.port() == default_port {
+                host.to_string()
+            } else {
+                format!("{host}:{}", addr.port())
+            };
+            let url = format!("{scheme}://{authority}{path}");
             let client = reqwest::Client::builder()
+                .no_proxy()
                 .resolve(host, addr)
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(30))
@@ -589,12 +597,14 @@ mod unix_imp {
             .map_err(|e| e.to_string())?;
         rt.block_on(async move {
             let client = reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .timeout(std::time::Duration::from_secs(60))
                 // Split across the host's addresses, so one unreachable address is skipped (update.rs).
                 .connect_timeout(std::time::Duration::from_secs(10))
                 .build()
                 .map_err(|e| e.to_string())?;
-            let resp = client
+            let mut resp = client
                 .request(method, &url)
                 .headers(hdrs)
                 .body(body)
@@ -602,7 +612,14 @@ mod unix_imp {
                 .await
                 .map_err(|e| e.to_string())?;
             let status = resp.status().as_u16();
-            let bytes = resp.bytes().await.map_err(|e| e.to_string())?.to_vec();
+            const MAX_BODY: usize = 64 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                if bytes.len() + chunk.len() > MAX_BODY {
+                    return Err("Response exceeded size limit.".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             Ok((status, bytes))
         })
     }

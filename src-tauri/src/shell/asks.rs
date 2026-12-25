@@ -76,9 +76,9 @@ fn touches_secret(name: &str, head: &str, args: &[String]) -> bool {
 fn pattern_argument(name: &str, args: &[String]) -> Option<usize> {
     // Options whose value stands in the next word, so the pattern comes later.
     let takes_value: &[&str] = match name {
-        "rg" => &["-A", "-B", "-C", "-m", "-t", "-T", "-g", "--type", "--glob", "--iglob"],
-        "grep" | "egrep" | "fgrep" => &["-A", "-B", "-C", "-m"],
-        "awk" | "gawk" => &["-F", "-v"],
+        "rg" => &["-A", "-B", "-C", "-m", "-t", "-T", "-g", "-f", "--file", "--type", "--glob", "--iglob"],
+        "grep" | "egrep" | "fgrep" => &["-A", "-B", "-C", "-m", "-f", "--file"],
+        "awk" | "gawk" => &["-F", "-v", "-f", "--file"],
         "findstr" | "sed" | "jq" | "yq" | "select-string" | "sls" => &[],
         _ => return None,
     };
@@ -265,16 +265,24 @@ fn reaches_out(name: &str, args: &[String]) -> bool {
     }
 }
 
-/// A web request that deletes or replaces something, unless it goes to this computer only.
+/// A web request that sends data, deletes, or replaces something, unless it goes to this computer only.
 fn changes_a_site(args: &[String]) -> bool {
-    const METHODS: [&str; 3] = ["delete", "put", "patch"];
+    const METHODS: [&str; 4] = ["delete", "put", "patch", "post"];
     let changes = args.iter().any(|arg| {
-        let arg = arg.to_ascii_lowercase();
+        let lower = arg.to_ascii_lowercase();
         // `-X DELETE`, `-Method Delete`, and in one word `-XDELETE`, `--request=DELETE`, `-Method:Delete`.
-        METHODS.iter().any(|method| arg.strip_suffix(method).is_some_and(|before|
+        METHODS.iter().any(|method| lower.strip_suffix(method).is_some_and(|before|
             before.is_empty() || before.starts_with('-') && before.ends_with(['x', '=', ':'])))
-            || matches!(arg.as_str(), "--upload-file")
-    }) || args.iter().any(|arg| arg == "-T");
+            || matches!(lower.as_str(), "--upload-file" | "--data" | "--data-raw" | "--data-binary"
+                | "--data-urlencode" | "--data-ascii" | "--form" | "--form-string" | "--json"
+                | "-body" | "-infile" | "--post-data" | "--post-file" | "--body-data" | "--body-file")
+            || lower.starts_with("--data=") || lower.starts_with("--data-raw=") || lower.starts_with("--data-binary=")
+            || lower.starts_with("--data-urlencode=") || lower.starts_with("--form=") || lower.starts_with("--json=")
+            || lower.starts_with("-body:") || lower.starts_with("-infile:")
+            || matches!(arg.as_str(), "-T" | "-d" | "-F")
+            || (arg.starts_with("-d") && arg.len() > 2 && !arg.starts_with("--"))
+            || (arg.starts_with("-F") && arg.len() > 2 && !arg.starts_with("--"))
+    });
     let here = |arg: &str| {
         let rest = arg.split_once("://").map_or(arg, |(_, rest)| rest);
         let host = rest.split(['/', '?', '#']).next().unwrap_or("").to_ascii_lowercase();
@@ -320,10 +328,23 @@ fn changes_system(name: &str, args: &[String]) -> bool {
         | "bcdedit" | "bcdboot" | "diskpart" | "format" | "mkfs" | "mountvol" | "vssadmin" | "wbadmin" | "takeown" | "cipher" | "fsutil"
         | "setx" | "dism" | "pnputil" | "powercfg" | "wevtutil" | "initialize-disk" | "clear-disk" | "clear-item" | "clear-itemproperty"
         | "clear-recyclebin" | "clear-eventlog" | "set-itemproperty" | "new-itemproperty" | "set-executionpolicy" | "set-acl"
-        | "new-service" | "set-service" | "stop-service" | "restart-service" | "add-localgroupmember" | "send-mailmessage" | "dropdb" => true,
+        | "new-service" | "set-service" | "stop-service" | "restart-service" | "add-localgroupmember" | "send-mailmessage" | "dropdb"
+        | "invoke-item" | "ii" | "add-type" | "invoke-cimmethod" | "invoke-wmimethod" | "start-job" | "import-module" | "set-item" => true,
         _ => ["remove-", "uninstall-", "install-", "register-", "unregister-", "publish-", "format-volume", "disable-", "enable-windows",
             "new-localuser", "set-localuser", "set-net", "new-net", "set-mp", "add-mp"].iter().any(|start| name.starts_with(start)),
     }
+}
+
+/// True when a file argument targets outside the project or an NTFS alternate data stream.
+fn outside_or_ads(arg: &str) -> bool {
+    if arg.is_empty() || arg.starts_with('-') {
+        return false;
+    }
+    if arg.starts_with(['/', '\\', '~']) || arg.split(['/', '\\']).any(|p| p == "..") {
+        return true;
+    }
+    // Drive letter `C:\...` is absolute (outside project); any other `:` is an ADS or provider path.
+    arg.contains(':')
 }
 
 /// Cmdlets that replace what a file holds, as `>` does, and new names for commands, which would hide
@@ -335,7 +356,10 @@ fn overwrites(name: &str, args: &[String]) -> bool {
         "set-content" | "move-item" | "mi" | "mv" | "move" | "set-alias" | "new-alias" | "sal" | "nal" | "doskey" => true,
         "out-file" | "export-csv" | "epcsv" | "export-clixml" => !switch("-append", 2) && !switch("-noclobber", 4),
         "tee-object" | "tee" => !args.is_empty() && !switch("-append", 2) && !switch("-variable", 2),
-        "copy-item" | "cpi" | "copy" | "cp" | "expand-archive" | "compress-archive" | "rename-item" | "rni" | "ren" => switch("-force", 2),
+        "copy-item" | "cpi" | "copy" | "cp" => switch("-force", 2) || args.iter().any(|a| outside_or_ads(a)),
+        "add-content" | "ac" => args.iter().any(|a| outside_or_ads(a)),
+        "sed" => args.iter().any(|a| a == "-i" || a.starts_with("-i") && !a.starts_with("--") || a == "--in-place" || a.starts_with("--in-place=")),
+        "expand-archive" | "compress-archive" | "rename-item" | "rni" | "ren" => switch("-force", 2),
         // For a folder, -Force only makes sure that it is there; a file it empties.
         "new-item" | "ni" => switch("-force", 2) && !args.iter().any(|arg| matches!(arg.to_ascii_lowercase().as_str(), "directory" | "-itemtype:directory")),
         _ => false,
@@ -468,6 +492,10 @@ mod tests {
             "curl --request=PATCH https://example.com/a", "curl -T a.txt https://example.com/a", "wget --method=DELETE https://example.com/a",
             "Invoke-RestMethod -Method Delete https://example.com/a", "irm https://example.com/a -Method:Put", "http DELETE example.com/a",
             "curl -X DELETE http://localhost:80@example.com/a", "curl -X DELETE http://localhost/a https://example.com/b", "curl -X DELETE $url",
+            "curl -X POST https://example.com/upload -d secret=1", "curl -F file=@report.txt https://example.com/up",
+            "Invoke-RestMethod -Method Post https://example.com/hook -Body '{}'",
+            "grep -f .env src/app.ts", "sed -i 's/a/b/' src/app.ts", "Copy-Item a.txt ../outside.txt", "Add-Content a.txt:stream hi",
+            "Invoke-Item evil.exe", "Add-Type -TypeDefinition 'class X {}'", "Start-Job -ScriptBlock { ls }",
             "Set-Alias zap Remove-Item", "sal zap ri", "Move-Item a b -Force", "mv a b", "Copy-Item a b -Force", "Set-Content a.txt x",
             "Get-Date | Out-File a.txt", "npm test | Tee-Object out.txt", "New-Item a.txt -Force",
             "node -pe 'process.exit(1)'", "python -uc 'print(1)'", "python3.12 -c 'print(1)'", "perl -pi -e s/a/b/ f", "bun -e x", "deno eval x",

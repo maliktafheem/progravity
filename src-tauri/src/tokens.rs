@@ -84,6 +84,9 @@ struct Bpe {
     bytes: [u32; 256],
     /// Matched whole in the text as written, before anything else (`<bos>`, `<|tool>`, …).
     special: Vec<&'static str>,
+    /// True when no BPE merge joins a newline with a non-newline character, so lines can be
+    /// tokenized independently with a per-call line cache while staying 100% exact.
+    line_independent: bool,
 }
 
 fn pair(a: u32, b: u32) -> u64 { (u64::from(a) << 32) | u64::from(b) }
@@ -110,6 +113,7 @@ impl Bpe {
         }
         let vocab: HashMap<&'static str, u32> = by_id.iter().enumerate().map(|(i, s)| (*s, i as u32)).collect();
         let mut merges = HashMap::with_capacity(m);
+        let mut line_independent = true;
         let (mut acc, mut bits, mut ids, mut half) = (0u64, 0u32, [0u32; 2], 0);
         let mut joined = String::new();
         while merges.len() < m {
@@ -125,6 +129,11 @@ impl Bpe {
             if half == 0 {
                 let [a, b] = ids.map(|i| by_id.get(i as usize).copied());
                 let (Some(a), Some(b)) = (a, b) else { return Err(broken()) };
+                if (a.contains('\n') || b.contains('\n'))
+                    && !(a.bytes().all(|c| c == b'\n') && b.bytes().all(|c| c == b'\n'))
+                {
+                    line_independent = false;
+                }
                 joined.clear();
                 joined.push_str(a);
                 joined.push_str(b);
@@ -137,7 +146,7 @@ impl Bpe {
             *slot = *vocab.get(format!("<0x{b:02X}>").as_str()).ok_or_else(broken)?;
         }
         let special = special_ids.into_iter().map(|i| by_id.get(i).copied().ok_or_else(broken)).collect::<Result<_, _>>()?;
-        Ok(Bpe { vocab, merges, bytes, special })
+        Ok(Bpe { vocab, merges, bytes, special, line_independent })
     }
 
     /// Gemma 4's token count of `text` by script, exactly as Hugging Face's tokenizer counts it
@@ -170,16 +179,52 @@ impl Bpe {
 
     fn count_piece(&self, piece: &str, counts: &mut [u64; 3]) {
         if piece.is_empty() { return; }
-        let norm = piece.replace(' ', "\u{2581}");
-        // One symbol per character (or per byte, for a character outside the vocabulary).
-        struct Sym { id: u32, prev: usize, next: usize, start: usize, end: usize, alive: bool }
-        const NONE: usize = usize::MAX;
+        if self.line_independent && piece.contains('\n') {
+            let mut cache: HashMap<&str, [u64; 3]> = HashMap::new();
+            let mut i = 0;
+            let bytes = piece.as_bytes();
+            while i < bytes.len() {
+                let is_nl = bytes[i] == b'\n';
+                let start = i;
+                while i < bytes.len() && (bytes[i] == b'\n') == is_nl {
+                    i += 1;
+                }
+                let seg = &piece[start..i];
+                let seg_counts = if let Some(&cached) = cache.get(seg) {
+                    cached
+                } else {
+                    let mut c = [0u64; 3];
+                    self.count_segment(seg, &mut c);
+                    if seg.len() <= 256 && cache.len() < 4096 {
+                        cache.insert(seg, c);
+                    }
+                    c
+                };
+                counts[0] += seg_counts[0];
+                counts[1] += seg_counts[1];
+                counts[2] += seg_counts[2];
+            }
+            return;
+        }
+        self.count_segment(piece, counts);
+    }
+
+    fn count_segment(&self, piece: &str, counts: &mut [u64; 3]) {
+        if piece.is_empty() { return; }
+        let norm = if piece.contains(' ') {
+            std::borrow::Cow::Owned(piece.replace(' ', "\u{2581}"))
+        } else {
+            std::borrow::Cow::Borrowed(piece)
+        };
+        // Compact 24-byte Sym (u32 indices fit MAX_BPE_BYTES = 256 KiB easily) cuts working set >2x.
+        struct Sym { id: u32, prev: u32, next: u32, start: u32, end: u32, alive: bool }
+        const NONE: u32 = u32::MAX;
         let mut syms: Vec<Sym> = Vec::with_capacity(norm.len());
         for (i, c) in norm.char_indices() {
             let end = i + c.len_utf8();
             let mut push = |id: u32| {
-                let n = syms.len();
-                syms.push(Sym { id, prev: n.checked_sub(1).unwrap_or(NONE), next: n + 1, start: i, end, alive: true });
+                let n = syms.len() as u32;
+                syms.push(Sym { id, prev: n.checked_sub(1).unwrap_or(NONE), next: n + 1, start: i as u32, end: end as u32, alive: true });
             };
             match self.vocab.get(&norm[i..end]) {
                 Some(&id) => push(id),
@@ -188,32 +233,33 @@ impl Bpe {
         }
         if let Some(last) = syms.last_mut() { last.next = NONE; }
         // Hugging Face's `Word::merge_all`: always the lowest-ranked pair, the leftmost on a tie.
-        let mut queue = BinaryHeap::new();
+        let mut queue: BinaryHeap<Reverse<(u32, u32, u32)>> = BinaryHeap::with_capacity(syms.len());
         for i in 0..syms.len().saturating_sub(1) {
             if let Some(&(rank, id)) = self.merges.get(&pair(syms[i].id, syms[i + 1].id)) {
-                queue.push(Reverse((rank, i, id)));
+                queue.push(Reverse((rank, i as u32, id)));
             }
         }
-        while let Some(Reverse((_, pos, id))) = queue.pop() {
+        while let Some(Reverse((_, pos_u32, id))) = queue.pop() {
+            let pos = pos_u32 as usize;
             if !syms[pos].alive || syms[pos].next == NONE { continue; }
-            let right = syms[pos].next;
+            let right = syms[pos].next as usize;
             if self.merges.get(&pair(syms[pos].id, syms[right].id)).is_none_or(|&(_, new)| new != id) { continue; }
             syms[pos].id = id;
             syms[pos].end = syms[right].end;
             syms[pos].next = syms[right].next;
             syms[right].alive = false;
             let next = syms[pos].next;
-            if next != NONE { syms[next].prev = pos; }
+            if next != NONE { syms[next as usize].prev = pos_u32; }
             let prev = syms[pos].prev;
             if prev != NONE {
-                if let Some(&(rank, new)) = self.merges.get(&pair(syms[prev].id, id)) { queue.push(Reverse((rank, prev, new))); }
+                if let Some(&(rank, new)) = self.merges.get(&pair(syms[prev as usize].id, id)) { queue.push(Reverse((rank, prev, new))); }
             }
             if next != NONE {
-                if let Some(&(rank, new)) = self.merges.get(&pair(id, syms[next].id)) { queue.push(Reverse((rank, pos, new))); }
+                if let Some(&(rank, new)) = self.merges.get(&pair(id, syms[next as usize].id)) { queue.push(Reverse((rank, pos_u32, new))); }
             }
         }
         for s in syms.iter().filter(|s| s.alive) {
-            let class = norm[s.start..s.end].chars().map(script).max().unwrap_or(Script::Base);
+            let class = norm[s.start as usize..s.end as usize].chars().map(script).max().unwrap_or(Script::Base);
             counts[class as usize] += 1;
         }
     }
@@ -504,7 +550,7 @@ mod tests {
         assert!(exact("<notspecial>") > 1);
         assert_eq!(exact(""), 0);
         let b = Bpe { special: vec!["<a", "<ab", "<abc<b", "<b"], vocab: HashMap::new(),
-            merges: HashMap::new(), bytes: [0; 256] };
+            merges: HashMap::new(), bytes: [0; 256], line_independent: true };
         assert_eq!(b.next_special("x<abc<b"), Some((1, 6)), "prefer the longest token at the first match");
         assert_eq!(b.next_special("<ab <abc<b"), Some((0, 3)), "a later longer token cannot displace the first match");
     }
@@ -647,7 +693,7 @@ mod tests {
         let b = bpe().unwrap();
         let used = Instant::now();
         let entry = (Arc::new(Bpe {
-            vocab: HashMap::new(), merges: HashMap::new(), bytes: b.bytes, special: vec![],
+            vocab: HashMap::new(), merges: HashMap::new(), bytes: b.bytes, special: vec![], line_independent: true,
         }), used);
         assert!(!idle(&entry, used + IDLE - Duration::from_secs(1)));
         let active = Arc::clone(&entry.0);

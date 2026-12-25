@@ -55,7 +55,7 @@ const IS_NUMBER = /^[-−]?[^\dA-Za-z=]{0,3}\d[\d.,\s]*[^\dA-Za-z]{0,3}$/;
 function Table({ sheet }: { sheet: SheetShown }) {
   const [shown, setShown] = useState(FEW);
   const rows = sheet.rows.slice(0, shown);
-  const columns = Math.max(1, ...sheet.rows.map(r => r.length));
+  const columns = sheet.rows.reduce((max, r) => Math.max(max, r.length), 1);
   const cell = 'border-r border-b border-line px-2 py-1 align-top';
   const edge = 'bg-raised text-center text-xs font-normal text-muted select-none';
   if (!sheet.rows.length) return <Note>This sheet is empty.</Note>;

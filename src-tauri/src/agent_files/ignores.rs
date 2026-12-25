@@ -18,7 +18,13 @@ pub(crate) struct ProjectIgnores {
 
 impl ProjectIgnores {
     pub(crate) fn new(root: &Path) -> Self {
-        load(root, Source::global().ok().as_ref(), true, |_, _, _, _| ())
+        let global_source = Source::global().ok();
+        Self::new_with_home(root, global_source.as_ref())
+    }
+
+    pub(crate) fn new_with_home(root: &Path, global_source: Option<&Source>) -> Self {
+        // A replacement can preserve both timestamp and size. Recheck access rules for each operation.
+        load(root, global_source, true, |_, _, _, _| ())
     }
 
     pub(crate) fn for_context(root: &Path) -> Result<Self, String> {

@@ -39,6 +39,9 @@ static ACTIVE_ACCOUNT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_HOLLOW_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static HOLLOW_CRASHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOLLOW_GENERATION: AtomicU64 = AtomicU64::new(1);
+static HOLLOW_SCRIPT_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOLLOW_BOOTSTRAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // Set before TrySuspend. A timeout or cancellation still needs a confirmed Resume.
 static HOLLOW_SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOLLOW_PRIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -91,6 +94,7 @@ static CONNECTORS_CACHE: std::sync::LazyLock<CachedList<ConnectedApp>> =
 pub fn clear_caches() {
     *MODELS_CACHE.lock().unwrap() = None;
     *CONNECTORS_CACHE.lock().unwrap() = None;
+    HOLLOW_BOOTSTRAPPED.store(false, Ordering::Release);
 }
 
 
@@ -187,9 +191,17 @@ pub(crate) fn append_hollow_log(line: &str) {
     static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _writer = WRITER.lock().unwrap();
     let Ok(dir) = crate::store::data_dir() else { return; };
+    if dir.symlink_metadata().and_then(|m| crate::tools::check_link(&dir, &m)).is_err() { return; }
     let path = dir.join("hollow.log");
-    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
-        let _ = std::fs::rename(&path, dir.join("hollow.log.1"));
+    if let Ok(meta) = path.symlink_metadata() {
+        if crate::tools::check_link(&path, &meta).is_err() || !meta.is_file() { return; }
+        if meta.len() > 256 * 1024 {
+            let rotated = dir.join("hollow.log.1");
+            if rotated.symlink_metadata().is_ok_and(|m| crate::tools::check_link(&rotated, &m).is_err() || !m.is_file()) {
+                return;
+            }
+            let _ = std::fs::rename(&path, rotated);
+        }
     }
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
         use std::io::Write;
@@ -234,6 +246,10 @@ pub struct HollowTurnRequest {
     pub attachments: Vec<HollowAttachment>,
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// How long the reply may take to start, where that is shorter than a pause in it may last. Not for the
+    /// request after a card, where Gemini waits for the tool.
+    #[serde(default)]
+    pub first_secs: Option<u64>,
     #[serde(default)]
     pub pre_request: Option<bool>,
     #[serde(default)]
@@ -424,13 +440,14 @@ pub async fn open(app: &AppHandle) -> Result<(), String> {
             return Err(e);
         }
     }
+    let generation = HOLLOW_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     #[cfg(windows)]
     {
         let crash_app = app.clone();
         if let Err(e) = super::recovery::watch_process(&w, move |kind| match host_failure(kind.0) {
             HostFailure::Harmless => {}
-            HostFailure::Hang => { tauri::async_runtime::spawn(check_hang(crash_app.clone())); }
-            HostFailure::Gone => host_lost(&crash_app),
+            HostFailure::Hang => { tauri::async_runtime::spawn(check_hang(crash_app.clone(), generation)); }
+            HostFailure::Gone => host_lost(&crash_app, generation),
         }) {
             let _ = super::destroy_window(&w).await;
             return Err(host_failed(e));
@@ -449,6 +466,8 @@ pub async fn open(app: &AppHandle) -> Result<(), String> {
             return Err(host_failed(e));
         }
     }
+    HOLLOW_SCRIPT_INSTALLED.store(false, Ordering::SeqCst);
+    HOLLOW_BOOTSTRAPPED.store(false, Ordering::SeqCst);
     let target: tauri::Url = HOLLOW_HOST_URL.parse().expect("hollow host URL");
     if let Err(e) = w.navigate(target) {
         let _ = super::destroy_window(&w).await;
@@ -500,28 +519,32 @@ fn only_a_browser_or_page_renderer_exit_ends_the_host() {
 }
 
 /// Ends every step under way and closes the host, so the next one opens a clean page.
+/// Guarded by `generation` so a stale crash callback never closes a freshly rebuilt host.
 #[cfg(windows)]
-fn host_lost(app: &AppHandle) {
+fn host_lost(app: &AppHandle, generation: u64) {
+    if HOLLOW_GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
     HOLLOW_CRASHED.store(true, Ordering::SeqCst);
     HOLLOW_CRASH_NOTIFY.notify_waiters();
     crate::log::add("hollow: page process failed; closing hollow host for clean recovery".into());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        let _ = close(&app).await;
+        let _ = close_if_generation(&app, generation).await;
     });
 }
 
 /// A renderer that stopped answering gets the same 30 s as Gemini's own page (recovery.rs) to come
 /// back. A page that closes meanwhile answers with an error, which is not a hang.
 #[cfg(windows)]
-async fn check_hang(app: AppHandle) {
+async fn check_hang(app: AppHandle, generation: u64) {
     static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if CHECKING.swap(true, Ordering::SeqCst) { return; }
     let answer = super::cdp_in(&app, HOLLOW_LABEL, "Runtime.evaluate".into(), json!({ "expression": "1" }));
     let hung = tokio::time::timeout(Duration::from_secs(30), answer).await.is_err();
     CHECKING.store(false, Ordering::SeqCst);
     crate::log::add(format!("hollow: page stopped answering, {}", if hung { "still silent after 30 s" } else { "answered again" }));
-    if hung { host_lost(&app); }
+    if hung { host_lost(&app, generation); }
 }
 
 const OFFLINE: &str = "There is no connection to Gemini. Check your internet connection, then press Try again.";
@@ -652,10 +675,27 @@ async fn a_failed_resume_still_requires_a_wake() {
 /// Destroy the hollow host window cleanly.
 pub async fn close(app: &AppHandle) -> Result<bool, String> {
     let _guard = OPEN_LOCK.lock().await;
+    close_locked(app).await
+}
+
+#[cfg(windows)]
+async fn close_if_generation(app: &AppHandle, generation: u64) -> Result<bool, String> {
+    let _guard = OPEN_LOCK.lock().await;
+    if HOLLOW_GENERATION.load(Ordering::SeqCst) != generation {
+        return Ok(false);
+    }
+    close_locked(app).await
+}
+
+async fn close_locked(app: &AppHandle) -> Result<bool, String> {
+    HOLLOW_GENERATION.fetch_add(1, Ordering::SeqCst);
     clear_caches();
     *ACTIVE_ACCOUNT.lock().unwrap() = None;
+    HOLLOW_CRASHED.store(false, Ordering::SeqCst);
     HOLLOW_SUSPENDED.store(false, Ordering::SeqCst);
     HOLLOW_PRIMED.store(false, Ordering::SeqCst);
+    HOLLOW_SCRIPT_INSTALLED.store(false, Ordering::SeqCst);
+    HOLLOW_BOOTSTRAPPED.store(false, Ordering::SeqCst);
     let Some(w) = app.get_webview_window(HOLLOW_LABEL) else {
         return Ok(false);
     };
@@ -728,34 +768,16 @@ fn a_failed_step_never_quotes_what_google_sent() {
     }
 }
 
-/// Whether Gemini can serve this signed-in account now: `Ok(false)` while its first-use steps
-/// are pending. Used to keep the sign-in window open until those steps are done.
-pub async fn gemini_ready(app: &AppHandle) -> Result<bool, String> {
-    Ok(!setup_needed(&bootstrap(app).await?))
+/// Combined sign-in and first-use setup state from a single `bootstrap` call so cold start never
+/// runs two back-to-back bootstraps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignInState {
+    SignedOut,
+    SetupNeeded,
+    Ready,
 }
 
-#[cfg(test)]
-#[test]
-fn a_bootstrap_with_gemini_setup_pending_maps_to_the_setup_error() {
-    let ready = json!({ "hasApiKey": true, "hasServerToken": true, "setupNeeded": false });
-    assert_eq!(bootstrap_problem(&ready), None);
-    let pending = json!({ "hasSapisid": true, "hasApiKey": true, "hasServerToken": false, "setupNeeded": true });
-    let problem = bootstrap_problem(&pending).unwrap();
-    assert!(is_setup_needed(&problem), "{problem}");
-    // Older host scripts send no flag: not a setup problem.
-    assert!(!setup_needed(&json!({ "hasApiKey": true, "hasServerToken": true })));
-    // Sent to sign-in wins: that is a sign-in problem, whatever the other flags say.
-    let signed_out = json!({ "redirectedToSignIn": true, "setupNeeded": true });
-    let problem = bootstrap_problem(&signed_out).unwrap();
-    assert!(!is_setup_needed(&problem));
-    assert!(problem.contains("sign-in"), "{problem}");
-    assert!(!is_setup_needed(&bootstrap_problem(&json!({})).unwrap()));
-}
-
-/// Check whether the active Google account is signed in via the hollow host without opening
-/// Gemini's full Angular page. Returns `Ok(false)` if redirected to sign-in or missing `SAPISID`.
-pub async fn check_signed_in(app: &AppHandle) -> Result<bool, String> {
-    let boot = bootstrap(app).await?;
+fn sign_in_state_from_boot(boot: &Value) -> SignInState {
     let redirected = boot
         .get("redirectedToSignIn")
         .and_then(Value::as_bool)
@@ -768,7 +790,52 @@ pub async fn check_signed_in(app: &AppHandle) -> Result<bool, String> {
         .get("hasApiKey")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    Ok(!redirected && has_sapisid && has_api_key)
+    if redirected || !has_sapisid || !has_api_key {
+        SignInState::SignedOut
+    } else if setup_needed(boot) {
+        SignInState::SetupNeeded
+    } else {
+        SignInState::Ready
+    }
+}
+
+/// Check sign-in and Gemini first-use setup readiness in a single `bootstrap` round-trip.
+pub async fn sign_in_state(app: &AppHandle) -> Result<SignInState, String> {
+    Ok(sign_in_state_from_boot(&bootstrap(app).await?))
+}
+
+/// Whether Gemini can serve this signed-in account now: `Ok(false)` while its first-use steps
+/// are pending. Used to keep the sign-in window open until those steps are done.
+pub async fn gemini_ready(app: &AppHandle) -> Result<bool, String> {
+    Ok(!setup_needed(&bootstrap(app).await?))
+}
+
+#[cfg(test)]
+#[test]
+fn a_bootstrap_with_gemini_setup_pending_maps_to_the_setup_error() {
+    let ready = json!({ "hasSapisid": true, "hasApiKey": true, "hasServerToken": true, "setupNeeded": false });
+    assert_eq!(bootstrap_problem(&ready), None);
+    assert_eq!(sign_in_state_from_boot(&ready), SignInState::Ready);
+    let pending = json!({ "hasSapisid": true, "hasApiKey": true, "hasServerToken": false, "setupNeeded": true });
+    let problem = bootstrap_problem(&pending).unwrap();
+    assert!(is_setup_needed(&problem), "{problem}");
+    assert_eq!(sign_in_state_from_boot(&pending), SignInState::SetupNeeded);
+    // Older host scripts send no flag: not a setup problem.
+    assert!(!setup_needed(&json!({ "hasApiKey": true, "hasServerToken": true })));
+    // Sent to sign-in wins: that is a sign-in problem, whatever the other flags say.
+    let signed_out = json!({ "redirectedToSignIn": true, "setupNeeded": true });
+    let problem = bootstrap_problem(&signed_out).unwrap();
+    assert!(!is_setup_needed(&problem));
+    assert!(problem.contains("sign-in"), "{problem}");
+    assert!(!is_setup_needed(&bootstrap_problem(&json!({})).unwrap()));
+    assert_eq!(sign_in_state_from_boot(&signed_out), SignInState::SignedOut);
+}
+
+/// Check whether the active Google account is signed in via the hollow host without opening
+/// Gemini's full Angular page. Returns `Ok(false)` if redirected to sign-in or missing `SAPISID`.
+#[cfg(debug_assertions)]
+pub async fn check_signed_in(app: &AppHandle) -> Result<bool, String> {
+    Ok(sign_in_state(app).await? != SignInState::SignedOut)
 }
 
 /// Close the hollow host to reclaim RAM when idle for at least `idle_secs` and no streams are open.
@@ -784,9 +851,13 @@ pub async fn sleep_if_idle(app: &AppHandle, idle_secs: u64) -> Result<bool, Stri
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
-    let ping = run_step(app, "ping", json!({})).await?;
-    if ping.get("streams").and_then(Value::as_u64) != Some(0) {
-        return Ok(false);
+    // A suspended host was only suspended with 0 open streams; skip pinging it so we never
+    // send 87 KB of JS into a suspended renderer.
+    if !HOLLOW_SUSPENDED.load(Ordering::SeqCst) {
+        let ping = run_step(app, "ping", json!({})).await?;
+        if ping.get("streams").and_then(Value::as_u64) != Some(0) {
+            return Ok(false);
+        }
     }
     // Re-check activity & in-flight steps inside OPEN_LOCK so a concurrent step cannot hit a closed window.
     let _guard = OPEN_LOCK.lock().await;
@@ -796,15 +867,7 @@ pub async fn sleep_if_idle(app: &AppHandle, idle_secs: u64) -> Result<bool, Stri
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
-    clear_caches();
-    *ACTIVE_ACCOUNT.lock().unwrap() = None;
-    HOLLOW_SUSPENDED.store(false, Ordering::SeqCst);
-    HOLLOW_PRIMED.store(false, Ordering::SeqCst);
-    let Some(w) = app.get_webview_window(HOLLOW_LABEL) else {
-        return Ok(false);
-    };
-    super::destroy_window(&w).await?;
-    Ok(true)
+    close_locked(app).await
 }
 
 /// Run a temporary one-shot hollow live look (`view_media` / `screenshot`): upload the media
@@ -862,34 +925,67 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
         let _guard = OPEN_LOCK.lock().await;
         wake_if_suspended(app).await?;
     }
-    // The opener has installed the drain in the same document. Avoid sending the
-    // whole bridge over CDP at 10 Hz per stream. A lost document must fail the read.
-    let expr = if step == "drain_stream" {
-        format!("window.__pgHollow.drain({})", args["id"])
-    } else {
-        format!("({HOLLOW_SCRIPT})({}, {})", json!(step), args)
+    // Reuse the installed in-page dispatcher (window.__pgHollow.run / drainWait) so we never
+    // re-transmit and re-compile 87 KB of hollow.js on every CDP step.
+    let using_cached_run = step != "drain_stream" && HOLLOW_SCRIPT_INSTALLED.load(Ordering::Acquire);
+    let make_expr = |cached: bool| -> String {
+        if step == "drain_stream" {
+            let wait_ms = args["waitMs"].as_u64().unwrap_or(0);
+            if wait_ms > 0 {
+                format!("window.__pgHollow.drainWait ? window.__pgHollow.drainWait({}, {wait_ms}) : window.__pgHollow.drain({})", args["id"], args["id"])
+            } else {
+                format!("window.__pgHollow.drain({})", args["id"])
+            }
+        } else if cached {
+            format!("(window.__pgHollow && window.__pgHollow.run) ? window.__pgHollow.run({}, {}) : ({{ __pgNeedsInstall: true }})", json!(step), args)
+        } else {
+            format!("({HOLLOW_SCRIPT})({}, {})", json!(step), args)
+        }
     };
-    let crash_wait = HOLLOW_CRASH_NOTIFY.notified();
-    if HOLLOW_CRASHED.load(Ordering::SeqCst) {
-        return Err(HOST_LOST.into());
-    }
-    let v = tokio::select! {
-        biased;
-        _ = crash_wait => return Err(HOST_LOST.into()),
-        res = super::cdp_in(
-            app,
-            HOLLOW_LABEL,
-            "Runtime.evaluate".into(),
-            json!({
-                "expression": expr,
-                "awaitPromise": true,
-                "returnByValue": true,
-            }),
-        ) => res.map_err(|e| {
-            if e == super::NO_ANSWER { return e; }
-            if step != "ping" { append_hollow_log(&format!("step {step} lost {}", e.chars().take(120).collect::<String>())); }
-            HOST_LOST.into()
-        })?,
+    let idempotent = !matches!(
+        step,
+        "start_turn" | "create_notebook" | "upload_part" | "delete_failed_chat"
+            | "delete_notebook" | "move_to_notebook" | "finish_turn"
+    );
+    let mut cached = using_cached_run;
+    let v = loop {
+        let crash_wait = HOLLOW_CRASH_NOTIFY.notified();
+        tokio::pin!(crash_wait);
+        crash_wait.as_mut().enable();
+        if HOLLOW_CRASHED.load(Ordering::SeqCst) {
+            return Err(HOST_LOST.into());
+        }
+        let eval_params = json!({
+            "expression": make_expr(cached),
+            "awaitPromise": true,
+            "returnByValue": true,
+        });
+        let cdp = async {
+            if idempotent {
+                super::cdp_in(app, HOLLOW_LABEL, "Runtime.evaluate".into(), eval_params).await
+            } else {
+                super::cdp_in_no_retry(app, HOLLOW_LABEL, "Runtime.evaluate".into(), eval_params).await
+            }
+        };
+        let v = tokio::select! {
+            biased;
+            _ = crash_wait => return Err(HOST_LOST.into()),
+            res = cdp => res.map_err(|e| {
+                if e == super::NO_ANSWER { return e; }
+                if step != "ping" { append_hollow_log(&format!("step {step} lost {}", e.chars().take(120).collect::<String>())); }
+                HOST_LOST.into()
+            })?,
+        };
+        if cached && v.pointer("/result/value/__pgNeedsInstall").and_then(Value::as_bool) == Some(true) {
+            HOLLOW_SCRIPT_INSTALLED.store(false, Ordering::Release);
+            HOLLOW_BOOTSTRAPPED.store(false, Ordering::Release);
+            cached = false;
+            continue;
+        }
+        if !cached && step != "drain_stream" && v.get("exceptionDetails").is_none() {
+            HOLLOW_SCRIPT_INSTALLED.store(true, Ordering::Release);
+        }
+        break v;
     };
     if let Some(ex) = v.get("exceptionDetails") {
         let threw = StepThrew::from_exception(step, ex);
@@ -1042,14 +1138,36 @@ pub async fn bootstrap(app: &AppHandle) -> Result<Value, String> {
 
 /// True for a result that says Google refused the page's tokens, or that it has none.
 fn needs_fresh_tokens(res: &Value) -> bool {
-    res["ok"] != true && (res["stage"] == "bootstrap_required" || matches!(res["status"].as_u64(), Some(400 | 401 | 403)))
+    res["ok"] != true
+        && (matches!(res["stage"].as_str(), Some("bootstrap_required" | "server_token_missing"))
+            || matches!(res["status"].as_u64(), Some(400 | 401 | 403)))
+}
+
+/// Ensure bootstrapped, run a step, and if Google refused the page's tokens, re-bootstrap fresh once and retry.
+async fn run_step_with_refresh(app: &AppHandle, step: &str, args: Value) -> Result<Value, String> {
+    ensure_bootstrapped(app).await?;
+    let res = run_step(app, step, args.clone()).await?;
+    if !needs_fresh_tokens(&res) {
+        return Ok(res);
+    }
+    let boot = bootstrap_from(app, true).await?;
+    if let Some(problem) = bootstrap_problem(&boot) {
+        return Err(problem);
+    }
+    run_step(app, step, args).await
 }
 
 /// `fresh`: Google refused the tokens in use, so they are read from a new `/app`, never from the
 /// document they came from.
 async fn bootstrap_from(app: &AppHandle, fresh: bool) -> Result<Value, String> {
+    if fresh {
+        HOLLOW_BOOTSTRAPPED.store(false, Ordering::Release);
+    }
     open(app).await?;
     let res = run_step(app, "bootstrap", json!({ "fresh": fresh })).await?;
+    if bootstrap_problem(&res).is_none() {
+        HOLLOW_BOOTSTRAPPED.store(true, Ordering::Release);
+    }
     if res.get("bgReady").and_then(Value::as_bool) == Some(true) {
         prime_host_once(app).await?;
     }
@@ -1068,10 +1186,14 @@ pub async fn batchexecute(
         return Err(format!("batchexecute RPC '{rpc_id}' is not in ALLOWED_BATCH_RPCS"));
     }
     open(app).await?;
-    let ping = run_step(app, "ping", json!({})).await?;
-    if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
-        let boot = bootstrap(app).await?;
-        if setup_needed(&boot) { return Err(SETUP_NEEDED.into()); }
+    if cfg!(test) || !HOLLOW_BOOTSTRAPPED.load(Ordering::Acquire) {
+        let ping = run_step(app, "ping", json!({})).await?;
+        if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
+            let boot = bootstrap(app).await?;
+            if setup_needed(&boot) { return Err(SETUP_NEEDED.into()); }
+        } else {
+            HOLLOW_BOOTSTRAPPED.store(true, Ordering::Release);
+        }
     }
     let args = json!({
         "rpcId": rpc_id,
@@ -1182,7 +1304,7 @@ pub async fn delete_all_chats(app: &AppHandle) -> Result<usize, String> {
     let mut deleted = 0;
     // ponytail: a cap, not a loop that trusts the list to shrink; 50 pages is 5,000 chats.
     for _ in 0..50 {
-        let res = run_step(app, "list_chat_ids", json!({})).await?;
+        let res = run_step_with_refresh(app, "list_chat_ids", json!({})).await?;
         if res["ok"].as_bool() != Some(true) {
             return Err(step_failed("list_chats", &res, "Gemini's chat list could not be read."));
         }
@@ -1214,9 +1336,8 @@ pub async fn delete_conversation(app: &AppHandle, path: &str) -> Result<(), Stri
         .strip_prefix("/app/")
         .filter(|h| crate::binding::channel::is_hex_id(h))
         .ok_or_else(|| format!("invalid conversation path '{path}'"))?;
-    ensure_bootstrapped(app).await?;
     let cid = format!("c_{hex}");
-    let res = run_step(app, "delete_failed_chat", json!({ "conversationId": cid })).await?;
+    let res = run_step_with_refresh(app, "delete_failed_chat", json!({ "conversationId": cid })).await?;
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err(step_failed("delete_chat", &res, "Gemini did not delete the chat."));
     }
@@ -1226,8 +1347,7 @@ pub async fn delete_conversation(app: &AppHandle, path: &str) -> Result<(), Stri
 /// Delete one of the active account's notebooks, with the chats in it (`Nwkn9`), when its project is
 /// removed in Progravity.
 pub async fn delete_notebook(app: &AppHandle, notebook: &str) -> Result<bool, String> {
-    ensure_bootstrapped(app).await?;
-    let res = run_step(app, "delete_notebook", json!({ "notebookId": notebook })).await?;
+    let res = run_step_with_refresh(app, "delete_notebook", json!({ "notebookId": notebook })).await?;
     if res["ok"].as_bool() != Some(true) {
         return Err(step_failed("delete_notebook", &res, "Gemini did not delete the notebook."));
     }
@@ -1236,22 +1356,19 @@ pub async fn delete_notebook(app: &AppHandle, notebook: &str) -> Result<bool, St
 
 /// Look up an owned id, including when the user renamed the notebook.
 pub async fn notebook_exists(app: &AppHandle, id: &str) -> Result<bool, String> {
-    ensure_bootstrapped(app).await?;
-    let res = run_step(app, "notebook_exists", json!({ "notebookId": id })).await?;
+    let res = run_step_with_refresh(app, "notebook_exists", json!({ "notebookId": id })).await?;
     res["exists"].as_bool().ok_or_else(|| "Gemini's notebooks could not be read.".into())
 }
 
 /// Exact matches before creation, or the one new empty match after an interrupted creation.
 pub async fn notebook_matches(app: &AppHandle, name: &str, before: Option<&[String]>) -> Result<Vec<String>, String> {
-    ensure_bootstrapped(app).await?;
-    let res = run_step(app, "notebook_matches", json!({ "name": name, "before": before })).await?;
+    let res = run_step_with_refresh(app, "notebook_matches", json!({ "name": name, "before": before })).await?;
     serde_json::from_value(res["ids"].clone()).map_err(|_| "Gemini's matching notebooks could not be read.".into())
 }
 
 /// Make a notebook named `name` in the active account (`oMH3Zd`); its id.
 pub async fn create_notebook(app: &AppHandle, name: &str) -> Result<String, String> {
-    ensure_bootstrapped(app).await?;
-    let res = run_step(app, "create_notebook", json!({ "name": name })).await?;
+    let res = run_step_with_refresh(app, "create_notebook", json!({ "name": name })).await?;
     match res["id"].as_str() {
         Some(id) if res["ok"].as_bool() == Some(true) => Ok(id.to_string()),
         _ => Err(step_failed("create_notebook", &res, "Gemini did not make the notebook.")),
@@ -1263,8 +1380,7 @@ pub async fn create_notebook(app: &AppHandle, name: &str) -> Result<String, Stri
 pub async fn move_to_notebook(app: &AppHandle, path: &str, notebook: &str) -> Result<bool, String> {
     let hex = path.strip_prefix("/app/").filter(|h| crate::binding::channel::is_hex_id(h))
         .ok_or_else(|| format!("invalid conversation path '{path}'"))?;
-    ensure_bootstrapped(app).await?;
-    let res = run_step(app, "move_to_notebook", json!({ "conversationId": format!("c_{hex}"), "notebookId": notebook })).await?;
+    let res = run_step_with_refresh(app, "move_to_notebook", json!({ "conversationId": format!("c_{hex}"), "notebookId": notebook })).await?;
     match (res["ok"].as_bool(), res["stage"].as_str()) {
         (Some(true), _) => Ok(true),
         (_, Some("conversation_gone")) => Ok(false),
@@ -1297,10 +1413,15 @@ pub async fn usage(app: &AppHandle) -> Result<Value, String> {
 /// Ensure the hollow host is open and bootstrapped with fresh in-page WIZ tokens.
 async fn ensure_bootstrapped(app: &AppHandle) -> Result<(), String> {
     open(app).await?;
+    if !cfg!(test) && HOLLOW_BOOTSTRAPPED.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let ping = run_step(app, "ping", json!({})).await?;
     if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
         let boot = bootstrap(app).await?;
         if let Some(problem) = bootstrap_problem(&boot) { return Err(problem); }
+    } else {
+        HOLLOW_BOOTSTRAPPED.store(true, Ordering::Release);
     }
     Ok(())
 }
@@ -1358,12 +1479,18 @@ async fn upload_once<R: std::io::Read + std::io::Seek>(
             }
             let len = (size - index * UPLOAD_PART_BYTES as u64).min(UPLOAD_PART_BYTES as u64) as usize;
             src.read_exact(&mut part[..len]).map_err(|e| format!("Could not read the file: {e}"))?;
+            let chunk_vec = part[..len].to_vec();
+            let encoded = tokio::task::spawn_blocking(move || {
+                base64::engine::general_purpose::STANDARD.encode(&chunk_vec)
+            })
+            .await
+            .map_err(|_| "Could not encode the upload part.".to_string())?;
             let mut args = json!({
                 "uploadId": upload_id,
                 "index": index,
                 "total": total,
                 "size": size,
-                "base64": base64::engine::general_purpose::STANDARD.encode(&part[..len]),
+                "base64": encoded,
             });
             if index == 0 {
                 args["filename"] = json!(filename);
@@ -1535,6 +1662,25 @@ pub async fn fetch_video(app: &AppHandle, conversation_id: &str, reply_id: Optio
     Ok(match state {
         "ready" => VideoState::Ready(base64::engine::general_purpose::STANDARD.decode(res["base64"].as_str().unwrap_or("").as_bytes())
             .map_err(|_| "The generated media could not be read.")?),
+        "chunked" => {
+            let download_id = res["downloadId"].as_str().ok_or("The generated media could not be read.")?;
+            let expected = res["bytes"].as_u64().unwrap_or(0) as usize;
+            let mut out = Vec::with_capacity(expected.min(100 * 1024 * 1024));
+            loop {
+                let part = run_step(app, "fetch_video_part", json!({ "downloadId": download_id })).await?;
+                if part["ok"].as_bool() != Some(true) {
+                    return Err(step_failed("fetch_video_part", &part, "What Gemini made could not be read."));
+                }
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(part["base64"].as_str().unwrap_or("").as_bytes())
+                    .map_err(|_| "The generated media could not be read.")?;
+                out.extend_from_slice(&decoded);
+                if part["done"].as_bool() == Some(true) || out.len() > 100 * 1024 * 1024 {
+                    break;
+                }
+            }
+            VideoState::Ready(out)
+        }
         "stopped" => VideoState::Stopped(res["reason"].as_str().unwrap_or("").to_string()),
         "missing" => VideoState::Missing,
         _ => VideoState::Working,
@@ -1543,8 +1689,7 @@ pub async fn fetch_video(app: &AppHandle, conversation_id: &str, reply_id: Optio
 
 /// Only a read that found the plan as the latest turn permits another Start.
 pub async fn research_start_reply(app: &AppHandle, conversation: &str, plan: &str) -> Result<Option<String>, String> {
-    ensure_bootstrapped(app).await?;
-    let res = run_step(app, "fetch_research_start", json!({ "conversationId": conversation, "replyId": plan })).await?;
+    let res = run_step_with_refresh(app, "fetch_research_start", json!({ "conversationId": conversation, "replyId": plan })).await?;
     match (res["state"].as_str(), res["replyId"].as_str()) {
         (Some("plan"), _) => Ok(None),
         (Some("running"), Some(id)) => Ok(Some(id.into())),
@@ -1566,8 +1711,7 @@ pub enum ResearchState {
 
 /// Read conversation `conversation_id` for reply `reply_id`'s Deep Research run (`hollow.js`).
 pub async fn fetch_research(app: &AppHandle, conversation_id: &str, reply_id: &str) -> Result<ResearchState, String> {
-    ensure_bootstrapped(app).await?;
-    let res = run_step(app, "fetch_research", json!({ "conversationId": conversation_id, "replyId": reply_id })).await?;
+    let res = run_step_with_refresh(app, "fetch_research", json!({ "conversationId": conversation_id, "replyId": reply_id })).await?;
     let state = res["state"].as_str().unwrap_or("");
     // Counts and flags only, for the log.
     append_hollow_log(&format!("research: read {} {} {} {}", if state.is_empty() { res["stage"].as_str().unwrap_or("?") } else { state },
@@ -1641,12 +1785,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     mut on_progress: impl FnMut(&HollowProgress),
     should_stop: impl Fn() -> bool,
 ) -> Result<HollowTurnResult, String> {
-    open(app).await?;
-    let ping = run_step(app, "ping", json!({})).await?;
-    if ping.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
-        let boot = bootstrap(app).await?;
-        if let Some(problem) = bootstrap_problem(&boot) { return Err(problem); }
-    }
+    ensure_bootstrapped(app).await?;
     let state = app.state::<crate::server::Shared>();
     let (titles, before, transport) = {
         let g = state.lock().unwrap();
@@ -1688,7 +1827,10 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut start_res = run_step(app, "start_turn", start_args.clone()).await;
     if let Ok(ref v) = start_res {
         if needs_fresh_tokens(v) {
-            let _ = bootstrap_from(app, true).await;
+            let boot = bootstrap_from(app, true).await?;
+            if let Some(problem) = bootstrap_problem(&boot) {
+                return Err(problem);
+            }
             start_res = run_step(app, "start_turn", start_args).await;
         }
     }
@@ -1785,10 +1927,11 @@ pub(crate) async fn run_turn_streaming_with_id(
     let mut step_breaks: Vec<String> = Vec::new();
     let mut tools_seen = ToolsSeen::default();
     let mut last_announcement = None;
-    // A healthy first reply can take over a minute. Give it the same budget as a pause
-    // mid-reply, but never extend the initial deadline for metadata or keepalives.
+    // A healthy first reply can take over a minute. Metadata and keepalives never extend that first deadline.
     let idle_limit = Duration::from_secs(req.timeout_secs.unwrap_or(180).clamp(15, 600));
-    let mut content_deadline = tokio::time::Instant::now() + idle_limit;
+    let first_limit = req.first_secs.filter(|_| req.parent_response_id.is_none())
+        .map_or(idle_limit, |s| Duration::from_secs(s.clamp(15, 600)).min(idle_limit));
+    let mut content_deadline = tokio::time::Instant::now() + first_limit;
     let mut saw_content = false;
     let mut first_content_ms: Option<u64> = None;
     let mut total_bytes: usize = 0;
@@ -1813,7 +1956,8 @@ pub(crate) async fn run_turn_streaming_with_id(
             stopped = true;
             break;
         }
-        let drain = run_step(app, "drain_stream", json!({ "id": stream_id }));
+        let drain_started = Instant::now();
+        let drain = run_step(app, "drain_stream", json!({ "id": stream_id, "waitMs": 250 }));
         let drain_result = if let Some(done) = done_at {
             // A stalled page must not delay an already completed reply past the grace period.
             let Ok(result) = tokio::time::timeout_at(done + finish_grace, drain).await else { break };
@@ -1823,7 +1967,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                 biased;
                 _ = tokio::time::sleep_until(content_deadline) => Err(if saw_content {
                     format!("Gemini wrote nothing more for {} minutes, so this reply is incomplete. Check its steps, then press Continue.", idle_limit.as_secs().div_ceil(60))
-                } else { no_content_reason(idle_limit) }),
+                } else { no_content_reason(first_limit) }),
                 result = drain => result,
             }
         };
@@ -2021,10 +2165,17 @@ pub(crate) async fn run_turn_streaming_with_id(
         if done_at.is_some_and(|t| t.elapsed() >= finish_grace) {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // In-page drainWait already waits up to 250 ms and wakes in <1 ms when frames arrive.
+        // Only sleep briefly if a non-waiting drain (e.g. simulator) returned empty immediately.
+        let got_data = drained.get("data").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        if !got_data && drain_started.elapsed() < Duration::from_millis(50) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
-    close_stream(app, stream_id).await;
+    if !stream_done {
+        close_stream(app, stream_id).await;
+    }
     touch_activity();
     if !stopped {
         let nothing_usable = text.trim().is_empty()
@@ -2278,6 +2429,29 @@ fn the_filters_hand_the_app_exactly_the_requests_it_strips() {
     }
 }
 
+/// Allow `<video>` cookie-priming requests to Gemini's signed download host
+/// (`https://<sub.>.usercontent.google.com/download?...`) while still stripping all other media.
+#[cfg(any(windows, test))]
+fn allow_media_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("https://") else { return false; };
+    let Some((host, path)) = rest.split_once('/') else { return false; };
+    let Some(sub) = host.strip_suffix(".usercontent.google.com") else { return false; };
+    !sub.is_empty()
+        && sub.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && path.starts_with("download?")
+}
+
+#[cfg(test)]
+#[test]
+fn asset_stripper_allows_video_download_cookie_priming() {
+    assert!(allow_media_uri("https://contribution.usercontent.google.com/download?c=1&filename=v.mp4"));
+    assert!(!allow_media_uri("https://gemini.google.com/media/intro.mp4"));
+    assert!(!allow_media_uri("https://evil.com/contribution.usercontent.google.com/download?x=1"));
+    assert!(!allow_media_uri("http://contribution.usercontent.google.com/download?x=1"));
+    assert!(!allow_media_uri("https://a.b.usercontent.google.com/download?x=1"));
+    assert!(!allow_media_uri("https://contribution.usercontent.google.com/other?x=1"));
+}
+
 #[cfg(windows)]
 fn install_asset_stripper(wv: tauri::webview::PlatformWebview) {
     use webview2_com::{
@@ -2301,11 +2475,9 @@ fn install_asset_stripper(wv: tauri::webview::PlatformWebview) {
                 let Some(args) = args else { return Ok(()) };
                 let mut ctx = COREWEBVIEW2_WEB_RESOURCE_CONTEXT::default();
                 args.ResourceContext(&mut ctx)?;
-                // Drop images & media (matches gemini.rs drop_images; preserves CSS/fonts for BotGuard
-                // layout/canvas checks). hollow.js fetches never reach here (`STRIP_FILTERS`).
-                if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE
-                    || ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA
-                {
+                // Drop images & non-download media (matches gemini.rs drop_images; preserves CSS/fonts
+                // for BotGuard layout/canvas checks and <video> cookie-priming on usercontent.google.com/download).
+                if ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE {
                     let response = env.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?;
                     return args.SetResponse(&response);
                 }
@@ -2313,7 +2485,9 @@ fn install_asset_stripper(wv: tauri::webview::PlatformWebview) {
                 let mut uri = PWSTR::null();
                 req.Uri(&mut uri)?;
                 let uri_str = webview2_com::take_pwstr(uri);
-                if strips(&uri_str) {
+                if (ctx == COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA && !allow_media_uri(&uri_str))
+                    || strips(&uri_str)
+                {
                     let response = env.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?;
                     return args.SetResponse(&response);
                 }

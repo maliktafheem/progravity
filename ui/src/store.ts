@@ -1,44 +1,23 @@
 // App state and every call to the core. Components read from here and call the actions.
 import { create } from 'zustand';
-import { bridge, type FileShown, type Added, type BinBack, type Detached, type AgentInfo, type Ask, type Attachment, type OpenAsk, type BangEntry, type CoreSettings, type CheckResult, type CheckState, type CheckSummary, type Block, type ChatSummary, type CommandOutput, type QueueSnapshot, type RemovedFile, type CommandSummary, type Context, type Events, type Accounts, type FileScope, type LimitOffer, type GitDiffScope, type GitScope, type GitStatus, type HookRunEvent, type HooksStatus, type Input, type LocalBridgeStatus, type McpServerInfo, type ProjectConfigName, type McpServersStatus, type PermissionRulesSnapshot, type PromptInfo, type QuitWork, type RewindMode, type RewindResult, type RuleEffect, type RuleKind, type Schedule, type ScheduleInput, type StorageReport, type StartupState, type Message, type Modes, type Perm, type Project, type Pulls, type QuestionAnswer, type RelayInfo, type TerminalSnapshot, type Theme, type ToolEvent, type UndoFile, type UpdateStatus, type Usage, type WorktreeHandoff, type HarnessResult, type HarnessRun, type Exported, type FoundMessage, type ImportChoices, type Imported, type Wakes } from './tauri';
-import { afterLimit, appendDraft, bulkPlan, chatRoot, columnWidth, COMMAND_ASKS, type Column, fileSize, chatAtSlot, findChat, isNewChatPerm, type NewChatPerm, PLAIN, inputWaits, nextWaitingChat, ownComment, PERMS, plainText, searchWords, sendChoice, share, stepChat, stricter, waitingChats, withComments, type DiffComment, type ModeChoice } from './logic';
-import { buildFixPrompt, buildReviewPrompt, snapshotCheckBaseline, type ReviewFinding } from './review';
-import { buildGoalContinuePrompt, buildGoalStartPrompt, clampGoalTurns, evaluateGoalTurn, hydrateGoals, waitForRunningCheck, type GoalRun } from './goal';
+import { bridge, type PullLink, type PullStanding, type Aside, type PlanEdit, type FileShown, type Added, type BinBack, type Detached, type AgentInfo, type Ask, type Attachment, type OpenAsk, type BangEntry, type CoreSettings, type CheckResult, type CheckState, type CheckSummary, type Block, type ChatSummary, type CommandOutput, type QueueSnapshot, type RemovedFile, type CommandSummary, type Context, type Events, type Accounts, type FileScope, type LimitOffer, type GitDiffScope, type GitScope, type GitStatus, type GoalCheck, type HookRunEvent, type HooksStatus, type Input, type LocalBridgeStatus, type McpServerInfo, type ProjectConfigName, type McpServersStatus, type PermissionRulesSnapshot, type PromptInfo, type QuitWork, type RewindMode, type RewindResult, type RuleEffect, type RuleKind, type Schedule, type ScheduleInput, type StorageReport, type StartupState, type Message, type Modes, type Perm, type Project, type Pulls, type QuestionAnswer, type RelayInfo, type TerminalSnapshot, type Theme, type ToolEvent, type UndoFile, type UpdateStatus, type Usage, type WorktreeHandoff, type HarnessResult, type HarnessRun, type Exported, type FoundMessage, type ImportChoices, type Imported, type Wakes } from './tauri';
+import { pullKey, styleName, afterLimit, appendDraft, bulkPlan, chatRoot, columnWidth, COMMAND_ASKS, type Column, fileSize, chatAtSlot, findChat, isNewChatPerm, type NewChatPerm, PLAIN, inputWaits, nextWaitingChat, ownComment, PERMS, plainText, searchWords, sendChoice, share, stepChat, stricter, waitingChats, withComments, type DiffComment, type ModeChoice } from './logic';
+import { buildFixAllPrompt, buildFixPrompt, buildReviewPrompt, snapshotCheckBaseline, type ReviewFinding } from './review';
+import { buildGoalContinuePrompt, buildGoalStartPrompt, clampGoalTurns, checkToRun, evaluateGoalTurn, hydrateGoals, waitForRunningCheck, type GoalRun } from './goal';
 import { chooseContextFolder, chooseFiles, chooseFolder } from './Browse';
 import { draftKey, putDraft, putKept, type Drafts, type Kept } from './drafts';
+import { foldPaste, marksIn, unfold, usedPastes, type Pastes } from './pastes';
 import { harnessTask } from './harness';
 import { appendOutput, withEarly } from './terminal';
+import { prefs } from './theme';
 
-// Per-viewer conveniences in localStorage. Reads and writes can fail (private mode, blocked storage).
-export const prefs = {
-  get<T>(k: string, d: T): T { try { return (JSON.parse(localStorage.getItem(k) ?? 'null') as T) ?? d; } catch { return d; } },
-  set(k: string, v: unknown) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* convenience only */ } },
-};
-
-function migratePrefs() {
-  const keys: string[] = [];
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key?.startsWith('gos.')) keys.push(key);
-    }
-  } catch { /* storage is unavailable */ }
-  for (const old of keys) {
-    try {
-      const value = localStorage.getItem(old);
-      if (value === null) continue;
-      const key = `progravity.${old.slice('gos.'.length)}`;
-      if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
-      localStorage.removeItem(old);
-    } catch { /* leave this preference for the next load */ }
-  }
-}
-
-migratePrefs();
+export { prefs };
 
 /** An approval on screen. `why`: the reason being written for a denial (null while its field is shut). */
 export type ShownAsk = Ask & { due?: number; why?: string | null };
 
+/** A reply at work in a chat. */
+export interface Turn { turn: number; turnPerm: Perm | null; live: Live }
 /** The reply being written. Only events of this turn change it. */
 export interface Live {
   blocks: Block[];
@@ -72,6 +51,7 @@ export interface State {
   relay: string | null;
   relayNotice: RelayInfo['relayNotice'];
   tokenKept: boolean;
+  signIn: boolean;
   /** Harness² shows only in developer mode (PROGRAVITY_DEVELOPER=1): it is the team's tool, not a user feature. */
   developer: boolean;
   project: string | null;
@@ -83,11 +63,14 @@ export interface State {
   earlier: number;
   /** How full the open chat's Gemini conversation is (null for a new chat or until read). */
   context: Context | null;
+  /** A chat that Gemini works in, with its turn, mode and live text: the open one if it is at work, else any. */
   running: string | null;
   turn: number | null;
   /** The mode the running turn works in; each chat keeps the user's own choice (see `boxPerm`). */
   turnPerm: Perm | null;
   live: Live | null;
+  /** The other chats at work, when several are at once (chat/apart.rs in the core). */
+  others: Record<string, Turn>;
   /** Approvals of subagents whose own chat runs no reply now, by that chat, oldest first: one per subagent. */
   asks: Record<string, (ShownAsk & { turn: number })[]>;
   /** Steps that had waited (`waits`) and that the user allowed: each runs now, until its result is there. */
@@ -125,6 +108,8 @@ export interface State {
   /** The thread is scrolled away from its end (the composer then offers Jump to latest). */
   scrolledUp: boolean;
   /** How much of the thread's end the cards and notices above the message box cover, in CSS pixels. */
+  /** Long pastes that stand as marks in the message box or a kept draft (pastes.ts). */
+  pastes: Pastes;
   /** Comments on diff lines, each for the chat that was open; they go with that chat's next message. */
   comments: DiffComment[];
   /** Long lines in code, diffs, files and command output wrap instead of scrolling sideways. */
@@ -147,11 +132,15 @@ export interface State {
   /** The stable-address setup in progress or its last result (never the token). */
   relayBusy: boolean;
   relayStatus: string;
+  /** The app waits for the user on Cloudflare's page in their browser. */
+  relaySigning: boolean;
   /** The open chat's subagents, oldest first. */
   agents: AgentInfo[];
   /** The subagent shown in the widened panel (its handle), and its own chat. */
   panelAgent: string | null;
   agentChat: { id: string; messages: Message[]; live: Live | null } | null;
+  /** The side questions of each chat whose card is open, and the one it shows. */
+  asides: Record<string, { list: Aside[]; at: number } | undefined>;
   /** Messages waiting across all chats, in the order they run, and why the queue is paused (queue_list). */
   queue: QueueSnapshot | null;
   /** Commands Gemini ran in the open chat, running ones first (command_list). */
@@ -170,6 +159,8 @@ export interface State {
   git: GitStatus | null;
   /** The open branch's pull request, once GitHub was asked; `github`: the user said that the app may ask. */
   pulls: Pulls | null; pullsError: string; github: boolean;
+  /** How the pull requests on the subagents' cards stand, by `pullKey`. */
+  standings: Record<string, PullStanding>;
   prBusy: '' | 'read' | 'branch' | 'open' | 'post' | 'collect' | 'watch';
   gitError: string;
   /** A commit message Git's changes suggest, shown until the user types one. */
@@ -191,6 +182,8 @@ export interface State {
   mentions: string[];
   /** Saved slash commands for the open project (null until read). */
   prompts: PromptInfo[] | null;
+  /** The answer styles of the open project, the app's own among them. */
+  styles: PromptInfo[] | null;
   /** The core's startup steps; the workspace opens when they are done or 2.5 s after start. */
   startup: StartupState | null;
   launched: boolean;
@@ -317,19 +310,19 @@ const savedTheme = prefs.get<Theme>('progravity.theme', 'system');
 const savedNew = prefs.get<NewChatMode>('progravity.newChatMode', 'last');
 
 export const useApp = create<State>(() => ({
-  projects: [], chats: [], conn: '', relay: null, relayNotice: null, tokenKept: false, developer: false,
+  projects: [], chats: [], conn: '', relay: null, relayNotice: null, tokenKept: false, signIn: false, developer: false,
   project: prefs.get<string | null>('progravity.project', null), chat: prefs.get<string | null>('progravity.chat', null),
-  messages: [], messagesOf: null, earlier: 0, context: null, running: null, turn: null, turnPerm: null, live: null, asks: {}, allowed: [], sending: false, switching: false,
+  messages: [], messagesOf: null, earlier: 0, context: null, running: null, turn: null, turnPerm: null, live: null, others: {}, asks: {}, allowed: [], sending: false, switching: false,
   modes: null, modesFailed: false, choice: prefs.get<ModeChoice>('progravity.mode', {}), perm: null, lastPerm: isNewChatPerm(savedPerm) ? savedPerm : 'ask',
-  usage: null, notice: '', noticeOk: false, noticeIn: 'chat', draft: '', kept: prefs.get<Kept>('progravity.kept', {}), attachments: [], attaching: 0, dragging: false, toBottom: 0, scrolledUp: false, comments: savedComments(), wrap: prefs.get('progravity.wrap', false),
+  usage: null, notice: '', noticeOk: false, noticeIn: 'chat', draft: '', kept: prefs.get<Kept>('progravity.kept', {}), attachments: [], attaching: 0, dragging: false, toBottom: 0, scrolledUp: false, pastes: {}, comments: savedComments(), wrap: prefs.get('progravity.wrap', false),
   view: 'chat', section: 'general', settingAt: null,
   theme: ['system', 'light', 'dark'].includes(savedTheme) ? savedTheme : 'system',
   enterSends: prefs.get<boolean>('progravity.enterSends', true) !== false,
   newChatMode: isNewChatPerm(savedNew) ? savedNew : 'last',
-  relayBusy: false, relayStatus: '', core: null, coreError: '', restartNote: '', subagentNote: '',
-  agents: [], panelAgent: null, agentChat: null, queue: null, commands: [], wakes: {}, panelCommand: null, input: null, checkpoints: [], removed: [],
-  pulls: null, pullsError: '', github: prefs.get<boolean>('progravity.github', false), prBusy: '',
-  git: null, gitError: '', gitSuggest: '', gitBusy: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, checks: null,
+  relayBusy: false, relayStatus: '', relaySigning: false, core: null, coreError: '', restartNote: '', subagentNote: '',
+  agents: [], panelAgent: null, agentChat: null, asides: {}, queue: null, commands: [], wakes: {}, panelCommand: null, input: null, checkpoints: [], removed: [],
+  pulls: null, pullsError: '', standings: {}, github: prefs.get<boolean>('progravity.github', false), prBusy: '',
+  git: null, gitError: '', gitSuggest: '', gitBusy: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, styles: null, checks: null,
   checkBaselines: prefs.get<Record<string, Record<string, CheckState>>>('progravity.checkBaselines', {}), reviewBusy: false, panelCheck: null,
   startup: null, launched: false, firstRun: false, relinking: prefs.get<boolean>('progravity.relinking', false), held: [],
   accounts: null, accountBusy: '', accountNote: '', compactNotes: null, detached: null, forkPreamble: null, handoffDialog: null, worktreeDialog: null, worktreeBusy: false, pendingMediaGen: null,
@@ -363,22 +356,20 @@ export function keep(key: string, value?: unknown) {
   set(s => ({ kept: putKept(s.kept, key, value) }));
   saveDraftsSoon();
 }
-set({ draft: drafts[draftAt]?.text ?? '' });
+set({ draft: drafts[draftAt]?.text ?? '', pastes: drafts[draftAt]?.pastes ?? {} });
+const saveBox = (key: string, s: State) => putDraft(drafts, key, s.draft, Date.now(), usedPastes(s.pastes, [s.draft]));
 useApp.subscribe((s, prev) => {
   if (s.comments !== prev.comments) prefs.set('progravity.comments', s.comments.slice(-200));
   const key = draftKey(s.chat, s.project);
   if (key !== draftAt) {
-    drafts = putDraft(drafts, draftAt, prev.draft);
+    drafts = saveBox(draftAt, prev);
     draftAt = key;
     // A draft set in the same update as the switch is meant for the chat it switches to.
     if (s.draft !== prev.draft) drafts = putDraft(drafts, key, s.draft);
-    else {
-      const text = drafts[key]?.text ?? '';
-      if (s.draft !== text) set({ draft: text });
-    }
+    set({ draft: drafts[key]?.text ?? '', pastes: drafts[key]?.pastes ?? {} });
     saveDrafts();
   } else if (s.draft !== prev.draft) {
-    drafts = putDraft(drafts, key, s.draft);
+    drafts = saveBox(key, s);
     saveDraftsSoon();
   }
 });
@@ -389,7 +380,7 @@ function clearDraftOf(chat: string | null, project: string | null, sent: (draft:
   const key = draftKey(chat, project);
   if (key === draftAt) {
     if (!sent(get().draft)) return false;
-    set({ draft: '' });
+    set({ draft: '', pastes: {} });
     return true;
   }
   if (!drafts[key] || !sent(drafts[key].text)) return false;
@@ -401,7 +392,7 @@ function clearDraftOf(chat: string | null, project: string | null, sent: (draft:
  *  it just before the switch. */
 function draftToChat(project: string, id: string) {
   if (draftAt !== draftKey(null, project)) return;
-  drafts = putDraft(putDraft(drafts, draftKey(id, project), get().draft), draftAt, '');
+  drafts = putDraft(saveBox(draftKey(id, project), get()), draftAt, '');
   draftAt = draftKey(id, project);
   saveDrafts();
 }
@@ -427,8 +418,8 @@ function clearSendError() {
 // notice it holds must not overwrite the event's (seen live 2026-12-14: after an automatic relay
 // update on a slow first start, "Relay update available" stayed until a restart).
 let relayEvents = 0;
-const relayFrom = (st: { relay: string | null; relayNotice: RelayInfo['relayNotice']; tokenKept: boolean }, seen: number) =>
-  relayEvents === seen ? { relay: st.relay, relayNotice: st.relayNotice, tokenKept: st.tokenKept } : {};
+const relayFrom = (st: { relay: string | null; relayNotice: RelayInfo['relayNotice']; tokenKept: boolean; signIn?: boolean }, seen: number) =>
+  relayEvents === seen ? { relay: st.relay, relayNotice: st.relayNotice, tokenKept: st.tokenKept, signIn: !!st.signIn } : {};
 
 export async function refresh() {
   const relaySeen = relayEvents;
@@ -448,24 +439,63 @@ export async function refresh() {
 
 /** A new chat in another project, from the start page: the words typed so far come along, unless some wait there already. */
 export async function moveNewChat(project: string) {
-  const text = get().draft, from = draftKey(null, get().project);
+  const { draft: text, pastes } = get(), from = draftKey(null, get().project);
   const opened = newChat(project);
-  if (text.trim() && !get().draft.trim()) { drafts = putDraft(drafts, from, ''); setDraft(text); }
+  if (text.trim() && !get().draft.trim()) { drafts = putDraft(drafts, from, ''); set({ draft: text, pastes }); }
   await opened;
 }
 export function selectProject(id: string | null) {
   prefs.set('progravity.project', id);
   const changed = id !== get().project;
   if (changed) clearSendError();
-  set({ project: id, ...(changed ? { git: null, gitError: '', gitSuggest: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, checks: null, panelCheck: null, harnessRuns: [], panelHarness: null } : {}) });
+  set({ project: id, ...(changed ? { git: null, gitError: '', gitSuggest: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, styles: null, checks: null, panelCheck: null, harnessRuns: [], panelHarness: null } : {}) });
 }
 
 let messageRead = 0;
+// A fast check can finish while chat_get is returning the reply that started it.
+// Keep only changes since the newest read. Older reads already lose by messageRead.
+const checkEvents = new Map<string, Events['chat-check']>();
+function readMessages() {
+  checkEvents.clear();
+  return ++messageRead;
+}
+function checkedMessages(id: string, messages: Message[]) {
+  if (!checkEvents.size) return messages;
+  return messages.map(m => {
+    const event = m.id ? checkEvents.get(m.id) : undefined;
+    return event?.chat === id ? { ...m, auto_check: event.check ?? undefined } : m;
+  });
+}
+// Bounded LRU cache of recently opened chats so switching back renders immediately (zero blank flash)
+// while fresh state loads in the background.
+interface CachedChat {
+  messages: Message[];
+  earlier: number;
+  pendingBangs: BangEntry[];
+  compactNotes: string | null;
+  detached: Detached | null;
+  forkPreamble: string | null;
+  input: Input | null;
+}
+const CHAT_CACHE = new Map<string, CachedChat>();
+const CHAT_CACHE_MAX = 15;
+function cacheChat(id: string, entry: CachedChat) {
+  CHAT_CACHE.delete(id);
+  CHAT_CACHE.set(id, entry);
+  if (CHAT_CACHE.size > CHAT_CACHE_MAX) {
+    const oldest = CHAT_CACHE.keys().next().value;
+    if (oldest !== undefined) CHAT_CACHE.delete(oldest);
+  }
+}
+function dropChatCache(id: string | null | undefined) {
+  if (id) CHAT_CACHE.delete(id);
+}
+
 let inputEvent = 0;
 /** Reads a chat's messages and shows them in one step with `with_` (decided when they arrive), so the
  *  thread never shows a half state. */
 async function loadMessages(id: string, with_: () => Partial<State> = () => ({})) {
-  const read = ++messageRead;
+  const read = readMessages();
   const inputAtStart = inputEvent, asksAtStart = askEvent, wakesAtStart = get().wakes;
   // Read at the same time, so the ring and the messages appear together.
   void loadContext(id);
@@ -475,8 +505,18 @@ async function loadMessages(id: string, with_: () => Partial<State> = () => ({})
   if (inputAtStart === inputEvent) settleAsk(id, chat.input);
   if (chat.wakes && wakesAtStart === get().wakes) applyWakes(chat.wakes);
   loadAsks(id, (chat.asks ?? []).filter(a => a.detached), asksAtStart);
+  const entry: CachedChat = {
+    messages: checkedMessages(id, chat.messages),
+    earlier: chat.recall_archived ?? 0,
+    pendingBangs: chat.pending_bangs ?? [],
+    compactNotes: chat.compact_notes ?? null,
+    detached: chat.detached ?? null,
+    forkPreamble: chat.fork_preamble ?? null,
+    input: chat.input ?? null,
+  };
+  cacheChat(id, entry);
   if (read === messageRead && get().chat === id) {
-    set({ messages: chat.messages, messagesOf: id, earlier: chat.recall_archived ?? 0, pendingBangs: chat.pending_bangs ?? [], compactNotes: chat.compact_notes ?? null, detached: chat.detached ?? null, forkPreamble: chat.fork_preamble ?? null, ...(inputAtStart === inputEvent ? { input: chat.input ?? null } : {}), ...with_() });
+    set({ messages: entry.messages, messagesOf: id, earlier: entry.earlier, pendingBangs: entry.pendingBangs, compactNotes: entry.compactNotes, detached: entry.detached, forkPreamble: entry.forkPreamble, ...(inputAtStart === inputEvent ? { input: entry.input } : {}), ...with_() });
   }
 }
 
@@ -584,18 +624,32 @@ export async function selectChat(id: string | null) {
   const nextChat = findChat(prev, id);
   const nextWt = nextChat && nextChat.project === prev.project && (nextChat.worktree || nextChat.project === PLAIN) ? nextChat.id : undefined;
   const workspaceChanged = prevWt !== nextWt;
+  const cached = id ? CHAT_CACHE.get(id) : undefined;
   prefs.set('progravity.chat', id);
-  set({ chat: id, messages: [], messagesOf: null, earlier: 0, pendingBangs: [], context: null, input: null, checkpoints: [], removed: [],
+  set({
+    chat: id,
+    messages: cached ? cached.messages : [],
+    messagesOf: cached ? id : null,
+    earlier: cached ? cached.earlier : 0,
+    pendingBangs: cached ? cached.pendingBangs : [],
+    context: null,
+    input: cached ? cached.input : null,
+    checkpoints: [], removed: [],
     // A new chat starts in the mode for new chats. One just made keeps the mode picked for it until it is listed.
-    ...(id && !nextChat ? {} : { perm: null }), compactNotes: null, detached: null, forkPreamble: null, ...toChat(), agents: [], panelAgent: null, agentChat: null, commands: [], panelCommand: null, find: null, foundAt: null,
+    ...(id && !nextChat ? {} : { perm: null }),
+    compactNotes: cached ? cached.compactNotes : null,
+    detached: cached ? cached.detached : null,
+    forkPreamble: cached ? cached.forkPreamble : null,
+    ...toChat(), agents: [], panelAgent: null, agentChat: null, commands: [], panelCommand: null, find: null, foundAt: null,
     // A reply's diff belongs to its chat; Git state, checks, diffs & files clear immediately when switching checkout workspace.
     ...(workspaceChanged || ['reply', 'chat'].includes(get().panelDiff?.scope ?? '') ? { panelDiff: null } : {}),
-    ...(workspaceChanged ? { panelFile: null, git: null, gitError: '', gitSuggest: '', checks: null, panelCheck: null } : {}) });
+    ...(workspaceChanged ? { panelFile: null, git: null, gitError: '', gitSuggest: '', checks: null, panelCheck: null } : {}),
+  });
   if (workspaceChanged) { void loadGit(); void loadChecks(); }
   if (id) { void loadAgents(id); void loadCommands(id); }
   unopened = null;
   if (id) {
-    try { await loadMessages(id); } catch (e) { if (get().chat === id) { set({ chat: null }); unopened = id; showNotice(err(e)); } }
+    try { await loadMessages(id); } catch (e) { dropChatCache(id); if (get().chat === id) { set({ chat: null, messages: [], messagesOf: null }); unopened = id; showNotice(err(e)); } }
   }
   set(s => ({ toBottom: s.toBottom + 1 }));
 }
@@ -637,6 +691,35 @@ export async function saveProjectGoal(project: string, goal: string): Promise<st
   try { replaceProject(await bridge.invoke('project_goal', { project, goal })); return null; } catch (e) { return err(e); }
 }
 
+/** The action that runs by itself after a reply that changed files, or none. False when it could not be set. */
+export async function setAutoCheck(project: string, name: string | null, fingerprint?: string): Promise<boolean> {
+  try { replaceProject(await bridge.invoke('project_auto_check', { project, name, fingerprint })); return true; } catch (e) { showNotice(err(e)); return false; }
+}
+/** Turning it on allows the project's language servers as they are now. */
+export async function setTypeErrors(project: string, on: boolean): Promise<boolean> {
+  try { replaceProject(await bridge.invoke('project_type_errors', { project, on })); return true; } catch (e) { showNotice(err(e)); return false; }
+}
+/** An action got another name, or is gone (null): the core keeps the project's automatic check in step. */
+export function actionRenamed(project: string, from: string, to: string | null) {
+  const p = get().projects.find(p => p.id === project);
+  if (p?.auto_check === from) replaceProject({ ...p, auto_check: to ?? undefined });
+}
+/** The automatic check changed since the user allowed it: allow it as it is now, and run it for this reply. */
+export async function allowCheck(reply: string, fingerprint: string) {
+  const chat = get().chat;
+  if (chat) await bridge.invoke('chat_check_allow', { chat, reply, fingerprint }).catch(e => showNotice(err(e)));
+}
+
+/** The user's answer to the note a reply offers for memory. Whether it was taken. */
+export async function answerNote(reply: string, keep: boolean): Promise<boolean> {
+  const chat = get().chat;
+  if (!chat) return false;
+  try { await bridge.invoke('memory_suggested', { chat, reply, keep }); }
+  catch (e) { showNotice(err(e)); return false; }
+  if (get().chat === chat) set(s => ({ messages: s.messages.map(m => (m.id === reply ? { ...m, note_answer: keep } : m)) }));
+  return true;
+}
+
 export const MAX_CONTEXT_FOLDERS = 5;
 
 function replaceProject(updated: Project) {
@@ -659,6 +742,15 @@ export async function removeContextFolder(projectId: string, id: string) {
   try {
     const updated = await bridge.invoke('project_context_folder_remove', { project: projectId, id });
     replaceProject(updated);
+  } catch (e) {
+    showNotice(err(e));
+  }
+}
+
+/** Lets Gemini change a folder beside the project, or takes that back. */
+export async function writeContextFolder(projectId: string, id: string, write: boolean) {
+  try {
+    replaceProject(await bridge.invoke('project_context_folder_write', { project: projectId, id, write }));
   } catch (e) {
     showNotice(err(e));
   }
@@ -776,8 +868,8 @@ export async function organizeChat(change: { rename: string } | { pinned: boolea
 }
 /** Archive (or restore) or move every picked chat, with one Undo for an archive. The picks clear after. */
 export async function organizePicked(to: 'archive' | 'move', project?: string) {
-  const { chats, archived, picked, running } = get();
-  const plan = bulkPlan([...chats, ...(archived ?? [])], picked, running, to, project);
+  const { chats, archived, picked } = get();
+  const plan = bulkPlan([...chats, ...(archived ?? [])], picked, workingChats(get()), to, project);
   set({ picked: [], pickFrom: null });
   let done: string[] = [];
   for (const id of plan.ids) {
@@ -840,6 +932,7 @@ function forgetTyped(gone: (chat: string) => boolean) {
 export async function deleteChat(id: string) {
   const chat = findChat(get(), id), title = chat?.title || 'Untitled chat', wasOpen = get().chat === id;
   try { await bridge.invoke('chat_delete', { id }); } catch (e) { showNotice(err(e)); return; }
+  dropChatCache(id);
   dismissGoal(id);
   forgetTyped(c => c === id);
   const { archived } = get();
@@ -868,18 +961,54 @@ export async function researchCancel(reply: string, id: string) {
 
 /** Open the chat that waits for an answer, so the card can be reached. */
 export async function goToRunning() {
-  const { running, chat } = get();
-  if (running && chat !== running) {
-    const c = findChat(get(), running);
+  const s = get();
+  const goal = waitingChats([], s.running, s.live, {}, s.others).find(id => id !== s.chat) ?? s.running;
+  if (goal && s.chat !== goal) {
+    const c = findChat(s, goal);
     if (c) selectProject(c.project);
-    await selectChat(running);
+    await selectChat(goal);
   }
 }
+
+/** The chats that Gemini works in now. */
+export const workingChats = (s: State) => [...(s.running ? [s.running] : []), ...Object.keys(s.others)];
+/** Whether Gemini works in this chat. */
+export const worksIn = (s: State, chat: string | null | undefined) => chat != null && (s.running === chat || chat in s.others);
+const freshTurn = (turn: number, turnPerm: Perm | null): Turn => ({ turn, turnPerm, live: { blocks: [], status: 'Sending', tools: [], segments: null, started: Date.now(), heard: Date.now() } });
+const shown = ([running, t]: [string, Turn]) => ({ running, ...t });
+/** Its reply is one the window follows from now on. */
+function turnStarts(s: State, chat: string, t: Turn): Partial<State> {
+  if (s.running != null && s.running !== chat && s.chat !== chat) return { others: { ...s.others, [chat]: t } };
+  const { [chat]: _, ...others } = s.others;
+  if (s.running != null && s.running !== chat && s.turn != null && s.live) others[s.running] = { turn: s.turn, turnPerm: s.turnPerm, live: s.live };
+  return { ...shown([chat, t]), others };
+}
+function turnEnds(s: State, chat: string, turn: number): Partial<State> {
+  if (s.others[chat]?.turn === turn) { const { [chat]: _, ...others } = s.others; return { others }; }
+  if (s.running !== chat || s.turn !== turn) return {};
+  const [next, ...rest] = Object.entries(s.others);
+  return next ? { ...shown(next), others: Object.fromEntries(rest) } : { running: null, turn: null, turnPerm: null, live: null };
+}
+// The chat that opens is the one in `running` when Gemini works in it.
+useApp.subscribe((s, before) => { if (s.chat !== before.chat && s.chat && s.others[s.chat]) set(turnStarts(s, s.chat, s.others[s.chat])); });
 
 // ---------- sending ----------
 let queued: (() => void)[] | null = null;
 
 export function setDraft(text: string) { set({ draft: text }); }
+/** What the message box says, with every folded paste in full. */
+const whole = (text: string) => unfold(text, get().pastes);
+/** Folds a long paste: the mark that goes into the message box for it. */
+export function takePaste(text: string): string {
+  const { pastes, mark } = foldPaste(usedPastes(get().pastes, [get().draft]), text.replace(/\r\n?/g, '\n'));
+  set({ pastes });
+  return mark;
+}
+/** Puts a folded paste into the message box in full, or takes it out. */
+export function openPaste(n: number, into: boolean) {
+  const { draft, pastes } = get(), m = marksIn(draft, pastes).find(m => m.n === n);
+  if (m) setDraft(draft.slice(0, m.from) + (into ? pastes[n] : '') + draft.slice(m.to));
+}
 
 let nextComment = Math.max(0, ...get().comments.map(c => c.id)) + 1;
 /** Comments not sent yet, as they were when the app closed. */
@@ -1116,7 +1245,8 @@ async function dispatchGoalTurn(goal: GoalRun, nextTurnsUsed: number, promptText
   }
 }
 
-export async function startGoal(spec: { objective: string; maxTurns: number; requiredCheck: string | null }) {
+/** `reviewed`: the required check's action as the form showed it. Without one, Gemini runs the check. */
+export async function startGoal(spec: { objective: string; maxTurns: number; requiredCheck: string | null; reviewed?: string }) {
   const s = get();
   const objective = spec.objective.trim();
   if (!objective || !s.project) return;
@@ -1124,6 +1254,13 @@ export async function startGoal(spec: { objective: string; maxTurns: number; req
   if (s.running && s.running === s.chat) { showNotice('Start a goal once Gemini has finished this reply.'); return; }
   if (s.sending || s.switching) { showNotice('Another send is in progress. Try starting the goal again.'); return; }
   const maxTurns = clampGoalTurns(spec.maxTurns);
+  // Picking the check for this goal allows the action that the form showed, and no other.
+  const appChecks = !!spec.requiredCheck && !!spec.reviewed;
+  if (appChecks) {
+    try { await bridge.invoke('goal_check_allow', { project: s.project, chat: s.chat, name: spec.requiredCheck!, fingerprint: spec.reviewed! }); }
+    catch (e) { showNotice(err(e)); return; }
+  }
+  if (get().chat !== s.chat || get().project !== s.project || get().sending) return;
   const now = Date.now();
   const { mode, level } = sendChoice(s.modes, s.choice);
   // A new goal replaces this chat's earlier one (finished or paused), or its reply would look superseded.
@@ -1142,6 +1279,7 @@ export async function startGoal(spec: { objective: string; maxTurns: number; req
     objective,
     maxTurns,
     requiredCheck: spec.requiredCheck || null,
+    appChecks,
     perm: boxPerm(s),
     modelMode: mode ?? null,
     modelLevel: level ?? null,
@@ -1247,13 +1385,20 @@ async function onGoalTurnFinished(chatId: string, finishedTurn: number) {
       );
       if (!waited) return;
     }
-    const checks = latest.requiredCheck
-      ? await bridge.invoke('checks_list', { project: latest.project, ...(goalWtChat ? { chat: goalWtChat } : {}) }).catch(() => [] as CheckSummary[])
-      : [];
+    const readChecks = () => (latest.requiredCheck
+      ? bridge.invoke('checks_list', { project: latest.project, ...(goalWtChat ? { chat: goalWtChat } : {}) }).catch(() => [] as CheckSummary[])
+      : Promise.resolve([] as CheckSummary[]));
+    let checks = await readChecks();
+    // Gemini says that it is done, and the check has not passed for these files: the app runs it, not another reply.
+    let ran: GoalCheck | null = null;
+    if (reply?.id && checkToRun(latest, reply, saved?.input ?? null, checks)) {
+      ran = await bridge.invoke('chat_goal_check', { chat: chatId, reply: reply.id, name: latest.requiredCheck! }).catch(() => null);
+      if (ran) checks = await readChecks();
+    }
     const cur = get().goals[chatId];
     if (!cur || cur.id !== runId || cur.status !== 'active') return;
     if ((cur.expectedReplyId ?? null) !== expectedReplyId) return;
-    const decision = evaluateGoalTurn(cur, reply, saved?.input ?? null, checks, Date.now(), !!saved?.wakes?.limit);
+    const decision = evaluateGoalTurn(cur, reply, saved?.input ?? null, checks, Date.now(), !!saved?.wakes?.limit, ran);
     const history = [...cur.history, decision.record];
     if (decision.action === 'complete') {
       persistGoals({
@@ -1353,6 +1498,7 @@ export interface Outgoing {
   project: string;
   text: string;
   draft: boolean;
+  pastes?: Pastes;
   perm: Perm;
   /** Ids of its attached files. */
   files: string[];
@@ -1373,20 +1519,20 @@ export async function send() {
   if (s.switching || s.attaching) return;
   const text = s.draft.trim();
   const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(text);
-  if (compact) return void compactChat(compact[1]?.trim() || null);
+  if (compact) return void compactChat(whole(compact[1] ?? '').trim() || null);
   if (text.startsWith('!')) {
-    const cmd = text.slice(1).trim();
-    if (!cmd) { showNotice('Type a shell command after ! to run it in this workspace.'); return; }
-    return void runBangCommand(cmd, true);
+    return bangFromDraft(text);
   }
   if (/^\/rewind$/i.test(text)) {
     openRewindDialog();
     set({ draft: '' });
     return;
   }
+  if (isAsideCommand(text)) return asideCommand(text);
+  if (isStyleCommand(text)) { set({ draft: '' }); return styleCommand(text); }
   const goalCmd = /^\/goal(?:\s+([\s\S]*))?$/i.exec(text);
   if (goalCmd) {
-    openGoalSetup((goalCmd[1] ?? '').trim());
+    openGoalSetup(whole((goalCmd[1] ?? '').trim()));
     set({ draft: '' });
     return;
   }
@@ -1394,7 +1540,7 @@ export async function send() {
   if (media) {
     if (!s.project) return;
     const kind = mediaKind(media[1]);
-    const prompt = (media[2] ?? '').trim();
+    const prompt = whole((media[2] ?? '').trim());
     if (!prompt) {
       showNotice(askFor(media[1]));
       return;
@@ -1406,7 +1552,7 @@ export async function send() {
   }
   if ((!text && !s.attachments.length && !ownComments(s).length) || !s.project) return;
   const message: Outgoing = {
-    chat: s.chat, project: s.project, text, draft: true, perm: boxPerm(s), files: s.attachments.map(a => a.id),
+    chat: s.chat, project: s.project, text, draft: true, pastes: usedPastes(s.pastes, [text]), perm: boxPerm(s), files: s.attachments.map(a => a.id),
     mentions: s.mentions.filter(p => text.includes('@' + p)),
     command: savedCommand(s, text),
   };
@@ -1431,7 +1577,8 @@ async function sendMessage(m: Outgoing) {
   if (m.draft) usedPerm(m.perm);
   set({ sending: true });
   try {
-    const body = m.command ? await bridge.invoke('prompts_expand', { ...m.command, project }) : text;
+    const expand = (value: string) => m.draft && m.pastes ? unfold(value, m.pastes) : value;
+    const body = m.command ? await bridge.invoke('prompts_expand', { ...m.command, args: expand(m.command.args), project }) : expand(text);
     const result = await bridge.invoke('chat_send', { chat: originalChat, project, text: withComments(body, notes), mode, level, permission: m.perm, files: files.map(a => a.id), ...(m.mentions.length ? { mentions: m.mentions } : {}) });
     if (m.draft && clearDraftOf(originalChat, project, d => d.trim() === text)) set(s => ({ mentions: s.mentions.filter(p => !m.mentions.includes(p)) }));
     dropComments(notes);
@@ -1481,7 +1628,8 @@ function sendHeld() {
   const others = held.flatMap(h => h.files);
   // In the open chat the message box is as the user sees it: its files and its mode now.
   const files = here ? s.attachments.map(a => a.id).filter(id => !others.includes(id)) : m.files;
-  if (draft.trim() !== m.text || !files.every(id => s.attachments.some(a => a.id === id))) {
+  const pastes = here ? s.pastes : drafts[draftKey(m.chat, m.project)]?.pastes ?? {};
+  if (draft.trim() !== m.text || unfold(m.text, pastes) !== unfold(m.text, m.pastes ?? {}) || !files.every(id => s.attachments.some(a => a.id === id))) {
     showNotice('Gemini is ready. Your held message was not sent, because it changed. Send it again when ready.');
     return;
   }
@@ -1513,15 +1661,15 @@ async function showStarted(id: string, turn: number, originalChat: string | null
   // Only when this chat is on screen: the read counter is shared, so a read for a chat the user
   // left would cancel the read of the chat they opened, leaving its thread empty.
   const showing = (get().chat === originalChat && get().project === project) || get().chat === id;
-  const read = showing ? ++messageRead : -1;
+  const read = showing ? readMessages() : -1;
   const inputAtStart = inputEvent;
   const saved = showing ? await bridge.invoke('chat_get', { id }).catch(() => null) : null;
   const follow = get().chat === originalChat && get().project === project;
   const fresh = saved && read === messageRead && (follow || get().chat === id);
   if (follow && typed && !originalChat) draftToChat(project, id);
   set({
-    running: id, turn, turnPerm: perm, live: { blocks: [], status: 'Sending', tools: [], segments: null, started: Date.now(), heard: Date.now() },
-    ...(follow ? { chat: id } : {}), ...(fresh ? { messages: saved.messages, messagesOf: id, earlier: saved.recall_archived ?? 0, pendingBangs: saved.pending_bangs ?? [], compactNotes: saved.compact_notes ?? null, detached: saved.detached ?? null, forkPreamble: saved.fork_preamble ?? null, ...(inputAtStart === inputEvent ? { input: saved.input ?? null } : {}) } : {}),
+    ...turnStarts({ ...get(), ...(follow ? { chat: id } : {}) }, id, freshTurn(turn, perm)),
+    ...(follow ? { chat: id } : {}), ...(fresh ? { messages: checkedMessages(id, saved.messages), messagesOf: id, earlier: saved.recall_archived ?? 0, pendingBangs: saved.pending_bangs ?? [], compactNotes: saved.compact_notes ?? null, detached: saved.detached ?? null, forkPreamble: saved.fork_preamble ?? null, ...(inputAtStart === inputEvent ? { input: saved.input ?? null } : {}) } : {}),
   });
   if (follow) prefs.set('progravity.chat', id);
   queued = null;
@@ -1539,7 +1687,7 @@ async function showStarted(id: string, turn: number, originalChat: string | null
 export async function resendMessage(reply: string, files: number) {
   const s = get();
   const chat = s.chat, project = s.project;
-  if (!chat || !project || s.sending || s.running || s.switching || s.attaching) return;
+  if (!chat || !project || s.sending || (s.queue?.holds ? worksIn(s, chat) : s.running) || s.switching || s.attaching) return;
   if (s.conn !== 'connected') return showNotice('Gemini is not connected yet.');
   const attached = files ? s.attachments : [];
   if (attached.length !== files) return showNotice('Attach the original files before resending this message.');
@@ -1615,7 +1763,9 @@ export async function runBangCommand(command: string, clearDraft = false) {
       await refresh();
       if (here) await selectChat(res.chat);
     } else if (get().chat === res.chat) {
-      await loadMessages(res.chat);
+      // Beside a reply the messages stay as they are.
+      if (res.entry.later) set(st => ({ pendingBangs: [...st.pendingBangs, res.entry] }));
+      else await loadMessages(res.chat);
       set(st => ({ toBottom: st.toBottom + 1 }));
     }
   } catch (e) {
@@ -1624,6 +1774,17 @@ export async function runBangCommand(command: string, clearDraft = false) {
     set({ bangBusy: false });
   }
 }
+
+/** Runs what the message box holds after its `!`. */
+function bangFromDraft(text: string) {
+  const cmd = text.slice(1).trim();
+  if (!cmd) return showNotice('Type a shell command after ! to run it in this workspace.');
+  if (marksIn(cmd, get().pastes).length) return showNotice('Unfold the pasted text to review the command before running it.');
+  void runBangCommand(cmd, true);
+}
+
+/** Gemini has read the user's message, and the output of their commands that went with it (chat/interaction.rs `record_tool`). */
+const bangsTold = (bangs: BangEntry[]) => bangs.flatMap(b => (!b.included ? [b] : b.later ? [{ ...b, included: false, told: true }] : []));
 
 export async function toggleBangEntry(id: string, included: boolean) {
   const chat = get().chat;
@@ -1905,11 +2066,11 @@ export async function answerQuestion(requestId: string, answers: QuestionAnswer[
 }
 
 /** Approves the plan in `permission` (Ask first or Auto), or keeps planning (null) with optional feedback. */
-export async function decidePlan(requestId: string, permission: Perm | null, feedback: string | null): Promise<string | null> {
+export async function decidePlan(requestId: string, permission: Perm | null, feedback: string | null, steps?: PlanEdit[]): Promise<string | null> {
   const chat = get().chat;
   if (!chat) return null;
   try {
-    const { delivery } = await bridge.invoke('chat_plan_decide', { chat, requestId, permission, feedback });
+    const { delivery } = await bridge.invoke('chat_plan_decide', { chat, requestId, permission, feedback, ...(steps ? { steps } : {}) });
     // The turn that planned has ended: the approval goes out as the next message, and the mode picked with
     // it is the user's choice for this chat. While that turn still runs, `chat-permission` says when it counts.
     if (permission && delivery === 'queued') choosePerm(chat, permission);
@@ -1948,17 +2109,19 @@ export async function sendWhileRunning(how: 'steer' | 'queue') {
   if (sendingDuringTurn || (!text && !notes.length) || !s.chat || s.turn == null || s.running !== s.chat) return;
   // /compact is the app's own command: it applies to the next message, never goes to Gemini as text.
   const compact = /^\/compact(?:\s+([\s\S]*))?$/.exec(text);
-  if (compact) return void compactChat(compact[1]?.trim() || null);
+  if (compact) return void compactChat(whole(compact[1] ?? '').trim() || null);
   // /imagine, /video, /music and /deepresearch confirm first, then wait in the queue like any message sent during a turn.
   const media = MEDIA_COMMAND.exec(text);
   if (media) {
-    const prompt = (media[2] ?? '').trim();
+    const prompt = whole((media[2] ?? '').trim());
     if (!s.project) return;
     if (!prompt) { showNotice(askFor(media[1])); return; }
     set({ pendingMediaGen: { kind: mediaKind(media[1]), prompt, chat: s.chat, project: s.project, rawDraft: text, files: s.attachments } });
     if (mediaKind(media[1]) === 'research') void confirmMediaGen();
     return;
   }
+  if (isAsideCommand(text)) return asideCommand(text);
+  if (isStyleCommand(text)) { set({ draft: '' }); return styleCommand(text); }
   if (/^\/goal(?:\s|$)/i.test(text)) {
     showNotice('Start a goal once Gemini has finished this reply.');
     return;
@@ -1967,16 +2130,13 @@ export async function sendWhileRunning(how: 'steer' | 'queue') {
     showNotice('You can go back to an earlier point once Gemini has finished this reply.');
     return;
   }
-  // A command after ! is the user's own: never handed to Gemini as text.
-  if (text.startsWith('!')) {
-    showNotice('Run a command with ! once Gemini has finished this reply.');
-    return;
-  }
+  // A command after ! is the user's own: it runs now, and is never handed to Gemini as text.
+  if (text.startsWith('!')) return bangFromDraft(text);
   if (s.attaching || s.attachments.length) { showNotice('Files go with a new message: send them when Gemini has finished.'); return; }
   sendingDuringTurn = true;
   try {
     const command = savedCommand(s, text);
-    const body = command && s.project ? await bridge.invoke('prompts_expand', { ...command, project: s.project }) : text;
+    const body = command && s.project ? await bridge.invoke('prompts_expand', { ...command, args: whole(command.args), project: s.project }) : whole(text);
     await bridge.invoke(how === 'steer' ? 'chat_steer' : 'chat_queue', { turn: s.turn, text: withComments(body, notes) });
     clearDraftOf(s.chat, s.project, d => d === s.draft);
     dropComments(notes);
@@ -2033,6 +2193,9 @@ export async function editQueued(id: string, text: string | null, chat = get().c
     }
   } catch (e) { showNotice(err(e)); }
 }
+
+/** The chat's waiting messages in a row become one, so that one reply answers them all. */
+export const joinQueued = (chat: string) => bridge.invoke('chat_queue_join', { chat }).catch(e => showNotice(err(e)));
 
 /** Move a queued message to just before `before` (any chat) or to the end; a refusal shows as a notice. */
 export async function moveQueued(chat: string, id: string, before: { chat: string; id: string } | null): Promise<boolean> {
@@ -2219,11 +2382,15 @@ export const NOTIFY_DEFAULT: NotificationChoices = { replies: 'background', appr
 export const setNotifications = (change: Partial<NotificationChoices>) =>
   saveCore({ notifications: { ...(get().core?.settings.notifications ?? NOTIFY_DEFAULT), ...change } });
 export const setKeepAwake = (on: boolean) => saveCore({ keepAwake: on });
+export const setAwakeAfter = (minutes: number | null) => saveCore({ awakeAfter: minutes });
 export const setCompactAt = (n: number | null) => saveCore({ compactAt: n });
 export const setCompactSnapshot = (on: boolean) => saveCore({ compactSnapshot: on });
 export const setNotebooks = (on: boolean) => saveCore({ notebooks: on });
 export const setWakeChats = (on: boolean) => saveCore({ wakeChats: on });
 export const setGoOnAfterLimit = (on: boolean) => saveCore({ goOnAfterLimit: on });
+export const setOwnCopies = (on: boolean) => saveCore({ ownCopies: on });
+export const setLookInChats = (on: boolean) => saveCore({ lookInChats: on });
+export const setSuggestNotes = (on: boolean) => saveCore({ suggestNotes: on });
 export const setUpdateCheck = (on: boolean) => saveCore({ updateCheck: on });
 export const setCloseToTray = (on: boolean) => saveCore({ closeToTray: on });
 export const acceptPrivacy = () => writeSettings({ privacyAccepted: true }, true);
@@ -2270,8 +2437,13 @@ const UPDATE_FAILED: Record<string, string> = {
 export const updateFailure = (reason: string) => UPDATE_FAILED[reason] ?? 'Something went wrong. Try again later.';
 function applyUpdate(update: UpdateStatus) {
   set({ update });
+  if (update.state !== 'available') return;
   // Kept until that version runs, so its notes can be shown after the restart.
-  if (update.state === 'available') prefs.set('progravity.pendingNotes', { version: update.version, notes: update.notes ?? '' });
+  prefs.set('progravity.pendingNotes', { version: update.version, notes: update.notes ?? '' });
+  // Said once for each version. The button in the title bar stays. A problem on screen is not covered.
+  if (prefs.get('progravity.toldUpdate', '') === update.version || (get().notice && !get().noticeOk)) return;
+  prefs.set('progravity.toldUpdate', update.version);
+  showNotice(`Progravity ${update.version} is out. Press Update at the top to install it.`, true);
 }
 /** After an update: show its notes once, and keep them in About until the next one. */
 async function noteUpdated() {
@@ -2474,8 +2646,15 @@ export async function openTerminal(project: string, cols: number, rows: number, 
   terminalOpenQueue.set(project, run);
   await run;
 }
-export async function writeTerminal(project: string, id: number, data: string) {
-  try { await bridge.invoke('terminal_write', { project, id, data }); } catch (e) { showNotice(err(e)); }
+// Concurrent WebView IPC requests can arrive out of order. Keep each shell's input in key order.
+const terminalWrites = new Map<number, Promise<void>>();
+export function writeTerminal(project: string, id: number, data: string) {
+  const send = async () => {
+    try { await bridge.invoke('terminal_write', { project, id, data }); } catch (e) { showNotice(err(e)); }
+  };
+  const current = terminalWrites.get(id)?.then(send) ?? send();
+  terminalWrites.set(id, current);
+  return current.finally(() => { if (terminalWrites.get(id) === current) terminalWrites.delete(id); });
 }
 export async function resizeTerminal(project: string, id: number, cols: number, rows: number) {
   try { await bridge.invoke('terminal_resize', { project, id, cols, rows }); } catch { /* ignore transient resize races */ }
@@ -2538,7 +2717,7 @@ export async function jumpToChatSlot(slot: number) {
 }
 export async function jumpToNextWaiting() {
   const s = get();
-  const ids = waitingChats(s.chats, s.running, s.live, s.asks);
+  const ids = waitingChats(s.chats, s.running, s.live, s.asks, s.others);
   const nextId = nextWaitingChat(ids, s.chat);
   if (!nextId) { showNotice('No chats are waiting for you.', true); return; }
   const target = s.chats.find(c => c.id === nextId);
@@ -2601,13 +2780,22 @@ export function stepZoom(step: -1 | 0 | 1) {
   setZoom(step === 0 ? 1 : ZOOMS[Math.min(ZOOMS.length - 1, Math.max(0, i + step))]);
 }
 
-/** Sets up the stable address. The token is used for this call only and kept nowhere. Progress and
- *  the result live here, so they survive leaving the Settings section while it runs. */
-export async function setupRelay(token: string): Promise<void> {
+/** Sets up the stable address with a pasted token, which the core keeps encrypted for updates of the relay. */
+const SETTING_UP = 'Setting up the relay on your Cloudflare account';
+export const setupRelay = (token: string) => setUpRelay(SETTING_UP, () => bridge.invoke('relay_setup', { token }));
+/** The same with a sign-in in the user's browser. Nothing of it is kept. */
+export const signInCloudflare = () => setUpRelay('Allow Progravity on the Cloudflare page that opened in your browser.', () => {
+  set({ relaySigning: true });
+  return bridge.invoke('relay_sign_in', {});
+});
+export const cancelCloudflare = () => void bridge.invoke('relay_sign_in_cancel', {}).catch(() => {});
+
+/** Progress and the result live here, so they survive leaving the Settings section while it runs. */
+async function setUpRelay(status: string, setUp: () => Promise<void>): Promise<void> {
   if (get().relayBusy) return;
-  set({ relayBusy: true, relayStatus: 'Setting up the relay on your Cloudflare account' });
+  set({ relayBusy: true, relayStatus: status });
   try {
-    await bridge.invoke('relay_setup', { token });
+    await setUp();
     set({ relayStatus: 'Cloudflare is ready. Progravity will connect your subagents in the background after sign-in.' });
     if (get().core?.settings.connectionChosen === false) await markConnectionChosen().then(e => { if (e) set({ relayStatus: e }); });
     else {
@@ -2623,7 +2811,7 @@ export async function setupRelay(token: string): Promise<void> {
   } catch (e) {
     set({ relayStatus: err(e) });
   } finally {
-    set({ relayBusy: false });
+    set({ relayBusy: false, relaySigning: false });
   }
 }
 
@@ -2725,10 +2913,14 @@ export async function openAgent(handle: string | null) {
   set({ panelDiff: null, panelFile: null, panelCommand: null, panelCheck: null, panelHarness: null, panelAgent: handle, agentChat: a?.chat ? { id: a.chat, messages: [], live: null } : null, ...(handle && panelShown()) });
   if (a) lookedAt(a);
   if (a?.chat) {
-    await loadAgentChat(a.chat);
-    // Still working: show it live from now on (its finished steps are already saved in its chat).
-    if (['running', 'stopping'].includes(a.status) && get().agentChat?.id === a.chat) set(s => ({ agentChat: { ...s.agentChat!, live: freshLive() } }));
+    await followAgent(a);
   }
+}
+
+async function followAgent(a: AgentInfo) {
+  await loadAgentChat(a.chat!);
+  // Still working: show it live from now on (its finished steps are already saved in its chat).
+  if (['running', 'stopping'].includes(a.status) && get().agentChat?.id === a.chat) set(s => ({ agentChat: { ...s.agentChat!, live: s.agentChat!.live ?? freshLive() } }));
 }
 
 /** Its answer has been opened, so the panel lists it under Done. */
@@ -2750,11 +2942,47 @@ export async function stopAgents(handle: string | null) {
   try { await bridge.invoke('agents_cancel', { chat, handle }); } catch (e) { showNotice(err(e)); }
 }
 
+/** Writes to a subagent. False when it did not go out. */
+export async function writeToAgent(handle: string, text: string): Promise<boolean> {
+  const chat = get().chat;
+  if (!chat || !text.trim()) return false;
+  try { await bridge.invoke('agents_write', { chat, handle, text }); return true; } catch (e) { showNotice(err(e)); return false; }
+}
+export async function unwriteToAgent(handle: string, id: string) {
+  const chat = get().chat;
+  if (!chat) return;
+  try { await bridge.invoke('agents_unwrite', { chat, handle, id }); } catch (e) { showNotice(err(e)); }
+}
+
 /** Lets an interrupted or failed subagent go on. Only a click does this. */
 export async function goOnAgent(handle: string) {
   const chat = get().chat;
   if (!chat) return;
   try { await bridge.invoke('agents_go_on', { chat, handle }); } catch (e) { showNotice(err(e)); }
+}
+
+/** What a subagent changed in its own copy comes into the project, where the user can undo it. */
+export async function bringCopyBack(handle: string) {
+  const chat = get().chat;
+  if (!chat) return;
+  try {
+    if (await bridge.invoke('agents_bring_back', { chat, handle })) showNotice('Its changes clash with the project, so the subagent goes on and settles that first.');
+  } catch (e) { showNotice(err(e)); }
+}
+/** The same for the open chat, which worked in a copy because another chat worked in the folder. */
+export async function chatCopyBack(chat: string) {
+  try {
+    if (await bridge.invoke('chat_copy_back', { chat })) showNotice('Its changes clash with the project, so Gemini goes on and settles that first.');
+  } catch (e) { showNotice(err(e)); }
+}
+export async function dropChatCopy(chat: string) {
+  try { await bridge.invoke('chat_copy_drop', { chat }); } catch (e) { showNotice(err(e)); }
+}
+/** Deletes the copy with the changes in it. */
+export async function dropCopy(handle: string) {
+  const chat = get().chat;
+  if (!chat) return;
+  try { await bridge.invoke('agents_drop_copy', { chat, handle }); } catch (e) { showNotice(err(e)); }
 }
 
 export async function openProjectFolder(id: string, chat?: string) {
@@ -2786,6 +3014,101 @@ export function mentionInDraft(path: string) {
   addMention(path);
   set(s => ({ draft: `${s.draft}${s.draft && !/\s$/.test(s.draft) ? ' ' : ''}@${path} ` }));
   document.getElementById('prompt')?.focus();
+}
+
+/** How Gemini answers in the open chat, or in the new one being written. */
+export const styleOf = (s: State) => (findChat(s, s.chat) ? findChat(s, s.chat)!.style : s.core?.settings.answerStyle) ?? null;
+
+export async function loadStyles() {
+  const project = get().project;
+  try {
+    const styles = await bridge.invoke('styles_list', project ? { project } : {});
+    if (get().project === project) set({ styles });
+  } catch (e) { showNotice(err(e)); }
+}
+
+/** From its next message on. On the start page it counts for new chats, as the model does. */
+export async function setStyle(style: string | null) {
+  const s = get();
+  const chat = findChat(s, s.chat)?.id ?? null;
+  try {
+    await bridge.invoke('chat_style', { chat, style });
+    // A saved chat comes back by itself.
+    if (!chat) set(s => ({ core: s.core && { ...s.core, settings: { ...s.core.settings, answerStyle: style } } }));
+  } catch (e) { showNotice(err(e)); }
+}
+
+/** Told at once: what follows a send that waits is no longer guarded. */
+const isStyleCommand = (text: string) => /^\/style(?:\s|$)/i.test(text) && !get().prompts?.some(p => p.name === 'style');
+
+/** `/style short` picks a style, and `/style normal` none. */
+async function styleCommand(text: string) {
+  const named = text.trim().split(/\s+/)[1]?.toLowerCase();
+  await loadStyles();
+  const styles = get().styles ?? [];
+  if (named === 'normal' || styles.some(p => p.name === named)) {
+    await setStyle(named === 'normal' ? null : named!);
+    showNotice(named === 'normal' ? 'Gemini answers without a style from the next message on.' : `Gemini answers in the style ${styleName(named!)} from the next message on.`, true);
+  } else {
+    showNotice(`Type /style and one of these: normal, ${styles.map(p => p.name).join(', ')}.`);
+  }
+}
+
+/** `/btw` as Claude Code has it, `/side` as Codex does. */
+export function isAsideCommand(text: string) {
+  const name = /^\s*\/(btw|side)(?:\s|$)/i.exec(text)?.[1].toLowerCase();
+  return !!name && !get().prompts?.some(p => p.name === name);
+}
+
+/** What stands after the command is asked at once; the command alone opens the card. */
+async function asideCommand(text: string) {
+  const question = whole(text.trim().replace(/^\/\w+/, '').trim());
+  if (!get().chat) return showNotice('A side question is about a chat that has begun. Here you can just send it.');
+  if (!question) return openAside();
+  const chat = get().chat, draft = get().draft;
+  set({ draft: '' });
+  if (!await askAside(question) && get().chat === chat && !get().draft) set({ draft });
+}
+
+const putAside = (chat: string, aside: Aside, open: boolean) => set(s => {
+  const shown = s.asides[chat];
+  if (!shown && !open) return {};
+  const list = shown?.list ?? [], known = list.findIndex(a => a.id === aside.id);
+  // An answer may come before the question is confirmed.
+  const next = known < 0 ? [...list, aside].slice(-20) : open ? list : list.map(a => (a.id === aside.id ? aside : a));
+  return { asides: { ...s.asides, [chat]: { list: next, at: open ? next.length - 1 : Math.min(shown!.at, next.length - 1) } } };
+});
+
+/** Shows the chat's side questions, with the cursor where the next one is written. */
+export async function openAside() {
+  const chat = get().chat;
+  if (!chat) return;
+  try {
+    const list = await bridge.invoke('aside_list', { chat });
+    set(s => ({ asides: { ...s.asides, [chat]: { list, at: Math.max(0, list.length - 1) } }, ...(isAsideCommand(s.draft) ? { draft: '' } : {}) }));
+    requestAnimationFrame(() => document.getElementById('aside')?.focus());
+  } catch (e) { showNotice(err(e)); }
+}
+export function closeAside(chat: string) { set(s => ({ asides: { ...s.asides, [chat]: undefined } })); }
+export function showAside(chat: string, at: number) { set(s => (s.asides[chat]?.list[at] ? { asides: { ...s.asides, [chat]: { ...s.asides[chat]!, at } } } : {})); }
+export async function stopAside(chat: string, id: number) { try { await bridge.invoke('aside_stop', { chat, id }); } catch (e) { showNotice(err(e)); } }
+
+/** Asked with the model the chat is on. False when it did not go out: the words stay where they were written. */
+export async function askAside(question: string): Promise<boolean> {
+  const s = get(), chat = s.chat;
+  if (!chat || !question.trim()) return false;
+  try {
+    if (!s.asides[chat]) {
+      const list = await bridge.invoke('aside_list', { chat });
+      set(s => (s.asides[chat] ? {} : { asides: { ...s.asides, [chat]: { list, at: 0 } } }));
+    }
+    putAside(chat, await bridge.invoke('aside_ask', { chat, question, ...sendChoice(s.modes, s.choice) }), true);
+    return true;
+  } catch (e) {
+    if (!get().asides[chat]?.list.length) closeAside(chat);
+    showNotice(err(e));
+    return false;
+  }
 }
 
 export async function loadPrompts() {
@@ -2846,13 +3169,26 @@ export async function loadGit() {
   try {
     const git = await bridge.invoke('git_status', { project, ...(chat ? { chat } : {}) });
     if (read !== gitRead || get().project !== project || activeWorktreeChat() !== chat) return;
-    set({ git, gitError: '' });
     const changes = git.repo && git.uncommitted.length > 0;
-    const gitSuggest = changes ? await bridge.invoke('git_suggest_message', { project, ...(chat ? { chat } : {}) }).catch(() => '') : '';
-    if (read === gitRead && get().project === project && activeWorktreeChat() === chat) set({ gitSuggest });
+    set({ git, gitError: '', ...(!changes ? { gitSuggest: '' } : {}) });
+    // Only ask the core for a suggested commit message when the Changes tab is open; CommitBox requests it on mount.
+    if (changes && get().panelTab === 'changes') {
+      const gitSuggest = await bridge.invoke('git_suggest_message', { project, ...(chat ? { chat } : {}) }).catch(() => '');
+      if (read === gitRead && get().project === project && activeWorktreeChat() === chat) set({ gitSuggest });
+    }
   } catch (e) {
     if (read === gitRead && get().project === project && activeWorktreeChat() === chat) set({ git: null, gitError: err(e) });
   }
+}
+
+/** Lazily fetches a suggested commit message when the Changes tab opens. */
+export async function loadGitSuggest() {
+  const { project, git } = get();
+  const chat = activeWorktreeChat();
+  if (!project || !git?.repo || !git.uncommitted.length) return;
+  const read = gitRead;
+  const gitSuggest = await bridge.invoke('git_suggest_message', { project, ...(chat ? { chat } : {}) }).catch(() => '');
+  if (read === gitRead && get().project === project && activeWorktreeChat() === chat) set({ gitSuggest });
 }
 
 type GitWorkspace = { project: string; chat?: string };
@@ -2961,6 +3297,24 @@ export async function loadPulls(again = false) {
     // What was read before stays: a lost connection says nothing new about the pull request.
     if (read === pullsRead) set({ pullsError: err(e) });
   }
+}
+
+/** Several cards ask in the same moment, for the same ones: GitHub hears it once. */
+const standingsAt = new Map<string, number>();
+let standingsDue: PullLink[] = [];
+export function loadStandings(links: PullLink[]) {
+  const s = get(), over = (l: PullLink) => ['merged', 'closed'].includes(s.standings[pullKey(l)]?.state);
+  const due = links.filter(l => !over(l) && Date.now() - (standingsAt.get(pullKey(l)) ?? 0) >= PULLS_REST);
+  if (!s.github || !due.length) return;
+  if (!standingsDue.length) setTimeout(async () => {
+    const asked = standingsDue;
+    standingsDue = [];
+    // Without an answer the cards keep the number and the link.
+    const found = await bridge.invoke('pr_states', { links: asked }).catch(() => []);
+    if (found.length) set(s => ({ standings: { ...s.standings, ...Object.fromEntries(found.map(f => [pullKey(f), f])) } }));
+  }, 50);
+  for (const l of due) standingsAt.set(pullKey(l), Date.now());
+  standingsDue.push(...due);
 }
 
 export function showPulls(on: boolean) {
@@ -3107,13 +3461,15 @@ export async function reviewChanges(scope: GitScope = 'uncommitted') {
 }
 
 /** Prepares a focused single-finding fix prompt in the composer (leaving Plan mode for Ask first if needed). */
-export async function fixFinding(finding: ReviewFinding) {
+export const fixFinding = (finding: ReviewFinding) => fixFindings([finding]);
+/** The same for several findings at once. */
+export async function fixFindings(findings: ReviewFinding[]) {
   // A reply working in this chat keeps its mode.
   if (boxPerm(get()) === 'plan' && get().running !== get().chat) {
     await setPerm('ask');
   }
   // After what is already typed, and once however often it is pressed.
-  const { draft } = get(), fix = buildFixPrompt(finding);
+  const { draft } = get(), fix = findings.length === 1 ? buildFixPrompt(findings[0]) : buildFixAllPrompt(findings);
   if (!draft.includes(fix.trim())) setDraft(appendDraft(draft, fix));
   if (typeof document !== 'undefined') {
     const box = document.getElementById('prompt') as HTMLTextAreaElement | null;
@@ -3162,29 +3518,38 @@ export async function openCheck(id: string | null) {
 }
 
 // ---------- events from the core ----------
-const activeTurn = (p: { chat: string; turn: number }) => {
-  const s = get();
-  return s.running === p.chat && s.turn === p.turn && s.live != null;
-};
+type OfTurn = { chat: string; turn: number };
+const liveOf = (s: State, p: OfTurn): Live | null => (s.running === p.chat && s.turn === p.turn ? s.live : s.others[p.chat]?.turn === p.turn ? s.others[p.chat].live : null);
+const activeTurn = (p: OfTurn) => liveOf(get(), p) != null;
+/** Changes the reply of `p` where the window follows it. */
+function withTurn(s: State, p: OfTurn, change: (t: Turn) => Partial<Turn>): Partial<State> {
+  const live = liveOf(s, p);
+  if (!live) return {};
+  if (s.running === p.chat) return change({ turn: p.turn, turnPerm: s.turnPerm, live });
+  const now = s.others[p.chat];
+  return { others: { ...s.others, [p.chat]: { ...now, ...change(now) } } };
+}
+const withLive = (s: State, p: OfTurn, change: (live: Live) => Partial<Live>) => withTurn(s, p, t => ({ live: { ...t.live, ...change(t.live) } }));
 
-/** The newest turn this window has shown: turn numbers only go up. */
-let lastTurn = 0;
-useApp.subscribe(s => { if (s.turn != null && s.turn > lastTurn) lastTurn = s.turn; });
+/** The turns this window has shown: a late event of one that ended does not bring it back. */
+const shownTurns = new Set<number>();
+useApp.subscribe(s => { if (s.turn != null) shownTurns.add(s.turn); for (const t of Object.values(s.others)) shownTurns.add(t.turn); });
 /** A reply that runs in the core and that this window does not know: the window was reloaded, or rebuilt after a
  *  crash. It takes the reply up as saved so far, so it shows as running and can be stopped again. */
 async function takeUpTurn(chat: string, turn: number) {
   // `queued`: a message is on its way, and this may be its own turn.
-  if (queued || get().running !== null || turn <= lastTurn || !get().chats.some(c => c.id === chat)) return;
-  lastTurn = turn;
+  if (queued || worksIn(get(), chat) || shownTurns.has(turn) || !get().chats.some(c => c.id === chat)) return;
+  shownTurns.add(turn);
   const pending: (() => void)[] = (queued = []);
   const saved = await bridge.invoke('chat_get', { id: chat }).catch(() => null);
   const reply = saved?.messages.at(-1), ask = saved?.asks?.find(a => a.turn === turn && !a.detached)?.ask;
-  if (reply?.role === 'gemini' && !reply.done && get().running === null) {
-    set({
-      running: chat, turn, turnPerm: reply.receipt?.mode ?? null, ...(get().chat === chat ? { messages: saved!.messages, messagesOf: chat } : {}),
-      live: { blocks: Array.isArray(reply.blocks) ? reply.blocks : [], status: 'Working', tools: reply.tools ?? [], segments: reply.segments ?? null, started: reply.time ?? 0, heard: Date.now(),
-        ask: ask ? shownAsk(ask) : null },
-    });
+  if (reply?.role === 'gemini' && !reply.done && !worksIn(get(), chat)) {
+    set(s => ({
+      ...turnStarts(s, chat, { turn, turnPerm: reply.receipt?.mode ?? null,
+        live: { blocks: Array.isArray(reply.blocks) ? reply.blocks : [], status: 'Working', tools: reply.tools ?? [], segments: reply.segments ?? null, started: reply.time ?? 0, heard: Date.now(),
+          ask: ask ? shownAsk(ask) : null } }),
+      ...(s.chat === chat ? { messages: saved!.messages, messagesOf: chat } : {}),
+    }));
   }
   if (queued === pending) queued = null;
   for (const event of pending) event();
@@ -3215,6 +3580,7 @@ export function listenToCore() {
   // Subscribe first, then collect a chat a notification asked for while the UI was loading.
   void Promise.resolve(bridge.listen('open-chat', ({ chat }) => void openChatFromNotice(chat)))
     .then(() => bridge.invoke('take_open_chat')).then(c => { if (c) void openChatFromNotice(c); }, () => {});
+  void bridge.listen('relay-signed-in', () => set({ relaySigning: false, relayStatus: SETTING_UP }));
   // Subscribe first, then read: an update finished between an earlier read and the subscription
   // would otherwise never reach the UI.
   void Promise.resolve(bridge.listen('relay-info', info => { relayEvents++; set(info); })).then(() => {
@@ -3238,6 +3604,8 @@ export function listenToCore() {
     set({ conn });
     if (conn === 'connected' && !get().modes) void loadModes();
   });
+  // Leading-edge + trailing rAF coalescing for rapid streaming `chat` chunks: the first chunk in a
+  // chat.rs already coalesces live stream frames to ~30 Hz before emitting over IPC.
   onTurn('chat', async p => {
     if (agentTurn(p.chat)) {
       if (p.done) void loadAgentChat(p.chat);
@@ -3254,14 +3622,14 @@ export function listenToCore() {
       return;
     }
     if (p.done) {
+      dropChatCache(p.chat);
       // The saved reply replaces the live one in one step, so the reply never flashes empty
       // ("interrupted") in between. No new turn can start meanwhile: Send stops while one runs.
-      const end = { running: null, turn: null, turnPerm: null, live: null };
       if (get().chat === p.chat) {
         // A queued message may already have started the next turn: only this turn's end clears it.
-        try { await loadMessages(p.chat, () => (get().turn === p.turn ? end : {})); } catch (e) { if (get().chat === p.chat) showNotice(err(e)); }
+        try { await loadMessages(p.chat, () => turnEnds(get(), p.chat, p.turn)); } catch (e) { if (get().chat === p.chat) showNotice(err(e)); }
       }
-      if (get().turn === p.turn) set(end);
+      set(s => turnEnds(s, p.chat, p.turn));
       void refresh();
       void loadGit();
       // A model-list read skipped during the reply (the engine was busy) is made now.
@@ -3269,10 +3637,9 @@ export function listenToCore() {
       void onGoalTurnFinished(p.chat, p.turn);
       return;
     }
-    const live = get().live!;
     // Transport changes never clear partial text or count as new reply content.
-    if (p.reconnecting != null) set({ live: { ...live, reconnecting: p.reconnecting } });
-    else set({ live: { ...live, blocks: share(live.blocks, p.blocks ?? []), status: p.status || live.status, segments: share(live.segments, p.segments ?? null), thought: p.thought ?? null, heard: p.status === 'Thinking' && live.status === 'Thinking' ? live.heard : Date.now() } });
+    set(s => withLive(s, p, live => (p.reconnecting != null ? { reconnecting: p.reconnecting }
+      : { blocks: share(live.blocks, p.blocks ?? []), status: p.status || live.status, segments: share(live.segments, p.segments ?? null), thought: p.thought ?? null, heard: p.status === 'Thinking' && live.status === 'Thinking' ? live.heard : Date.now() })));
   });
   onTurn('chat-approval', p => {
     if (p.detached) {
@@ -3280,7 +3647,7 @@ export function listenToCore() {
       setAsks(p.chat, now => {
         const before = now.find(a => a.turn === p.turn), rest = now.filter(a => a !== before);
         // Gemini's call ended while the user was at it: a reason being written goes along.
-        const live = get().live?.ask;
+        const live = (get().running === p.chat ? get().live : get().others[p.chat]?.live)?.ask;
         return p.ask ? [...rest, { ...shownAsk(p.ask, before ?? live), turn: p.turn }] : rest;
       });
       if (p.ask) set(s => (s.chat === p.chat ? { toBottom: s.toBottom + 1 } : {}));
@@ -3288,14 +3655,15 @@ export function listenToCore() {
     }
     if (!activeTurn(p)) return;
     const { ask } = p;
-    set(s => ({ live: { ...s.live!, ask: ask && shownAsk(ask, s.live!.ask), heard: Date.now() }, toBottom: s.chat === p.chat && ask ? s.toBottom + 1 : s.toBottom }));
+    set(s => ({ ...withLive(s, p, live => ({ ask: ask && shownAsk(ask, live.ask), heard: Date.now() })), toBottom: s.chat === p.chat && ask ? s.toBottom + 1 : s.toBottom }));
   });
   onTurn('chat-tool', async p => {
     if (agentTurn(p.chat)) {
       set(s => { const live = s.agentChat!.live ?? freshLive(); return { agentChat: { ...s.agentChat!, live: { ...live, tools: [...live.tools, p.tool], segments: p.segments ?? live.segments, thought: null } } }; });
     } else if (activeTurn(p)) {
       // The split as of this step: the line before it folds now, not when Gemini next writes.
-      set(s => ({ live: { ...s.live!, tools: [...s.live!.tools, p.tool], segments: share(s.live!.segments, p.segments ?? s.live!.segments), thought: null, heard: Date.now() } }));
+      set(s => ({ ...withLive(s, p, live => ({ tools: [...live.tools, p.tool], segments: share(live.segments, p.segments ?? live.segments), thought: null, heard: Date.now() })),
+        ...(p.tool.steered?.length && s.chat === p.chat ? { pendingBangs: bangsTold(s.pendingBangs) } : {}) }));
     } else if (get().chat === p.chat) {
       try { await loadMessages(p.chat); } catch (e) { if (get().chat === p.chat) showNotice(err(e)); }
     }
@@ -3307,30 +3675,40 @@ export function listenToCore() {
     // The open chat moved to another project: the view goes with it.
     const moved = summary?.id === get().chat && !!summary.project && summary.project !== get().project;
     if (moved) selectProject(summary.project);
+    // Apply in-place updates immediately when the chat is already in the active list and stays unarchived.
+    const existing = summary?.id ? get().chats.find(c => c.id === summary.id) : undefined;
+    if (existing && !summary.archived && !existing.archived) {
+      set(s => ({ chats: s.chats.map(c => (c.id === summary.id ? { ...c, ...summary } : c)) }));
+      if (summary.id === get().chat && (moved || activeWorktreeChat() !== prevWt)) void loadGit();
+      return;
+    }
     void readLists().then(() => {
       if (summary?.id === get().chat && (moved || activeWorktreeChat() !== prevWt)) void loadGit();
     });
   });
   bridge.listen('account-limit', offer => {
-    if (get().turn !== offer.turn || !get().live) return;
-    set(s => ({ live: { ...s.live!, offer: { ...offer, due: Date.now() + 120_000 } }, toBottom: s.chat === offer.chat ? s.toBottom + 1 : s.toBottom }));
+    if (!activeTurn(offer)) return;
+    set(s => ({ ...withLive(s, offer, () => ({ offer: { ...offer, due: Date.now() + 120_000 } })), toBottom: s.chat === offer.chat ? s.toBottom + 1 : s.toBottom }));
   });
   bridge.listen('account-continued', p => {
-    if (get().turn !== p.turn || !get().live) return;
-    set(s => ({ live: { ...s.live!, offer: null, note: p.note, heard: Date.now() } }));
+    set(s => withLive(s, p, () => ({ offer: null, note: p.note, heard: Date.now() })));
   });
   bridge.listen('agent', ({ parent, agent }) => {
     if (get().chat !== parent) return;
+    const before = get().agents.find(a => a.handle === agent.handle);
     set(s => {
       const i = s.agents.findIndex(a => a.handle === agent.handle);
       // The event omits the subagent's chat; keep the one already known.
-      const agents = i < 0 ? [...s.agents, agent] : s.agents.map((a, j) => (j === i ? { ...a, ...agent, waiting: agent.waiting, paused: agent.paused, looked: agent.looked, error: agent.error, chat: agent.chat ?? a.chat } : a));
+      const agents = i < 0 ? [...s.agents, agent] : s.agents.map((a, j) => (j === i ? { ...a, ...agent, waiting: agent.waiting, paused: agent.paused, looked: agent.looked, error: agent.error, said: agent.said, copy: agent.copy, chat: agent.chat ?? a.chat } : a));
       return { agents };
     });
     // A subagent shown in the panel that just started has a chat now: read it.
     if (get().panelAgent !== agent.handle) return;
-    if (!get().agents.find(a => a.handle === agent.handle)?.chat) void loadAgents(parent).then(() => openAgent(agent.handle));
-    else lookedAt(agent);
+    const now = get().agents.find(a => a.handle === agent.handle)!;
+    if (!now.chat) return void loadAgents(parent).then(() => openAgent(agent.handle));
+    lookedAt(agent);
+    // It goes on in a new turn: read what that starts with.
+    if (now.status === 'running' && before?.status !== 'running') void followAgent(now);
   });
   // The thread says so from the list itself (Thread.tsx `AgentsLeft`): read it again, so none is missed.
   bridge.listen('chat-agents-left', p => { if (get().chat === p.chat) void loadAgents(p.chat); });
@@ -3422,7 +3800,7 @@ export function listenToCore() {
       });
     }
     if (p.wake) { woke = p; goalTakesWake(); }
-    set({ running: p.chat, turn: p.turn, live: { blocks: [], status: 'Sending', tools: [], segments: null, started: Date.now(), heard: Date.now() }, turnPerm: p.permission });
+    set(s => turnStarts(s, p.chat, freshTurn(p.turn, p.permission)));
     if (get().chat === p.chat) {
       try { await loadMessages(p.chat); } catch (e) { showNotice(err(e)); }
       set(s => ({ toBottom: s.toBottom + 1 }));
@@ -3431,24 +3809,34 @@ export function listenToCore() {
   });
   // An approved plan switched the running turn's mode: the user's choice in that chat, not in another one.
   onTurn('chat-permission', p => {
-    if (get().running !== p.chat || get().turn !== p.turn) return;
-    set({ turnPerm: p.permission });
+    if (!activeTurn(p)) return;
+    set(s => withTurn(s, p, () => ({ turnPerm: p.permission })));
     choosePerm(p.chat, p.permission);
   });
   bridge.listen('permission-rules-changed', () => {
     if (get().permissionRules) void loadPermissionRules();
   });
   bridge.listen('chat-made', p => {
+    dropChatCache(p.chat);
     const add = (messages: Message[]) => messages.map(m => m.id === p.reply ? { ...m, made: p.files } : m);
     if (get().agentChat?.id === p.chat) set(s => ({ agentChat: { ...s.agentChat!, messages: add(s.agentChat!.messages) } }));
     if (get().chat === p.chat) set(s => ({ messages: add(s.messages) }));
   });
+  bridge.listen('chat-check', p => {
+    dropChatCache(p.chat);
+    if (get().chat !== p.chat) return;
+    checkEvents.set(p.reply, p);
+    set(s => ({ messages: s.messages.map(m => (m.id === p.reply ? { ...m, auto_check: p.check ?? undefined } : m)) }));
+  });
+  bridge.listen('aside', p => putAside(p.chat, p.aside, false));
   bridge.listen('chat-undone', p => {
+    dropChatCache(p.chat);
     const mark = (messages: Message[]) => messages.map(m => (m.id && (m.undone || p.replies[m.id]) ? { ...m, undone: p.replies[m.id] } : m));
     if (get().agentChat?.id === p.chat) set(s => ({ agentChat: { ...s.agentChat!, messages: mark(s.agentChat!.messages) } }));
     if (get().chat === p.chat) set(s => ({ messages: mark(s.messages) }));
   });
   bridge.listen('chat-tool-updated', p => {
+    dropChatCache(p.chat);
     const id = p.tool.research?.id;
     // A list of subagents the user decided about (agents/proposal.rs) goes by its request.
     const list = p.tool.name === 'propose_agents' ? p.tool.requestId : undefined;
@@ -3464,6 +3852,7 @@ export function listenToCore() {
     if (p.tool.saved || (p.waited && p.tool.ok)) { void loadCheckpoints(p.chat); void loadGit(); }
   });
   bridge.listen('chat-rewound', p => {
+    dropChatCache(p.chat);
     if (get().chat === p.chat) {
       void loadMessages(p.chat);
       void loadGit();
@@ -3501,7 +3890,14 @@ export async function start() {
   void refreshUsage();
   void loadCoreSettings();
   void loadAccounts();
-  void loadArchived().then(refresh);
+  // Prune a saved chat ID that disappeared from both active and archived lists without an extra state_get.
+  void loadArchived().then(() => {
+    const s = get();
+    if (s.chat && !s.chats.some(c => c.id === s.chat) && s.archived && !s.archived.some(c => c.id === s.chat)) {
+      dropChatCache(s.chat);
+      set({ chat: null, messages: [], messagesOf: null, context: null, perm: null });
+    }
+  });
   await refresh();
   // Starting on a new chat applies the mode for new chats too.
   await selectChat(get().chat);
@@ -3541,7 +3937,7 @@ export async function openHarnessStart(chatId = get().chat, project = get().proj
     const messages = chatId === get().chat ? get().messages : (await bridge.invoke('chat_get', { id: chatId }).catch(() => null))?.messages ?? [];
     task = harnessTask(messages);
   }
-  set({ harnessDialog: { project, chat: chatId, task: task || get().draft.trim() }, palette: false });
+  set({ harnessDialog: { project, chat: chatId, task: task || whole(get().draft.trim()) }, palette: false });
 }
 export function closeHarnessStart() { set({ harnessDialog: null }); }
 

@@ -39,6 +39,7 @@ pub struct Status {
 #[derive(Default)]
 struct Context {
     text: String,
+    parts: Vec<Part>,
     included: Vec<Included>,
     status: Status,
 }
@@ -53,6 +54,24 @@ impl Context {
     }
 
     fn section(&mut self, header: &str, body: &str) -> usize {
+        let from = self.text.len();
+        let bytes = self.add_section(header, body);
+        if bytes != 0 {
+            let shown = &self.text[from..];
+            match self.parts.last_mut() {
+                // More of the part before, as the note that a file was cut.
+                Some(part) if header.is_empty() => part.shown.push_str(shown),
+                _ => self.parts.push(Part {
+                    name: header.trim_end_matches(":\n").to_owned(),
+                    shown: shown.to_owned(),
+                    all: body.to_owned(),
+                }),
+            }
+        }
+        bytes
+    }
+
+    fn add_section(&mut self, header: &str, body: &str) -> usize {
         if body.is_empty() {
             return 0;
         }
@@ -402,11 +421,66 @@ fn skill(
     Err("Skill was not found.".into())
 }
 
+#[derive(Clone)]
 struct Rule {
     path: PathBuf,
     body: String,
-    paths: Option<GlobSet>,
+    paths: Option<std::sync::Arc<GlobSet>>,
     bytes: usize,
+}
+
+type RuleStamp = Vec<(PathBuf, Option<std::time::SystemTime>, u64)>;
+type RulesCacheMap = std::collections::HashMap<PathBuf, (RuleStamp, Vec<Rule>)>;
+
+static RULES_CACHE: std::sync::LazyLock<std::sync::Mutex<RulesCacheMap>> =
+    std::sync::LazyLock::new(Default::default);
+const RULES_CACHE_CAP: usize = 32;
+
+fn rules_dir_stamp(dir: &Path) -> Option<RuleStamp> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut stamp = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "md") {
+            let meta = std::fs::symlink_metadata(&path).ok();
+            stamp.push((
+                path,
+                meta.as_ref().and_then(|m| m.modified().ok()),
+                meta.as_ref().map_or(0, |m| m.len()),
+            ));
+        }
+    }
+    stamp.sort_by(|a, b| a.0.cmp(&b.0));
+    Some(stamp)
+}
+
+/// Cached rule reader for hot per-tool-call path matching: avoids re-reading `.md` files and
+/// recompiling `GlobSet`s on every `read_file`/`edit_file`/`grep_search`.
+fn read_rules_cached(source: &Source) -> Vec<Rule> {
+    let Ok(rules_dir) = source.target(Path::new("rules")) else {
+        return vec![];
+    };
+    let Some(stamp) = rules_dir_stamp(&rules_dir) else {
+        return vec![];
+    };
+    if stamp.is_empty() {
+        return vec![];
+    }
+    if let Ok(cache) = RULES_CACHE.lock() {
+        if let Some((cached_stamp, rules)) = cache.get(&rules_dir) {
+            if *cached_stamp == stamp {
+                return rules.clone();
+            }
+        }
+    }
+    let rules = read_rules(source, &mut Context::default());
+    if let Ok(mut cache) = RULES_CACHE.lock() {
+        if cache.len() >= RULES_CACHE_CAP && !cache.contains_key(&rules_dir) {
+            cache.clear();
+        }
+        cache.insert(rules_dir, (stamp, rules.clone()));
+    }
+    rules
 }
 
 fn read_rules(source: &Source, ctx: &mut Context) -> Vec<Rule> {
@@ -438,11 +512,11 @@ fn read_rules(source: &Source, ctx: &mut Context) -> Vec<Rule> {
                             .map_err(|_| "Rule has an invalid path glob.")?;
                         globs.add(glob);
                     }
-                    paths = Some(
+                    paths = Some(std::sync::Arc::new(
                         globs
                             .build()
                             .map_err(|_| "Rule paths could not be compiled.")?,
-                    );
+                    ));
                 }
                 Ok(Rule {
                     path: path.clone(),
@@ -595,6 +669,10 @@ fn build(
                     } else {
                         0
                     };
+                    if let Some(part) = ctx.parts.last_mut().filter(|_| bytes != 0) {
+                        part.name = memory::part(scope).into();
+                        part.all.clone_from(&file.text);
+                    }
                     ctx.record(scope, &path, file.text.len(), bytes != 0);
                 }
                 Ok(None) => (),
@@ -652,31 +730,51 @@ fn build(
     ctx
 }
 
+/// Instructions, rules, lists and notes of a project, each as the first message of a conversation has it.
+pub(crate) struct Part {
+    pub name: String,
+    pub shown: String,
+    /// The whole text behind it: of notes, the ones left out too.
+    pub all: String,
+}
+
+/// What a new conversation of this project would get now (chat/noticed.rs).
+pub(crate) fn parts(root: &Path, project: &store::Project, agents: bool, style: Option<&str>) -> Vec<Part> {
+    current(root, project, agents, style).parts
+}
+
+/// `style`: the name of the answer style of the chat.
+fn current(root: &Path, project: &store::Project, agents: bool, style: Option<&str>) -> Context {
+    let mut ctx = build(Source::global().map(Some), Some((root, &project.id, project.instructions_enabled)), agents, false);
+    if let Some(name) = &project.auto_check {
+        ctx.section("Automatic check:\n", &format!("After a reply that changed files, the app itself runs the named action {name} and sends you its output when it fails. Leave that run to the app: do not run {name} at the end of your work, only when you need its result on the way."));
+    }
+    if let Some(text) = style.and_then(|name| crate::prompts::style(name, Source::global().ok().as_ref(), Some(&Source::project(root)), project.instructions_enabled)) {
+        ctx.section("Answer style:\n", text.trim());
+    }
+    ctx
+}
+
 pub fn first_message(
     root: &Path,
     project: &store::Project,
     agents: bool,
-) -> (String, Vec<Included>) {
-    let ctx = build(
-        Source::global().map(Some),
-        Some((root, &project.id, project.instructions_enabled)),
-        agents,
-        false,
-    );
-    let aliases: Vec<_> = project.context_folders.iter()
-        .map(|folder| folder.name.as_str())
-        .filter(|alias| store::valid_context_folder_name(alias))
-        .map(|alias| format!("`{alias}`"))
-        .collect();
+    style: Option<&str>,
+) -> (String, Vec<Included>, Vec<Part>) {
+    let ctx = current(root, project, agents, style);
+    let named = |write: bool| project.context_folders.iter()
+        .filter(|folder| folder.write == write && store::valid_context_folder_name(&folder.name))
+        .map(|folder| format!("`{}`", folder.name)).collect::<Vec<_>>().join(", ");
+    let (closed, open) = (named(false), named(true));
     let mut message = crate::prompt::system_for(project, agents);
-    if !aliases.is_empty() {
-        message.push_str(&format!(
-            "\nRead-only context folders: {}. Pass a folder alias as context_folder to list_files, read_file, glob, grep_search or read_many_files. Use list_context_folders to see the current aliases.\n",
-            aliases.join(", ")
-        ));
+    if !closed.is_empty() || !open.is_empty() {
+        message.push('\n');
+        if !closed.is_empty() { message.push_str(&format!("Read-only context folders: {closed}. ")); }
+        if !open.is_empty() { message.push_str(&format!("Other folders you may also change when the task needs it: {open}. For those, edit_file, write_file and exec_command take context_folder too. ")); }
+        message.push_str("Pass a folder alias as context_folder to list_files, read_file, glob, grep_search or read_many_files. Use list_context_folders to see the current aliases.\n");
     }
     message.push_str(&ctx.text);
-    (message, ctx.included)
+    (message, ctx.included, ctx.parts)
 }
 
 /// The first message of a Harness² run chat. A task run tests its candidate Progravity prompt,
@@ -720,7 +818,10 @@ pub fn with_path_context(owner: &str, root: &Path, name: &str, args: &Value, res
         name,
         "read_file"
             | "edit_file"
+            | "edit_many_files"
             | "write_file"
+            | "delete_file"
+            | "move_file"
             | "list_files"
             | "glob"
             | "grep_search"
@@ -755,7 +856,7 @@ fn path_context(
         |path: &str| PathBuf::from(path.trim_start_matches(['/', '\\']).replace('\\', "/"));
     let mut paths = Vec::new();
     let mut dirs = Vec::new();
-    for key in ["path", "dir_path"] {
+    for key in ["path", "dir_path", "from", "to"] {
         if let Some(path) = args[key].as_str() {
             let path = normalize(path);
             if name == "list_files" || key == "dir_path" {
@@ -764,7 +865,10 @@ fn path_context(
             paths.push(path);
         }
     }
-    for key in ["files", "matches"] {
+    if let Some(files) = args["files"].as_array() {
+        paths.extend(files.iter().filter_map(|v| v["path"].as_str()).map(normalize));
+    }
+    for key in ["files", "matches", "counts"] {
         paths.extend(
             result[key]
                 .as_array()
@@ -809,43 +913,45 @@ fn path_context(
         .collect::<Vec<_>>();
     nested.sort_unstable();
     nested.dedup();
-    let ignores = super::ignores::load(root, home, true, |_, _, _, _| ());
-    let files = InstructionFiles {
-        root,
-        base: Path::new(""),
-        ignores: &ignores,
-        global: false,
-    };
-    for dir in nested.into_iter().filter(|_| enabled).take(256) {
-        let path = dir.join(GLOBAL);
-        let key = format!(
-            "nested:{}",
-            path.to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase()
-        );
-        if seen.contains(&key) {
-            continue;
-        }
-        if let Ok(Some(file)) = files.read_nested(&path) {
-            let body = if file.truncated {
-                format!("{}\n[Instruction file truncated at 32 KiB.]", file.text)
-            } else {
-                file.text
-            };
-            add(
-                key,
-                format!(
-                    "Instructions for {}/ (AGENTS.md):\n",
-                    dir.to_string_lossy().replace('\\', "/")
-                ),
-                &body,
+    if enabled && !nested.is_empty() {
+        let ignores = ProjectIgnores::new_with_home(root, home);
+        let files = InstructionFiles {
+            root,
+            base: Path::new(""),
+            ignores: &ignores,
+            global: false,
+        };
+        for dir in nested.into_iter().take(256) {
+            let path = dir.join(GLOBAL);
+            let key = format!(
+                "nested:{}",
+                path.to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase()
             );
+            if seen.contains(&key) {
+                continue;
+            }
+            if let Ok(Some(file)) = files.read_nested(&path) {
+                let body = if file.truncated {
+                    format!("{}\n[Instruction file truncated at 32 KiB.]", file.text)
+                } else {
+                    file.text
+                };
+                add(
+                    key,
+                    format!(
+                        "Instructions for {}/ (AGENTS.md):\n",
+                        dir.to_string_lossy().replace('\\', "/")
+                    ),
+                    &body,
+                );
+            }
         }
     }
     let local = enabled.then(|| Source::project(root));
     for source in home.into_iter().chain(local.as_ref()) {
-        for rule in read_rules(source, &mut Context::default()) {
+        for rule in read_rules_cached(source) {
             if rule
                 .paths
                 .is_some_and(|globs| paths.iter().any(|path| globs.is_match(path)))
@@ -896,7 +1002,7 @@ mod tests {
         let root = fixture.0.join("chat").join("checkout");
         let project = store::Project {
             id: "P1".into(), name: "p".into(), path: root.to_string_lossy().into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, approved_configs: Default::default(), plain: false,
+            context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, auto_check: None, type_errors: None, declined_notes: Vec::new(), approved_configs: Default::default(), plain: false,
         };
         let (shipped, _) = harness_message(&root, &project).unwrap();
         assert!(shipped.starts_with(&crate::prompt::system("p", false)));

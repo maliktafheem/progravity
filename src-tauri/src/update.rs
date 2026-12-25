@@ -55,6 +55,16 @@ impl State {
         Ok(self.status.clone())
     }
 
+    /// Takes in what a check found, and returns why it failed.
+    fn settled(&mut self, found: Result<Option<Update>, &'static str>) -> Option<&'static str> {
+        let earlier = self.candidate.take();
+        let known = earlier.as_ref().map(|update| update.version.clone());
+        let (candidate, error) = settle(found, earlier);
+        if candidate.as_ref().map(|update| &update.version) != known.as_ref() { self.downloaded = None; }
+        self.candidate = candidate;
+        error
+    }
+
     fn publish(&mut self, app: &AppHandle, status: Status) {
         if self.status != status {
             self.status = status;
@@ -92,11 +102,6 @@ pub fn update_notes(text: String) -> serde_json::Value { crate::gemini::blocks::
 
 #[tauri::command]
 pub async fn update_check(app: AppHandle) -> Result<Status, &'static str> {
-    run_check(&app).await.map(|(status, _)| status)
-}
-
-/// Check now. The second value says whether the check itself worked.
-async fn run_check(app: &AppHandle) -> Result<(Status, bool), &'static str> {
     let updater = app.state::<Updater>();
     {
         let mut state = updater.0.lock().unwrap();
@@ -104,25 +109,43 @@ async fn run_check(app: &AppHandle) -> Result<(Status, bool), &'static str> {
         let checking = state.begin_check()?;
         let _ = app.emit_to("main", "update-status", checking);
     }
-    let started = std::time::Instant::now();
-    let found = check(app).await;
-    if let Err(reason) = &found {
-        crate::gemini::hollow::append_hollow_log(&format!("update check failed={reason} ms={}", started.elapsed().as_millis()));
-    }
+    let found = check(&app).await;
+    if let Err(reason) = &found { failed(reason); }
     let mut state = updater.0.lock().unwrap();
-    let earlier = state.candidate.take();
-    let known = earlier.as_ref().map(|update| update.version.clone());
-    let (candidate, error) = settle(found, earlier);
-    if candidate.as_ref().map(|update| &update.version) != known.as_ref() { state.downloaded = None; }
-    let status = match (&candidate, error) {
-        (Some(update), None) => { crate::log::add("update: available".into()); Status::available(update) }
-        (Some(update), Some(reason)) => { failed(reason); Status::available(update) }
-        (None, None) => { crate::log::add("update: current".into()); Status::Current }
-        (None, Some(reason)) => failed(reason),
+    let error = state.settled(found);
+    let status = match (&state.candidate, error) {
+        (Some(update), _) => Status::available(update),
+        (None, None) => Status::Current,
+        (None, Some(reason)) => Status::Failed { reason },
     };
-    state.candidate = candidate;
-    state.publish(app, status.clone());
-    Ok((status, error.is_none()))
+    state.publish(&app, status.clone());
+    Ok(status)
+}
+
+/// A check the app makes by itself. It never shows as one, so an update that is offered stays in view meanwhile, and a
+/// failure changes only a status that had nothing better to say. Returns the check's own result and a version that is
+/// news: found now, and not by an earlier check.
+async fn check_quietly(app: &AppHandle) -> (Result<(), &'static str>, Option<String>) {
+    let updater = app.state::<Updater>();
+    let found = check(app).await;
+    let mut state = updater.0.lock().unwrap();
+    // The user started a check or the installation meanwhile: theirs counts.
+    if state.status.in_progress() { return (Ok(()), None); }
+    let known = state.candidate.as_ref().map(|update| update.version.clone());
+    let error = state.settled(found);
+    let version = state.candidate.as_ref().map(|update| update.version.clone());
+    let status = after_quiet(&state.status, state.candidate.as_ref().map(Status::available), error);
+    state.publish(app, status);
+    (error.map_or(Ok(()), Err), version.filter(|v| known.as_ref() != Some(v)))
+}
+
+fn after_quiet(now: &Status, available: Option<Status>, error: Option<&'static str>) -> Status {
+    match (available, error) {
+        (Some(available), _) => available,
+        (None, None) => Status::Current,
+        (None, Some(reason)) if matches!(now, Status::Idle | Status::Failed { .. }) => Status::Failed { reason },
+        (None, Some(_)) => now.clone(),
+    }
 }
 
 async fn check(app: &AppHandle) -> Result<Option<Update>, &'static str> {
@@ -227,9 +250,17 @@ async fn download_and_install(app: &AppHandle, updater: &Updater, mut update: Up
         // that process need not inherit our environment. Forward only this internal argument.
         .restart_after_install(false)
         .installer_args(["/R".into(), "/ARGS".into(), format!("{BROWSER_ARG}{browser}")])
-        // NSIS needs the helper executable released. Leave windows and staged attachments
-        // usable if Windows refuses to launch the installer.
-        .on_before_exit(crate::tunnel::stop)
+        // NSIS needs the helper executable released and all state/sessions cleanly closed.
+        .on_before_exit(|| {
+            crate::store::close();
+            crate::terminal::close_all();
+            crate::mcp_client::shutdown_all();
+            #[cfg(windows)]
+            crate::local_bridge::shutdown();
+            crate::awake::exit();
+            crate::attach::cleanup();
+            crate::tunnel::stop();
+        })
         .build().map_err(error_reason)?
         .restore_update(update.raw_json).map_err(error_reason)?.ok_or("no_update")?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -246,8 +277,9 @@ async fn download_and_install(app: &AppHandle, updater: &Updater, mut update: Up
         }
         crate::log::add("update: launching installer".into());
         let result = update.install(bytes).map_err(error_reason);
-        // The plugin exits on success. If Windows refused the handoff, clear the staging area now.
-        if clear_cache(&directory).is_err() { crate::log::add("update: cache cleanup failed".into()); }
+        // The plugin exits on success. If Windows refused the handoff, clear the staged files
+        // while keeping the directory itself because tempfile::env::override_temp_dir points here.
+        if clear_cache_contents(&directory).is_err() { crate::log::add("update: cache cleanup failed".into()); }
         result
     }).await.map_err(|_| "unknown")?
 }
@@ -268,6 +300,23 @@ fn clear_cache(directory: &Path) -> Result<(), &'static str> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         _ => Err("installer"),
     }
+}
+
+fn clear_cache_contents(directory: &Path) -> Result<(), &'static str> {
+    let meta = directory.symlink_metadata().map_err(|_| "installer")?;
+    if !meta.is_dir() { return Err("installer"); }
+    crate::tools::check_link(directory, &meta).map_err(|_| "installer")?;
+    for entry in fs::read_dir(directory).map_err(|_| "installer")? {
+        let entry = entry.map_err(|_| "installer")?;
+        let path = entry.path();
+        let meta = path.symlink_metadata().map_err(|_| "installer")?;
+        if meta.is_dir() && crate::tools::check_link(&path, &meta).is_ok() {
+            fs::remove_dir_all(&path).map_err(|_| "installer")?;
+        } else {
+            fs::remove_file(&path).map_err(|_| "installer")?;
+        }
+    }
+    Ok(())
 }
 
 pub fn schedule_cleanup() {
@@ -301,26 +350,52 @@ fn failed(reason: &'static str) -> Status {
     Status::Failed { reason }
 }
 
-/// How long the next automatic check waits: a day, or less after a failed one, since the Wi-Fi may only
-/// come up after the app started. `failures` counts the failed checks in a row.
-#[cfg(any(test, not(debug_assertions)))]
-fn next_check(failures: &mut usize, worked: bool) -> Duration {
-    const AGAIN: [u64; 3] = [5, 30, 120];
-    let again = if worked { None } else { AGAIN.get(*failures) };
-    *failures = if again.is_some() { *failures + 1 } else { 0 };
-    Duration::from_secs(again.map_or(24 * 60, |minutes| *minutes) * 60)
+/// The app looks for a new version this often while it runs. A check reads one small file from GitHub's download
+/// servers. It has no push, so this is how soon after a release the user hears of it.
+const EVERY: u64 = 15 * 60 * 1000;
+/// Sooner when the user comes back to the window, and after a failed check, since the Wi-Fi may only come up later.
+const SOON: u64 = 5 * 60 * 1000;
+
+/// Whether an automatic check is due, by the clock: the computer may have slept since the last one.
+fn due(last: Option<(u64, bool)>, came_back: bool, now: u64) -> bool {
+    let Some((at, worked)) = last else { return true };
+    now < at || now - at >= if came_back || !worked { SOON } else { EVERY }
 }
 
-#[cfg(not(debug_assertions))]
+static CAME_BACK: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// The user came back to the window.
+pub fn came_back() { CAME_BACK.notify_one(); }
+
+/// Release builds only: a development build is no release that an update could follow.
 pub fn schedule(app: AppHandle) {
+    if cfg!(debug_assertions) { return; }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
         // Before the first run's Continue nothing reaches the internet.
         while !crate::api::settings().privacy_accepted { tokio::time::sleep(Duration::from_secs(30)).await; }
-        let mut failures = 0;
+        let (mut last, mut came_back) = (None, false);
         loop {
-            let worked = !crate::api::settings().update_check || run_check(&app).await.is_ok_and(|(_, worked)| worked);
-            tokio::time::sleep(next_check(&mut failures, worked)).await;
+            if crate::api::settings().update_check && due(last, came_back, crate::store::now()) {
+                let (result, news) = check_quietly(&app).await;
+                match result {
+                    Err(reason) if last.is_none_or(|(_, worked)| worked) => {
+                        // Once for a row of them, or a day offline would fill the log.
+                        crate::gemini::hollow::append_hollow_log(&format!("update check failed={reason}"));
+                        failed(reason);
+                    }
+                    Ok(()) if last.is_none_or(|(_, worked)| !worked) => crate::log::add("update: checked".into()),
+                    _ => {}
+                }
+                last = Some((crate::store::now(), result.is_ok()));
+                if let Some(version) = news {
+                    crate::log::add("update: available".into());
+                    crate::notifications::show_update(&app, &version);
+                }
+            }
+            came_back = tokio::select! {
+                () = CAME_BACK.notified() => true,
+                () = tokio::time::sleep(Duration::from_secs(60)) => false,
+            };
         }
     });
 }
@@ -354,13 +429,25 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_automatic_check_is_tried_again_the_same_day() {
-        let minutes = |failures: &mut usize, worked| next_check(failures, worked).as_secs() / 60;
-        let mut failures = 0;
-        assert_eq!(minutes(&mut failures, true), 24 * 60);
-        assert_eq!([(); 5].map(|()| minutes(&mut failures, false)), [5, 30, 120, 24 * 60, 5], "three tries, then the next day");
-        assert_eq!(minutes(&mut failures, true), 24 * 60);
-        assert_eq!(minutes(&mut failures, false), 5, "a check that worked starts over");
+    fn the_app_looks_again_within_minutes_however_long_it_runs() {
+        const MINUTE: u64 = 60 * 1000;
+        let at = 1_000 * MINUTE;
+        assert!(due(None, false, at), "at the start");
+        for (worked, came_back, minutes, expected) in [(true, false, 14, false), (true, false, 15, true), (true, true, 4, false), (true, true, 5, true), (false, false, 4, false), (false, false, 5, true)] {
+            assert_eq!(due(Some((at, worked)), came_back, at + minutes * MINUTE), expected, "{worked} {came_back} {minutes}");
+        }
+        assert!(due(Some((at, true)), false, at + 9 * 60 * MINUTE), "after a night asleep");
+        assert!(due(Some((at, true)), false, at - MINUTE), "the clock was set back");
+    }
+
+    #[test]
+    fn a_check_by_itself_shows_only_what_it_changes() {
+        let found = || Some(Status::Available { version: "2.0".into(), notes: None, date: None });
+        assert_eq!(after_quiet(&Status::Idle, found(), None), found().unwrap());
+        assert_eq!(after_quiet(&found().unwrap(), found(), Some("offline")), found().unwrap(), "one that was found stays");
+        assert_eq!(after_quiet(&Status::Idle, None, Some("offline")), Status::Failed { reason: "offline" });
+        assert_eq!(after_quiet(&Status::Current, None, Some("offline")), Status::Current);
+        assert_eq!(after_quiet(&Status::Failed { reason: "offline" }, None, None), Status::Current);
     }
 
     /// A server on this computer sends the installer in pieces with `pause` between them, and stops

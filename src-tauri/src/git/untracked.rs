@@ -13,6 +13,7 @@ const ALL_BYTES: u64 = 64 * 1024 * 1024;
 /// `git add`). Reads files, so it runs on a blocking thread.
 pub(super) fn changes(root: &Path, paths: Vec<String>) -> Vec<FileChange> {
     let mut left = ALL_BYTES;
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
     grouped(paths, LISTED).into_iter().filter_map(|(path, files)| {
         let mut change = FileChange { path, status: '?', added: 0, removed: 0, binary: false, files };
         if files.is_some() {
@@ -27,7 +28,8 @@ pub(super) fn changes(root: &Path, paths: Vec<String>) -> Vec<FileChange> {
         if super::check_path(root, &change.path).is_err() {
             return Some(change);
         }
-        match lines(&root.join(&change.path), &mut left) {
+        let target = change.path.split('/').fold(canonical_root.clone(), |acc, part| acc.join(part));
+        match lines(&target, &mut left) {
             Ok(Some(added)) => change.added = added,
             Ok(None) => change.binary = true,
             Err(error) if error.kind() == ErrorKind::NotFound => return None, // Gone since Git looked.
@@ -39,7 +41,7 @@ pub(super) fn changes(root: &Path, paths: Vec<String>) -> Vec<FileChange> {
 
 /// The lines Git would count as added; None for a binary file or one past the limits.
 fn lines(path: &Path, left: &mut u64) -> std::io::Result<Option<u64>> {
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::tools::open_verified(path, std::fs::File::options().read(true))?;
     if file.metadata()?.len() > FILE_BYTES.min(*left) {
         return Ok(None);
     }

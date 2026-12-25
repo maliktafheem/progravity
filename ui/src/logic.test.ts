@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { changedSince, chatMark, otherChats, type Around, failureText, share, researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallLast, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, withSuggestion, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, isNewChatPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, matchesSearch, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey } from './logic';
-import type { ChatSummary, Modes, QueueSnapshot } from './tauri';
+import { ruleLabel, replyReceipt, stepLines, replyDiff, changedSince, chatMark, comboOf, joinable, typeErrors, otherChats, type Around, failureText, share, researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallSent, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, withSuggestion, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, isNewChatPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, scriptView, matchesSearch, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey, noticedText } from './logic';
+import { editedFiles } from './Recover';
+import type { ChatSummary, Modes, Queued, QueueSnapshot, ToolEvent } from './tauri';
 
 describe('modes and approvals', () => {
   it('lets a new chat start by itself only in a mode that asks before commands', () => {
@@ -85,6 +86,50 @@ describe('modes and approvals', () => {
     expect(v.rest).toEqual([]);
   });
 
+  it('names every file of a change to several files, with all that it does to each', () => {
+    const files = [{ path: 'a.ts', old_string: 'a', new_string: 'b', replace_all: true }, { path: 'b.ts', edits: [{ old_string: 'c', new_string: 'd' }] }, { path: 'new.ts', content: 'x\ny' }];
+    const v = askView({ id: 8, kind: 'call', tool: 'edit_file', args: { files } });
+    expect([v.title, v.path]).toEqual(['Allow Gemini to change 3 files?', 'a.ts, b.ts, new.ts']);
+    expect(v.preview.map(l => l.text)).toEqual(['a.ts', '-a', '+b', 'b.ts', 'Edit 1 of 1', '-c', '+d', 'new.ts (new file)', '+x', '+y']);
+    expect(v.notes).toEqual(['Replaces every occurrence in a.ts.']);
+    expect(v.rest).toEqual([]);
+    // Anything the card does not know is shown as it came, never left out.
+    expect(askView({ id: 9, kind: 'call', tool: 'edit_file', args: { files: [{ path: 'a.ts', old_string: 5 }] } }).rest[0]).toContain('"old_string":5');
+  });
+
+  it('reads a step that changed several files as one for each', () => {
+    const step: ToolEvent = { name: 'edit_file', ok: true, args: { files: [{ path: 'a.ts' }, { path: 'docs/new.md' }] }, summary: '+3 −1',
+      files: [{ path: 'a.ts', summary: '+1 −1', detail: '--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-a\n+b' }, { path: 'docs/new.md', summary: '+2 −0', detail: '--- docs/new.md\n+++ docs/new.md\n@@ -0,0 +1,2 @@\n+c\n+d', created: true }] };
+    expect([stepVerb(step), stepArg(step)]).toEqual(['Edited', 'a.ts, docs/new.md']);
+    expect(stepLines(step).map(l => l.text)).toEqual(['a.ts', 'Line 1', '-a', '+b', 'docs/new.md', 'Line 1', '+c', '+d']);
+    const m = { role: 'gemini' as const, tools: [step] };
+    expect(changedFiles([m])).toEqual([{ path: 'a.ts', add: 1, del: 1 }, { path: 'docs/new.md', add: 2, del: 0, fresh: true }]);
+    expect(replyDiff(m, 'docs/new.md')).toContain('+c');
+    expect(editedFiles(m)).toEqual(['a.ts', 'docs/new.md']);
+    // One that was denied changed nothing.
+    expect(changedFiles([{ role: 'gemini', tools: [{ ...step, ok: false, files: undefined }] }])).toEqual([]);
+  });
+
+  it('names the folder of files and commands beside the project', () => {
+    const edit: ToolEvent = { name: 'edit_file', ok: true, args: { context_folder: 'web', path: 'src/a.ts' }, summary: '+1 −1', detail: '--- src/a.ts\n+++ src/a.ts\n@@ -1 +1 @@\n-a\n+b' };
+    const both: ToolEvent = { name: 'edit_file', ok: true, args: { context_folder: 'web', files: [{ path: 'src/a.ts' }, { path: 'README.md' }] }, summary: '+2 −0',
+      files: [{ path: 'src/a.ts', summary: '+1 −0', detail: '+c' }, { path: 'README.md', summary: '+1 −0', detail: '+d', created: true }] };
+    const mine: ToolEvent = { name: 'edit_file', ok: true, args: { path: 'src/a.ts' }, summary: '+5 −0', detail: '+mine' };
+    const m = { role: 'gemini' as const, tools: [edit, both, mine] };
+    // Its files are never mixed up with the project's, and a new document there does not open as one of the project's.
+    expect(changedFiles([m])).toEqual([{ path: '[web] src/a.ts', add: 2, del: 1 }, { path: '[web] README.md', add: 1, del: 0 }, { path: 'src/a.ts', add: 5, del: 0 }]);
+    expect(replyDiff(m, 'src/a.ts')).toBe('+mine');
+    expect(replyDiff(m, '[web] src/a.ts')).toContain('+c');
+    expect([stepArg(edit), stepArg(both)]).toEqual(['[web] src/a.ts', '[web] src/a.ts, README.md']);
+    const run = askView({ id: 1, kind: 'call', tool: 'exec_command', args: { cmd: 'npm test', context_folder: 'web', workdir: 'packages' } });
+    expect([run.workdir, run.rest]).toEqual(['[web] packages', []]);
+    const write = askView({ id: 2, kind: 'call', tool: 'write_file', args: { path: 'a.ts', content: 'x', context_folder: 'web' } });
+    expect([write.path, write.rest]).toEqual(['[web] a.ts', []]);
+    // A test there counts as a check of the reply.
+    const test: ToolEvent = { name: 'exec_command', ok: true, args: { cmd: 'npm test', context_folder: 'web' }, summary: 'exit 0' };
+    expect(replyReceipt({ role: 'gemini', tools: [edit, test] }, null, 0).checks[0]).toMatchObject({ text: '[web] npm test', tone: 'ok' });
+  });
+
   it('asks for a web page by its URL and lists the paging fields', () => {
     const v = askView({ id: 7, kind: 'call', tool: 'web_fetch', args: { url: 'https://example.com/a', offset: 24000 } });
     expect(v.title).toBe('Allow Gemini to read a web page?');
@@ -92,6 +137,12 @@ describe('modes and approvals', () => {
     expect(v.rest).toEqual(['offset: 24000']);
   });
 
+  it('names the combination a key press makes, whatever the keyboard writes for it', () => {
+    const press = (keyCode: number, mods = '') => comboOf({ ctrlKey: mods.includes('c'), altKey: mods.includes('a'), shiftKey: mods.includes('s'), keyCode });
+    expect([press(32, 'as'), press(71, 'ca'), press(55, 'cas'), press(123, 'ca')]).toEqual(['Alt+Shift+Space', 'Ctrl+Alt+G', 'Ctrl+Alt+Shift+7', 'Ctrl+Alt+F12']);
+    // A modifier alone is not one yet, and the core says why any other key is refused.
+    expect([press(18, 'a'), press(17, 'c'), press(9, 'ca')]).toEqual([null, null, 'Ctrl+Alt+?']);
+  });
   it('shows a project action as the program and arguments it starts, and offers to remember it', () => {
     const action = { definition: { name: 'build', program: 'npm', args: ['run', 'build'], folder: '.', timeout_ms: 300_000 }, program_path: 'C:\\Program Files\\nodejs\\node.exe', launch_args: ['C:\\npm\\npm-cli.js', 'run', 'build'] };
     const v = askView({ id: 9, kind: 'call', tool: 'run_action', args: { action, changes: ['Project input changed: package.json'] } });
@@ -713,15 +764,20 @@ describe('Up recalls the last message', () => {
     { role: 'gemini' as const },
   ];
   it('brings back the last message the user sent, in an empty box', () => {
-    expect(recallLast(msgs, '')).toBe('Add a --json flag');
-    expect(recallLast(msgs, '  \n')).toBe('Add a --json flag');
+    expect(recallSent(msgs, '', 1)).toBe('Add a --json flag');
+    expect(recallSent(msgs, '  \n', 1)).toBe('Add a --json flag');
   });
   it('never replaces a draft, and does nothing in a chat with no message yet', () => {
-    expect(recallLast(msgs, 'half typed')).toBeNull();
+    expect(recallSent(msgs, 'half typed', 1)).toBeNull();
     // A command comes back as it was typed, not as the instruction Gemini got.
-    expect(recallLast([{ role: 'user', text: `${COMMAND_ASKS.image[1]}a red fox` }], '')).toBe('/imagine a red fox');
-    expect(recallLast([], '')).toBeNull();
-    expect(recallLast([{ role: 'user', files: [{ name: 'a.png', size: 1 }] }], '')).toBeNull();
+    expect(recallSent([{ role: 'user', text: `${COMMAND_ASKS.image[1]}a red fox` }], '', 1)).toBe('/imagine a red fox');
+    // Up goes on to older ones and Down back to the empty box. A message that was changed is a draft.
+    const many = ['One', 'Two', 'Two', 'Three'].map(text => ({ role: 'user', text }) as (typeof msgs)[number]);
+    expect([recallSent(many, '', 1), recallSent(many, 'Three', 1), recallSent(many, 'Two', 1), recallSent(many, 'One', 1)]).toEqual(['Three', 'Two', 'One', null]);
+    expect([recallSent(many, 'One', -1), recallSent(many, 'Three', -1), recallSent(many, '', -1), recallSent(many, 'Two!', 1)]).toEqual(['Two', '', null, null]);
+    expect(recallSent(['Zero', 'One', 'Two', 'One'].map(text => ({ role: 'user' as const, text })), 'Two', 1)).toBe('Zero');
+    expect(recallSent([], '', 1)).toBeNull();
+    expect(recallSent([{ role: 'user', files: [{ name: 'a.png', size: 1 }] }], '', 1)).toBeNull();
   });
 });
 
@@ -795,13 +851,13 @@ describe('several chats at once', () => {
   const chat = (id: string, more: Record<string, unknown> = {}) => ({ id, project: 'p1', title: id, updated: 0, ...more });
   it('Archive acts on the open ones, and restores when every pick is archived', () => {
     const chats = [chat('a'), chat('b', { archived: true }), chat('c')];
-    expect(bulkPlan(chats, ['a', 'b', 'c'], null, 'archive')).toEqual({ restore: false, ids: ['a', 'c'], left: 0 });
-    expect(bulkPlan(chats, ['b'], null, 'archive')).toEqual({ restore: true, ids: ['b'], left: 0 });
-    expect(bulkPlan(chats, ['gone'], null, 'archive')).toEqual({ restore: false, ids: [], left: 0 });
+    expect(bulkPlan(chats, ['a', 'b', 'c'], [], 'archive')).toEqual({ restore: false, ids: ['a', 'c'], left: 0 });
+    expect(bulkPlan(chats, ['b'], [], 'archive')).toEqual({ restore: true, ids: ['b'], left: 0 });
+    expect(bulkPlan(chats, ['gone'], [], 'archive')).toEqual({ restore: false, ids: [], left: 0 });
   });
   it('Move leaves a working chat and a worktree chat, and skips one already there', () => {
     const chats = [chat('a'), chat('b'), chat('c', { worktree: { branch: 'x', path: 'y' } }), chat('d', { project: 'p2' })];
-    expect(bulkPlan(chats as never, ['a', 'b', 'c', 'd'], 'b', 'move', 'p2')).toEqual({ restore: false, ids: ['a'], left: 2 });
+    expect(bulkPlan(chats as never, ['a', 'b', 'c', 'd'], ['b'], 'move', 'p2')).toEqual({ restore: false, ids: ['a'], left: 2 });
   });
 });
 
@@ -866,6 +922,30 @@ describe('queueMove', () => {
     expect(queueMove(items, q('a', 'A1'), 1, true)).toEqual(q('c', 'C1')); // just after A2, so still before C1
     expect(queueMove(items, q('a', 'A2'), 1, true)).toBeUndefined();
     expect(queueMove(items, q('b', 'B1'), -1, true)).toBeUndefined();
+  });
+});
+
+describe('typeErrors', () => {
+  it('reads the errors an edit brought from what Gemini was told, and nothing else', () => {
+    const t = (type_errors?: string) => ({ name: 'edit_file', ok: true, type_errors }) as ToolEvent;
+    expect(typeErrors(t())).toBeNull();
+    expect(typeErrors(t('TypeScript: no errors left in this file.'))).toBeNull();
+    expect(typeErrors(t("TypeScript finds 1 new error after this edit. Fix it, unless one of your next edits does.\nsrc/a.ts:2 It finds 3 new errors here. (7)\n2 older errors are still in this file."))).toEqual({ count: 1, lines: ['src/a.ts:2 It finds 3 new errors here. (7)'] });
+    const many = 'TypeScript finds 12 new errors after this edit. Fix them, unless one of your next edits does.\na.ts:1 x\nand 11 more';
+    expect(typeErrors(t(`${many}\nPython finds 2 new errors after this edit. Fix them, unless one of your next edits does.\nb.py:1 y\nb.py:2 z`))).toEqual({ count: 14, lines: ['a.ts:1 x', 'and 11 more', 'b.py:1 y', 'b.py:2 z'] });
+  });
+});
+
+describe('joinable', () => {
+  const q = (id: string, over: object = {}) => ({ id, text: id, kind: 'message' as const, config: { mode: 'High', level: null, permission: 'auto' as const }, ...over }) as Queued;
+  it('counts the messages in a row that can go as one', () => {
+    expect(joinable([])).toBe(0);
+    expect(joinable([q('a')])).toBe(0);
+    expect(joinable([q('a'), q('b'), q('c')])).toBe(3);
+    expect(joinable([q('a', { kind: 'media' }), q('b'), q('c'), q('d', { config: { mode: 'High', level: null, permission: 'plan' } })])).toBe(2);
+    expect(joinable([q('a'), q('b', { background: { wake: [] } }), q('c')])).toBe(0);
+    expect(joinable([q('a'), q('b', { alone: true })])).toBe(0);
+    expect(joinable([q('a', { account: '1' }), q('b', { account: '2' })])).toBe(0);
   });
 });
 
@@ -989,7 +1069,7 @@ describe('one mark for a chat', () => {
   it('is the most pressing thing that is so', () => {
     const all = chat('a', { interrupted: true, unread: true });
     expect(chatMark(all, at({ waiting: ['a'], running: 'a', queue: queue('x') }))!.status).toBe('you');
-    expect(chatMark(all, at({ running: 'a', step: 'Step 2 of 4' }))).toEqual({ status: 'work', says: 'Working', line: 'Step 2 of 4' });
+    expect(chatMark(all, at({ running: 'a', step: () => 'Step 2 of 4' }))).toEqual({ status: 'work', says: 'Working', line: 'Step 2 of 4' });
     expect(chatMark(all, at())!.status).toBe('bad');
     expect(chatMark(chat('a', { unread: true }), at())!.status).toBe('new');
     expect(chatMark(chat('a', { unread: true }), at({ open: 'a' }))).toBeNull();
@@ -1005,5 +1085,87 @@ describe('one mark for a chat', () => {
   it('puts the most pressing chat first, without the open, archived and unreadable ones', () => {
     const list = [chat('a'), chat('b', { unread: true }), chat('c', { interrupted: true }), chat('d', { interrupted: true, archived: true }), chat('e', { unread_file: 'damaged' }), chat('f', { interrupted: true })];
     expect(otherChats(list, at({ open: 'f', queue: queue('x') })).map(o => [o.chat.id, o.status])).toEqual([['c', 'bad'], ['a', 'hold'], ['b', 'new']]);
+  });
+});
+
+it('says what a message told Gemini had changed', () => {
+  expect(noticedText([{ name: 'a.ts', how: 'changed' }, { name: 'b.ts', how: 'undone' }, { name: 'c.ts', how: 'gone' }, { name: 'Project memory', how: 'context' }]))
+    .toBe('Gemini was told what changed: a.ts, b.ts (undone), c.ts (gone), Project memory');
+  const many = Array.from({ length: 7 }, (_, n) => ({ name: `f${n}.ts`, how: 'changed' as const }));
+  expect(noticedText(many)).toBe('Gemini was told what changed: f0.ts, f1.ts, f2.ts, f3.ts, 3 more');
+  expect(noticedText(many.slice(0, 5))).toContain('f4.ts');
+});
+
+describe('edit_many_files, delete_file and move_file', () => {
+  it('formats verbs, args, ask previews, rule copy and per-file diffs/receipts', () => {
+    const multiDiff = [
+      '--- a/src/a.ts', '+++ b/src/a.ts', '@@ -1,1 +1,1 @@', '-oldA', '+newA',
+      '--- a/src/b.ts', '+++ b/src/b.ts', '@@ -2,1 +2,2 @@', '-oldB', '+newB1', '+newB2',
+    ].join('\n');
+    const many: ToolEvent = {
+      name: 'edit_many_files', ok: true, summary: '+3 −2', detail: multiDiff,
+      args: { files: [{ path: 'src/a.ts' }, { path: 'src/b.ts' }] },
+    };
+    expect(stepVerb(many)).toBe('Edited');
+    expect(stepArg(many)).toBe('src/a.ts, src/b.ts');
+    expect(stepLines(many).filter(l => l.kind === 'hunk').map(l => l.text)).toEqual(['src/a.ts', 'Line 1', 'src/b.ts', 'Line 2']);
+
+    const del: ToolEvent = { name: 'delete_file', ok: true, args: { path: 'src/old.ts' }, summary: '+0 −4', detail: '--- a/src/old.ts\n+++ b/src/old.ts\n@@ -1,2 +0,0 @@\n-x\n-y' };
+    const mv: ToolEvent = { name: 'move_file', ok: true, args: { from: 'src/c.ts', to: 'src/d.ts' }, summary: 'moved to src/d.ts' };
+    expect(stepVerb(del)).toBe('Deleted');
+    expect(stepVerb(mv)).toBe('Moved');
+    expect(stepArg(mv)).toBe('src/c.ts → src/d.ts');
+
+    const msg = { role: 'gemini' as const, tools: [many, del, mv] };
+    expect(changedFiles([msg])).toEqual([
+      { path: 'src/a.ts', add: 1, del: 1 },
+      { path: 'src/b.ts', add: 2, del: 1 },
+      { path: 'src/old.ts', add: 0, del: 4 },
+      { path: 'src/d.ts', add: 0, del: 0 },
+    ]);
+    expect(replyDiff(msg, 'src/b.ts')).toContain('+newB2');
+    expect(replyDiff(msg, 'src/b.ts')).not.toContain('newA');
+
+    const askMany = askView({ id: 1, kind: 'call', tool: 'edit_many_files', args: {
+      files: [{ path: 'src/a.ts', old_string: 'x', new_string: 'y', replace_all: true }],
+    } });
+    expect(askMany.title).toBe('Allow Gemini to edit files?');
+    expect(askMany.preview[0]).toEqual({ kind: 'hunk', text: 'src/a.ts (every occurrence)' });
+    expect(askMany.notes.join(' ')).toContain('every occurrence');
+
+    const askMove = askView({ id: 2, kind: 'call', tool: 'move_file', args: { from: 'a.ts', to: 'b.ts' } });
+    expect(askMove.path).toBe('a.ts → b.ts');
+    expect(askMove.notes[0]).toContain('undo');
+
+    const askDel = askView({ id: 3, kind: 'call', tool: 'delete_file', args: { path: 'old.ts' } });
+    expect(askDel.path).toBe('old.ts');
+    expect(askDel.notes[0]).toContain('undo');
+
+    expect(ruleLabel({ kind: 'tool', pattern: 'edit_many_files' }, false)).toBe('Always allow multi-file edits in this project');
+    expect(ruleCoverage({ kind: 'tool', pattern: 'delete_file' }, false)).toContain('delete any file');
+    expect(ruleCoverage({ kind: 'tool', pattern: 'move_file' }, false)).toContain('move or rename any file');
+  });
+});
+
+describe('a script and its calls', () => {
+  const call = (name: string, args: Record<string, unknown>, more: Partial<ToolEvent> = {}): ToolEvent => ({ name, args, ok: true, summary: 'done', script: 'r', ...more });
+  const search = call('grep_search', { pattern: 'x' }), edit = call('edit_file', { path: 'a.ts' });
+  const own = (more: Partial<ToolEvent>): ToolEvent => ({ name: 'run_script', args: { code: 'a\nb', purpose: 'Renames x' }, ok: true, run: 'r', summary: '2 calls', detail: '2', ...more });
+  const view = (tools: ToolEvent[], live = false) => scriptView({ steps: tools.flatMap((t, i) => (t.script ? [i] : [])), own: tools.flatMap((t, i) => (t.run ? [i] : [])) }, tools, live);
+
+  it('says what it does while it runs and what came of it', () => {
+    expect(view([search, edit], true)).toMatchObject({ verb: 'Running a script', what: 'Edited a.ts', summary: '2 calls', step: null });
+    expect(view([search, edit, own({})])).toMatchObject({ verb: 'Ran a script', what: 'Renames x', summary: '2 calls', bad: false });
+    const waited = view([search, own({ summary: 'still running', detail: undefined }), edit, own({ args: { script: 'r' }, detail: 'all' })]);
+    expect(waited).toMatchObject({ verb: 'Ran a script', what: 'Renames x', summary: '2 calls' });
+    expect(stepLines(waited.step!).map(l => l.text)).toEqual(['a', 'b', 'Result', 'all']);
+  });
+  it('says how it ended when it did not get to its end', () => {
+    const bad = { ...edit, ok: false, summary: 'No match' };
+    expect(view([search, bad, own({})]).summary).toBe('2 calls, 1 failed');
+    const failed = view([search, bad, own({ ok: false, summary: 'failed', detail: 'line 2\nThe user denied this call.' })]);
+    expect(failed).toMatchObject({ verb: 'Script', bad: true, summary: '2 calls, then an error' });
+    expect(stepLines(failed.step!).slice(-2).map(l => l.text)).toEqual(['line 2', 'You denied this call.']);
+    expect(view([search]).summary).toBe('1 call, then stopped');
   });
 });

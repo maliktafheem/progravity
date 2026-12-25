@@ -9,6 +9,8 @@ use tauri::{AppHandle, Emitter, Manager, Webview};
 use tower::ServiceExt;
 use zeroize::Zeroizing;
 
+mod signin;
+
 pub static CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
 static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -184,14 +186,16 @@ impl Account {
     fn path(&self, script: &str) -> String { format!("/accounts/{}/workers/scripts/{script}", self.id) }
 }
 
-fn account_id(token: &str) -> Result<String, SetupError> {
+fn account_id(token: &str, pasted: bool) -> Result<String, SetupError> {
     let accounts = cf(token, "GET", "/accounts", "application/json", b"")?;
     if accounts.as_array().is_some_and(|a| a.len() > 1) {
-        return Err("Scope the Cloudflare API token to the one account you want to use.".into());
+        return Err(if pasted { "Scope the Cloudflare API token to the one account you want to use." }
+            else { "You allowed several Cloudflare accounts. Sign in again and choose only the one you want to use." }.into());
     }
     Ok(accounts.as_array().and_then(|a| a.first()).and_then(|a| a["id"].as_str())
         .filter(|id| valid_account_id(id))
-        .ok_or("This token cannot see a Cloudflare account. Create it with the permissions in the steps above.")?
+        .ok_or(if pasted { "This token cannot see a Cloudflare account. Create it with the permissions in the steps above." }
+            else { "Cloudflare named no account for this sign-in. Sign in again and choose the account you want to use." })?
         .to_string())
 }
 
@@ -295,7 +299,7 @@ impl Setup {
 }
 
 const TAKEN: &str = "Another computer, or an earlier installation, already uses this Cloudflare account's address, and only one can. \
-    To use it here, which disconnects the other one, paste the token and set it up once more.";
+    To use it here, which disconnects the other one,";
 
 /// Whether the account already runs our Workers and this PC did not set them up: replacing them
 /// takes the address from the installation that did.
@@ -417,6 +421,16 @@ fn finish_setup(state: &server::Shared, result: Result<(), SetupError>, credenti
     Ok(())
 }
 
+/// The same after a sign-in, whose access is not kept. A token that the user pasted for this account stays.
+fn finish_signed_in(state: &server::Shared, result: Result<(), SetupError>, account: &str) -> Result<(), SetupError> {
+    result?;
+    state.lock().unwrap().update_saved(|saved| {
+        saved.relay_setup = None;
+        if saved.relay_credential.as_ref().is_some_and(|c| c.account != account) { saved.relay_credential = None; }
+    })?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn relay_setup(app: AppHandle, token: String) -> Result<(), String> {
     let input = Zeroizing::new(token);
@@ -424,6 +438,33 @@ pub async fn relay_setup(app: AppHandle, token: String) -> Result<(), String> {
         return Err("Paste a Cloudflare API token first.".into());
     }
     if !input.trim().bytes().all(|b| b.is_ascii_graphic()) { return Err("The API token must be a single value.".into()); }
+    set_up(app, Zeroizing::new(input.trim().to_owned()), true).await
+}
+
+/// In place of a token: the user allows it on Cloudflare's page in their browser.
+#[tauri::command]
+pub async fn relay_sign_in(app: AppHandle, webview: Webview) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    if setup_running() { return Err("Relay setup is already running.".into()); }
+    crate::chat::check_relay_idle()?;
+    let opener = app.clone();
+    let token = signin::sign_in(|page| crate::api::open_link(opener, page)).await?;
+    let _ = app.emit("relay-signed-in", ());
+    if let Some(window) = app.get_webview_window("main") { let _ = window.set_focus(); }
+    let result = set_up(app, token.clone(), false).await;
+    let _ = tauri::async_runtime::spawn_blocking(move || signin::give_back(&token)).await;
+    result
+}
+
+#[tauri::command]
+pub fn relay_sign_in_cancel(webview: Webview) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    signin::cancel();
+    Ok(())
+}
+
+/// `keep`: a token the user pasted, which later updates of the relay use.
+async fn set_up(app: AppHandle, token: Zeroizing<String>, keep: bool) -> Result<(), String> {
     let guard = SetupReservation(Some(SETUP.try_lock().map_err(|_| "Relay setup is already running.")?));
     crate::chat::check_relay_idle()?;
     let state = app.state::<server::Shared>().inner().clone();
@@ -431,22 +472,24 @@ pub async fn relay_setup(app: AppHandle, token: String) -> Result<(), String> {
     let result = tauri::async_runtime::spawn_blocking(move || -> Result<(), SetupError> {
         let _guard = guard;
         state.lock().unwrap().save()?;
-        let token = input.trim();
-        let a = account(token, account_id(token)?)?;
+        let token = token.as_str();
+        let a = account(token, account_id(token, keep)?)?;
         // Said once per account; setting up again after that is the answer.
         static WARNED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
         if taken_elsewhere(&state.lock().unwrap().saved, &a) && WARNED.lock().unwrap().replace(a.id.clone()).as_ref() != Some(&a.id) {
             return Err(TAKEN.into());
         }
         let result = deploy(&handle, &state, token, &a, false);
-        finish_setup(&state, result, Credential { account: a.id, token: Zeroizing::new(token.to_owned()) })
+        if keep { finish_setup(&state, result, Credential { account: a.id, token: Zeroizing::new(token.to_owned()) }) }
+        else { finish_signed_in(&state, result, &a.id) }
     }).await.map_err(|e| e.to_string())?;
     let _ = app.emit("relay-info", current(&app));
     result.map_err(|e| if matches!(e, SetupError::Api { .. }) && e.auth_refusal() {
         // Refused before any Worker step, so nothing changed; a kept token stays (finish_setup runs only on success).
-        "Cloudflare did not accept this token. Create one with the link above and paste it here.".into()
+        if keep { "Cloudflare did not accept this token. Create one with the link above and paste it here.".into() }
+        else { "Cloudflare did not let this sign-in set up the relay. Try again, or paste a token.".into() }
     } else if matches!(&e, SetupError::Local(said) if said == TAKEN) {
-        TAKEN.into()
+        format!("{TAKEN} {}", if keep { "paste the token and set it up once more." } else { "sign in once more." })
     } else { format!("{e} Choose Set up again to finish.") })
 }
 
@@ -501,6 +544,8 @@ pub struct Info {
     pub relay: Option<String>,
     pub relay_notice: Option<&'static str>,
     pub token_kept: bool,
+    /// The app can offer a sign-in in place of a token (relay/signin.rs).
+    pub sign_in: bool,
 }
 
 pub fn current(app: &AppHandle) -> Info {
@@ -511,7 +556,7 @@ pub fn current(app: &AppHandle) -> Info {
         || (0..server::ENTRIES).any(|i| g.saved.entry(i).relay.as_ref().is_some_and(|r| r.is_legacy(i)));
     let outdated = g.live.iter().filter_map(|l| l.relay_version).any(|version| version != VERSION);
     let relay_notice = if renaming { Some("rename") } else if outdated { Some("update") } else { None };
-    Info { relay, relay_notice, token_kept: g.saved.relay_credential.is_some() }
+    Info { relay, relay_notice, token_kept: g.saved.relay_credential.is_some(), sign_in: signin::available() }
 }
 
 #[derive(Deserialize)]
@@ -554,7 +599,7 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
         let ws = ws.clone();
         std::thread::spawn(move || while let Some(m) = ws.recv() { if tx.blocking_send(m).is_err() { break; } })
     };
-    let (send, mut outgoing) = tokio::sync::mpsc::channel::<String>(SLOTS + 1);
+    let (send, mut outgoing) = tokio::sync::mpsc::channel::<String>(SLOTS * 2 + 8);
     let writer = async {
         while let Some(out) = outgoing.recv().await {
             let ws = ws.clone();
@@ -564,14 +609,14 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
     tokio::pin!(writer);
     // A heartbeat the relay answers without waking up; silence means the connection is dead,
     // which TCP alone can take minutes to notice.
-    let mut beat = tokio::time::interval(Duration::from_secs(20));
+    let mut beat = tokio::time::interval(Duration::from_secs(15));
     let mut heard = Instant::now();
     loop {
         tokio::select! {
             biased;
             _ = up.closed() => break,
             _ = &mut writer => break,
-            _ = tokio::time::sleep_until((heard + Duration::from_secs(50)).into()) => {
+            _ = tokio::time::sleep_until((heard + Duration::from_secs(35)).into()) => {
                 append_hollow_log(&format!("relay e{} heartbeat_timeout", i + 1));
                 break;
             }
@@ -583,7 +628,14 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     state.lock().unwrap().record_status(i, 503);
                     let busy = json!({ "id": request.id, "status": 503, "body": "App busy." }).to_string();
-                    if send.try_send(busy).is_err() { break; }
+                    match send.try_send(busy) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                            let send = send.clone();
+                            tokio::spawn(async move { let _ = send.send(msg).await; });
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                    }
                     continue;
                 };
                 let (send, router) = (send.clone(), router.clone());
@@ -595,7 +647,10 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
                 });
             }
             _ = beat.tick() => {
-                if send.try_send("ping".into()).is_err() { break; }
+                match send.try_send("ping".into()) {
+                    Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                }
             }
         }
     }

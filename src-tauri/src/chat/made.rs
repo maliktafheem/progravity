@@ -41,7 +41,8 @@ pub(super) fn look(app: &AppHandle, chat: &str, reply: &str, heard: Option<u64>)
     let read = store::read_chat(chat, |c| {
         let m = c.messages.iter().find(|m| m.id == reply)?;
         let made = heard.is_some() || m.tools.iter().any(|t| t["name"].as_str().is_some_and(|name| MAKERS.contains(&name)));
-        let named: BTreeSet<String> = m.tools.iter().flat_map(|t| [&t["args"]["path"], &t["saved"]]).filter_map(|p| p.as_str())
+        let named: BTreeSet<String> = m.tools.iter().flat_map(|t| [&t["args"]["path"], &t["saved"]].into_iter().filter_map(|p| p.as_str()).map(Into::into)
+                .chain(tools::changes::edited(t).into_iter().map(|f| f.path)))
             .map(|p| p.replace('\\', "/").trim_start_matches("./").to_lowercase()).collect();
         Some((c.project.clone(), m.time.filter(|_| made)?, named))
     });

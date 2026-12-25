@@ -5,9 +5,9 @@ pub(crate) mod memory;
 
 pub(crate) use context::{definition, use_skill, Issue};
 pub use context::{first_message, with_path_context};
-pub(crate) use context::harness_message;
+pub(crate) use context::{harness_message, parts, Part};
 pub(crate) use ignores::ProjectIgnores;
-pub use memory::remember;
+pub use memory::{remember, suggests};
 
 use crate::{attach, store, tools};
 use serde::{Deserialize, Serialize};

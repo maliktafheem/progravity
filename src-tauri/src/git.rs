@@ -2,6 +2,8 @@
 mod guard;
 pub(crate) mod prs;
 mod worktrees;
+pub(crate) mod copies;
+pub(crate) use worktrees::emit_chat;
 #[cfg(harness)]
 pub(crate) mod run_snapshot;
 mod untracked;
@@ -60,7 +62,6 @@ pub(crate) fn mutation() -> Result<tokio::sync::MutexGuard<'static, ()>, String>
     Ok(guard)
 }
 
-#[cfg(windows)]
 pub(crate) async fn wait_for_mutation() -> tokio::sync::MutexGuard<'static, ()> {
     MUTATION.lock().await
 }
@@ -1646,39 +1647,50 @@ async fn review_bundle(project_dir: &Path, scope: &str) -> Result<ReviewBundle, 
     let mut combined = String::new();
     let mut truncated = false;
     let guarded = Guarded::new(&root).await?;
+    // Fetch diffs in bounded parallel waves of 4 (preserving deterministic file order)
+    // and stop early as soon as REVIEW_DIFF_LIMIT is reached.
+    let mut pending: Vec<&str> = Vec::new();
     for (repo_path, f) in &allowed {
-        if f.binary {
-            continue;
+        if f.binary { continue; }
+        if f.files.is_some() { truncated = true; continue; }
+        pending.push(repo_path.as_str());
+    }
+    'waves: for chunk in pending.chunks(4) {
+        let f0 = async { match chunk.first() { Some(p) => Some(diff_in(&guarded, p, scope).await), None => None } };
+        let f1 = async { match chunk.get(1) { Some(p) => Some(diff_in(&guarded, p, scope).await), None => None } };
+        let f2 = async { match chunk.get(2) { Some(p) => Some(diff_in(&guarded, p, scope).await), None => None } };
+        let f3 = async { match chunk.get(3) { Some(p) => Some(diff_in(&guarded, p, scope).await), None => None } };
+        let (r0, r1, r2, r3) = tokio::join!(f0, f1, f2, f3);
+        let mut wave = Vec::with_capacity(chunk.len());
+        for r in [r0, r1, r2, r3].into_iter().flatten() {
+            wave.push(r?);
         }
-        if f.files.is_some() {
-            truncated = true; // A folder line: its files are not in the diff.
-            continue;
-        }
-        let d = diff_in(&guarded, repo_path, scope).await?;
-        if d.truncated {
-            truncated = true;
-        }
-        if d.text.is_empty() {
-            continue;
-        }
-        let need = d.text.len() + usize::from(!combined.is_empty());
-        if combined.len() + need > REVIEW_DIFF_LIMIT {
-            let room = REVIEW_DIFF_LIMIT
-                .saturating_sub(combined.len() + usize::from(!combined.is_empty()));
-            if room > 0 {
-                if !combined.is_empty() {
-                    combined.push('\n');
-                }
-                let end = d.text.floor_char_boundary(room.min(d.text.len()));
-                combined.push_str(&d.text[..end]);
+        for d in wave {
+            if d.truncated {
+                truncated = true;
             }
-            truncated = true;
-            break;
+            if d.text.is_empty() {
+                continue;
+            }
+            let need = d.text.len() + usize::from(!combined.is_empty());
+            if combined.len() + need > REVIEW_DIFF_LIMIT {
+                let room = REVIEW_DIFF_LIMIT
+                    .saturating_sub(combined.len() + usize::from(!combined.is_empty()));
+                if room > 0 {
+                    if !combined.is_empty() {
+                        combined.push('\n');
+                    }
+                    let end = d.text.floor_char_boundary(room.min(d.text.len()));
+                    combined.push_str(&d.text[..end]);
+                }
+                truncated = true;
+                break 'waves;
+            }
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&d.text);
         }
-        if !combined.is_empty() {
-            combined.push('\n');
-        }
-        combined.push_str(&d.text);
     }
     let files = allowed.into_iter().map(|(_, f)| f).collect();
     Ok(ReviewBundle {
@@ -2326,7 +2338,10 @@ mod tests {
         repo.write("work.txt", "one\n");
         repo.hook("pre-commit", "touch started\nsleep 2\ntouch finished\n");
         let started = || async {
-            while !repo.0.join("started").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            // Under load the commit can time out before Git even launches the hook.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !repo.0.join("started").exists() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await.expect("Git did not start the pre-commit hook");
             fs::remove_file(repo.0.join("started")).unwrap();
         };
         // Past its time, and stopped by the owner: the hook ends before it can go on.

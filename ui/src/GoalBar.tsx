@@ -1,10 +1,10 @@
 // Goal mode: the card that starts a goal, and the bar above the message box that shows how it stands.
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ChevronRight, Pause, Play, Plus, Target, X } from 'lucide-react';
 import { DEFAULT_GOAL_TURNS, type GoalRun } from './goal';
-import { DELIVERY } from './logic';
-import type { CheckSummary, Delivery } from './tauri';
+import { DELIVERY, PLAIN } from './logic';
+import { bridge, type CheckSummary, type Delivery, type ProjectAction } from './tauri';
 import {
   cancelGoalSetup,
   dismissGoal,
@@ -23,15 +23,29 @@ const BUDGET_PRESETS = [3, 5, 8, 12];
 
 /** Inline setup card opened by `/goal`, the composer target button, or the Command Palette. */
 export function GoalSetupCard() {
-  const { setup, checks, conn } = useApp(useShallow(s => ({
+  const { setup, checks, conn, project } = useApp(useShallow(s => ({
     setup: goalCard(s),
     checks: s.checks ?? EMPTY_CHECKS,
     conn: s.conn,
+    project: s.project,
   })));
+  // The project's actions, also those that never ran.
+  const [actions, setActions] = useState<ProjectAction[]>([]);
+  const [read, readAgain] = useState(0);
+  const open = !!setup, chat = setup?.chat ?? null;
+  useEffect(() => {
+    setActions([]);
+    if (!open || !project || project === PLAIN) return;
+    let stale = false;
+    bridge.invoke('actions_list', { project, chat }).then(list => { if (!stale) setActions(list); }, () => {});
+    return () => { stale = true; };
+  }, [open, project, chat, read]);
   if (!setup) return null;
   const { objective, maxTurns = DEFAULT_GOAL_TURNS, requiredCheck = '' } = setup;
 
-  const checkNames = Array.from(new Set(checks.map(c => c.name)));
+  const checkNames = Array.from(new Set([...actions.map(a => a.definition.name), ...checks.map(c => c.name)]));
+  const picked = actions.find(a => a.definition.name === requiredCheck);
+  const reviewed = picked?.fingerprint;
   const canStart = objective.trim().length > 0 && conn === 'connected';
 
   const submit = () => {
@@ -40,7 +54,8 @@ export function GoalSetupCard() {
       objective: objective.trim(),
       maxTurns,
       requiredCheck: requiredCheck || null,
-    });
+      reviewed,
+    }).then(() => readAgain(n => n + 1));
   };
 
   return (
@@ -93,7 +108,7 @@ export function GoalSetupCard() {
 
         {checkNames.length > 0 && (
           <div className="flex min-w-0 items-center gap-2">
-            <span className="text-muted">Must pass</span>
+            <span className="shrink-0 text-muted">Must pass</span>
             <div className="flex flex-wrap gap-1" role="group" aria-label="A check that must pass">
               <button
                 type="button"
@@ -125,6 +140,9 @@ export function GoalSetupCard() {
         )}
       </div>
 
+      {reviewed && (
+        <p className="text-xs text-text-2">The app runs <span className="font-mono">{requiredCheck}</span> itself once Gemini says it is done, so no reply is spent on it. Start allows this action as it is now.{picked?.grant_state === 'changed' && ` Changed since you last allowed it: ${picked.changes.join(' ')}`}</p>
+      )}
       <p className="text-xs text-muted">Gemini goes on by itself until the goal is met or its replies are used up. It pauses when you stop a reply, when one fails or asks you something, or when it is unclear whether Gemini got the message.</p>
       <div className="flex items-center gap-1.5">
         <Button variant="primary" className="btn-sm" disabled={!canStart} onClick={submit}>Start</Button>

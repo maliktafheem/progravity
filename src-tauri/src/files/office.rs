@@ -275,25 +275,29 @@ fn cells(text: &str, shapes: &[Shape], words: &[String], from_1904: bool, left: 
     let (mut row, mut column) = (0, 0);
     let (mut kind, mut style) = (String::new(), 0);
     let (mut value, mut formula, mut has_formula, mut into) = (String::new(), String::new(), false, "");
+    let mut skip_row = false;
     xml(text, |x| {
         match x {
             Xml::Open("row", e) => {
                 row = attr(e, "r").and_then(|r| r.parse().ok()).unwrap_or(row + 1);
                 column = 0;
+                skip_row = row > ROWS || *left == 0;
+                if skip_row { sheet.more = true; }
             }
-            Xml::Open("c", e) => {
+            Xml::Open("c", e) if !skip_row => {
                 if let Some((c, r)) = attr(e, "r").as_deref().and_then(place) { (column, row) = (c, r); }
+                if row > ROWS { skip_row = true; sheet.more = true; return true; }
                 kind = attr(e, "t").unwrap_or_default();
                 style = attr(e, "s").and_then(|s| s.parse().ok()).unwrap_or(0);
                 (has_formula, into) = (false, "");
                 value.clear();
                 formula.clear();
             }
-            Xml::Open("v" | "t", _) => into = "value",
-            Xml::Open("f", _) => { has_formula = true; into = "formula"; }
-            Xml::Close("v" | "t" | "f") => into = "",
-            Xml::Text(text) => match into { "value" => value.push_str(text), "formula" => formula.push_str(text), _ => {} },
-            Xml::Close("c") => {
+            Xml::Open("v" | "t", _) if !skip_row => into = "value",
+            Xml::Open("f", _) if !skip_row => { has_formula = true; into = "formula"; }
+            Xml::Close("v" | "t" | "f") if !skip_row => into = "",
+            Xml::Text(text) if !skip_row => match into { "value" => value.push_str(text), "formula" => formula.push_str(text), _ => {} },
+            Xml::Close("c") if !skip_row => {
                 let (r, c) = (row.max(1) - 1, column);
                 column += 1;
                 if value.is_empty() && !has_formula { return true; }

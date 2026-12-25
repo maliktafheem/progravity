@@ -40,6 +40,9 @@ pub struct ContextFolder {
     pub id: String,
     pub name: String,
     pub path: String,
+    /// The user lets Gemini change files and run commands there. A new folder is to read only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub write: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -65,6 +68,15 @@ pub struct Project {
     /// What the user wants to reach in the project, one line. It stands above the main chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<String>,
+    /// The named action that runs by itself after a reply that changed files (chat/autocheck.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check: Option<String>,
+    /// Gemini hears of type errors right after an edit, from the language servers the user allowed (type_errors.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_errors: Option<crate::type_errors::Allowed>,
+    /// Notes Gemini offered for memory and the user said no to (agent_files/memory.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined_notes: Vec<String>,
     /// The built-in home of chats without a project ([`PLAIN`]): each of its chats works in a
     /// folder of its own, `<path>/<chat id>`, deleted with the chat.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -78,7 +90,7 @@ impl Project {
     pub(crate) fn new(id: String, path: String) -> Self {
         let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or(path.clone());
         Self { id, name, path, instructions_enabled: true, context_folders: Vec::new(),
-            permission_rules: Vec::new(), known_programs: Vec::new(), approved_configs: Default::default(), main_chat: None, goal: None, plain: false }
+            permission_rules: Vec::new(), known_programs: Vec::new(), approved_configs: Default::default(), main_chat: None, goal: None, auto_check: None, type_errors: None, declined_notes: Vec::new(), plain: false }
     }
 }
 
@@ -170,6 +182,22 @@ pub struct Message {
     /// (tools/checkpoints.rs `mark_undone`), so the receipt never claims a change that is gone.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub undone: std::collections::BTreeMap<String, String>,
+    /// On a reply that worked in a copy of the project: what became of its changes (chat/apart.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apart: Option<crate::git::copies::State>,
+    /// On a reply: the project files it read, wrote or was told about, each with the version its conversation knows
+    /// from then on (chat/noticed.rs). Never leaves the store.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub knows: std::collections::BTreeMap<String, String>,
+    /// On a reply: what changed in the project, or in its instructions and notes, that its message told Gemini about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub noticed: Vec<crate::chat::noticed::Noticed>,
+    /// On a reply: the project's automatic check that ran after it (chat/autocheck.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_check: Option<crate::chat::autocheck::Checked>,
+    /// On a reply that offered a note for memory (`remember` with `suggest`): whether the user kept it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note_answer: Option<bool>,
     /// The web pages Gemini's answer cites from its own Google Search, shown under the answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<WebSource>,
@@ -205,6 +233,9 @@ pub struct Message {
     /// shows in its place. An older version shows `text`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wake: Vec<crate::chat::wake::News>,
+    /// In a subagent's chat: the user's own words to it (agents/words.rs). Its task and the app's messages are not.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub said: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -220,14 +251,49 @@ pub struct BangEntry {
     /// Text the user took over from a page instead of a command's output: `command` says what it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<String>,
+    /// It came while a reply was being written, which stays the chat's last message: its own message is made right
+    /// before the user's next one ([`Chat::file_bangs`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub later: bool,
+    /// Gemini got it with a message the user sent into that reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+impl BangEntry {
+    fn message(&self) -> Message {
+        Message {
+            role: "bang".into(), text: self.command.clone(), time: Some(self.time),
+            blocks: serde_json::json!({ "id": self.id, "exit_code": self.exit_code,
+                "output": self.output, "truncated": self.truncated, "duration_ms": self.duration_ms, "page": self.page }),
+            ..Default::default()
+        }
+    }
+}
+
+/// A Git worktree that a chat works in: its own one on a branch, which the user made, or a copy of the project for as
+/// long as another chat or subagent works in the project's folder (git/copies.rs).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatWorktree {
     pub root: String,
     pub path: String,
+    /// Empty: a copy.
     pub branch: String,
     pub base: String,
+    /// The files of a copy that clash with the project, which Gemini settles there now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clashed: Vec<String>,
+}
+impl ChatWorktree {
+    pub(crate) fn is_copy(&self) -> bool { self.branch.is_empty() }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct CopyOf {
+    /// The files that clash with the project, which Gemini settles in the copy.
+    settles: Vec<String>,
+    /// Why its changes did not come back.
+    why: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -243,6 +309,9 @@ pub struct ChatSummary {
     pub unread: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<ChatWorktree>,
+    /// It works in a copy of the project, or its changes are still there (chat/apart.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<CopyOf>,
     /// The app closed while Gemini was on this chat's last reply (found at start-up, until a new turn
     /// starts or the user keeps it paused). The app lists these and never resumes one by itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -250,6 +319,9 @@ pub struct ChatSummary {
     /// The chat's own mode (`Chat::permission`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<crate::chat::Permission>,
+    /// How Gemini answers here (`Chat::style`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
     /// The chat's file could not be read: why, and where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_file: Option<String>,
@@ -274,6 +346,12 @@ pub struct Chat {
     /// What its Gemini conversation knows of being the project's main chat (main_chat.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_told: Option<String>,
+    /// How Gemini answers here (prompts.rs `styles`). None: as it does without a style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    /// The instructions, rules and notes its Gemini conversation has, by their names (chat/noticed.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_told: Option<std::collections::BTreeMap<String, String>>,
     /// A subagent's chat: the chat that started it (agents.rs). Not listed in the sidebar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
@@ -954,7 +1032,7 @@ fn ensure_plain(data: &mut Data, data_dir: &Path) {
     data.projects.retain(|p| !is_plain(p) || !std::mem::replace(&mut seen, true));
     match data.projects.iter_mut().find(|p| is_plain(p)) {
         Some(p) => { p.path = path; p.plain = true; }
-        None => data.projects.push(Project { id: PLAIN.into(), name: "Chats".into(), path, instructions_enabled: false,
+        None => data.projects.push(Project { id: PLAIN.into(), name: "Chats".into(), path, instructions_enabled: false, auto_check: None, type_errors: None, declined_notes: Vec::new(),
             context_folders: Vec::new(), permission_rules: Vec::new(), known_programs: Vec::new(), approved_configs: Default::default(), main_chat: None, goal: None, plain: true }),
     }
 }
@@ -1381,16 +1459,38 @@ fn save_as<T: DeserializeOwned>(path: &Path, value: &impl Serialize, valid: impl
 }
 
 pub fn save_json<T: DeserializeOwned>(path: &Path, bytes: &[u8], limit: u64) -> Result<(), String> {
-    let _io = JSON_IO.lock().unwrap();
+    let mut io = JSON_IO.lock().unwrap();
     let name = store_name(path);
-    let result = read_json::<T>(path, name, limit, |_| true).and_then(|current| {
-        let target = match current {
-            ReadJson::Missing => Target::New,
-            ReadJson::Good(_, _, guard) => Target::Existing(guard),
-            ReadJson::Corrupt(..) => return Err(corrupt(name)),
+    let hash = content_hash(bytes);
+    let result = (|| {
+        // Reuse the cached handle/hash when unchanged by another process, avoiding a full
+        // read + JSON parse of large files like agents.json on every write.
+        let target = match io.get(path).and_then(|known| Some((known.hash == hash, known.open(path)?))) {
+            Some((true, _)) => return Ok(()),
+            Some((false, guard)) => Target::Existing(guard),
+            None => match read_json::<T>(path, name, limit, |_| true)? {
+                ReadJson::Missing => Target::New,
+                ReadJson::Good(_, previous, guard) if previous == bytes => {
+                    if let Ok(known) = Known::new(hash, &guard) {
+                        if io.len() >= 256 { io.clear(); }
+                        io.insert(path.into(), known);
+                    }
+                    return Ok(());
+                }
+                ReadJson::Good(_, _, guard) => Target::Existing(guard),
+                ReadJson::Corrupt(..) => return Err(corrupt(name)),
+            },
         };
-        write_atomic_with(path, bytes, target).map_err(|e| save_error(name, e))
-    });
+        write_atomic_with(path, bytes, target).map_err(|e| save_error(name, e))?;
+        match while_held(|| open_json(path)).and_then(|file| Known::new(hash, &file)) {
+            Ok(known) => {
+                if io.len() >= 256 { io.clear(); }
+                io.insert(path.into(), known);
+            }
+            Err(_) => { io.remove(path); }
+        }
+        Ok(())
+    })();
     if let Err(error) = &result { report_error(error); }
     result
 }
@@ -1673,8 +1773,16 @@ pub fn add_context_folder(id: &str, chosen: &Path) -> Result<Project, String> {
         }
         let basename = root.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
         let name = context_alias(&basename, &project.context_folders);
-        project.context_folders.push(ContextFolder { id: new_id(), name, path });
+        project.context_folders.push(ContextFolder { id: new_id(), name, path, write: false });
         Ok(true)
+    })
+}
+
+/// Open a folder for changes, or take that back.
+pub fn set_context_folder_write(project: &str, id: &str, write: bool) -> Result<Project, String> {
+    update_project(project, |project| {
+        let folder = project.context_folders.iter_mut().find(|folder| folder.id == id).ok_or("That context folder is no longer attached.")?;
+        Ok(std::mem::replace(&mut folder.write, write) != write)
     })
 }
 
@@ -1747,6 +1855,41 @@ pub fn set_main_chat(project: &str, chat: Option<&str>) -> Result<Project, Strin
         return Err("That chat is no longer in this project.".into());
     }
     update_project(project, |p| Ok(std::mem::replace(&mut p.main_chat, chat.map(str::to_owned)).as_deref() != chat))
+}
+
+/// The user said no to a note Gemini offered. The newest 100 are kept, so it is not offered again.
+pub(crate) fn decline_note(project: &str, text: &str) -> Result<(), String> {
+    const MOST: usize = 100;
+    let text = text.trim().to_owned();
+    update_project(project, |p| {
+        if p.declined_notes.contains(&text) { return Ok(false); }
+        p.declined_notes.push(text.clone());
+        let over = p.declined_notes.len().saturating_sub(MOST);
+        p.declined_notes.drain(..over);
+        Ok(true)
+    }).map(|_| ())
+}
+
+pub(crate) fn declined_note(project: &str, text: &str) -> bool {
+    let same = |a: &str| a.trim().trim_end_matches('.').to_lowercase() == text.trim().trim_end_matches('.').to_lowercase();
+    self::project(project).is_some_and(|p| p.declined_notes.iter().any(|d| same(d)))
+}
+
+pub fn set_auto_check(project: &str, name: Option<String>) -> Result<Project, String> {
+    update_project(project, |p| Ok(std::mem::replace(&mut p.auto_check, name.clone()) != name))
+}
+
+pub(crate) fn set_type_errors(project: &str, allowed: Option<crate::type_errors::Allowed>) -> Result<Project, String> {
+    update_project(project, |p| Ok(std::mem::replace(&mut p.type_errors, allowed.clone()) != allowed))
+}
+
+/// The action has another name now, or is gone.
+pub(crate) fn rename_auto_check(project: &str, from: &str, to: Option<&str>) -> Result<(), String> {
+    update_project(project, |p| {
+        let is = p.auto_check.as_deref() == Some(from);
+        if is { p.auto_check = to.map(str::to_owned); }
+        Ok(is)
+    }).map(drop)
 }
 
 pub fn set_project_goal(project: &str, goal: Option<String>) -> Result<Project, String> {
@@ -1849,9 +1992,35 @@ pub(crate) fn chat_harness(id: &str) -> Option<String> { listed(id, |c| c.harnes
 
 fn worktree_owner<'a>(data: &'a Data, chat: &'a Row) -> Option<&'a Row> {
     match &chat.parent {
-        Some(parent) => data.row(parent).filter(|c| c.parent.is_none() && c.project == chat.project),
-        None => Some(chat),
+        // A subagent works in its parent's folder, or in a copy of its own (agents/copy.rs).
+        Some(parent) if chat.worktree.is_none() => data.row(parent).filter(|c| c.parent.is_none() && c.project == chat.project),
+        _ => Some(chat),
     }
+}
+
+/// The copy of the project that a subagent or a chat works in.
+pub(crate) fn own_copy(chat_id: &str) -> Option<ChatWorktree> { copy_of(DATA.lock().unwrap().as_ref()?.1.row(chat_id)?).cloned() }
+fn copy_of(c: &Row) -> Option<&ChatWorktree> { c.worktree.as_ref().filter(|w| c.harness_run.is_none() && w.is_copy()) }
+
+/// Those that have a copy, of the chats that `wanted` takes: their id, the chat they belong to (their own when they are
+/// no subagent) and their project.
+pub(crate) fn copies(wanted: impl Fn(&str, &str, &str) -> bool) -> Vec<(String, ChatWorktree)> {
+    let g = DATA.lock().unwrap();
+    let Some((_, data)) = g.as_ref() else { return vec![] };
+    data.rows.iter().filter_map(|c| Some((c, copy_of(c)?))).filter(|(c, _)| wanted(&c.id, c.parent.as_deref().unwrap_or(&c.id), &c.project))
+        .map(|(c, copy)| (c.id.clone(), copy.clone())).collect()
+}
+
+/// Give a chat a copy to work in, or take it away. From then on it works in the project's folder, a subagent in its
+/// parent's.
+pub(crate) fn set_copy(chat_id: &str, copy: Option<ChatWorktree>) -> Result<(), String> {
+    update_chat_atomic(chat_id, |chat| {
+        if chat.worktree.as_ref().is_some_and(|w| !w.is_copy()) { return Err("This chat has a worktree of its own.".into()); }
+        chat.worktree = copy;
+        Ok(())
+    })?;
+    if let Some(root) = chat_project(chat_id).and_then(|project| crate::files::workspace_root(&project, Some(chat_id)).ok()) { crate::shell::moved(chat_id, &root); }
+    Ok(())
 }
 
 pub fn chat_worktree(chat_id: &str) -> Option<ChatWorktree> {
@@ -1945,7 +2114,7 @@ pub(crate) fn is_worktree_workspace(root: &Path) -> bool {
     let g = DATA.lock().unwrap();
     let Some((path, data)) = g.as_ref() else { return false };
     let Some(data_dir) = path.parent() else { return false };
-    data.rows.iter().filter(|chat| chat.parent.is_none()).any(|chat| {
+    data.rows.iter().any(|chat| {
         chat.worktree.as_ref().is_some_and(|worktree| {
             Path::new(&worktree.path) == root
                 && checked_worktree_path(data_dir, chat, worktree).is_some()
@@ -1962,7 +2131,8 @@ fn checked_worktree_path(data_dir: &Path, chat: &Row, worktree: &ChatWorktree) -
         let checkout = crate::tools::resolve_at(&data_dir, &relative, false).ok()?;
         return (checkout == root && Path::new(&worktree.root) == checkout && checkout.is_dir()).then_some(());
     }
-    let checkout = crate::git::managed_worktree_root(data_dir, &chat.project, &chat.id, worktree).ok()?;
+    let checkout = if worktree.is_copy() { crate::git::copies::root(data_dir, &chat.project, worktree) }
+        else { crate::git::managed_worktree_root(data_dir, &chat.project, &chat.id, worktree) }.ok()?;
     let rel = root.strip_prefix(&checkout).ok()?;
     let resolved = crate::tools::resolve_at(&checkout, rel, false).ok()?;
     (resolved == root && resolved.is_dir()).then_some(())
@@ -2046,7 +2216,7 @@ pub fn start_turn_for_account(chat: Option<&str>, _active: &[String], parent: Op
     next.account_id = account.into();
     if let Some(receipt) = &messages[1].receipt { next.start_mode(receipt.mode, false); }
     if user_message && parent.is_none() && messages[1].receipt.as_ref().is_none_or(|receipt| receipt.resend_of.is_none()) {
-        next.pending_bangs.clear();
+        next.file_bangs();
     }
     if messages[0].handoff.is_some() {
         next.compact_snapshot = None;
@@ -2154,7 +2324,7 @@ fn prepare_chat(data: &Data, chat: Option<&str>, parent: Option<&str>, project: 
     });
     Ok(Chat {
         id: fresh, project: project.into(), title: title.into(), title_source: TitleSource::Prompt,
-        pinned: false, archived: false, project_context_pending: false, prompt_version: 0, main_told: None, parent: parent.map(str::to_string), harness_run: None, worktree: None,
+        pinned: false, archived: false, project_context_pending: false, prompt_version: 0, main_told: None, context_told: None, style: if parent.is_none() { crate::api::settings().answer_style } else { None }, parent: parent.map(str::to_string), harness_run: None, worktree: None,
         url: None, hollow_token: None, hollow_reply_id: None, hollow_turn_index: 0, turn_choice: None, permission: None, updated: now(), last_seen_at: None, reply_finished_at: None, messages: vec![], pending_bangs: vec![], agent_context: vec![], input: Default::default(), background: vec![], previous_urls: vec![], notebook: None,
         account_id: account.into(), compact_notes: None, fork_preamble: None, fork_reason: None, fork_from_url: None, fork_tokens: 0, compact_snapshot: None, snapshot_attempted: None, last_page: None, recall_archived: 0,
         goal: None, tokens_trimmed: 0, tokens_trimmed_estimated: false, interrupted: None, kept_paused: None, detached: None,
@@ -2240,7 +2410,7 @@ pub(crate) fn copy_for_test(path: &Path, to: &Path) -> PathBuf {
 pub(crate) fn notices_for_test() -> Vec<String> { NOTICES.with_borrow_mut(std::mem::take) }
 
 pub(crate) fn save_bang(
-    chat: Option<&str>, project: &str, title: &str, account: &str, _active: &[String], entry: BangEntry,
+    chat: Option<&str>, project: &str, title: &str, account: &str, entry: BangEntry,
 ) -> Result<ChatSummary, String> {
     let mut guard = ready(chat.as_slice())?;
     let (path, data) = guard.as_mut().ok_or("Chats have not loaded.")?;
@@ -2248,15 +2418,16 @@ pub(crate) fn save_bang(
     if next.parent.is_some() { return Err("Open a regular chat to run a local command.".into()); }
     if chat.is_none() { next.rename(title)?; }
     next.updated = entry.time;
-    next.messages.push(Message {
-        role: "bang".into(), text: entry.command.clone(), time: Some(entry.time),
-        blocks: serde_json::json!({ "id": entry.id, "exit_code": entry.exit_code,
-            "output": entry.output, "truncated": entry.truncated, "duration_ms": entry.duration_ms, "page": entry.page }),
-        ..Default::default()
-    });
+    if !entry.later { next.messages.push(entry.message()); }
     next.pending_bangs.push(entry);
-    let excess = next.pending_bangs.len().saturating_sub(MAX_PENDING_BANGS);
-    next.pending_bangs.drain(..excess);
+    // The oldest give way. One without its message stays until it has one, and is left out.
+    let mut excess = next.pending_bangs.iter().filter(|b| b.included).count().saturating_sub(MAX_PENDING_BANGS);
+    next.pending_bangs.retain_mut(|b| {
+        if excess == 0 || !b.included { return true; }
+        excess -= 1;
+        b.included = false;
+        b.later
+    });
     trim_messages(path, &mut next)?;
     let summary = next.summary_data();
     save_chat(path, data, next)?;
@@ -2369,9 +2540,10 @@ pub fn fork_chat(
     let project = source.project.clone();
     let account = source.account_id.clone();
     let permission = source.permission;
+    let style = data.chat(source_id).and_then(|c| c.style.clone());
     let mut next = prepare_chat(data, None, None, &project, &title, &account)?;
     next.rename(&title)?;
-    next.permission = permission;
+    (next.permission, next.style) = (permission, style);
     next.fork_preamble = Some(preamble);
     next.fork_from_url = from_url;
     next.fork_tokens = from_tokens;
@@ -2445,6 +2617,17 @@ pub fn hold_queue(id: &str) {
     data.put(chat);
 }
 
+/// Mutate strictly in-memory fields on a chat (such as `input.wake`, which is never serialized)
+/// without serializing the chat or touching disk.
+pub fn update_chat_memory<R>(id: &str, f: impl FnOnce(&mut Chat) -> Result<R, String>) -> Result<R, String> {
+    let mut g = ready(&[id])?;
+    let (_, data) = g.as_mut().expect("store not loaded");
+    let mut chat = data.held.remove(id).ok_or(NO_CHAT)?.chat;
+    let res = f(&mut chat);
+    data.put(chat);
+    res
+}
+
 /// Change a chat. When the file cannot be written, the change stays in memory and the next save writes it.
 pub fn update_chat(id: &str, f: impl FnOnce(&mut Chat) -> Result<(), String>) -> Result<(), String> {
     let mut g = ready(&[id])?;
@@ -2492,6 +2675,13 @@ impl Chat {
     }
 
     fn summary_data(&self) -> ChatSummary { Row::of(self).summary_data() }
+
+    /// The user's next message starts: what waited for it is done with, and what ran beside the last reply gets its
+    /// place in the conversation.
+    fn file_bangs(&mut self) {
+        let bangs = std::mem::take(&mut self.pending_bangs);
+        self.messages.extend(bangs.iter().filter(|b| b.later).map(BangEntry::message));
+    }
 
     /// The last reply, when the app closed while Gemini was still on it: it reached Gemini (or, saved
     /// before receipts, has no answer) and has neither an end time nor an error. A reply still waiting
@@ -2634,7 +2824,8 @@ impl Chat {
         }
     }
 
-    fn segment_start(&self) -> usize {
+    /// Where the messages of Gemini's current conversation begin.
+    pub fn segment_start(&self) -> usize {
         self.messages.iter().rposition(|m| m.handoff.is_some()).unwrap_or(0)
     }
 
@@ -2655,10 +2846,8 @@ impl Chat {
 /// A saved file edit keeps where it wrote, not the text it wrote: the file has that, the step's diff
 /// shows the change, and up to 2 MB per edit would be written again with every later save of any chat.
 fn drop_file_text(step: &mut Value) {
-    if !matches!(step["name"].as_str(), Some("edit_file" | "write_file")) { return; }
-    if let Some(args) = step.get_mut("args").and_then(Value::as_object_mut) {
-        args.retain(|key, _| matches!(key.as_str(), "path" | "context_folder"));
-    }
+    if !matches!(step["name"].as_str(), Some("edit_file" | "edit_many_files" | "write_file")) { return; }
+    if let Some(args) = step.get_mut("args").filter(|args| args.is_object()) { *args = crate::tools::changes::without_text(args); }
 }
 
 /// Make a step ready to be saved in `chat`. A Harness² run's chat keeps all of it: its editors read
@@ -2744,7 +2933,18 @@ pub fn record_context_url(chat: &str, msg: &str, url: &str, replaced: Option<(&s
     })
 }
 
+/// A step of a reply that offered a note for memory instead of saving one.
+pub(crate) fn offers_note(step: &Value) -> bool {
+    step["name"] == "remember" && step["ok"] == true && step["args"]["suggest"] == true
+}
+
 impl Message {
+    /// The note this reply offered: its scope and text.
+    pub(crate) fn suggested_note(&self) -> Option<Value> {
+        let step = self.tools.iter().find(|t| offers_note(t))?;
+        Some(serde_json::json!({ "scope": step["args"]["scope"], "text": step["args"]["text"] }))
+    }
+
     /// Keep the text of a reply that is still being written. One that ended keeps what it ended with.
     pub fn keep_text(&mut self, (blocks, segments): (Value, Option<Value>)) {
         if self.done.is_some() { return; }
@@ -2956,7 +3156,7 @@ mod tests {
     #[test]
     fn context_folder_aliases_are_safe_bounded_and_case_insensitively_unique() {
         use super::*;
-        let occupied = |name: &str| ContextFolder { id: String::new(), name: name.into(), path: String::new() };
+        let occupied = |name: &str| ContextFolder { id: String::new(), name: name.into(), path: String::new(), write: false };
         for name in ["", ".", "..", "東京", "PRN", "nul.txt", "COM1.md", "LPT9"] {
             assert_eq!(context_alias(name, &[]), "folder", "{name}");
         }
@@ -3729,6 +3929,7 @@ mod tests {
             { "name": "write_file", "args": { "context_folder": "docs" }, "ok": false },
             { "name": "exec_command", "args": { "cmd": "npm test", "content": "kept" }, "ok": true },
             { "name": "write_file" },
+            { "name": "edit_file", "args": { "files": [{ "path": "a.txt", "old_string": "x", "new_string": "y" }, { "path": "b.txt", "content": "whole text" }] }, "ok": true },
         ]);
         let chat = |id: &str| serde_json::json!({ "id": id, "project": "p", "title": id, "updated": 0,
             "messages": [{ "role": "user" }, { "role": "gemini", "id": "r", "done": 1, "tools": steps }] });
@@ -3739,7 +3940,7 @@ mod tests {
         let args = |id: &str| super::chat(id).unwrap().messages[1].tools.iter().map(|t| t["args"].clone()).collect::<Vec<_>>();
         let only = serde_json::json!({ "path": "a.txt" });
         assert_eq!(args("mine"), [only.clone(), only.clone(), only, serde_json::json!({ "context_folder": "docs" }),
-            serde_json::json!({ "cmd": "npm test", "content": "kept" }), Value::Null]);
+            serde_json::json!({ "cmd": "npm test", "content": "kept" }), Value::Null, serde_json::json!({ "files": [{ "path": "a.txt" }, { "path": "b.txt" }] })]);
         assert_eq!(super::chat("mine").unwrap().messages[1].tools[0]["detail"], "+whole text");
         assert_eq!(args("run")[0]["content"], "whole text", "a harness run's evidence is whole");
         assert_eq!(args("run")[1]["new_string"], "half");

@@ -63,6 +63,8 @@ struct Wakes {
     row: u32,
     /// Replies the usage limit cut off since the user's last word.
     limits: u32,
+    /// Failures of the automatic check that Gemini was to fix since the user's last word.
+    fixes: u32,
     /// The turn the user last wrote: Stop ends the background work started since.
     since: u64,
     /// The user stopped the last reply: nothing goes on until they write again.
@@ -95,6 +97,26 @@ pub(super) fn user_wrote(chat: &str, turn: u64) {
 
 /// The user took back replies of the chat: what held a wake does not count any more. The next [`pass`] tells the window.
 pub(crate) fn went_back(chat: &str) { user_wrote(chat, 0); }
+
+/// The automatic check failed: how many times in a row now (autocheck.rs).
+pub(super) fn fixes(chat: &str) -> u32 { with(chat, |w| { w.fixes += 1; w.fixes }) }
+
+/// How many times in a row a check or a hook has sent the chat back since the user's last word.
+pub(super) fn fixed(chat: &str) -> u32 { with(chat, |w| w.fixes) }
+
+/// The user's Stop hooks are not satisfied with the last reply. True: Gemini goes on with what they said by itself.
+/// Otherwise it reads that with the next message.
+pub(crate) fn sent_back(chat: &str, root: &std::path::Path, said: &str, ask: &str, asked: Config) -> bool {
+    let news = News { text: "The Stop hook sent the last reply back.".into(), output: said.into(), ask: ask.into(), ..Default::default() };
+    send_back(chat, root, "stop-hook", format!("The user's Stop hook looked at your last reply and is not satisfied.\n{said}"), news, asked)
+}
+
+/// Something of the last reply is still to settle: `news` says it now, or `text` does with the next message.
+pub(super) fn send_back(chat: &str, root: &std::path::Path, id: &str, text: String, news: News, asked: Config) -> bool {
+    let goes = fixes(chat) <= crate::hooks::SENT_BACK && crate::api::settings().wake_chats;
+    crate::shell::tell(chat, root, id, text, goes.then_some(news), asked);
+    goes
+}
 
 /// A wake started its reply.
 pub(super) fn went(chat: &str) {
@@ -161,7 +183,7 @@ const AFTER_LIMIT_ID: &str = "usage-limit";
 const PLAN_ID: &str = "open-plan";
 const OPEN_PLAN: &str = "your last reply used all the tool steps that one reply has, and your plan still has open steps. This reply has new ones. \
 Go on with the open steps, and do not repeat steps that ran. When everything is done and checked, make update_plan with every step completed your \
-last tool call, then answer for the whole task, not only for this reply. If you cannot go on without the user, ask with ask_user.";
+last tool call, then answer for the whole task, not only for this reply: the user sees that answer alone. If you cannot go on without the user, ask with ask_user.";
 
 /// The user switched that off, and it counts for the replies that wait already.
 pub(crate) fn limit_off() {
@@ -188,7 +210,7 @@ pub(super) fn after_limit(chat: &str) {
 pub(super) fn after_reply(chat: &str) {
     crate::shell::untell(chat, PLAN_ID);
     let Some((root, asked)) = RUN.lock().unwrap().iter().flatten().find(|r| r.chat == chat && !r.stop && !r.blocked && !r.harness && !r.snapshot
-        && r.worker.is_none() && r.permission != Permission::Plan && r.tools.len() >= FULL_REPLY).map(|r| (r.project.clone(), Config::from(r))) else { return };
+        && r.worker.is_none() && r.permission != Permission::Plan && rounds(&r.tools) >= FULL_REPLY).map(|r| (r.project.clone(), Config::from(r))) else { return };
     let Some(c) = store::chat(chat) else { return };
     // The plan of the task at hand: a new message of the user can be another one.
     let since = c.messages.iter().rposition(|m| m.role == "user" && m.wake.is_empty()).unwrap_or(0);
@@ -239,6 +261,34 @@ fn config(asked: &[Config], chat: Option<Permission>) -> Config {
     Config { mode: last.and_then(|c| c.mode.clone()), level: last.and_then(|c| c.level.clone()), permission: Some(permission.unwrap_or(Permission::Ask)) }
 }
 
+/// What keeps the due news of a chat from Gemini until the user says so.
+fn held(w: &Wakes, v: &View, limit: bool, paused: bool, active: &str, full: bool) -> Option<Held> {
+    if paused { Some(Held::Paused) }
+    else if w.go { None }
+    else if v.account != active { Some(Held::Account) }
+    // The limit is why it failed.
+    else if w.refused || v.failed && !limit { Some(Held::Failed) }
+    else if w.row >= IN_A_ROW && !w.plan { Some(Held::Row) }
+    else { full.then_some(Held::Usage) }
+}
+
+/// The news of the chat is its open plan alone, or with other news.
+fn goes_on_with_plan(due: &crate::shell::Due) -> bool { due.news.iter().any(|n| n.plan) }
+
+/// The reply that just ended is not the end of its task: [`after_reply`] found its plan open, and nothing keeps the
+/// next one from going out by itself. Asked for before the turn frees its page, because the queue takes the news then.
+pub(super) fn goes_on(app: &AppHandle, chat: &str) -> bool {
+    let news = crate::shell::news();
+    let Some(due) = news.get(chat).filter(|due| goes_on_with_plan(due)) else { return false };
+    if !crate::api::settings().wake_chats && !due.limit { return false; }
+    let active = crate::accounts::active_id(app);
+    let full = window_used(store::now()).is_some_and(|(used, _)| used >= USAGE_SHARE && !interaction::holding());
+    let (paused, view) = store::inspect_chats(|chats, pause|
+        (interaction::pause_reason(chats, pause).is_some(), chats.iter().find(|c| c.id == chat).map(View::of)));
+    view.is_some_and(|v| !v.theirs && !v.stopped && !v.archived
+        && with(chat, |w| !w.stopped && { w.plan = due.news.iter().all(|n| n.plan); held(w, &v, due.limit, paused, &active, full).is_none() }))
+}
+
 /// Put the wakes that are due in the queue, and take out those whose news was read or has to wait. Returns when to
 /// look again, if time alone changes something.
 pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
@@ -267,15 +317,7 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
             w.plan = own.is_some_and(|due| due.news.iter().all(|n| n.plan));
             let quiet = !(on || limit) || w.stopped || v.stopped || v.archived;
             let own = own.filter(|_| !quiet);
-            let held = own.filter(|_| idle && !v.theirs).and_then(|_| {
-                if paused { Some(Held::Paused) }
-                else if w.go { None }
-                else if v.account != active { Some(Held::Account) }
-                // The limit is why it failed.
-                else if w.refused || v.failed && !limit { Some(Held::Failed) }
-                else if w.row >= IN_A_ROW && !w.plan { Some(Held::Row) }
-                else { full.map(|_| Held::Usage) }
-            });
+            let held = own.filter(|_| idle && !v.theirs).and_then(|_| held(w, &v, limit, paused, &active, full.is_some()));
             let pending = !quiet && (own.is_some() || work.contains(&v.id));
             let before = (std::mem::replace(&mut w.held, held), std::mem::replace(&mut w.pending, pending));
             let due = own.filter(|_| idle && !v.theirs && held.is_none());
@@ -299,7 +341,8 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
         }
         if next != v.waiting {
             let wake = next.map(|(news, config)| (news, config, active.clone()));
-            match store::update_chat_atomic(&v.id, |c| { c.input.set_wake(wake); Ok(c.input.clone()) }) {
+            // Wakes are strictly in-memory (saved_queue skips Kind::Wake); never serialize/fsync disk here.
+            match store::update_chat_memory(&v.id, |c| { c.input.set_wake(wake); Ok(c.input.clone()) }) {
                 Ok(input) => { interaction::emit_input(app, &v.id, &input); changed = true; }
                 Err(e) => log::add(format!("queue: background work waits ({e})")),
             }
@@ -320,11 +363,12 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
 pub(crate) fn state(chat: &str) -> Value {
     let news = crate::shell::news();
     let limit = news.get(chat).is_some_and(|due| due.limit);
+    let plan = news.get(chat).is_some_and(goes_on_with_plan);
     let works = news.contains_key(chat) || crate::shell::background_chats().contains(chat);
     let quiet = !(crate::api::settings().wake_chats || limit) || store::chat_is_archived(chat);
     let (stopped, held) = CHATS.lock().unwrap().get(chat).map_or((false, None), |w| (w.stopped, w.held));
     let pending = works && !quiet && !stopped;
-    json!({ "chat": chat, "pending": pending, "held": held, "row": IN_A_ROW, "limit": pending && limit })
+    json!({ "chat": chat, "pending": pending, "held": held, "row": IN_A_ROW, "limit": pending && limit, "plan": plan })
 }
 
 /// A background command as the chat remembers it, for the case that the app closes before Gemini has heard its end.

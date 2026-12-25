@@ -2,7 +2,7 @@
 // What a reply leaves behind, seen in the app: the rows under the reply, and each kind of file in the panel.
 import { act } from 'react';
 import { afterEach, expect, it } from 'vitest';
-import { button, click, forget, renderApp, settle } from './testing/dom';
+import { button, click, forget, renderApp, settle, type } from './testing/dom';
 
 let unmount: (() => void) | null = null;
 afterEach(() => { unmount?.(); unmount = null; forget(); });
@@ -42,10 +42,23 @@ it('shows a report formatted, with its source one click away, and as lines when 
   expect(panel().querySelector('.prose h2')!.textContent).toBe('What stood out');
   await click(button('Source')!);
   expect(panel().querySelector('.prose h2')).toBeNull();
-  expect([...panel().querySelectorAll('pre')].at(-1)!.textContent).toContain('# November');
+  expect(panel().querySelector('[role="group"][aria-label="reports/summary.md"]')!.textContent).toContain('# November');
   await act(() => store.openFile('reports/summary.md', 3));
   expect(panel().textContent).toContain('line 3');
   expect(button('Source')).toBeNull();
+});
+
+it('takes a comment on any line of an open file along with the next message', async () => {
+  const { store } = await open('?s=chat&made');
+  await act(() => store.openFile('reports/summary.md', 3));
+  const line = panel().querySelector<HTMLElement>('[aria-label="Comment on line 3"]')!;
+  expect(line.tabIndex).toBe(0);
+  await click(line);
+  await type(panel().querySelector('textarea')!, 'Say this shorter');
+  await click(button('Add comment'));
+  const [comment] = store.useApp.getState().comments;
+  expect(comment).toMatchObject({ path: 'reports/summary.md', line: 3, removed: false, file: true, text: 'Say this shorter' });
+  expect(document.querySelector('[aria-label="Your comments"]')!.textContent).toContain('Say this shorter');
 });
 
 it('adds what a reply left once the app has looked', async () => {

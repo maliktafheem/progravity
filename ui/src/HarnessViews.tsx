@@ -1,7 +1,7 @@
 // Harness² in the app (H4): the start confirmation, the run's section in the right panel, the finished
 // run's result in the widened panel, and the project's experience library in Settings → Instructions.
 // Nothing here changes the project by itself: the owner applies the attempt and adopts each harness file.
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { ArrowLeft, Check, ChevronRight, CircleSlash, Lightbulb, Pause, Play, Square, X } from 'lucide-react';
 import { bridge, type HarnessFileView, type HarnessLibrary, type HarnessRun } from './tauri';
@@ -11,8 +11,10 @@ import {
   adoptHarnessFile, closeHarnessStart, controlHarnessRun, decideHarnessAttempt, loadHarnessRuns, openHarnessResult, setHarnessLimits, setHarnessModel,
   showNotice, startHarnessRun, useApp,
 } from './store';
-import { Group, Row } from './Settings';
-import { FIELD, Sheet, Button, cx, DiffText, IconButton, Segmented, StatusMark, Tip, type Status } from './ui';
+import { Group, Row } from './settingsUi';
+import { FIELD, Sheet, Button, cx, DiffText, IconButton, IfDeveloper, Segmented, StatusMark, Tip, type Status } from './ui';
+
+export { IfDeveloper };
 
 
 const STEP_MARK: Record<HarnessStep['state'], Status> = { current: 'work', done: 'ok', failed: 'bad', skipped: 'hold', todo: 'todo' };
@@ -57,10 +59,6 @@ function Controls({ run }: { run: HarnessRun }) {
   );
 }
 
-/** Harness² is the Progravity team's own tool: it shows only in developer mode (PROGRAVITY_DEVELOPER=1). */
-export function IfDeveloper({ children }: { children: ReactNode }) {
-  return useApp(s => s.developer) ? children : null;
-}
 
 /** The panel section: the newest run while it works, waits, or has a result to review. */
 export function HarnessSection() {

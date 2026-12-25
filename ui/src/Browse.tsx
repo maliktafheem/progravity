@@ -8,7 +8,7 @@ import { Dialog } from '@base-ui/react/dialog';
 import { ArrowUp, Download, File, FileImage, FileText, Folder, FolderGit2, FolderPlus, HardDrive, House, Image, Monitor, X } from 'lucide-react';
 import { bridge, type BrowseEntry, type Listing, type Place } from './tauri';
 import { age, fileSize } from './logic';
-import { prefs } from './store';
+import { prefs } from './theme';
 import { Button, cx, FIELD } from './ui';
 
 type Mode = 'folder' | 'context' | 'files' | 'moved' | 'export' | 'import';

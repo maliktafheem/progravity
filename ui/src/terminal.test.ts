@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { appendOutput, atPrompt, commandRunning, encodeTerminalKey, mentionOutput, parseTerminalOutput, terminalReader, terminalText } from './terminal';
+import { appendOutput, atPrompt, commandRunning, encodeTerminalKey, mentionOutput, parseTerminalOutput, terminalReader, terminalReaderWithCursor, terminalText } from './terminal';
 
 describe('terminal VT parser and key encoder', () => {
   it('parses SGR colors, bold, reset, and strips OSC titles', () => {
@@ -111,5 +111,16 @@ describe('a protected terminal', () => {
     expect(mentionOutput('```js\r\nx\r\n```')).toContain('````text');
     expect(mentionOutput('')).toBeNull();
     expect(mentionOutput('PS C:\\app> ')).toBeNull();
+  });
+  it('parses reverse video, background tones, cursor coordinates, and readline/Fn keys', () => {
+    const read = terminalReaderWithCursor();
+    const { lines, cursor } = read('\x1b[7;42mOK\x1b[27;49m\r\nabc\x1b[1D', 24);
+    expect(lines[0][0]).toMatchObject({ text: 'OK', inverse: true, bg: 'ok' });
+    expect(cursor).toEqual({ row: 1, col: 2 });
+    expect(encodeTerminalKey({ key: 'a', ctrlKey: true, altKey: false, shiftKey: false })).toBe('\x01');
+    expect(encodeTerminalKey({ key: 'e', ctrlKey: true, altKey: false, shiftKey: false })).toBe('\x05');
+    expect(encodeTerminalKey({ key: 'PageUp', ctrlKey: false, altKey: false, shiftKey: false })).toBe('\x1b[5~');
+    expect(encodeTerminalKey({ key: 'Tab', ctrlKey: false, altKey: false, shiftKey: true })).toBe('\x1b[Z');
+    expect(encodeTerminalKey({ key: 'F5', ctrlKey: false, altKey: false, shiftKey: false })).toBe('\x1b[15~');
   });
 });

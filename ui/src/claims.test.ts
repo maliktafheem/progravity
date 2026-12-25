@@ -55,6 +55,16 @@ describe('what a reply did and what was checked', () => {
     expect([of(action('old')).tone, of(action('old')).check, of(action('gone')).check]).toEqual(['ok', 'old', undefined]);
   });
 
+  it('says how the check after edits stands, in the place of Gemini\'s own run of it', () => {
+    const auto = (auto_check: Message['auto_check'], tools: ToolEvent[] = []) => { const r = replyReceipt({ role: 'gemini', tools, auto_check } as Message, [{ id: 'k', name: 'test', state: 'passed', started_at: 1, ended_at: 2 } as unknown as CheckSummary], Date.now()); return r.checks.map(c => `${c.text} ${c.tone} ${c.said}`); };
+    expect(auto({ name: 'test', state: 'failed', id: 'x', why: 'exit code 1', fix: 2 })).toEqual(['test bad exit code 1. Gemini goes on to fix it (2 of 3)']);
+    expect(auto({ name: 'test', state: 'failed', why: 'exit code 1' })[0]).toContain('hears of it with your next message');
+    expect(auto({ name: 'test', state: 'refused', why: 'Action arguments changed.\nProject input changed: package.json' })).toEqual(['test hold did not run. Changed since you allowed it: its arguments and package.json.']);
+    expect(auto({ name: 'test', state: 'refused', why: 'That executable was not found on PATH.' })[0]).toContain('not found on PATH.');
+    expect(auto({ name: 'test', state: 'passed', id: 'gone' })[0]).toContain('test hold');
+    expect(auto({ name: 'test', state: 'passed', id: 'k' })[0]).toMatch(/^test ok passed, after the last edit/);
+  });
+
   it('says an edit was undone, everywhere it is counted', () => {
     const tools = [edit('src/a.ts'), { ...edit('src/b.ts'), args: { path: '.\\Src\\b.ts' } }, ran('npm test')];
     const first = { id: 'r1', role: 'gemini', tools } as Message, after = { id: 'r2', role: 'gemini', tools: [edit('src/a.ts')] } as Message;

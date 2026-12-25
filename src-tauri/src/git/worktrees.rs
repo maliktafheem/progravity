@@ -3,9 +3,11 @@ use super::*;
 use crate::store::{Chat, ChatWorktree};
 use std::{fs, io::ErrorKind};
 
+/// The chats' own ones, below the app's data folder.
+const FOLDER: &str = "worktrees";
 const PATCH_LIMIT: usize = 16 * 1024 * 1024;
 
-fn plain_dir(path: &Path) -> Result<bool, String> {
+pub(super) fn plain_dir(path: &Path) -> Result<bool, String> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             crate::tools::check_link(path, &meta).map_err(|e| e.to_string())?;
@@ -19,8 +21,9 @@ fn plain_dir(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn managed_path(
+pub(super) fn managed_path(
     data: &Path,
+    folder: &str,
     project: &str,
     chat: &str,
     create_parent: bool,
@@ -35,7 +38,7 @@ fn managed_path(
         return Err("The Progravity data folder is unavailable.".into());
     }
     let mut path = data.canonicalize().map_err(|e| e.to_string())?;
-    for part in ["worktrees", project] {
+    for part in [folder, project] {
         path.push(part);
         if !plain_dir(&path)? && create_parent {
             match fs::create_dir(&path) {
@@ -59,23 +62,24 @@ pub(crate) fn managed_worktree_root(
     chat: &str,
     worktree: &ChatWorktree,
 ) -> Result<PathBuf, String> {
-    let expected = managed_path(data, project, chat, false)?;
+    let expected = managed_path(data, FOLDER, project, chat, false)?;
     if Path::new(&worktree.root) != expected {
         return Err("The checkout is outside this chat's managed worktree folder.".into());
     }
     Ok(expected)
 }
 
-async fn project_prefix(project: &Path) -> Result<(PathBuf, PathBuf), String> {
+pub(super) async fn project_prefix(project: &Path) -> Result<(PathBuf, PathBuf), String> {
     let main = work_tree(project)
         .await?
         .ok_or("This project is not in a Git work tree.")?
         .canonicalize()
         .map_err(|e| e.to_string())?;
+    let project = project.canonicalize().map_err(|e| e.to_string())?;
     let prefix = project
         .strip_prefix(&main)
         .map_err(|_| "This project is outside its Git work tree.")?;
-    let git_prefix = read(project, &["rev-parse", "--show-prefix"]).await?;
+    let git_prefix = read(&project, &["rev-parse", "--show-prefix"]).await?;
     let git_prefix = git_prefix.metadata()?.trim_end_matches(['\r', '\n']);
     let prefix_text = prefix
         .to_str()
@@ -147,7 +151,7 @@ pub(super) async fn create(
     if branch_exists(&main, &reference).await? {
         return Err("That Git branch already exists.".into());
     }
-    let checkout = managed_path(data, project, chat, true)?;
+    let checkout = managed_path(data, FOLDER, project, chat, true)?;
     if plain_dir(&checkout)? {
         return Err("This chat's worktree destination already exists.".into());
     }
@@ -160,6 +164,7 @@ pub(super) async fn create(
         path: String::new(),
         branch: branch.into(),
         base,
+        ..Default::default()
     };
     let dest = crate::browse::display_path(&checkout);
     let result = change(
@@ -229,7 +234,7 @@ pub(super) async fn rollback_creation(
     }
 }
 
-async fn git_dir(root: &Path, arg: &str) -> Result<PathBuf, String> {
+pub(super) async fn git_dir(root: &Path, arg: &str) -> Result<PathBuf, String> {
     let output = read(root, &["rev-parse", "--path-format=absolute", arg]).await?;
     let path = Path::new(output.metadata()?.trim_end_matches(['\r', '\n']));
     if !path.is_absolute() {
@@ -279,7 +284,7 @@ pub(crate) struct Checkout {
 
 pub(super) fn owner(chat: &str) -> Result<Chat, String> {
     let chat = store::owner_chat(chat).ok_or("That chat no longer exists.")?;
-    if chat.parent.is_some() || chat.worktree.is_none() {
+    if chat.parent.is_some() || chat.worktree.as_ref().is_none_or(ChatWorktree::is_copy) {
         return Err("This chat has no worktree of its own.".into());
     }
     Ok(chat)
@@ -764,6 +769,7 @@ async fn registration(main: &Path, root: &Path) -> Result<Option<bool>, String> 
 }
 
 pub(super) async fn remove_checkout(main: &Path, root: &Path, force: bool) -> Result<(), String> {
+    crate::type_errors::let_go(root);
     let dest = crate::browse::display_path(root);
     let registered = plain_dir(root)? || registration(main, root).await?.is_some();
     if registered {
@@ -864,7 +870,7 @@ pub(crate) async fn cleanup_deleted_chat(checkout: Checkout, project: &str) -> R
     finish_cleanup(&checkout, branch).await
 }
 
-pub(super) fn emit_chat(app: &tauri::AppHandle, chat: &str) {
+pub(crate) fn emit_chat(app: &tauri::AppHandle, chat: &str) {
     use tauri::Emitter;
     if let Some(chat) = store::chat(chat) {
         let _ = app.emit_to("main", "chat-organized", chat.summary());

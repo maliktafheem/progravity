@@ -5,7 +5,7 @@ use crate::store::Message;
 fn read(scene: &Scene, name: &str) -> String { std::fs::read_to_string(scene.root.join(name)).unwrap_or_default() }
 
 /// A reply that makes these calls in turn, waits at `gate` if there is one, and ends with `text`.
-fn works(scene: &Scene, calls: &[(&str, Value)], gate: Option<&'static str>, text: &str) -> Reply {
+pub(super) fn works(scene: &Scene, calls: &[(&str, Value)], gate: Option<&'static str>, text: &str) -> Reply {
     let title = entry_title(scene, 0);
     let mut d = Downlink::new();
     let mut events = vec![d.chunk(&[frame().model(sim::MODEL)])];
@@ -311,4 +311,150 @@ async fn a_crash_at_any_moment_loses_nothing_that_was_there() {
         assert_eq!(store::notices_for_test(), Vec::<String>::new(), "moment {i}");
     }
     assert!(in_bin > 0, "no moment saw a chat in the bin");
+}
+
+/// Gemini finds another chat of the same project by its words and reads it, and nothing outside the project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_looks_in_the_other_chats_of_its_project() {
+    let scene = Scene::new().await;
+    let long = "x".repeat(900);
+    let sim = Sim::install(vec![
+        works(&scene, &[("read_file", json!({ "path": "notes.txt" }))], None, "The login loops because the cookie path is wrong."),
+        answer(CONV, &format!("Fixed it with a session cookie. {long}")),
+        answer(CONV, "Unrelated."),
+    ]);
+    let login = scene.send(None, "Why does the login loop?", Permission::Auto).await.id;
+    scene.send(Some(&login), "Fix it", Permission::Auto).await;
+    let other = store::add_project(crate::browse::display_path(&scene._dir.path().canonicalize().unwrap())).id;
+    let elsewhere = start_turn(&scene.app, NewTurn { project: other, ..scene.turn(None, "The login secret of another project", Permission::Auto) }, Pick::User).unwrap();
+    let foreign = elsewhere.chat.clone();
+    drive(scene.app.clone(), elsewhere, None).await;
+
+    // In a third chat Gemini searches, then reads what it found.
+    sim.push(works(&scene, &[("recall", json!({ "scope": "project", "query": "Login cookie" }))], None, "Found it."));
+    let chat = scene.send(None, "Do it like the login fix", Permission::Auto).await;
+    let step = &chat.messages[1].tools[0];
+    assert_eq!((step["ok"].as_bool(), step["summary"].as_str()), (Some(true), Some("1 chat")), "{step}");
+    let until = || Instant::now() + Duration::from_secs(20);
+    let call = |args: Value| recall::call(&chat.id, &scene.root, &args, until());
+    let found = call(json!({ "scope": "project", "query": "login" })).unwrap();
+    let chats: Vec<_> = found["chats"].as_array().unwrap().iter().map(|c| c["chat"].as_str().unwrap()).collect();
+    assert_eq!(chats, [login.as_str()], "not itself and not another project: {found}");
+    assert!(found["chats"][0]["excerpt"].as_str().unwrap().to_lowercase().contains("login"));
+    // How it went: what was said, the newest answer longer, and no steps.
+    let read = call(json!({ "chat": login })).unwrap();
+    let said: Vec<_> = read["items"].as_array().unwrap().iter().map(|i| i["text"].as_str().unwrap()).collect();
+    assert_eq!((said.len(), said[0], read["chat"]["title"].as_str()), (4, "Why does the login loop?", Some("Why does the login loop?")));
+    assert!(said[3].trim_end().ends_with(&long) && read["summary"] == "Why does the login loop?", "{read}");
+    // More of it, by a word or by its id.
+    let more = call(json!({ "chat": login, "query": "cookie path" })).unwrap();
+    let id = more["items"][0]["id"].as_str().unwrap();
+    assert!(call(json!({ "chat": login, "id": id })).unwrap()["text"].as_str().unwrap().contains("cookie path"));
+    assert!(call(json!({ "chat": foreign })).unwrap_err().contains("No such chat in this project"));
+    store::update_chat_atomic(&login, |c| {
+        c.title = "password=privateTitle".into();
+        c.messages[2].text = format!("password={}privateTail", "x".repeat(60));
+        c.updated += 1;
+        Ok(())
+    }).unwrap();
+    assert!(!call(json!({ "chat": login })).unwrap().to_string().contains("privateTitle"));
+    for word in ["privateTitle", "privateTail"] {
+        assert_eq!(call(json!({ "scope": "project", "query": word })).unwrap()["chats"], json!([]));
+    }
+    // Its own chat as before, and nothing elsewhere once the user switched it off.
+    assert!(!call(json!({ "query": "login", "scope": "chat" })).unwrap()["items"].as_array().unwrap().is_empty());
+    let _off = crate::api::test_settings(|s| s.look_in_chats = false);
+    assert!(call(json!({ "chat": login })).unwrap_err().contains("switched this off"));
+    assert!(call(json!({ "query": "login" })).is_ok());
+    crate::binding::forget_owed();
+}
+
+/// What the user changes between two messages goes along with the next one, once: files Gemini had read or
+/// written, edits taken back, and the project's instructions. Its own edits and notes never do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_hears_once_what_changed_behind_its_back() {
+    use crate::tools::checkpoints::undo_edits;
+    use super::super::noticed::How;
+    let scene = Scene::new().await;
+    let put = |name: &str, text: &str| std::fs::write(scene.root.join(name), text).unwrap();
+    put("AGENTS.md", "Use tabs.\n");
+    put("a.txt", "a\n");
+    put("b.txt", "b\n");
+    put("c.txt", "c\n");
+    let read = |name: &str| ("read_file", json!({ "path": name }));
+    let edit = |old: &str, new: &str| ("edit_file", json!({ "path": "notes.txt", "old_string": old, "new_string": new }));
+    let sim = Sim::install(vec![
+        works(&scene, &[read("a.txt"), ("read_many_files", json!({ "include": ["b.*"] })), edit("first line", "one")], None, "First."),
+        answer(CONV, "Second."),
+    ]);
+    let id = scene.send(None, "Begin", Permission::FullAccess).await.id;
+    let prompt = |n: usize| sim.sends()[n].prompt.clone();
+    assert!(prompt(0).contains("Use tabs."));
+    let chat = scene.send(Some(&id), "Go on", Permission::FullAccess).await;
+    assert!(!prompt(1).contains("(Progravity:") && chat.messages[3].noticed.is_empty(), "its own edit is no news: {}", prompt(1));
+
+    // The user edits one file, deletes another, takes the edit back and changes the instructions. A file that
+    // Gemini never read is none of its business.
+    put("a.txt", "a, by hand\n");
+    put("c.txt", "c, by hand\n");
+    std::fs::remove_file(scene.root.join("b.txt")).unwrap();
+    undo_edits(id.clone(), chat.messages[1].id.clone(), None).await.unwrap();
+    put("AGENTS.md", "Use spaces.\n");
+    // The message does not reach Gemini, so the next one says it.
+    sim.push(Reply::Refuse(json!({ "ok": false, "stage": "uplink", "ofs0Status": 400 })));
+    let chat = scene.send(Some(&id), "And now?", Permission::FullAccess).await;
+    assert!(chat.messages.last().unwrap().error.is_some());
+    let unsaid = chat.messages.last().unwrap().noticed.is_empty();
+    sim.push(answer(CONV, "Third."));
+    let chat = scene.send(Some(&id), "Again", Permission::FullAccess).await;
+    let sent = prompt(sim.sends().len() - 1);
+    assert!(sent.contains(r#"a command: ["a.txt"]"#) && sent.contains(r#"with Undo: ["notes.txt"]"#) && sent.contains(r#"No longer there: ["b.txt"]"#), "{sent}");
+    assert!(sent.contains("Use spaces.") && !sent.contains("c.txt") && sent.ends_with("Again"), "{sent}");
+    let told: Vec<_> = chat.messages.last().unwrap().noticed.iter().map(|n| (n.name.as_str(), n.how)).collect();
+    assert_eq!(told, [("a.txt", How::Changed), ("b.txt", How::Gone), ("notes.txt", How::Undone), ("Project instructions (AGENTS.md)", How::Context)]);
+    assert!(unsaid, "a message that did not arrive told nothing");
+
+    // Once is enough, also after a restart.
+    store::load(scene._dir.path().join("chats.json")).unwrap();
+    sim.push(works(&scene, &[read("a.txt"), ("write_file", json!({ "path": "AGENTS.md", "content": "Use both.\n" })),
+        ("remember", json!({ "scope": "project", "text": "runs with make" }))], None, "Fourth."));
+    sim.push(answer(CONV, "Fifth."));
+    let before = sim.sends().len();
+    scene.send(Some(&id), "Go on", Permission::FullAccess).await;
+    assert!(!prompt(before).contains("(Progravity:"), "{}", prompt(before));
+    // Instructions and notes that Gemini wrote itself are not sent back to it. A note from elsewhere is.
+    scene.send(Some(&id), "Go on", Permission::FullAccess).await;
+    let last = prompt(sim.sends().len() - 1);
+    assert!(!last.contains("(Progravity:"), "{last}");
+    let home = crate::agent_files::Source::global().unwrap();
+    crate::agent_files::memory::add_notes(&home, Some(&scene.project), "- from another chat").unwrap();
+    sim.push(answer(CONV, "Sixth."));
+    scene.send(Some(&id), "Go on", Permission::FullAccess).await;
+    let last = prompt(sim.sends().len() - 1);
+    assert!(last.contains("Added to Project memory:\n- from another chat") && !last.contains("runs with make"), "{last}");
+}
+
+/// The user picks how Gemini answers: a new chat starts with it, an open one hears of it with its next message, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_style_goes_along_when_it_changes() {
+    let scene = Scene::new().await;
+    let _settings = crate::api::test_settings(|s| s.answer_style = Some("short".into()));
+    let sim = Sim::install((0..5).map(|n| answer(CONV, &format!("{n}."))).collect());
+    let last = || sim.sends().last().unwrap().prompt.clone();
+    let id = scene.send(None, "Hi", Permission::Auto).await.id;
+    assert!(last().contains("Answer style:\nThe user wants short answers.") && store::chat(&id).unwrap().style.as_deref() == Some("short"), "{}", last());
+    let choose = |style: Option<&str>| { store::organize_chat(&id, |c| { c.style = style.map(str::to_owned); Ok(()) }).unwrap() };
+    assert_eq!(choose(Some("teaching"))["style"], "teaching");
+    let chat = scene.send(Some(&id), "Teach me", Permission::Auto).await;
+    assert!(last().contains("Answer style:\nThe user wants to learn by doing.") && !last().contains("short answers"), "{}", last());
+    assert_eq!(chat.messages.last().unwrap().noticed.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Answer style"], "the thread says so");
+    scene.send(Some(&id), "And more", Permission::Auto).await;
+    assert!(!last().contains("Answer style"), "once: {}", last());
+    choose(None);
+    scene.send(Some(&id), "As before", Permission::Auto).await;
+    assert!(last().contains("Answer style: no longer applies."), "{}", last());
+    // A copy of the chat answers as the chat does.
+    choose(Some("explaining"));
+    let copy = fork_at(&store::chat(&id).unwrap(), "Before".into(), None).unwrap();
+    assert_eq!(store::chat(&copy.id).unwrap().style.as_deref(), Some("explaining"));
 }

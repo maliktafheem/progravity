@@ -371,7 +371,7 @@ mod tests {
     #[test]
     fn a_notebook_is_named_after_its_project_and_twins_say_their_folder() {
         let p = |id: &str, name: &str, path: &str| store::Project { id: id.into(), name: name.into(), path: path.into(), instructions_enabled: true,
-            context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, approved_configs: Default::default(), plain: false };
+            context_folders: vec![], permission_rules: vec![], known_programs: vec![], main_chat: None, goal: None, auto_check: None, type_errors: None, declined_notes: Vec::new(), approved_configs: Default::default(), plain: false };
         let (a, b, c) = if cfg!(windows) { (r"C:\work\app", r"D:\home\App", r"C:\site") } else { ("/work/app", "/mnt/home/App", "/site") };
         let (a, b, c) = (p("a", "app", a), p("b", "App", b), p("c", "site\u{7}", c));
         let all = [a.clone(), b.clone(), c.clone()];

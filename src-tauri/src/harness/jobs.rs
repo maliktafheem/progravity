@@ -509,6 +509,7 @@ fn session_folder(run: &Run, chat: &str, attempt: &Path, title: &str) -> Result<
             path,
             branch: String::new(),
             base: run.base.clone(),
+            ..Default::default()
         },
         Some(run.id.clone()),
     )?;
@@ -651,9 +652,21 @@ async fn turn(
         .and_then(|c| c.messages.last().cloned())
         .ok_or("The run chat has no local transcript.")?;
     if let Some(error) = reply.error {
-        // A provider limit can arrive below the configured ceilings.
+        // A provider limit can arrive below the configured ceilings. Schedule an automatic retry
+        // using the observed reset time (or 15 min fallback) so the run is never stranded forever.
         if error.starts_with(USAGE_LIMIT) && check_turn_usage(app, chat).await.is_ok() {
-            pause_current(app, &run.id, error.clone(), None).await?;
+            let now = store::now();
+            let usage = chat::usage_get();
+            let resume_at = [
+                usage.pointer("/current/reset_at").and_then(Value::as_u64),
+                usage.pointer("/weekly/reset_at").and_then(Value::as_u64),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|&t| t > now)
+            .min()
+            .unwrap_or(now.saturating_add(15 * 60 * 1000));
+            pause_current(app, &run.id, error.clone(), Some(resume_at)).await?;
         }
         return Err(error);
     }

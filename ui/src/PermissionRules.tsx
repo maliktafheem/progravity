@@ -6,13 +6,13 @@ import { Trash2 } from 'lucide-react';
 import type { FileScope, PermissionRule, RuleEffect, RuleKind } from './tauri';
 import { addPermissionRule, forgetProgram, loadPermissionRules, removePermissionRule, useApp } from './store';
 import { showUnseen } from './logic';
-import { Group, Line } from './Settings';
+import { Group, Line } from './settingsUi';
 import { Button, cx, FIELD, IconButton, Segmented } from './ui';
 
 const KINDS: Record<RuleKind, { label: string; hint: string }> = {
   command: { label: 'Command', hint: 'For example cargo test, or git push' },
   web_fetch: { label: 'Website', hint: 'For example docs.rs, or *.github.com' },
-  tool: { label: 'Tool', hint: 'exec_command, edit_file, write_file, web_fetch, run_action, screenshot or mcp_call' },
+  tool: { label: 'Tool', hint: 'exec_command, edit_file, edit_many_files, write_file, delete_file, move_file, web_fetch, run_action, screenshot or mcp_call' },
   mcp: { label: 'MCP server', hint: 'For example github, or github/list_issues' },
 };
 

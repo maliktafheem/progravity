@@ -2,7 +2,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { AtSign, GitBranch, Maximize2, Minimize2, RotateCw, SquareTerminal, Trash2, X } from 'lucide-react';
-import { commandRunning, encodeTerminalKey, mentionOutput, terminalReader, type TermSpan, type TermTone } from './terminal';
+import { commandRunning, encodeTerminalKey, mentionOutput, terminalReaderWithCursor, type TermSpan, type TermTone } from './terminal';
 import { toComposer } from './Input';
 import { findChat, PLAIN } from './logic';
 import { clearTerminal, closeTerminal, openTerminal, resizeTerminal, showNotice, terminalBusy, toggleTerminal, useApp, writeTerminal } from './store';
@@ -18,6 +18,16 @@ const TONE_CLASS: Record<TermTone, string> = {
   text: 'text-text',
 };
 
+const BG_CLASS: Record<TermTone, string> = {
+  bad: 'bg-bad/20',
+  ok: 'bg-ok/20',
+  auto: 'bg-work/20',
+  accent: 'bg-accent/20',
+  plan: 'bg-nav',
+  muted: 'bg-fill',
+  text: 'bg-text/15',
+};
+
 /** `value`, at most once per frame: output can come faster than it can be drawn. Another `of` shows at once. */
 function usePerFrame(value: string, of: unknown): string {
   const [shown, setShown] = useState({ value, of });
@@ -28,23 +38,50 @@ function usePerFrame(value: string, of: unknown): string {
   return shown.of === of ? shown.value : value;
 }
 
-const Line = memo(({ row }: { row: TermSpan[] }) => (
-  <span className="block min-h-[19px]">
-    {row.length === 0 ? ' ' : row.map((sp, j) => (
-      <span
-        key={j}
-        className={cx(
-          sp.tone && TONE_CLASS[sp.tone],
-          sp.bold && 'font-semibold',
-          sp.dim && 'opacity-65',
-          sp.underline && 'underline',
-        )}
-      >
-        {sp.text}
+const spanClass = (sp: TermSpan) => cx(
+  sp.tone && TONE_CLASS[sp.tone],
+  sp.bg && BG_CLASS[sp.bg],
+  sp.inverse && 'bg-text text-code',
+  sp.bold && 'font-semibold',
+  sp.dim && 'opacity-65',
+  sp.underline && 'underline',
+);
+
+const Line = memo(({ row, cursorCol }: { row: TermSpan[]; cursorCol?: number }) => {
+  if (cursorCol == null) {
+    return (
+      <span className="block min-h-[19px]">
+        {row.length === 0 ? ' ' : row.map((sp, j) => (
+          <span key={j} className={spanClass(sp)}>{sp.text}</span>
+        ))}
       </span>
-    ))}
-  </span>
-));
+    );
+  }
+  // Render a crisp cursor cell on the active line when focused & running.
+  const out: React.ReactNode[] = [];
+  let pos = 0;
+  let placed = false;
+  for (let j = 0; j < row.length; j++) {
+    const sp = row[j];
+    const start = pos;
+    const end = pos + sp.text.length;
+    pos = end;
+    if (!placed && cursorCol >= start && cursorCol < end) {
+      placed = true;
+      const offset = cursorCol - start;
+      if (offset > 0) out.push(<span key={`${j}a`} className={spanClass(sp)}>{sp.text.slice(0, offset)}</span>);
+      out.push(<span key={`${j}c`} data-term-cursor className="bg-text text-code">{sp.text[offset]}</span>);
+      if (offset + 1 < sp.text.length) out.push(<span key={`${j}b`} className={spanClass(sp)}>{sp.text.slice(offset + 1)}</span>);
+    } else {
+      out.push(<span key={j} className={spanClass(sp)}>{sp.text}</span>);
+    }
+  }
+  if (!placed) {
+    if (cursorCol > pos) out.push(' '.repeat(cursorCol - pos));
+    out.push(<span key="end-cursor" data-term-cursor className="inline-block bg-text text-code">&nbsp;</span>);
+  }
+  return <span className="block min-h-[19px]">{out}</span>;
+});
 
 export function TerminalPane() {
   const { open, project, projectName, worktreeChat, worktreeBranch, session, noFolder } = useApp(useShallow(s => {
@@ -65,15 +102,20 @@ export function TerminalPane() {
   const [tall, setTall] = useState(false);
   // Closing a shell whose output does not end at a bare prompt asks first: a command may still run.
   const [asking, setAsking] = useState(false);
+  const [focused, setFocused] = useState(false);
   const viewRef = useRef<HTMLDivElement>(null);
+  const probeRef = useRef<HTMLSpanElement>(null);
   const followRef = useRef(true);
   const lastSize = useRef<{ cols: number; rows: number }>({ cols: 100, rows: 16 });
 
   const measure = () => {
     const el = viewRef.current;
     if (!el) return { cols: 100, rows: 16 };
-    const cols = Math.max(20, Math.min(300, Math.floor((el.clientWidth - 32) / 7.5)));
-    const rows = Math.max(5, Math.min(120, Math.floor((el.clientHeight - 20) / 19)));
+    const rect = probeRef.current?.getBoundingClientRect();
+    const charW = rect && rect.width > 4 ? rect.width / 10 : 7.5;
+    const lineH = rect && rect.height > 8 ? rect.height : 19;
+    const cols = Math.max(20, Math.min(300, Math.floor((el.clientWidth - 32) / charW)));
+    const rows = Math.max(5, Math.min(120, Math.floor((el.clientHeight - 20) / lineH)));
     return { cols, rows };
   };
 
@@ -107,9 +149,9 @@ export function TerminalPane() {
     return () => { ro.disconnect(); if (timer) clearTimeout(timer); };
   }, [open, project, workspaceMatched, session?.id, session?.running, tall]);
 
-  const [read] = useState(terminalReader);
+  const [read] = useState(terminalReaderWithCursor);
   const output = usePerFrame(workspaceMatched ? session.buffer : '', workspaceMatched && session.id);
-  const lines = useMemo(() => read(output, lastSize.current.rows), [read, output]);
+  const { lines, cursor } = useMemo(() => read(output, lastSize.current.rows), [read, output]);
   const mention = () => {
     const text = mentionOutput(session?.buffer ?? '');
     if (text) toComposer(text); else showNotice('The terminal has no output to mention yet.');
@@ -222,14 +264,17 @@ export function TerminalPane() {
         role="region"
         aria-label="Terminal output and input"
         tabIndex={0}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
         onScroll={e => {
           const el = e.currentTarget;
           followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }}
-        className="min-h-0 flex-1 overflow-auto px-4 py-2.5 font-mono text-[12.5px] leading-[19px] text-text outline-none focus-visible:ring-1 focus-visible:ring-control focus-visible:ring-inset"
+        className="relative min-h-0 flex-1 overflow-auto px-4 py-2.5 font-mono text-[12.5px] leading-[19px] text-text outline-none focus-visible:ring-1 focus-visible:ring-control focus-visible:ring-inset"
       >
+        <span ref={probeRef} aria-hidden="true" className="pointer-events-none invisible absolute top-0 left-0 font-mono text-[12.5px] leading-[19px] whitespace-pre">MMMMMMMMMM</span>
         {noFolder ? (
           <p className="text-muted">The terminal opens in this chat's own folder after its first message.</p>
         ) : session?.error ? (
@@ -238,7 +283,7 @@ export function TerminalPane() {
           <p className="text-muted">Starting the terminal</p>
         ) : (
           <pre className="m-0 whitespace-pre-wrap break-words font-mono">
-            {lines.map((row, i) => <Line key={i} row={row} />)}
+            {lines.map((row, i) => <Line key={i} row={row} cursorCol={focused && session.running && i === cursor.row ? cursor.col : undefined} />)}
           </pre>
         )}
         {workspaceMatched && !session.running && (

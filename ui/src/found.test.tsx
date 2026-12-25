@@ -63,6 +63,20 @@ describe('messages', () => {
     expect(all.get('find-now')!.ranges[0].startContainer.parentElement!.closest('p')?.textContent).toContain('Want me to add the test in');
   });
 
+  it('lists a chat whose messages have the words between them, and opens the one with the most', async () => {
+    const { store } = await open('?s=chat');
+    await look('explain half cent');
+    const c3 = found().find(f => f.dataset.paletteId === 'found-c3')!;
+    expect(list()).toContain('In different messages of a chat');
+    expect(list()).not.toContain('In messages');
+    expect(said()).toMatch(/^\d chats? (has|have) these words\.$/);
+    expect(new Set([...c3.querySelectorAll('mark')].map(m => m.textContent))).toEqual(new Set(['half', 'cent']));
+    await click(c3);
+    await settle(100);
+    expect(store.useApp.getState()).toMatchObject({ chat: 'c3', find: 'half cent' });
+    expect(marks().length).toBeGreaterThan(1);
+  });
+
   it('marks a match with accents that were not typed', async () => {
     const { core } = await open('?s=chat');
     core('chat_get', () => ({ id: 'c3', project: 'p1', title: 'x', updated: 1, messages: [{ role: 'user', text: 'Zażółć gęślą cafe\u0301s jaźń' }] }));

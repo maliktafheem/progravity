@@ -85,7 +85,14 @@ export function Captions() {
   const maxBtn = useRef<HTMLButtonElement>(null);
   const zoom = useApp(s => s.zoom);
   useEffect(() => { document.documentElement.toggleAttribute('data-inactive', !active); }, [active]);
-  useEffect(() => { bridge.listen('chrome-snap', setSnap); }, []);
+  useEffect(() => {
+    let alive = true;
+    let off: (() => void) | undefined;
+    void Promise.resolve(bridge.listen('chrome-snap', setSnap)).then(u => {
+      if (typeof u === 'function') { if (!alive) (u as () => void)(); else off = u as () => void; }
+    });
+    return () => { alive = false; off?.(); };
+  }, []);
   // Tell the core where the maximize button is, so its overlay brings up Windows' Snap Layouts there.
   // The core scales by the display only, so the text size (page zoom) is applied here.
   useEffect(() => {
@@ -165,19 +172,24 @@ export function ContextMenuHost() {
     bridge.invoke('context_menu_pick', { id: r.id, command }).catch(() => {});
   };
   useEffect(() => {
-    bridge.listen('context-menu', async r => {
+    let alive = true;
+    let off: (() => void) | undefined;
+    void Promise.resolve(bridge.listen('context-menu', async r => {
+      if (!alive) return;
       latest.current = r.id;
       focus.current = document.activeElement as HTMLElement | null;
       // Chromium selects the word under the pointer; ask for suggestions before the menu shows.
       const word = r.editable ? r.selection?.trim() ?? '' : '';
       const found = /^[\p{L}\p{M}'’-]{2,64}$/u.test(word) ? (await bridge.invoke('spell_suggest', { word }).catch(() => null)) ?? [] : [];
-      if (latest.current !== r.id) return answer(r, null);
-      // (StrictMode registers this listener twice in development: the same request is not a newer one.)
+      if (!alive || latest.current !== r.id) return answer(r, null);
       if (shown.current && shown.current.id !== r.id) answer(shown.current, null);
       shown.current = r;
       setWords(found.length ? { id: r.id, word, words: found } : null);
       setReq(r);
+    })).then(u => {
+      if (typeof u === 'function') { if (!alive) (u as () => void)(); else off = u as () => void; }
     });
+    return () => { alive = false; off?.(); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- answer uses refs and setState only
   const spell: Spelling | undefined = req && words?.id === req.id ? {
     ...words,

@@ -1,7 +1,9 @@
 // Each chat keeps its own unsent text, saved as it is typed, so switching chats or restarting loses nothing.
 // A new chat's draft belongs to its project until the chat exists.
 
-export type Drafts = Record<string, { text: string; at: number }>;
+import type { Pastes } from './pastes';
+
+export type Drafts = Record<string, { text: string; at: number; pastes?: Pastes }>;
 
 /** At most this many drafts (and as many other unfinished inputs) are kept; the oldest go first. */
 export const MAX_DRAFTS = 50;
@@ -9,9 +11,9 @@ export const MAX_DRAFTS = 50;
 export const draftKey = (chat: string | null, project: string | null) => chat ?? `new:${project ?? ''}`;
 
 /** `drafts` with `text` saved under `key` (removed when blank). */
-export function putDraft(drafts: Drafts, key: string, text: string, now = Date.now()): Drafts {
+export function putDraft(drafts: Drafts, key: string, text: string, now = Date.now(), pastes?: Pastes): Drafts {
   const next = { ...drafts };
-  if (text.trim()) next[key] = { text, at: now };
+  if (text.trim()) next[key] = { text, at: now, ...(pastes && Object.keys(pastes).length ? { pastes } : {}) };
   else delete next[key];
   return newest(next);
 }
