@@ -344,6 +344,11 @@ pub struct HollowProgress {
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HollowTurnResult {
+    #[serde(skip)]
+    pub(crate) history: Option<SavedReply>,
+    /// Parsed answer before display-only paragraph breaks, for an interrupted hop.
+    #[serde(skip)]
+    pub(crate) partial: Option<String>,
     pub ok: bool,
     pub stopped: bool,
     /// Gemini marked the reply complete, so no call it announced can still come.
@@ -1782,8 +1787,60 @@ pub(crate) async fn run_turn_streaming_with_id(
     stream_id: &str,
     req: HollowTurnRequest,
     capture: Option<(HollowCapture, Instant)>,
-    mut on_progress: impl FnMut(&HollowProgress),
+    on_progress: impl FnMut(&HollowProgress),
     should_stop: impl Fn() -> bool,
+) -> Result<HollowTurnResult, String> {
+    run_stream(app, stream_id, req, capture, on_progress, || (!should_stop()).then(TurnActivity::default)).await
+}
+
+#[derive(Default)]
+pub(crate) struct TurnActivity {
+    pub steps: usize,
+    pub busy: bool,
+    pub check_history: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum SavedReply {
+    Answer(String),
+    Unfinished(u64),
+    Card,
+    Unsupported,
+    Missing,
+}
+
+/// Only a final, matching answer can replace a reply. Never attach an earlier
+/// permission card's answer to the hop that followed it.
+pub(crate) async fn saved_reply(
+    app: &AppHandle, cid: &str, rid: Option<&str>, original: Option<&str>, partial: &str,
+) -> SavedReply {
+    let read = run_step(app, "saved_answer", json!({
+        "conversationId": cid, "replyId": rid, "turnPrompt": original,
+    }));
+    let answer = tokio::time::timeout(Duration::from_secs(8), read).await.ok().and_then(Result::ok);
+    let state = answer.as_ref().and_then(|a| a["state"].as_str()).filter(|s| matches!(*s,
+        "answered" | "card" | "unsupported" | "missing" | "unfinished" | "unavailable")).unwrap_or("unknown");
+    append_hollow_log(&format!("recovery history={state} reply_id={}", rid.is_some()));
+    let Some(a) = answer.as_ref() else { return SavedReply::Missing };
+    match state {
+        "answered" => match a["text"].as_str() {
+            Some(text) if !text.trim().is_empty() && text.starts_with(partial.trim_end()) => SavedReply::Answer(text.into()),
+            _ => SavedReply::Unsupported,
+        },
+        "unfinished" => SavedReply::Unfinished(a["chars"].as_u64().unwrap_or(0)),
+        "card" => SavedReply::Card,
+        "unsupported" => SavedReply::Unsupported,
+        _ => SavedReply::Missing,
+    }
+}
+
+pub(crate) async fn run_stream(
+    app: &AppHandle,
+    stream_id: &str,
+    req: HollowTurnRequest,
+    capture: Option<(HollowCapture, Instant)>,
+    mut on_progress: impl FnMut(&HollowProgress),
+    activity: impl Fn() -> Option<TurnActivity>,
 ) -> Result<HollowTurnResult, String> {
     ensure_bootstrapped(app).await?;
     let state = app.state::<crate::server::Shared>();
@@ -1798,6 +1855,7 @@ pub(crate) async fn run_turn_streaming_with_id(
     let started = Instant::now();
     let start_args = json!({
         "id": stream_id,
+        "managedReader": true,
         "modelHexId": req.model_hex_id,
         "mode": req.mode,
         "think": req.think,
@@ -1950,12 +2008,25 @@ pub(crate) async fn run_turn_streaming_with_id(
         }
     };
     let mut stream_done = false;
+    let mut prior_steps = None;
+    let mut was_busy = false;
+    let mut history = None;
+    let mut saved_chars = 0;
+    let mut checked_deadline = None;
 
     loop {
-        if should_stop() {
+        let Some(work) = activity() else {
             stopped = true;
             break;
+        };
+        // The local tool and the reply stream run independently. Keep the original
+        // stream while an admitted call runs, then give Gemini time to use its result.
+        let advanced = prior_steps.replace(work.steps).is_some_and(|n| work.steps > n);
+        if advanced || work.busy || was_busy {
+            content_deadline = tokio::time::Instant::now() + idle_limit;
+            saw_content = true;
         }
+        was_busy = work.busy;
         let drain_started = Instant::now();
         let drain = run_step(app, "drain_stream", json!({ "id": stream_id, "waitMs": 250 }));
         let drain_result = if let Some(done) = done_at {
@@ -1963,12 +2034,50 @@ pub(crate) async fn run_turn_streaming_with_id(
             let Ok(result) = tokio::time::timeout_at(done + finish_grace, drain).await else { break };
             result
         } else {
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(content_deadline) => Err(if saw_content {
+            // Keep this exact pending drain. Dropping and replacing it can lose
+            // the frame the page removed from the queue during the history read.
+            tokio::pin!(drain);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(content_deadline) => {},
+                    result = &mut drain => break result,
+                }
+                if work.check_history && checked_deadline != Some(content_deadline)
+                    && consent_card.is_none() && generated_images.is_empty()
+                {
+                    checked_deadline = Some(content_deadline);
+                    if let (Some(cid), Some(rid)) = (conversation_id.as_deref(), reply_id.as_deref()) {
+                        if Some(rid) != req.parent_response_id.as_deref() {
+                            let saved = saved_reply(app, cid, Some(rid), None, &raw_text).await;
+                            if let SavedReply::Unfinished(chars) = saved {
+                                if chars > saved_chars.max(raw_text.encode_utf16().count() as u64) {
+                                    saved_chars = chars;
+                                    saw_content = true;
+                                    content_deadline = tokio::time::Instant::now() + idle_limit;
+                                    append_hollow_log("recovery saved progress, keeping stream");
+                                    continue;
+                                }
+                            }
+                            // Give a frame that arrived during the lookup precedence.
+                            // Metadata alone must not trigger another history lookup.
+                            tokio::select! {
+                                biased;
+                                result = &mut drain => {
+                                    if result.as_ref().is_ok_and(|v| v["data"].as_str().is_some_and(|s| !s.is_empty())) {
+                                        history = Some(saved);
+                                        break result;
+                                    }
+                                },
+                                _ = std::future::ready(()) => {}
+                            }
+                            history = Some(saved);
+                        }
+                    }
+                }
+                break Err(if saw_content {
                     format!("Gemini wrote nothing more for {} minutes, so this reply is incomplete. Check its steps, then press Continue.", idle_limit.as_secs().div_ceil(60))
-                } else { no_content_reason(first_limit) }),
-                result = drain => result,
+                } else { no_content_reason(first_limit) });
             }
         };
         let drained = match drain_result {
@@ -2022,6 +2131,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                             || (frame.consent_card.is_some() && frame.consent_card != consent_card)
                             || (frame.tool_announcement.is_some() && frame.tool_announcement != last_announcement);
                         if fresh && frame.has_turn_content() {
+                            history = None;
                             if !saw_content {
                                 first_content_ms = Some(started.elapsed().as_millis() as u64);
                             }
@@ -2048,6 +2158,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                         if let Some(c) = frame.conversation {
                             let full = format!("c_{c}");
                             if conversation_id.as_deref() != Some(full.as_str()) {
+                                history = None;
                                 conversation_id = Some(full.clone());
                                 progress.conversation_id = Some(full);
                                 changed = true;
@@ -2056,6 +2167,7 @@ pub(crate) async fn run_turn_streaming_with_id(
                         if let Some(r) = frame.reply {
                             let full = format!("r_{r}");
                             if reply_id.as_deref() != Some(full.as_str()) {
+                                history = None;
                                 reply_id = Some(full.clone());
                                 progress.reply_id = Some(full);
                                 changed = true;
@@ -2219,7 +2331,13 @@ pub(crate) async fn run_turn_streaming_with_id(
         status_error = status_error.map(|said| said.replace("ress Try again", "ress Continue"));
     }
 
+    // A later missing history row cannot undo evidence that Gemini began writing.
+    if saved_chars > 0 && matches!(history, None | Some(SavedReply::Missing | SavedReply::Unfinished(0))) {
+        history = Some(SavedReply::Unfinished(saved_chars));
+    }
     Ok(HollowTurnResult {
+        partial: (done_at.is_none() && !raw_text.is_empty()).then_some(raw_text),
+        history,
         ok: !stopped && status_error.is_none() && usage_limit.is_none() && (done_at.is_some() || !text.is_empty()),
         stopped,
         done: !stopped && done_at.is_some(),

@@ -2423,7 +2423,8 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         let gave_up = gemini_failed(blocks);
         // Whether there is more to do is on record (agents::finished, wake::after_reply), so the words do not count.
         if planned && !gave_up { break; }
-        if harness || recovered {
+        let saved_answer = RUN.lock().unwrap()[slot].as_ref().is_some_and(|r| r.trace.recovered_answer);
+        if harness || recovered || saved_answer {
             error_only = recovered && gave_up && !used && !blocked;
             if gave_up { note = Some(GEMINI_GAVE_UP.into()); }
             break;
@@ -3460,7 +3461,8 @@ fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
             || s.split(" and ").all(tool_name)
             || s.strip_suffix(" tool").or_else(|| s.strip_suffix(" tools")).is_some_and(|kind| {
                 // "the local Progravity file and command tools" (live 2026-12-15).
-                let kind = kind.trim_start_matches("local ").trim_start_matches("progravity ");
+                let kind = kind.strip_prefix("progravity's ").unwrap_or(kind)
+                    .trim_start_matches("local ").trim_start_matches("progravity ");
                 matches!(kind, "file" | "shell" | "project" | "local" | "progravity" | "mcp" | "file system" |
                     "planning" | "shell-execution" | "planning or shell-execution")
                     || kind.split(" and ").all(|k| tool_name(k) || matches!(k, "file" | "command" | "shell" | "project" | "subagent"))
@@ -3966,7 +3968,7 @@ async fn turn_hollow(
         final_turn_index = req.turn_index;
         let hop_stream_id = format!("h{}", hollow::next_stream_id());
         thinking.over(); // after a card Gemini's new reply repeats its thoughts so far
-        let run_fut = hollow::run_turn_streaming_with_id(
+        let run_fut = hollow::run_stream(
             app,
             &hop_stream_id,
             req.clone(),
@@ -4059,7 +4061,13 @@ async fn turn_hollow(
                     }
                 }
             },
-            || RUN.lock().unwrap()[slot].as_ref().is_none_or(|r| r.turn != turn_id || r.stop),
+            || {
+                let busy = HOLLOW_IN_FLIGHT.lock().unwrap().contains_key(&stream_id)
+                    || IN_FLIGHT[slot].load(Ordering::SeqCst) != 0;
+                let runs = RUN.lock().unwrap();
+                let r = runs[slot].as_ref().filter(|r| r.turn == turn_id && !r.stop)?;
+                Some(hollow::TurnActivity { steps: r.tools.len(), busy, check_history: !harness })
+            },
         );
         let mut cancelled_by_stop = false;
         let mut res = tokio::select! {
@@ -4067,6 +4075,8 @@ async fn turn_hollow(
             _ = wait_for_stop(turn_id) => {
                 cancelled_by_stop = true;
                 Ok(crate::gemini::hollow::HollowTurnResult {
+                    history: None,
+                    partial: None,
                     ok: false,
                     stopped: true,
                     done: false,
@@ -4230,10 +4240,12 @@ async fn turn_hollow(
         let any_sent = last_res.as_ref().is_some_and(|r| r.uplink_sent) || seen_path.is_some() || tools_after_send();
         if any_sent {
             journal.attempt.conversation_path = (!partial_path.is_empty()).then_some(partial_path.clone());
-            if seen_path.is_some() || tools_after_send() {
-                journal.evidence(if tools_after_send() { Evidence::Tool } else { Evidence::Reply });
+            let worked = tools_after_send();
+            if seen_path.is_some() || worked {
+                journal.evidence(if worked { Evidence::Tool } else { Evidence::Reply });
                 save_continuation(chat, "conversation link", |c| {
                     if !partial_path.is_empty() { keep_address(c, &partial_path, fresh_retry); }
+                    if worked { c.hollow_token = None; }
                     if let Some(title) = best_title.as_deref() { c.save_gemini_title(title); }
                     Ok(())
                 });
@@ -4247,6 +4259,9 @@ async fn turn_hollow(
     }
     let mut res = last_res.ok_or_else(|| fail(if stopped_between { STOPPED } else { "Hollow turn produced no result." }.into()))?;
     res.stopped |= stopped_between;
+    // A previous card can have visible prose. It does not belong to this
+    // reply and must not decide whether this hop's history can be checked.
+    let hop_was_empty = res.text.is_empty();
     // The hop after consent can fail without repeating text streamed before the card.
     if (!res.ok || res.stopped) && res.text.is_empty() { res.text = live_text; }
     let mut saved_images: Vec<String> = Vec::new();
@@ -4279,11 +4294,12 @@ async fn turn_hollow(
 
     // As above: the chat's earlier conversation is no proof that this attempt arrived.
     let seen_conversation = best_conv_id.is_some() || res.conversation_id.is_some();
-    let has_delivery_proof = res.ok || !res.text.is_empty() || tools_after_send() || seen_conversation;
+    let worked = tools_after_send();
+    let has_delivery_proof = res.ok || !res.text.is_empty() || worked || seen_conversation;
     if res.uplink_sent {
         journal.attempt.conversation_path = (!conv_path.is_empty()).then_some(conv_path.clone());
         if has_delivery_proof {
-            journal.evidence(if tools_after_send() { Evidence::Tool } else { Evidence::Reply });
+            journal.evidence(if worked { Evidence::Tool } else { Evidence::Reply });
             // At the usage limit Gemini did not work with it.
             if let Some(batch) = news.as_mut().filter(|_| with_news && res.usage_limit.is_none()) { batch.delivered(); }
         } else if res.usage_limit.is_some() {
@@ -4300,6 +4316,11 @@ async fn turn_hollow(
     if !conv_path.is_empty() && (res.stopped || !res.ok) {
         save_continuation(chat, "conversation link", |c| {
             keep_address(c, &conv_path, fresh_retry);
+            // A text-only drop can retry in place with the partial text. The
+            // old token does not cover tool results from an interrupted hop.
+            if worked && res.usage_limit.is_none() {
+                c.hollow_token = None;
+            }
             if let Some(title) = best_title.as_deref() { c.save_gemini_title(title); }
             Ok(())
         });
@@ -4328,35 +4349,40 @@ async fn turn_hollow(
         }
     }
     if !res.ok {
-        if res.status_error.as_deref().is_some_and(hollow::reply_timed_out)
-            && blocks.as_array().is_some_and(Vec::is_empty) && !harness
-        {
-            if let Some(cid) = &res.conversation_id {
-                let original = (page.is_main() && req.parent_response_id.is_none() && cards_answered == 0).then_some(&full_prompt);
-                let read = hollow::run_step(app, "saved_answer", json!({ "conversationId": cid, "replyId": res.reply_id, "turnPrompt": original }));
-                let saved = tokio::select! {
-                    biased;
-                    _ = wait_for_stop(turn_id) => return Err((blocks, STOPPED.into())),
-                    value = tokio::time::timeout(Duration::from_secs(8), read) => value,
+        let interrupted = (res.uplink_sent && !res.done && res.status_error.is_none())
+            || res.status_error.as_deref().is_some_and(|e| hollow::reply_timed_out(e)
+            || matches!(e, gemini::protocol::ENDED_EARLY_REASON | gemini::protocol::CUT_FRAME_REASON));
+        if interrupted && !harness && res.consent_card.is_none() && saved_images.is_empty() {
+            let rid = res.reply_id.as_deref();
+            let prior = saved_chat.as_ref().and_then(|c| c.hollow_reply_id.as_deref());
+            let current = rid.is_some() && rid != prior && rid != req.parent_response_id.as_deref();
+            let original = (rid.is_none() && page.is_main() && cards_answered == 0).then_some(full_prompt.as_str());
+            if let Some(cid) = res.conversation_id.as_deref().filter(|_| current || original.is_some()) {
+                let partial = if hop_was_empty { "" } else { res.partial.as_deref().unwrap_or(&res.text) };
+                let saved = match res.history {
+                    Some(saved) => saved,
+                    None => tokio::select! {
+                        biased;
+                        _ = wait_for_stop(turn_id) => return Err((blocks, STOPPED.into())),
+                        answer = hollow::saved_reply(app, cid, rid, original, partial) => answer,
+                    },
                 };
-                if let Ok(Ok(answer)) = saved {
-                    let state = answer["state"].as_str().filter(|s| matches!(*s,
-                        "answered" | "card" | "unsupported" | "missing" | "unfinished" | "unavailable")).unwrap_or("unknown");
-                    hollow::append_hollow_log(&format!("recovery history={state} reply_id={}", res.reply_id.is_some()));
-                    if answer["state"] == "answered" {
-                        if let Some(text) = answer["text"].as_str() {
-                            // The old continuation precedes this reply. A later
-                            // message needs the local handoff to see this answer.
-                            save_continuation(chat, "recovered answer", |c| {
-                                c.hollow_token = None;
-                                Ok(())
-                            });
-                            return Ok((crate::gemini::blocks::markdown_to_blocks(text), conv_path));
+                match saved {
+                    hollow::SavedReply::Answer(text) => {
+                        // History proves the answer, not a new continuation token.
+                        if !worked {
+                            save_continuation(chat, "recovered answer", |c| { c.hollow_token = None; Ok(()) });
                         }
+                        if let Some(r) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id) {
+                            r.trace.recovered_answer = true;
+                        }
+                        return Ok((crate::gemini::blocks::markdown_to_blocks(&text), conv_path));
                     }
-                    if answer["state"] == "unsupported" {
-                        return Err((blocks, "Gemini saved a reply that Progravity could not display. Check the conversation in Gemini before continuing.".into()));
-                    }
+                    hollow::SavedReply::Unfinished(1..) | hollow::SavedReply::Card => return Err((blocks,
+                        "Gemini saved an unfinished reply. Check the conversation and recorded steps before continuing.".into())),
+                    hollow::SavedReply::Unsupported => return Err((blocks,
+                        "Gemini saved a reply that Progravity could not display. Check the conversation in Gemini before continuing.".into())),
+                    _ => {}
                 }
             }
         }
@@ -4612,6 +4638,7 @@ pub mod tests {
             "Cannot continue (no tool calls remaining in this turn).",
             "The shell tool (exec_command) is not available in this session.",
             "I don’t have access to your local files, so I can't read src/math.js.",
+            "I don’t have access to Progravity’s local project tools or your Windows filesystem in this chat, so I can’t open the folder.",
             "The list_files and read_file tools aren't exposed to me in this turn.",
             "I cannot access your local file system.",
             "I cannot access the project.",

@@ -117,6 +117,7 @@ struct State {
     rpcs: VecDeque<(&'static str, Value)>,
     research_start: Option<String>,
     saved_answer: Option<String>,
+    saved_chars: usize,
     uploads: Vec<Upload>,
     /// The next answers of `fetch_video` (an error is the step failing), then "missing".
     videos: VecDeque<Result<Value, String>>,
@@ -176,6 +177,9 @@ impl Sim {
     }
     pub(crate) fn set_saved_answer(&self, text: &str) {
         with(|s| s.saved_answer = Some(text.into()));
+    }
+    pub(crate) fn saved_progress(&self, chars: usize) {
+        with(|s| s.saved_chars = chars);
     }
     /// Every `start_turn` Gemini received, oldest first: the scenario's request count.
     pub(crate) fn sends(&self) -> Vec<Send> {
@@ -269,7 +273,7 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
         "fetch_video" => with(|s| s.videos.pop_front()).unwrap_or_else(|| Ok(json!({ "ok": true, "state": "missing" }))),
         "saved_answer" => Ok(with(|s| match &s.saved_answer {
             Some(text) => json!({ "state": "answered", "text": text }),
-            None => json!({ "state": "unfinished" }),
+            None => json!({ "state": "unfinished", "chars": s.saved_chars }),
         })),
         "fetch_research_start" => Ok(with(|s| match &s.research_start {
             Some(reply) => json!({ "ok": true, "state": "running", "replyId": reply }),

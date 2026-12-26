@@ -12,7 +12,8 @@ const run = promisify(execFile);
 const FEW = 12;
 
 /** The names in a test program's `--list --format terse`. */
-export const testNames = list => list.split(/\r?\n/).filter(line => line.endsWith(': test')).map(line => line.slice(0, -': test'.length));
+export const testNames = (list, ignored = new Set()) => list.split(/\r?\n/).filter(line => line.endsWith(': test'))
+  .map(line => line.slice(0, -': test'.length)).filter(name => !ignored.has(name));
 
 /** The names a run says failed; none when it ended without a result (a crash), which is a failure of its own. */
 export const failedTests = output => [...output.matchAll(/^test (\S+)(?: - should panic)? \.\.\. FAILED$/gm)].map(m => m[1]);
@@ -24,8 +25,12 @@ export async function rustTests(tauriDir, features = []) {
   if (!programs.length) throw new Error('Cargo built no test program.');
   const options = { cwd: tauriDir, maxBuffer: 1 << 28 };
   const tests = [];
+  let skipped = 0;
   for (const program of programs) {
-    const names = testNames((await run(program, ['--list', '--format', 'terse'], options)).stdout);
+    const list = ['--list', '--format', 'terse'];
+    const ignored = new Set(testNames((await run(program, [...list, '--ignored'], options)).stdout));
+    skipped += ignored.size;
+    const names = testNames((await run(program, list, options)).stdout, ignored);
     for (let i = 0; i < names.length; i += FEW) tests.push({ program, names: names.slice(i, i + FEW) });
   }
   const started = Date.now(), suspects = [];
@@ -45,7 +50,7 @@ export async function rustTests(tauriDir, features = []) {
     try { await run(program, ['--exact', name], options); console.log(`${name} failed beside others and passed alone.`); }
     catch (error) { failed.push(name); console.error(error.stdout || error.message); }
   }
-  console.log(`${count - failed.length} of ${count} Rust tests passed in ${Math.round((Date.now() - started) / 1000)} s.`);
+  console.log(`${count - failed.length} of ${count} Rust tests passed in ${Math.round((Date.now() - started) / 1000)} s. ${skipped} ignored.`);
   if (failed.length) throw new Error(`Rust tests failed: ${failed.join(', ')}`);
 }
 

@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 #[derive(Default)]
 pub(super) struct Trace {
     pub recovered_steps: usize,
+    pub recovered_answer: bool,
     pub before: Option<u64>,
     pub final_index: Option<u64>,
     pub earlier: Vec<(u64, Value)>,

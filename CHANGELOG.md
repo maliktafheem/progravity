@@ -2,6 +2,12 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.3.1
+
+- **Reconnect after a network interruption.** Progravity keeps reading the same Gemini reply through temporary network failures. If the stable address is unreachable, the app shows the problem and retries automatically. Try again wakes all waiting connections.
+- **Recover interrupted replies.** Progravity checks the matching saved answer, including after a file change or approval. New progress can keep a reply open. A saved partial answer prevents an automatic resend.
+- **Resume long tasks.** Gemini gets clearer instructions to check completed work and running commands before continuing. An interrupted tool call no longer leaves the next message using an outdated conversation token.
+
 ## 1.3.0
 
 - **Move, delete and undo.** Review file moves and deletions in the chat. Undo can restore text and binary files up to 16 MB. For a Windows rename that changes only the letter case, use an intermediate name.

@@ -300,6 +300,42 @@ fn wait_write(write: &mpsc::Receiver<Result<(), u32>>) -> Result<(), String> {
     write.recv().map_err(|_| "socket closed".to_string())?.map_err(io_error)
 }
 
+fn handshake_error(code: u32) -> String {
+    match code {
+        ERROR_WINHTTP_TIMEOUT => "timeout",
+        ERROR_WINHTTP_NAME_NOT_RESOLVED => "dns",
+        ERROR_WINHTTP_CANNOT_CONNECT => "unreachable",
+        ERROR_WINHTTP_CONNECTION_ERROR => "disconnected",
+        ERROR_WINHTTP_SECURE_FAILURE => "tls",
+        _ => "unavailable",
+    }.into()
+}
+
+fn upgrade_error(error: windows::core::Error) -> String {
+    let code = error.code().0 as u32 & 0xffff;
+    if error.code() == windows::core::HRESULT::from_win32(code) {
+        handshake_error(code)
+    } else {
+        "unavailable".into()
+    }
+}
+
+fn wait_upgrade(ready: &mpsc::Receiver<Result<(), u32>>) -> Result<(), String> {
+    ready.recv().map_err(|_| "socket closed".to_string())?.map_err(handshake_error)
+}
+
+#[test]
+fn upgrade_preserves_network_failure_categories() {
+    let (tx, rx) = mpsc::channel();
+    for (code, expected) in [(12002, "timeout"), (12007, "dns"), (12029, "unreachable"),
+                             (12030, "disconnected"), (12175, "tls"), (999, "unavailable")] {
+        tx.send(Err(code)).unwrap();
+        assert_eq!(wait_upgrade(&rx).unwrap_err(), expected);
+        let immediate = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code));
+        assert_eq!(upgrade_error(immediate), expected);
+    }
+}
+
 /// A client WebSocket for text messages. One `recv` and one `send` may run at the same time.
 pub struct WebSocket {
     pub relay_version: Option<String>,
@@ -336,10 +372,10 @@ impl WebSocket {
                 return Err(format!("callback context: {e}"));
             }
             WinHttpSendRequest(req.0, (!h.is_empty()).then_some(&h[..]), None, 0, 0, context as usize)
-                .map_err(|e| format!("could not send the upgrade request: {e}"))?;
-            wait_write(&ready)?;
-            WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(|e| format!("no upgrade response: {e}"))?;
-            wait_write(&ready)?;
+                .map_err(upgrade_error)?;
+            wait_upgrade(&ready)?;
+            WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(upgrade_error)?;
+            wait_upgrade(&ready)?;
             let status = status(&req)?;
             if status != 101 { return Err(format!("the relay answered {status}")); }
             let relay_version = response_header(&req, "X-Progravity-Relay-Version")?;

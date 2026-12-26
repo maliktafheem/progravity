@@ -478,6 +478,23 @@ test('release signing settings are opt-in, validated, and never carry secrets', 
 const source = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const smoke = () => source('./smoke.mjs').replace(/^import .*;$/gm, '');
 
+test('Rust totals exclude manual checks even when they share a module with normal tests', async () => {
+  const { testNames } = await import('./rust-tests.mjs');
+  const list = 'chat::normal: test\r\nchat::manual: test\r\n';
+  assert.deepEqual(testNames(list, new Set(['chat::manual'])), ['chat::normal']);
+});
+
+test('smoke counts a plan continuation without accepting an unrelated follow-up', () => {
+  const match = vm.runInNewContext(smoke().split('const [cmd, a, b, c]')[0] + '\nsavedSequence');
+  const rows = [{id: 'old'}, {role: 'user', text: 'read'}, {role: 'gemini', id: 'a', done: 1, tools: [1, 2]},
+    {role: 'user', wake: [{plan: true}]}, {role: 'gemini', id: 'b', done: 2, tools: [3]}];
+  assert.deepEqual([...match(rows, 'old', 'read')], [1, 2, 3]);
+  assert.equal(match(rows, 'old', 'wrong'), null);
+  assert.equal(match(rows.slice(0, -1), 'old', 'read'), false);
+  rows[3] = {role: 'user', text: 'read'};
+  assert.equal(match(rows, 'old', 'read'), null);
+});
+
 test('second-chat smoke fails on a whole Gemini error or empty reply', async () => {
   const geminiFailures = JSON.parse(source('../src-tauri/src/gemini-failures.json'));
   const p = s => ({ t: 'p', c: [{ s }] });
@@ -792,7 +809,11 @@ test('hollow.js reads only the matching research plan and report and never retur
   candidate[8] = [1];
   assert.equal((await step('fetch_research', args)).state, 'working');
   candidate[1] = ['saved text'];
-  assert.equal((await step('saved_answer', args)).state, 'unfinished');
+  assert.deepEqual({ ...await step('saved_answer', args) }, { state: 'unfinished', chars: 10 });
+  assert.equal((await step('saved_answer', { ...args, replyId: 'r_99999999' })).chars, undefined);
+  candidate[1] = ['http://googleusercontent.com/action_card_content/abc'];
+  assert.equal((await step('saved_answer', args)).state, 'card');
+  candidate[1] = ['saved text'];
   candidate[8] = [2];
   assert.equal((await step('saved_answer', args)).text, 'saved text');
   assert.equal((await step('saved_answer', { ...args, replyId: 'r_99999999' })).state, 'missing');
@@ -1071,19 +1092,19 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
       if (opts.method === 'POST') return { status: 200 };
       polls.push(new URL(url).searchParams.get('AID'));
-      if (polls.length > 1 && polls.length < 7) throw new TypeError('temporary outage');
+      if (polls.length > 1 && polls.length < 12) throw new TypeError('temporary outage');
       return new Response(polls.length === 1 ? first + last.slice(0, 6) : last);
     },
   });
-  assert.ok((await step('start_turn', { id: 'test', prompt: 'test', batchOfs01: true })).ok);
+  assert.ok((await step('start_turn', { id: 'test', prompt: 'test', batchOfs01: true, managedReader: true })).ok);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(polls, ['0', '2', '2', '2', '2', '2', '2']);
+  assert.deepEqual(polls, ['0', ...Array(11).fill('2')]);
   const drained = window.__pgHollow.drain('test');
   assert.equal(drained.data, first + last);
   assert.equal(window.__pgHollow.drain('test').missing, true);
   assert.deepEqual(Object.keys(drained).sort(), ['data', 'done', 'error', 'pollErrors', 'polls', 'reconnecting', 'status']);
-  assert.equal(drained.polls, 7);
-  assert.equal(drained.pollErrors, 5);
+  assert.equal(drained.polls, 12);
+  assert.equal(drained.pollErrors, 10);
   assert.equal(drained.reconnecting, false);
 });
 

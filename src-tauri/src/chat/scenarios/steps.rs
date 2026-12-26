@@ -10,6 +10,28 @@ fn plan(first: &str, second: &str) -> (&'static str, Value) {
 }
 fn read(range: usize) -> (&'static str, Value) { ("read_file", json!({ "path": "notes.txt", "start_line": range, "end_line": range })) }
 
+#[tokio::test(start_paused = true)]
+async fn saved_progress_keeps_the_original_stream_after_a_write() {
+    let scene = Scene::new().await;
+    let (title, mut down, base) = (entry_title(&scene, 0), Downlink::new(), frame());
+    let mut events = vec![];
+    for (tool, args) in [plan("completed", "in_progress"),
+        ("write_file", json!({"path":"saved.txt","content":"once"}))] {
+        events.extend(tool_call(&mut down, &base, 0, &title, tool, args));
+    }
+    events.push(Ev::Wait(Duration::from_secs(270)));
+    events.push(down.chunk(&[base.text("Finished on the original stream.").token("t9").done()]));
+    let sim = Sim::install(vec![Reply::Stream(events)]);
+    sim.saved_progress(32);
+    let chat = scene.send(None, "Work through the plan", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "Finished on the original stream.");
+    assert!(sim.steps().iter().any(|s| s == "saved_answer"));
+    assert_eq!(sim.sends().len(), 1);
+    assert_eq!(sim.calls().len(), 2);
+    assert_eq!(std::fs::read_to_string(scene.root.join("saved.txt")).unwrap(), "once");
+    assert_eq!(sim.open_streams(), 0);
+}
+
 /// A reply of page `entry` that makes these calls one after the other and ends with `words`.
 fn steps(scene: &Scene, entry: usize, conversation: &str, reply: &str, calls: &[(&str, Value)], words: &str) -> Reply {
     let (title, mut down, base) = (entry_title(scene, entry), Downlink::new(), Frame::of(conversation, reply));

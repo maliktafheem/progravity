@@ -101,7 +101,7 @@ impl Reason {
             Self::TunnelClosed => (Retry, "The temporary address closed. Press Try again."),
             Self::TunnelRateLimited => (Retry, "Cloudflare gives this network no new temporary address for now. Progravity tries again by itself. A stable address avoids this."),
             Self::TunnelNoNetwork => (Retry, "Progravity could not reach Cloudflare. Check your internet connection. Progravity tries again by itself."),
-            Self::RelayUnavailable => (Retry, "The stable address could not be reached. Check your internet connection, then press Try again."),
+            Self::RelayUnavailable => (Retry, "Progravity can’t reach the stable address. It retries automatically. If this continues, try another network."),
             Self::RelayRefused => (Setup, "The stable address refused this app. Another computer may have set it up for itself. Setting it up again here, in Connection settings, disconnects that one."),
             Self::RelayOutdated => (Setup, "The stable address needs an update. Do it in Connection settings."),
             Self::RelayTokenRefused => (Setup, "Cloudflare no longer accepts the saved token. Add a new one in Connection settings."),
@@ -251,10 +251,12 @@ impl Snapshot {
         }
     }
 
-    // Cloudflare comes first, then Google sign-in; the project tools row waits for sign-in.
-    // A later transport problem shows on the project tools row.
+    // Returning users can finish sign-in before the first relay handshake. Keep the
+    // failure on the visible connection row until both prerequisites have finished.
     fn connection_step(&self) -> Step {
-        if self.steps[Step::Signin as usize].progress == Progress::Done { Step::Tools } else { Step::Connection }
+        if self.steps[Step::Connection as usize].progress == Progress::Done
+            && self.steps[Step::Signin as usize].progress == Progress::Done
+        { Step::Tools } else { Step::Connection }
     }
 
     fn retry(&mut self, step: Step) -> Result<Step, String> {
@@ -573,6 +575,18 @@ mod tests {
         assert_eq!(to_value(&snapshot).unwrap()["steps"][3]["detail"], "Linking Gemini (61 seconds so far)");
         snapshot.update(Step::Tools, Reason::TunnelClosed.progress());
         assert!(snapshot.steps[3].timing.is_none());
+    }
+
+    #[test]
+    fn fast_signin_does_not_hide_a_slow_relay_failure() {
+        let mut s = Snapshot::new(0);
+        s.work(Step::Connection, "Connecting", 5, Instant::now());
+        s.update(Step::Engine, Progress::Done);
+        s.update(Step::Signin, Progress::Done);
+        s.update(s.connection_step(), Reason::RelayUnavailable.progress());
+        assert_eq!(s.retry(Step::Connection), Ok(Step::Tools));
+        s.update(Step::Connection, Progress::Done);
+        assert_eq!(s.connection_step(), Step::Tools);
     }
 
     #[test]

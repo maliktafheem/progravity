@@ -263,6 +263,118 @@ async fn a_known_error_after_silent_recovery_is_not_success_or_a_third_send() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn saved_text_without_local_text_prevents_a_second_send() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![Reply::Stream(vec![
+        Downlink::new().chunk(&[frame()]), Ev::Wait(Duration::from_secs(510)),
+    ]), answer("5c0ffee1", "Duplicate")]);
+    sim.saved_progress(32);
+    let chat = scene.send(None, "Work", Permission::Auto).await;
+    assert_eq!(sim.sends().len(), 1);
+    assert!(chat.messages.last().unwrap().error.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn interrupted_followup_never_reuses_the_token_before_a_write() {
+    let scene = Scene::new().await;
+    let mut d = Downlink::new();
+    let base = Frame::of(CONV, REPLY2);
+    let mut events = tool_call(&mut d, &base, 0, &entry_title(&scene, 0), "write_file",
+        json!({"path":"saved.txt","content":"once"}));
+    events.push(d.chunk(&[base.text("Checking")]));
+    let sim = Sim::install(vec![answer(CONV, "Ready."), Reply::Stream(events), answer("5c0ffee1", "Checked.")]);
+    let chat = scene.send(None, "Start", Permission::Auto).await;
+    assert!(chat.hollow_token.is_some());
+    sim.set_saved_answer("Conflicting text.");
+    let cut = scene.send(Some(&chat.id), "Write saved.txt", Permission::Auto).await;
+    assert!(cut.hollow_token.is_none());
+    scene.send(Some(&chat.id), "Check it", Permission::Auto).await;
+    assert!(sim.sends()[2].conversation.is_none());
+    assert!(sim.sends()[2].prompt.contains("saved.txt"));
+    assert_eq!(sim.calls().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_compares_original_text_across_tool_paragraphs() {
+    let scene = Scene::new().await;
+    let mut d = Downlink::new();
+    let mut events = vec![d.chunk(&[frame().text("Reading.")])];
+    events.extend(tool_call(&mut d, &frame(), 0, &entry_title(&scene, 0), "read_file", json!({"path":"notes.txt"})));
+    events.push(d.chunk(&[frame().text("Reading.Done")]));
+    let sim = Sim::install(vec![Reply::Stream(events)]);
+    sim.set_saved_answer("Reading.Done now.");
+    let chat = scene.send(None, "Read", Permission::Auto).await;
+    assert!(chat.messages.last().unwrap().error.is_none());
+    assert!(reply_text(&chat).contains("Done now."));
+    assert_eq!(sim.sends().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_refusal_does_not_retry_without_a_token() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![Reply::Stream(vec![Downlink::new().chunk(&[frame()]),
+        Ev::Wait(Duration::from_secs(250))]), answer("5c0ffee2", "Unexpected retry")]);
+    sim.set_saved_answer("I cannot access the project.");
+    scene.send(None, "Read", Permission::Auto).await;
+    assert_eq!(sim.sends().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unchanged_saved_progress_does_not_keep_a_dead_stream_alive() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![Reply::Stream(vec![
+        Downlink::new().chunk(&[frame().text("Partial")]),
+        Ev::Wait(Duration::from_secs(500)),
+        Downlink::new().chunk(&[frame().text("Late").done()]),
+    ])]);
+    sim.saved_progress(32);
+    let chat = scene.send(None, "Work", Permission::Auto).await;
+    assert_eq!(sim.steps().iter().filter(|s| *s == "saved_answer").count(), 2);
+    assert_eq!(reply_text(&chat), "Partial");
+    assert!(chat.messages.last().unwrap().error.is_some());
+    assert_eq!((sim.sends().len(), sim.open_streams()), (1, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_early_close_accepts_only_the_matching_saved_answer() {
+    let scene = Scene::new().await;
+    let partial = || Reply::Stream(vec![Downlink::new().chunk(&[frame().text("Partial")])]);
+    let sim = Sim::install(vec![partial(), partial()]);
+    sim.set_saved_answer("Partial reply finished.");
+    let first = scene.send(None, "Read", Permission::Auto).await;
+    assert_eq!(reply_text(&first), "Partial reply finished.");
+    sim.set_saved_answer("Different reply.");
+    let second = scene.send(None, "Read again", Permission::Auto).await;
+    assert_eq!(reply_text(&second), "Partial");
+    assert!(second.messages.last().unwrap().error.is_some());
+    assert_eq!(sim.sends().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconcile_a_write_after_consent_even_when_the_card_had_text() {
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let mut down = Downlink::new();
+    let mut events = tool_call(&mut down, &Frame::of(CONV, REPLY2), 0, &title, "write_file",
+        json!({"path":"saved.txt","content":"once"}));
+    events.push(Ev::Wait(Duration::from_secs(250)));
+    let sim = Sim::install(vec![
+        Reply::Stream(vec![Downlink::new().chunk(&[frame().model(sim::MODEL)
+            .text("Before the card.\n\nhttp://googleusercontent.com/action_card_content/286f86c1")
+            .card(card(&title, "write file", "* path: saved.txt")).token("before").done()])]),
+        Reply::Stream(events),
+    ]);
+    sim.set_saved_answer("Finished once.");
+    let chat = scene.send(None, "Write saved.txt", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "Finished once.");
+    assert_eq!(sim.sends().len(), 2, "only the prompt and consent");
+    assert_eq!(sim.calls().len(), 1);
+    assert!(chat.messages.last().unwrap().error.is_none());
+    assert!(chat.hollow_token.is_none());
+    assert_eq!(std::fs::read_to_string(scene.root.join("saved.txt")).unwrap(), "once");
+}
+
+#[tokio::test(start_paused = true)]
 async fn saved_answer_after_a_silent_stream_does_not_send_again() {
     let scene = Scene::new().await;
     let sim = Sim::install(vec![Reply::Stream(vec![
@@ -803,6 +915,7 @@ async fn stop_mid_stream_closes_the_stream_and_keeps_the_partial_reply() {
     let chat = store::chat(&id).unwrap();
 
     assert_eq!(sim.sends().len(), 1, "Stop sends nothing more");
+    assert!(!sim.steps().iter().any(|s| s == "saved_answer"));
     assert_eq!(sim.closed().len(), 1, "the open stream is closed");
     let reply = chat.messages.last().unwrap();
     assert_eq!(reply.error.as_deref(), Some(STOPPED));

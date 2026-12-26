@@ -683,6 +683,30 @@ fn connect_error(error: String, set_up_at: Option<u64>, now: u64) -> (String, bo
     }
 }
 
+fn retry_delay(seconds: u64, handshake: Duration) -> Duration {
+    Duration::from_secs(seconds).saturating_sub(handshake).max(Duration::from_secs(1))
+}
+
+// Never log the raw transport error. Only these fixed categories leave the connection loop.
+fn failure_kind(error: &str) -> &'static str {
+    match error {
+        PUBLISHING => "publishing",
+        SETUP_AGAIN => "refused",
+        "dns" => "dns",
+        "timeout" => "timeout",
+        "tls" => "tls",
+        "unreachable" => "unreachable",
+        "disconnected" => "disconnected",
+        _ => match error.strip_prefix("the relay answered ").and_then(|s| s.parse::<u16>().ok()) {
+            Some(407) => "proxy_auth",
+            Some(429) => "rate_limited",
+            Some(500..=599) => "http_5xx",
+            Some(200..=499) => "upgrade_rejected",
+            _ => "unavailable",
+        }
+    }
+}
+
 /// Keep this install connected to its relay, forever. `up`: Ok while Gemini can reach us, else
 /// why not.
 pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up: Arc<tokio::sync::watch::Sender<Result<(), String>>>,
@@ -700,6 +724,7 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
         let ws = tokio::task::spawn_blocking(move || WebSocket::connect(&h, "/connect", &format!("Authorization: Bearer {s}\r\n")))
             .await.unwrap_or_else(|e| Err(e.to_string()));
         if up.is_closed() { return; }
+        let mut handshake = Duration::ZERO;
         match ws {
             Ok(ws) => {
                 let version = ws.relay_version.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -731,8 +756,12 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
             }
             Err(e) => {
                 let (why, publishing) = connect_error(e, conf.published_at(), crate::store::now());
-                let code = if publishing { "publishing" } else if why == SETUP_AGAIN { "refused" } else { "unavailable" };
-                append_hollow_log(&format!("relay e{entry} failed={code}"));
+                let code = failure_kind(&why);
+                let elapsed = t0.elapsed();
+                if matches!(code, "dns" | "timeout" | "unreachable" | "disconnected") {
+                    handshake = elapsed;
+                }
+                append_hollow_log(&format!("relay e{entry} failed={code} ms={}", elapsed.as_millis()));
                 if publishing {
                     pause = 1; // try again every second until the new version answers
                 }
@@ -746,8 +775,8 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
         }
         tokio::select! {
             _ = up.closed() => return,
-            _ = retry.changed(), if i == 0 => {},
-            _ = tokio::time::sleep(Duration::from_secs(pause)) => {}
+            Ok(()) = retry.changed() => {},
+            _ = tokio::time::sleep(retry_delay(pause, handshake)) => {}
         }
         pause = (pause * 2).min(30);
     }
@@ -848,6 +877,23 @@ mod tests {
         assert!(!taken_elsewhere(&saved, &used));
         saved.entry_mut(0).relay = Some(conf("https://progravity.other.workers.dev".into()));
         assert!(taken_elsewhere(&saved, &used), "moving to an account another PC uses");
+    }
+
+    #[test]
+    fn slow_handshakes_count_toward_backoff_without_a_tight_loop() {
+        assert_eq!(retry_delay(30, Duration::from_secs(18)), Duration::from_secs(12));
+        assert_eq!(retry_delay(30, Duration::from_secs(60)), Duration::from_secs(1));
+        assert_eq!(retry_delay(30, Duration::ZERO), Duration::from_secs(30));
+        assert_eq!(retry_delay(1, Duration::from_secs(2)), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn relay_diagnostics_only_keep_known_codes() {
+        assert_eq!(failure_kind("the relay answered 503"), "http_5xx");
+        assert_eq!(failure_kind("the relay answered 407"), "proxy_auth");
+        assert_eq!(failure_kind("the relay answered 503 private"), "unavailable");
+        assert_eq!(failure_kind("dns"), "dns");
+        assert_eq!(failure_kind("private"), "unavailable");
     }
 
     #[test]

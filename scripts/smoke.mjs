@@ -38,6 +38,23 @@ function geminiFailed(answer) {
     (text.length < 200 && /something went wrong|encounter(ed|ing) an error|having a hard time|try (your request )?again/.test(text));
 }
 
+// An automatic plan continuation has its own synthetic user row. Count only the
+// replies after our submission, and never accept a different user's follow-up.
+function savedSequence(messages, previous, prompt) {
+  const start = previous == null ? 0 : messages.findIndex(m => m.id === previous) + 1;
+  const rows = messages.slice(start);
+  if (!rows.length || rows.length % 2 || !rows.at(-1)?.done) return false;
+  if ((previous != null && !start) || (rows[0].text ?? '').trim() !== prompt) return null;
+  const steps = [];
+  for (let i = 0; i < rows.length; i += 2) {
+    const user = rows[i], reply = rows[i + 1];
+    if (user.role !== 'user' || reply.role !== 'gemini' || !reply.id || !reply.done) return null;
+    if (i && (!user.wake?.length || !user.wake.every(w => w.plan) || rows[i - 1].error)) return null;
+    steps.push(...(reply.tools ?? []));
+  }
+  return steps;
+}
+
 const [cmd, a, b, c] = process.argv.slice(2);
 const turnCmd = cmd === 'send' || cmd === 'follow';
 const cutoff = Number(process.env.PROGRAVITY_CUTOFF ?? 300) * 1000;
@@ -180,6 +197,7 @@ if (turnCmd) {
     if (JSON.stringify(names) !== JSON.stringify(items.map(f => f.name))) throw new Error(`Not attached: ${await ev('progravity.state().notice') || names.join(', ')}`);
   }
   const previous = await ev(`progravity.state().messages.at(-1)?.id ?? null`);
+  const sequence = `(${savedSequence})(progravity.state().messages, ${JSON.stringify(previous)}, ${JSON.stringify(a.trim())})`;
   await ev(`progravity.setDraft(${JSON.stringify(a)})`);
   await sleep(300);
   // Send with the real button, as a user would.
@@ -210,10 +228,11 @@ if (turnCmd) {
     // Submission and dispatch can be separated by an idle interval during compaction.
     if (await idle()) {
       const saved = await ev(`(() => {
-        const messages = progravity.state().messages;
-        const reply = messages.at(-1);
-        if (reply?.role !== 'gemini' || !reply.done || !reply.id || reply.id === ${JSON.stringify(previous)}) return false;
-        return (messages.at(-2)?.text ?? '').trim() === ${JSON.stringify(a.trim())} ? true : 'different prompt';
+        const state = progravity.state();
+        const wake = state.wakes?.[state.chat];
+        if (wake?.plan && wake.pending && !wake.held) return false;
+        const steps = ${sequence};
+        return steps === null ? 'different prompt' : !!steps;
       })()`);
       if (saved === true) break;
       if (saved || await ev(`!!document.querySelector('[role=alert]')`)) throw new Error('No matching saved reply for this prompt');
@@ -244,7 +263,7 @@ if (turnCmd) {
     const meta = t?.querySelector('[data-meta]');
     return { meta: meta && [...meta.children].map(e => e.textContent).join(' | '),
       // From the saved reply: the turn's work folds away once the answer shows (chat window v3).
-      steps: (progravity.state().messages.filter(m => m.role === 'gemini').at(-1)?.tools ?? [])
+      steps: (${sequence})
         .map(x => [x.name, x.ok ? 'ok' : 'failed', x.summary ?? ''].join(' | ')),
       project: progravity.state().projects.find(p => p.id === progravity.state().project)?.path,
       plain: (() => { const p = t?.querySelector('.prose'); return !!p && p.children.length <= 2 &&

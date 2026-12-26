@@ -782,15 +782,17 @@ const runStep = async (step, a) => {
             entry.pollErrors++;
             consecutiveErrors++;
             // Only retry the reader. Resume the same session at the last complete
-            // frame, never resend the prompt or an approval. Allow a brief outage
-            // (1 + 2 + 4 + 8 + 8 + 8 + 8 seconds) within the core's idle limit.
+            // frame, never resend the prompt or an approval. For a lost network
+            // the core owns the idle deadline and closes this reader on Stop.
+            // HTTP refusals and busy responses keep their separate limits.
             const code = err.retry || errCode(err, true);
-            if ((code !== 'fetch_failed' && !err.retry) || consecutiveErrors >= 8) {
+            const managed = opts.managedReader === true && code === 'fetch_failed';
+            if ((code !== 'fetch_failed' && !err.retry) || (!managed && consecutiveErrors >= 8)) {
               entry.error = code;
               break;
             }
             entry.reconnecting = true;
-            await sleep(1000 * Math.min(8, 2 ** (consecutiveErrors - 1)));
+            await sleep(1000 * Math.min(managed ? 12 : 8, 2 ** (consecutiveErrors - 1)));
           }
         }
       } finally {
@@ -1452,9 +1454,11 @@ const runStep = async (step, a) => {
       const cand = turn?.[3]?.[0]?.[0];
       if (!cand) return { state: 'missing' };
       const text = cand[1]?.[0];
-      if (cand[8]?.[0] !== 2 || typeof text !== 'string' || !text.trim()) return { state: 'unfinished' };
+      if (typeof text !== 'string' || !text.trim()) return { state: 'unfinished' };
       if (/^https?:\/\/googleusercontent\.com\/action_card_content\/\S+$/.test(text.trim())) return { state: 'card' };
       if (text.length > 120000 || cand[12]?.[34]?.length || /googleusercontent\.com|upload_id=|x-goog-signature=/i.test(text)) return { state: 'unsupported' };
+      // Only the length crosses the page boundary before the candidate is final.
+      if (cand[8]?.[0] !== 2) return { state: 'unfinished', chars: text.length };
       return { state: 'answered', text };
     }
 
