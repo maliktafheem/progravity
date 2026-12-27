@@ -2006,8 +2006,8 @@ pub(crate) async fn run_stream(
         let g = state.lock().unwrap();
         (std::array::from_fn::<_, { crate::server::ENTRIES }, _>(|i| g.saved.entry(i).title(i)), g.traffic(), g.transport_summary(None))
     };
-    let request = format!("follow={} continuation={} parent={} index={} mentions={} attachments={}",
-        req.conversation_id.is_some(), req.continuation_token.is_some(), req.parent_response_id.is_some(),
+    let request = format!("mode={} think={} follow={} continuation={} parent={} index={} mentions={} attachments={}",
+        req.mode, req.think, req.conversation_id.is_some(), req.continuation_token.is_some(), req.parent_response_id.is_some(),
         req.turn_index, req.tool_mentions.len(), req.attachments.len());
 
     let started = Instant::now();
@@ -2484,6 +2484,7 @@ pub(crate) async fn run_stream(
     }
     let why = unrecognised_why.iter().map(|(c, n)| format!("{c}:{n}")).collect::<Vec<_>>().join(",");
     let err = match status_error.as_deref() {
+        None if crate::chat::gemini_failed(&super::blocks::markdown_to_blocks(&text)) => "gemini_error",
         None => "none",
         Some(e) if e.starts_with(NO_CONTENT) => "no_content",
         Some(e) if e.starts_with("Gemini wrote nothing more for ") => "stalled",
@@ -2551,6 +2552,12 @@ const NO_CONTENT: &str = "Gemini did not answer within ";
 
 fn no_content_reason(limit: Duration) -> String {
     format!("{NO_CONTENT}{} minutes. Press Try again.", limit.as_secs().div_ceil(60))
+}
+
+/// The same after the last of `times` tries (chat.rs `AGAIN`).
+pub(crate) fn still_silent(reason: &str, times: usize) -> String {
+    let Some((limit, _)) = reason.split_once(". ").filter(|_| reason.starts_with(NO_CONTENT)) else { return reason.into() };
+    format!("{limit}. Progravity asked {times} times. Your chat is safe. Press Try again in a few minutes. If that does not help, /compact goes on in a new conversation.")
 }
 
 pub(crate) const UNFINISHED: &str = "Gemini saved an unfinished reply. Check the conversation and recorded steps before continuing.";

@@ -447,6 +447,8 @@ impl<'a> Journal<'a> {
         let attempt = self.attempt.clone();
         let (reply, at) = (self.reply, self.index);
         let record = |chat: &mut store::Chat| {
+            // A new reply is on its way, which Google has not stopped.
+            if attempt.evidence == Evidence::Pending { chat.stopped_url = None; }
             let receipt = chat
                 .reply(reply)?
                 .receipt

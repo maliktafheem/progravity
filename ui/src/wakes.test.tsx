@@ -93,9 +93,9 @@ describe('a reply that left its plan open', () => {
     expect(document.getElementById('thread')!.textContent).not.toMatch(/cut off|closed before/i);
     expect(spokenOf(store.useApp.getState()).goesOn).toBe(true);
     // It waits for the user: what Gemini said so far shows, with what it waits for.
-    await show([said('r1', 'Half is done.')], { c1: wakes({ pending: true, plan: true, held: 'usage' }) });
+    await show([said('r1', 'Half is done.')], { c1: wakes({ pending: true, plan: true, held: 'failed' }) });
     expect(answers()).toEqual(['Half is done.']);
-    expect(waits()!.textContent).toContain("The rest of Gemini's plan waits until it resets, or for you.");
+    expect(waits()!.textContent).toContain("so the rest of Gemini's plan waits for you.");
     expect(spokenOf(store.useApp.getState()).goesOn).toBe(false);
     await show([said('r1', 'Half is done.'), on, said('r2', 'All of it is done.')], {});
     expect(answers()).toEqual(['All of it is done.']);
@@ -154,7 +154,7 @@ describe('a result that waits', () => {
     await click(waits()!.querySelector('button'));
     expect(went).toEqual([{ chat: 'c1' }]);
     expect(document.activeElement?.id).toBe('prompt');
-    for (const [held, text] of [['usage', '5-hour Gemini limit'], ['failed', 'did not finish'], ['account', 'Another Google account']] as const) {
+    for (const [held, text] of [['failed', 'did not finish'], ['account', 'Another Google account']] as const) {
       await emit('chat-wake', wakes({ held }));
       expect(waits()!.textContent).toContain(text);
     }

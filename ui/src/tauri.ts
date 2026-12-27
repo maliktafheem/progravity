@@ -339,9 +339,9 @@ export interface Added { files: Attachment[]; refused: string[] }
 /** What background work told (chat/wake.rs): the line for the thread, and the output behind it. */
 export interface WakeNews { text: string; output?: string; /** The usage limit cut the reply off that this goes on with. */ limit?: boolean; /** The reply before it left its plan open, and this goes on with that. */ plan?: boolean; /** Gemini broke the reply before it off, and this goes on with it. */ cut?: boolean }
 /** `pending`: Gemini still goes on by itself in this chat. `held`: why its news waits for the user: `row` wakes
- *  went out in a row, little of the usage limit is left, the last reply failed, or another account is active.
+ *  went out in a row, the last reply failed, or another account is active.
  *  `limit`: it goes on with a reply that the usage limit cut off, once that has reset. `plan`: it goes on with the last reply's task, whose plan is open or which Gemini broke off. */
-export interface Wakes { chat: string; pending: boolean; held: 'row' | 'usage' | 'failed' | 'account' | 'paused' | null; row: number; limit?: boolean; plan?: boolean }
+export interface Wakes { chat: string; pending: boolean; held: 'row' | 'failed' | 'account' | 'paused' | null; row: number; limit?: boolean; plan?: boolean }
 export type DragDrop = { type: 'enter' | 'drop'; paths: string[] } | { type: 'over' } | { type: 'leave' };
 export interface Message {
   id?: string;

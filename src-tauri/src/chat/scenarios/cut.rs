@@ -34,7 +34,7 @@ async fn a_reply_that_broke_off_goes_on_by_itself_from_its_steps() {
     // The stream ends without its end, and Google's side fails.
     for last in [vec![], vec![Downlink::new().status_error(13, "INTERNAL_x")]] {
         let c = Cut::new(true, |s| vec![broken(s, last), answer("5c0ffee1", "Your notes say one.")]).await;
-        // Little is left of the window: this still answers the user's message.
+        // Little is left of the limit, which holds nothing back.
         c.sim.set_usage(sim::usage(95, Some(store::now() + 3_600_000)));
         let id = c.scene.send(None, "Sum up my notes", Permission::AcceptEdits).await.id;
         let chat = settled(&id, 4).await;
@@ -127,6 +127,27 @@ async fn a_reply_that_ends_here_first_is_stopped_at_google_before_the_next_messa
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(c.sim.aborted(), Vec::<Value>::new());
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stopped_chat_goes_on_in_its_conversation_after_the_app_started_again() {
+    let c = Cut::new(true, |s| vec![broken(s, vec![Ev::Gate("stop")]), answer(CONV, "It says one.")]).await;
+    let started = c.scene.start(None, "Sum up my notes", Permission::Auto);
+    let (id, turn_id) = (started.chat.clone(), started.turn);
+    let turn = c.scene.spawn(started);
+    until("the reply reached the gate", || c.sim.waiting_at("stop")).await;
+    chat_stop(Some(turn_id));
+    turn.await.unwrap();
+    until("the chat keeps that Google stopped it", || store::chat(&id).unwrap().stopped_url.is_some()).await;
+    crate::gemini::hollow::forget_stopped();
+    let mut unsure = store::chat(&id).unwrap();
+    assert!(!handoff::stale_continuation(&unsure), "its conversation takes the next message");
+    unsure.stopped_url = None;
+    assert!(handoff::stale_continuation(&unsure), "not when nobody knows");
+    let chat = c.scene.send(Some(&id), "Go on", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "It says one.");
+    assert!(chat.messages[2].handoff.is_none() && chat.stopped_url.is_none(), "no summary");
+    assert_eq!(c.sim.sends()[1].conversation, Some(format!("c_{CONV}")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2,6 +2,14 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.3.4
+
+- **Your chat stays where it is.** When Gemini does not answer a message or answers with an error, Progravity now tries again in the same Gemini conversation, up to five times over about 18 minutes. The chat shows when the next try comes, and Stop ends the wait. Before, it tried once and moved the chat to a new conversation with a summary.
+- **No surprise summaries.** A chat whose last reply you had stopped could come back with a summary after Progravity was restarted. It now goes on in its own conversation.
+- **Chats are shortened later.** By default a chat now stays in one Gemini conversation up to about 900K tokens instead of 400K. If you already use Progravity, your setting stays: change it under **Shorten a chat at** in Settings. Long chats count more toward your usage, and you can shorten one yourself at any time.
+- **Your usage is used to the end.** Work that goes on by itself, such as an open plan or the result of a background command, stopped when 90% of the 5-hour limit was used. It now goes on until the limit is really reached. A reply that the limit cuts off goes on after the reset, unless you turned that off in Settings.
+- **No more "say continue".** Gemini is now told not to ask you to say continue, because Progravity goes on with an open plan by itself.
+
 ## 1.3.3
 
 - **No needless wait in busy chats.** In 1.3.2, a message could start about 12 seconds late every few minutes, and the next one could be slow too. Progravity asked Gemini to read the project tools again before Gemini was ready to. It now asks at the right moment.

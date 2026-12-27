@@ -172,11 +172,11 @@ const TOKEN_FORM = 'https://dash.cloudflare.com/profile/api-tokens?permissionGro
   + encodeURIComponent(JSON.stringify([{ key: 'workers_scripts', type: 'edit' }, { key: 'account_settings', type: 'read' }]))
   + '&accountId=%2A&zoneId=all&name=Progravity';
 
-const COMPACT_AT = [200_000, 400_000, 600_000, 800_000];
+const COMPACT_AT = [200_000, 400_000, 600_000, 900_000];
 /** When a chat's Gemini conversation is handed over to a fresh one (chat/handoff.rs). */
 function ChatMemory() {
   const { compactAt, compactSnapshot, lookInChats, suggestNotes } = useApp(s => s.core!.settings);
-  const at = compactAt === undefined ? 400_000 : compactAt;
+  const at = compactAt === undefined ? 900_000 : compactAt;
   const values = at == null || COMPACT_AT.includes(at) ? COMPACT_AT : [...COMPACT_AT, at].sort((a, b) => a - b);
   const items = [{ value: 'off', label: 'Never' }, ...values.map(n => ({ value: String(n), label: tokenCount(n) }))];
   return (

@@ -361,6 +361,10 @@ pub struct Chat {
     pub worktree: Option<ChatWorktree>,
     /// Gemini's path for this conversation, e.g. /app/0123abcd.
     pub url: Option<String>,
+    /// `url` when Google has stopped its last reply, which was cut off here: the conversation takes the next message,
+    /// also after the app started again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_url: Option<String>,
     /// Latest `detail[25]` continuation token for hollow-origin follow-ups in this conversation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hollow_token: Option<String>,
@@ -2325,7 +2329,7 @@ fn prepare_chat(data: &Data, chat: Option<&str>, parent: Option<&str>, project: 
     Ok(Chat {
         id: fresh, project: project.into(), title: title.into(), title_source: TitleSource::Prompt,
         pinned: false, archived: false, project_context_pending: false, prompt_version: 0, main_told: None, context_told: None, style: if parent.is_none() { crate::api::settings().answer_style } else { None }, parent: parent.map(str::to_string), harness_run: None, worktree: None,
-        url: None, hollow_token: None, hollow_reply_id: None, hollow_turn_index: 0, turn_choice: None, permission: None, updated: now(), last_seen_at: None, reply_finished_at: None, messages: vec![], pending_bangs: vec![], agent_context: vec![], input: Default::default(), background: vec![], previous_urls: vec![], notebook: None,
+        url: None, stopped_url: None, hollow_token: None, hollow_reply_id: None, hollow_turn_index: 0, turn_choice: None, permission: None, updated: now(), last_seen_at: None, reply_finished_at: None, messages: vec![], pending_bangs: vec![], agent_context: vec![], input: Default::default(), background: vec![], previous_urls: vec![], notebook: None,
         account_id: account.into(), compact_notes: None, fork_preamble: None, fork_reason: None, fork_from_url: None, fork_tokens: 0, compact_snapshot: None, snapshot_attempted: None, last_page: None, recall_archived: 0,
         goal: None, tokens_trimmed: 0, tokens_trimmed_estimated: false, interrupted: None, kept_paused: None, detached: None,
     })

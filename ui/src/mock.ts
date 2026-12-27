@@ -406,7 +406,7 @@ if (scene === 'uncertain') {
 }
 
 // ?background: a build in the background and a reply that the end of another one started. =queued: its message
-// still waits for another chat. =row|usage|failed|account: the result waits for the user, and why.
+// still waits for another chat. =row|failed|account: the result waits for the user, and why.
 const background = params.get('background');
 if (background != null) {
   const news = [
@@ -587,7 +587,7 @@ let askShortcut = { on: true, shortcut: 'Alt+Shift+Space', problem: params.has('
 let coreSettings: CoreSettings = {
   hardwareAcceleration: params.get('gpu') === 'on', subagents: 1,
   notifications: { replies: 'background', approvals: true, questions: true },
-  keepAwake: true, awakeAfter: null, compactAt: 400_000, compactSnapshot: true,
+  keepAwake: true, awakeAfter: null, compactAt: 900_000, compactSnapshot: true,
   autoSwitchAccount: params.has('auto'), closeToTray: true, privacyAccepted: !params.has('privacy'), connectionChosen: !params.has('cloudflare'),
 };
 

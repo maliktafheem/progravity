@@ -124,8 +124,10 @@ async fn an_interrupted_subagent_goes_on_in_its_own_chat() {
     until("it stopped", idle).await;
     until("Google stopped it", || d.sim.aborted().len() == 1).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    crate::gemini::hollow::forget_stopped(); // The new session cannot know.
     let job = agents::test_job(&d.jobs[0]).unwrap();
+    // The app was killed before Google said that it stopped.
+    crate::gemini::hollow::forget_stopped();
+    store::update_chat_atomic(job.chat.as_ref().unwrap(), |c| { c.stopped_url = None; Ok(()) }).unwrap();
     assert_eq!(job.status, Status::Interrupted);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(d.sim.sends().len(), 2, "nothing goes on by itself");

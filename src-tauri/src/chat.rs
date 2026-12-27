@@ -2321,13 +2321,13 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         None => (None, Ok(())),
     };
     let note = [note, research, lost, changed, added.clone()].into_iter().flatten().reduce(|a, b| format!("{a}\n\n{b}"));
-    let prompt = turn_prompt(preamble, &text, note.as_deref(), &mentions);
+    let (prompt, note_sent) = (turn_prompt(preamble, &text, note.as_deref(), &mentions), note);
     // Unpacked while the page gets ready, so counting never waits for it.
     drop(tauri::async_runtime::spawn_blocking(crate::tokens::warm));
     let woke = Instant::now();
     drop(engine);
     if ready.is_ok() && !page.is_main() { ready = wait_for_entry(&app, page).await; }
-    let (url, _wants_title) = store::chat(&chat_id).map_or((None, false), |c| {
+    let (mut url, _wants_title) = store::chat(&chat_id).map_or((None, false), |c| {
         let retry = c.messages.last().and_then(|m| m.receipt.as_ref()).and_then(|r| r.resend_of.as_deref());
         let url = match retry {
             Some(id) => c.messages.iter().find(|m| m.id == id).and_then(|m| m.receipt.as_ref())
@@ -2358,32 +2358,6 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         Err(e) => Err((Value::Array(vec![]), e)),
     };
     let mut marked = false;
-    // One continuation for an acknowledged, silent user turn. A transport
-    // failure, uncertain send or partial answer never enters this path.
-    let mut recovered = false;
-    if !continued && !harness
-        && matches!(&result, Err((b, e)) if b.as_array().is_some_and(Vec::is_empty) && gemini::hollow::reply_timed_out(e))
-        && can_resume_stall(turn_id)
-    {
-        let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": false, "blocks": [],
-            "status": "Gemini took the message and did not start. Sending it once more…" }));
-        tokio::select! {
-            biased;
-            _ = wait_for_stop(turn_id) => result = Err((json!([]), STOPPED.into())),
-            _ = tokio::time::sleep(Duration::from_secs(2)) => {
-                if can_resume_stall(turn_id) {
-                    // Subagents or looks at work keep the page as it is.
-                    if alone(turn_id) { refresh_idle_host(&app).await; }
-                    if let Ok(preamble) = prepare_fresh_retry(&app, &chat_id, &msg, None) {
-                        recovered = true;
-                        let recovery = turn_prompt(preamble, &text, note.as_deref(), &mentions);
-                        let _ = app.emit("context", json!({ "chat": chat_id }));
-                        result = turn_hollow(&app, page, &chat_id, None, &recovery, uploads, choice.as_ref(), &mut news, true).await;
-                    }
-                }
-            }
-        }
-    }
     if let Err((_, error)) = &result {
         if let Some(reset) = error.strip_prefix(USAGE_LIMIT).map(str::to_string) {
             let model = choice.as_ref().and_then(|c| c["mode"].as_str());
@@ -2427,8 +2401,60 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     //   ongoing chat a short follow-up asks for the tools.
     let (mut failed, mut note) = (vec![], None);
     let mut error_only = false;
-    for attempt in 1..=3 {
+    // What went out last, for the case that Google does not answer it.
+    let (mut sent, mut sent_files) = (prompt.clone(), uploads);
+    let (mut waits, mut attempt) = (AGAIN.iter().enumerate(), 0);
+    loop {
         if page.failed() { break; }
+        if !harness && unanswered(&result, turn_id) {
+            let Some((n, wait)) = waits.next() else {
+                error_only = result.is_ok();
+                if let Err((_, e)) = &mut result { *e = gemini::hollow::still_silent(e, AGAIN.len() + 1); }
+                break;
+            };
+            log::add(format!("chat: Gemini did not answer, asking again in {} s ({}/{})", wait.as_secs(), n + 1, AGAIN.len()));
+            let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": false, "blocks": [],
+                "status": format!("Gemini is taking longer than usual. Asking again in {}.", in_words(*wait)) }));
+            let silent = result.is_err();
+            if let Ok((blocks, _)) = &result {
+                let replaced = count_reply(blocks).await;
+                if let Err(e) = store::add_tokens(&chat_id, &msg, replaced) { store_failed(&app, &e); }
+            }
+            tokio::select! {
+                biased;
+                _ = wait_for_stop(turn_id) => { result = Err((json!([]), STOPPED.into())); break; }
+                _ = tokio::time::sleep(*wait) => {}
+            }
+            // The conversation goes on when Google has stopped the silent reply. Nobody knows what it still
+            // writes otherwise, so the message moves to a new one with a summary.
+            if let Some(u) = url.clone().filter(|_| silent) {
+                gemini::hollow::aborted(page.entry(), Some(&u)).await;
+                if !gemini::hollow::stopped_at_google(&u) {
+                    // A subagent's conversation has no summary to go on from.
+                    if RUN.lock().unwrap()[slot].as_ref().is_none_or(|r| r.worker.is_some()) { break; }
+                    let Ok(preamble) = prepare_fresh_retry(&app, &chat_id, &msg, None) else { break };
+                    (sent, sent_files, url) = (turn_prompt(preamble, &text, note_sent.as_deref(), &mentions), uploads, None);
+                    let _ = app.emit("context", json!({ "chat": chat_id }));
+                }
+            }
+            // Subagents or looks at work keep the page as it is.
+            if page.is_main() && alone(turn_id) { refresh_idle_host(&app).await; }
+            // Something else came up meanwhile, which the rest of the loop looks at.
+            if !unanswered(&result, turn_id) { continue; }
+            let results = {
+                let mut runs = RUN.lock().unwrap();
+                let Some(r) = runs[slot].as_mut().filter(|r| r.turn == turn_id) else { break };
+                r.trace.recovered_steps = r.tools.len();
+                (!r.results.is_empty()).then(|| results_prompt(&r.results))
+            };
+            let again = match results.filter(|r| !sent.contains(r.as_str())) { Some(r) => format!("{sent}\n\n{r}"), None => sent.clone() };
+            // Nothing says that Gemini has read it, so the whole message goes, with what came up meanwhile.
+            if let Some(told) = news.as_mut() { told.untold(); }
+            if url.is_none() { failed.extend(store::read_chat(&chat_id, |c| c.url.clone()).flatten()); } else { news = None; }
+            result = turn_hollow(&app, page, &chat_id, url.clone(), &again, sent_files, choice.as_ref(), &mut news, url.is_none()).await;
+            continue;
+        }
+        attempt += 1;
         let Ok((blocks, gemini_url)) = &result else { break };
         let (used, blocked, planned, results) = RUN.lock().unwrap()[slot].as_ref().map_or_else(Default::default, |r| (!r.tools.is_empty(), r.blocked,
             r.worker.is_some() || plan_decides(&r.tools), r.results.clone()));
@@ -2437,8 +2463,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         // Whether there is more to do is on record (agents::finished, wake::after_reply), so the words do not count.
         if planned && !gave_up { break; }
         let saved_answer = RUN.lock().unwrap()[slot].as_ref().is_some_and(|r| r.trace.recovered_answer);
-        if harness || recovered || saved_answer {
-            error_only = recovered && gave_up && !used && !blocked;
+        if harness || saved_answer {
             if gave_up { note = Some(GEMINI_GAVE_UP.into()); }
             break;
         }
@@ -2485,7 +2510,8 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
                 let Some(run) = runs[slot].as_ref().filter(|r| r.turn == turn_id) else { break };
                 results_prompt(&run.results)
             };
-            result = turn_hollow(&app, page, &chat_id, Some(gemini_url.clone()), &recovery, &[], choice.as_ref(), &mut news, true).await;
+            (sent, sent_files) = (recovery, &[]);
+            result = turn_hollow(&app, page, &chat_id, Some(gemini_url.clone()), &sent, &[], choice.as_ref(), &mut news, true).await;
             continue;
         }
         let why = if gave_up { "answered with an error" } else { "answered as if it had no tools" };
@@ -2497,16 +2523,13 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         let works = if misnamed { "The tools work. That call failed only because its name was misspelled. " } else { "" };
         result = match &url {
             None => {
-                // Re-read the signed-in page and connector list on the existing paced
-                // retry only. A worker can be linking while the parent is streaming.
-                if gave_up && page.is_main() && uploads.is_empty() && alone(turn_id) && can_resume_stall(turn_id) {
-                    refresh_idle_host(&app).await;
-                }
                 failed.push(gemini_url.clone());
-                turn_hollow(&app, page, &chat_id, None, &prompt, uploads, choice.as_ref(), &mut news, true).await
+                turn_hollow(&app, page, &chat_id, None, &sent, uploads, choice.as_ref(), &mut news, true).await
             }
-            Some(u) => turn_hollow(&app, page, &chat_id, Some(u.clone()),
-                &format!("{works}Use the {} tools to answer my previous message.", crate::server::title(&app, page.entry())), &[], choice.as_ref(), &mut news, true).await,
+            Some(u) => {
+                (sent, sent_files) = (format!("{works}Use the {} tools to answer my previous message.", crate::server::title(&app, page.entry())), &[]);
+                turn_hollow(&app, page, &chat_id, Some(u.clone()), &sent, &[], choice.as_ref(), &mut news, true).await
+            }
         };
     }
     let heard = news.as_ref().and_then(crate::shell::Completions::since);
@@ -2554,7 +2577,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     let retry_prompt = error_only && steps.is_empty() && !crashed;
     if retry_prompt {
         blocks = json!([]);
-        error = Some("Gemini couldn't answer after a retry. No project tools ran. Wait a moment before trying again.".into());
+        error = Some(format!("Gemini could not answer just now. Progravity asked {} times. Your chat is safe. Press Try again in a few minutes.", AGAIN.len() + 1));
     }
     // Read only when the user is looking at this chat as the reply ends: a reply that finishes after
     // they moved to another chat, or away from the app, is unread until they come back to it.
@@ -2575,7 +2598,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         m.add_tokens(reply_tokens);
         // Keep the address for history. With no useful first reply, the next message
         // takes the normal recovery handoff rather than resuming the failed conversation.
-        if retry_prompt && (first_message || recovered) { c.hollow_token = None; }
+        if retry_prompt && first_message { c.hollow_token = None; }
         if error.is_none() { c.project_context_pending = false; c.prompt_version = crate::prompt::VERSION; c.main_told = main_told.clone(); }
         if let Some(u) = url.filter(|u| u.starts_with("/app/")) {
             c.url = Some(u);
@@ -2621,6 +2644,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     if error.as_deref() == Some(STOPPED) {
         log::add(format!("hollow: drive_turn finishing stopped turn {turn_id}"));
     }
+    if error.is_some() && saved.is_ok() && !harness { tauri::async_runtime::spawn(keep_stopped(chat_id.clone(), msg.clone(), page.entry())); }
     let broke_off = !crashed && saved.is_ok() && error.as_deref().is_some_and(gemini::hollow::broke_off);
     if limited { wake::after_limit(&chat_id); } else if broke_off { wake::after_cut(&chat_id, !steps.is_empty() || blocks.as_array().is_some_and(|b| !b.is_empty())); } else if error.is_none() && saved.is_ok() { wake::after_reply(&chat_id); }
     // Its work is not done and the next reply goes out by itself: nothing has finished yet, nor failed.
@@ -2709,8 +2733,41 @@ async fn refresh_idle_host(app: &AppHandle) {
     }
 }
 
-/// How long Gemini may take to start its reply. Of 352 replies in the log the slowest began after 116 seconds.
-const FIRST_CONTENT_SECS: u64 = 150;
+/// Write down that Google has stopped the cut-off reply `msg`. Forgotten at a restart, it made the next message move to
+/// a new conversation with a summary, hours later as well (live 2026-12-27).
+async fn keep_stopped(chat: String, msg: String, entry: usize) {
+    let Some(url) = store::read_chat(&chat, |c| c.url.clone()).flatten() else { return };
+    gemini::hollow::aborted(entry, Some(&url)).await;
+    if !gemini::hollow::stopped_at_google(&url) { return; }
+    if let Err(e) = store::update_chat_atomic(&chat, |c| {
+        if c.messages.last().is_some_and(|m| m.id == msg) { c.stopped_url = Some(url); }
+        Ok(())
+    }) { log::add(format!("chat: could not keep that Google stopped a reply: {e}")); }
+}
+
+/// How long Gemini may take to start its reply. Since the tool lists are read before the message goes out, the slowest
+/// of 94 replies began after 27 seconds.
+const FIRST_CONTENT_SECS: u64 = 90;
+
+/// The waits before a message goes out again that Google took and left without an answer, or answered with one of its
+/// error texts. Both can go on for a quarter of an hour, and come and go: silence, two errors, silence, an error, an
+/// answer, silence, in the old conversation and in new ones (live 2026-12-27).
+const AGAIN: [Duration; 5] = if cfg!(test) { [Duration::from_millis(50); 5] }
+    else { [Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(300), Duration::from_secs(600)] };
+
+/// Nothing came of the message, and it may go out again. A transport failure, an uncertain send or a partial answer
+/// is none of this.
+fn unanswered(result: &Result<(Value, String), (Value, String)>, turn: u64) -> bool {
+    let nothing = match result {
+        Ok((blocks, _)) => gemini_failed(blocks) && RUN.lock().unwrap().iter().flatten().any(|r| r.turn == turn && r.tools.is_empty()),
+        Err((blocks, e)) => blocks.as_array().is_some_and(Vec::is_empty) && gemini::hollow::reply_timed_out(e),
+    };
+    nothing && can_resume_stall(turn)
+}
+
+fn in_words(wait: Duration) -> String {
+    match wait.as_secs() { s @ 0..60 => format!("{s} seconds"), s => format!("{} minutes", s / 60) }
+}
 
 /// Whether that holds for a message. One with files or a very long text (a chat's hand-over) may take longer.
 fn starts_soon(files: usize, bytes: usize) -> bool { files == 0 && bytes <= 200_000 }
@@ -2727,7 +2784,8 @@ fn alone(turn: u64) -> bool {
 fn can_resume_stall(turn: u64) -> bool {
     let runs = RUN.lock().unwrap();
     let Some(r) = runs.iter().flatten().find(|r| r.turn == turn) else { return false };
-    !r.stop && !r.page_failed && !r.blocked && r.worker.is_none() && !r.has_input && !r.steering
+    // What the user writes meanwhile waits for this answer, unless a step has taken it in.
+    !r.stop && !r.page_failed && !r.blocked && (r.tools.is_empty() || !r.has_input && !r.steering)
         && !crate::script::runs(turn) && r.confirmed_media.is_none() && r.generated.is_empty() && r.asks.is_empty() && r.gate.is_none()
         && r.tools.len() == r.results.len() && r.tools.iter().all(|t| {
             let name = t["name"].as_str().unwrap_or("");
@@ -2762,8 +2820,8 @@ fn prepare_fresh_retry(app: &AppHandle, chat: &str, reply: &str, note: Option<&s
             return Err("The original turn is no longer available to retry.".into());
         }
         if note.is_none() && (c.account_id != account || c.url.is_none() || c.messages.last().and_then(|m| m.receipt.as_ref())
-            .is_none_or(|r| r.delivery != receipt::Delivery::Delivered || r.resend_of.is_some() || r.attempts.len() != 1
-                || r.attempts[0].conversation_path != c.url)) {
+            .is_none_or(|r| r.delivery != receipt::Delivery::Delivered || r.resend_of.is_some()
+                || r.attempts.last().is_none_or(|a| a.conversation_path != c.url))) {
             return Err("Could not confirm this turn's delivery.".into());
         }
         let mut pair = c.messages.split_off(c.messages.len() - 2);
@@ -2800,7 +2858,7 @@ fn prepare_fresh_retry(app: &AppHandle, chat: &str, reply: &str, note: Option<&s
         c.tokens_trimmed_estimated = false;
         pair[0].instructions = instructions;
         pair[0].handoff = handoff;
-        pair[1].account_note = Some(note.unwrap_or("Gemini stopped responding. Progravity continued once in a fresh conversation.").into());
+        pair[1].account_note = Some(note.unwrap_or("Gemini stopped responding. Progravity continued in a fresh conversation.").into());
         if note.is_some() { pair[1].tokens = Some(0); }
         (pair[1].blocks, pair[1].segments, pair[1].partial) = (Value::Null, None, false);
         c.messages.extend(pair);

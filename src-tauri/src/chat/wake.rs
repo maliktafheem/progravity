@@ -13,8 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// So many wakes in a row go out without a word of the user. A command whose result starts the next one would
 /// otherwise use up the limit while nobody looks; five lets a build be fixed and tried again a few times.
 const IN_A_ROW: u32 = 5;
-/// From this share of the 5-hour window on, what is left is the user's own to spend.
-const USAGE_SHARE: u64 = 90;
 /// So many replies in a row go on after the usage limit without a word of the user. A task that fills the limit
 /// again and again would otherwise use up the week's.
 const AFTER_LIMIT: u32 = 3;
@@ -53,8 +51,6 @@ pub struct News {
 pub(crate) enum Held {
     /// [`IN_A_ROW`] wakes went out.
     Row,
-    /// Little of the 5-hour window is left ([`USAGE_SHARE`]).
-    Usage,
     /// The last reply failed, or the wake could not start.
     Failed,
     /// Another Google account is active: going on there starts a new conversation.
@@ -265,14 +261,6 @@ pub(super) fn after_reply(chat: &str) {
     crate::shell::tell(chat, &root, PLAN_ID, String::new(), Some(news), asked);
 }
 
-/// The share of the 5-hour window that is used, while the last reading still counts, and when it resets.
-fn window_used(now: u64) -> Option<(u64, Option<u64>)> {
-    let usage = USAGE.lock().unwrap();
-    let reset = usage["current"]["reset_at"].as_u64();
-    let used = usage["current"]["used"].as_u64()?;
-    reset.is_none_or(|at| now < at + interaction::reset_margin()).then_some((used, reset))
-}
-
 /// What a chat is like for a wake.
 struct View {
     id: String,
@@ -306,16 +294,15 @@ fn config(asked: &[Config], chat: Option<Permission>) -> Config {
     Config { mode: last.and_then(|c| c.mode.clone()), level: last.and_then(|c| c.level.clone()), permission: Some(permission.unwrap_or(Permission::Ask)) }
 }
 
-/// What keeps the due news of a chat from Gemini until the user says so.
-fn held(w: &Wakes, v: &View, cut: bool, paused: bool, active: &str, full: bool) -> Option<Held> {
+/// What keeps the due news of a chat from Gemini until the user says so. Usage does not: it is used to the end, and at
+/// the limit the queue holds every message until the reset, a wake too.
+fn held(w: &Wakes, v: &View, cut: bool, paused: bool, active: &str) -> Option<Held> {
     if paused { Some(Held::Paused) }
     else if w.go { None }
     else if v.account != active { Some(Held::Account) }
     // What it goes on with is why it failed.
     else if w.refused || v.failed && !cut { Some(Held::Failed) }
-    else if w.row >= IN_A_ROW && !w.plan { Some(Held::Row) }
-    // What is left is for the user's messages, and this finishes the answer to one.
-    else { (full && !cut).then_some(Held::Usage) }
+    else { (w.row >= IN_A_ROW && !w.plan).then_some(Held::Row) }
 }
 
 /// The news of the chat is its open plan or a reply that broke off, alone or with other news.
@@ -330,11 +317,10 @@ pub(super) fn goes_on(app: &AppHandle, chat: &str) -> bool {
     let Some(due) = news.get(chat).filter(|due| goes_on_with_task(due)) else { return false };
     if !crate::api::settings().wake_chats && !due.limit { return false; }
     let active = crate::accounts::active_id(app);
-    let full = window_used(store::now()).is_some_and(|(used, _)| used >= USAGE_SHARE && !interaction::holding());
     let (paused, view) = store::inspect_chats(|chats, pause|
         (interaction::pause_reason(chats, pause).is_some(), chats.iter().find(|c| c.id == chat).map(View::of)));
     view.is_some_and(|v| !v.theirs && !v.stopped && !v.archived
-        && with(chat, |w| !w.stopped && { w.plan = only_task(due); held(w, &v, cut_short(due), paused, &active, full).is_none() }))
+        && with(chat, |w| !w.stopped && { w.plan = only_task(due); held(w, &v, cut_short(due), paused, &active).is_none() }))
 }
 
 /// Put the wakes that are due in the queue, and take out those whose news was read or has to wait. Returns when to
@@ -344,10 +330,7 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
     let news = crate::shell::news();
     let work = crate::shell::background_chats();
     let on = crate::api::settings().wake_chats;
-    let now = store::now();
     let active = crate::accounts::active_id(app);
-    // At the limit itself the queue holds every message until the reset, a wake too.
-    let full = window_used(now).filter(|(used, _)| *used >= USAGE_SHARE && !interaction::holding());
     let shown: BTreeSet<String> = CHATS.lock().unwrap().iter().filter(|(_, w)| w.pending || w.held.is_some()).map(|(id, _)| id.clone()).collect();
     let (paused, views) = store::inspect_chats(|chats, pause| {
         let views: Vec<_> = chats.iter().filter(|c| news.contains_key(&c.id) || work.contains(&c.id) || shown.contains(&c.id)
@@ -366,7 +349,7 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
             let cut = own.is_some_and(cut_short);
             let quiet = !(on || limit) || w.stopped || v.stopped || v.archived;
             let own = own.filter(|_| !quiet);
-            let held = own.filter(|_| idle && !v.theirs).and_then(|_| held(w, &v, cut, paused, &active, full.is_some()));
+            let held = own.filter(|_| idle && !v.theirs).and_then(|_| held(w, &v, cut, paused, &active));
             let pending = !quiet && (own.is_some() || work.contains(&v.id));
             let before = (std::mem::replace(&mut w.held, held), std::mem::replace(&mut w.pending, pending));
             let due = own.filter(|_| idle && !v.theirs && held.is_none());
@@ -376,10 +359,6 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
                 .filter(|at| !w.go && v.waiting.is_none() && *at > tokio::time::Instant::now());
             (due.filter(|_| soon.is_none()), before, (held, pending), soon)
         });
-        if after.0 == Some(Held::Usage) {
-            // Once the window is new again it goes by itself, as held messages do.
-            if let Some((_, Some(reset))) = full { look_at(tokio::time::Instant::now() + Duration::from_millis((reset + interaction::reset_margin()).saturating_sub(now))); }
-        }
         if let Some(at) = soon { look_at(at); }
         let mut next = due.map(|due| (due.news.clone(), config(&due.asked, v.permission)));
         if let Some((_, config)) = &mut next {

@@ -123,7 +123,7 @@ async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it()
     let sim = Sim::install(vec![
         Reply::Stream(vec![
             slow.chunk(&[frame()]),
-            Ev::Wait(Duration::from_secs(140)),
+            Ev::Wait(Duration::from_secs(80)),
             slow.chunk(&[frame().tool(0, &title, 1)]),
             Ev::Call { entry: 0, tool: "read_file".into(), args: json!({ "path": "notes.txt" }) },
             slow.chunk(&[frame().tool(0, &title, 4)]),
@@ -170,7 +170,7 @@ async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it()
 }
 
 #[tokio::test(start_paused = true)]
-async fn silent_follow_up_recovers_once_in_the_same_local_turn() {
+async fn a_silent_follow_up_is_asked_again_in_its_conversation() {
     let scene = Scene::new().await;
     let mut d = Downlink::new();
     let sim = Sim::install(vec![
@@ -182,7 +182,7 @@ async fn silent_follow_up_recovers_once_in_the_same_local_turn() {
             Ev::Wait(Duration::from_secs(60)),
             d.chunk(&[Frame::of(CONV, REPLY2).text("Late").done()]),
         ]),
-        answer("5c0ffee1", "Recovered."),
+        answer(CONV, "Recovered."),
     ]);
     let first = scene.send(None, "Remember ALPHA", Permission::Auto).await;
     let chat = scene.send(Some(&first.id), "Continue", Permission::Auto).await;
@@ -190,14 +190,81 @@ async fn silent_follow_up_recovers_once_in_the_same_local_turn() {
     assert_eq!(chat.messages.last().unwrap().receipt.as_ref().unwrap().attempts.len(), 2);
     let sends = sim.sends();
     assert_eq!(sends.len(), 3);
-    assert_eq!(sends[2].conversation, None, "do not reuse the stalled continuation");
-    assert!(sends[2].prompt.contains("ALPHA"));
-    assert_eq!(chat.previous_urls, [format!("/app/{CONV}")]);
+    assert_eq!(sends[2].conversation, Some(format!("c_{CONV}")));
+    assert!(sends[2].prompt.contains("Continue") && chat.messages[2].handoff.is_none() && chat.previous_urls.is_empty());
     assert!(sim.deleted().is_empty());
     assert_eq!(reply_text(&chat), "Recovered.");
 }
 
-/// A message Gemini took and never answers goes out again after 150 seconds, not after the four minutes that a pause
+fn silence(conversation: &str, reply: &str) -> Reply {
+    Reply::Stream(vec![Downlink::new().chunk(&[Frame::of(conversation, reply)]), Ev::Wait(Duration::from_secs(900))])
+}
+
+/// Live 2026-12-27, a quarter of an hour long: silence, two errors, silence, an error, an answer without the tools, silence.
+#[tokio::test(start_paused = true)]
+async fn a_message_google_leaves_unanswered_goes_out_again_and_its_conversation_stays() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![
+        answer(CONV, "Checkpoint ALPHA."),
+        silence(CONV, REPLY2), answer(CONV, GEMINI_ERROR), answer(CONV, GEMINI_ERROR), answer(CONV, NO_TOOLS), silence(CONV, "5e1f0077"), answer(CONV, "It still runs."),
+    ]);
+    let first = scene.send(None, "Remember ALPHA", Permission::Auto).await;
+    let chat = scene.send(Some(&first.id), "check", Permission::Auto).await;
+    assert_eq!((reply_text(&chat).as_str(), sim.unused()), ("It still runs.", 0));
+    assert_eq!(chat.messages.last().unwrap().error, None);
+    assert!(sim.sends()[1..].iter().all(|s| s.conversation == Some(format!("c_{CONV}"))), "never a new conversation");
+    assert!(sim.sends()[2].prompt.contains("check") && sim.sends()[3].prompt.contains("check"));
+    assert!(sim.sends()[5].prompt.contains("tools to answer my previous message.") && sim.sends()[6].prompt.contains("tools to answer my previous message."));
+    assert!(chat.messages.len() == 4 && chat.messages[2].handoff.is_none() && chat.previous_urls.is_empty() && sim.deleted().is_empty());
+}
+
+/// When Google does not confirm that it stopped the silent reply, that one may go on: the message moves to a new conversation.
+#[tokio::test(start_paused = true)]
+async fn a_silent_reply_that_google_did_not_stop_is_left_with_a_summary() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![answer(CONV, "Checkpoint ALPHA."), silence(CONV, REPLY2), answer("5c0ffee1", GEMINI_ERROR), answer("5c0ffee2", "Recovered.")]);
+    sim.fail_aborts(100);
+    let first = scene.send(None, "Remember ALPHA", Permission::Auto).await;
+    let chat = scene.send(Some(&first.id), "check", Permission::Auto).await;
+    let sends = sim.sends();
+    assert_eq!((sends.len(), reply_text(&chat).as_str()), (4, "Recovered."));
+    assert!(sends[2..].iter().all(|s| s.conversation.is_none() && s.prompt.contains("ALPHA") && s.prompt.contains("check")));
+    assert_eq!(chat.previous_urls, [format!("/app/{CONV}")]);
+    assert_eq!(sim.deleted(), ["c_5c0ffee1"], "the chat's own conversation is kept");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_google_never_answers_ends_after_the_last_try_and_stays_in_its_conversation() {
+    let scene = Scene::new().await;
+    let mut script = vec![answer(CONV, "Hello.")];
+    script.extend((0..=AGAIN.len()).map(|n| silence(CONV, &format!("5e1f00{}", 70 + n))));
+    script.push(answer(CONV, "Back."));
+    let sim = Sim::install(script);
+    let first = scene.send(None, "Hi", Permission::Auto).await;
+    let chat = scene.send(Some(&first.id), "check", Permission::Auto).await;
+    assert_eq!(sim.sends().len(), 2 + AGAIN.len());
+    let error = chat.messages.last().unwrap().error.clone().unwrap();
+    assert!(error.starts_with("Gemini did not answer within 2 minutes. Progravity asked 6 times. Your chat is safe."), "{error}");
+    let chat = scene.send(Some(&first.id), "check", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "Back.");
+    assert_eq!(sim.sends().last().unwrap().conversation, Some(format!("c_{CONV}")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_ends_the_wait_before_the_next_try() {
+    let scene = Scene::new().await;
+    let sim = Sim::install((0..8).map(|n| answer(&format!("5c0ffee{n}"), GEMINI_ERROR)).collect());
+    let started = scene.start(None, "Say hello", Permission::Auto);
+    let (id, turn_id) = (started.chat.clone(), started.turn);
+    let turn = scene.spawn(started);
+    until("the first try", || !sim.sends().is_empty()).await;
+    chat_stop(Some(turn_id));
+    tokio::time::timeout(Duration::from_secs(10), turn).await.expect("Stop ends the turn").unwrap();
+    assert!(sim.sends().len() < 3);
+    assert_eq!(store::chat(&id).unwrap().messages.last().unwrap().error.as_deref(), Some(STOPPED));
+}
+
+/// A message Gemini took and never answers goes out again after 90 seconds, not after the four minutes that a pause
 /// in the middle of a reply may last. One with a file waits the four minutes and takes its file along again.
 #[tokio::test(start_paused = true)]
 async fn a_reply_that_never_starts_is_asked_for_again_sooner() {
@@ -208,7 +275,7 @@ async fn a_reply_that_never_starts_is_asked_for_again_sooner() {
     let begun = tokio::time::Instant::now();
     let chat = scene.send(None, "Hello", Permission::Auto).await;
     let took = begun.elapsed().as_secs();
-    assert!((150..180).contains(&took), "{took} s");
+    assert!((90..120).contains(&took), "{took} s");
     assert_eq!(reply_text(&chat), "Here.");
 
     std::fs::write(scene.root.join("report.pdf"), b"%PDF-1.7\nshort").unwrap();
@@ -234,7 +301,7 @@ async fn a_queued_message_gemini_never_answers_is_asked_again_once() {
     let sim = Sim::install(vec![
         answer(CONV, "First."),
         Reply::Stream(vec![Downlink::new().chunk(&[Frame::of(CONV, REPLY2)]), Ev::Wait(Duration::from_secs(900))]),
-        answer("5c0ffee1", "Second."),
+        answer(CONV, "Second."),
     ]);
     let chat = scene.send(None, "One", Permission::Auto).await;
     let id = chat.id.clone();
@@ -247,20 +314,6 @@ async fn a_queued_message_gemini_never_answers_is_asked_again_once() {
     assert_eq!((sim.sends().len(), reply_text(&chat).as_str()), (3, "Second."));
     assert!(queued(&id).0.is_empty() && paused(&id).is_none());
     assert_eq!(chat.messages.len(), 4);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_known_error_after_silent_recovery_is_not_success_or_a_third_send() {
-    let scene = Scene::new().await;
-    let sim = Sim::install(vec![
-        Reply::Stream(vec![Downlink::new().chunk(&[frame()]), Ev::Wait(Duration::from_secs(250))]),
-        answer("5c0ffee1", GEMINI_ERROR),
-    ]);
-    let chat = scene.send(None, "Read notes", Permission::Auto).await;
-    assert_eq!(sim.sends().len(), 2);
-    assert!(chat.messages.last().unwrap().error.is_some());
-    assert!(reply_text(&chat).is_empty());
-    assert!(chat.hollow_token.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -389,7 +442,7 @@ async fn saved_answer_after_a_silent_stream_does_not_send_again() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn recovery_hands_back_tool_results_and_a_second_stall_stops() {
+async fn recovery_hands_back_tool_results_through_a_second_stall() {
     let scene = Scene::new().await;
     let title = entry_title(&scene, 0);
     let mut d = Downlink::new();
@@ -401,19 +454,19 @@ async fn recovery_hands_back_tool_results_and_a_second_stall_stops() {
             Ev::Wait(Duration::from_secs(250)),
         ]),
         Reply::Stream(vec![Downlink::new().chunk(&[Frame::of("5c0ffee1", REPLY2)]), Ev::Wait(Duration::from_secs(250))]),
+        answer("5c0ffee2", "It says first line."),
     ]);
     let chat = scene.send(None, "Read notes", Permission::Auto).await;
     let sends = sim.sends();
-    assert_eq!(sends.len(), 2);
-    assert_eq!(sends[1].conversation, None);
-    assert!(sends[1].prompt.contains("first line"));
+    assert_eq!((sends.len(), reply_text(&chat).as_str()), (3, "It says first line."));
+    for again in &sends[1..] {
+        assert_eq!(again.conversation, None);
+        assert_eq!(again.prompt.matches("first line").count(), 1, "{}", again.prompt);
+    }
     assert_eq!(sim.calls().len(), 1);
     assert_eq!(chat.messages.last().unwrap().tools.len(), 1);
     until("Google stopped it", || sim.aborted().len() == 2).await;
-    assert!(!handoff::stale_continuation(&chat), "its conversation takes the next message");
-    crate::gemini::hollow::forget_stopped();
-    assert!(handoff::stale_continuation(&chat), "not when nobody knows");
-    assert!(sim.deleted().is_empty());
+    assert_eq!(sim.deleted(), [format!("c_{CONV}"), "c_5c0ffee1".into()], "the answer has what they had");
 }
 
 #[tokio::test(start_paused = true)]
@@ -808,7 +861,7 @@ fn answer(conversation: &str, text: &str) -> Reply {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_gemini_error_is_asked_again_once_in_a_fresh_chat() {
+async fn a_gemini_error_is_asked_again_in_a_fresh_chat() {
     let scene = Scene::new().await;
     let sim = Sim::install(vec![answer(CONV, GEMINI_ERROR), answer("5c0ffee1", "Hello.")]);
     let chat = scene.send(None, "Say hello", Permission::Auto).await;
@@ -824,26 +877,23 @@ async fn a_gemini_error_is_asked_again_once_in_a_fresh_chat() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_repeated_gemini_error_stops_after_one_retry_with_a_note() {
+async fn a_gemini_error_that_stays_ends_after_the_last_try_with_a_note() {
     let scene = Scene::new().await;
-    let sim = Sim::install(vec![
-        answer(CONV, "I seem to be encountering an error. Can I try something else for you?"),
-        answer("5c0ffee1", "I encountered an error doing what you asked. Could you try again?"),
-        answer("5c0ffee2", "Hello."),
-    ]);
+    let mut script: Vec<_> = (0..=AGAIN.len()).map(|n| answer(&format!("5c0ffee{n}"), GEMINI_ERROR)).collect();
+    script.push(answer(CONV, "Hello."));
+    let sim = Sim::install(script);
     let chat = scene.send(None, "Say hello", Permission::FullAccess).await;
 
-    assert_eq!(sim.sends().len(), 2, "an error answer gets one retry, never a burst");
-    assert_eq!(sim.unused(), 1);
+    assert_eq!((sim.sends().len(), sim.unused()), (1 + AGAIN.len(), 1));
+    assert_eq!(sim.deleted().len(), AGAIN.len(), "all but the last");
     let error = chat.messages.last().unwrap().error.clone().unwrap_or_default();
-    let retry = scene.send(Some(&chat.id), "Say hello", Permission::FullAccess).await;
-    let sends = sim.sends();
-    assert_eq!(sends[2].conversation, None, "do not resume a conversation containing only an error");
-    assert!(sends[2].prompt.contains("Say hello"));
     assert!(reply_text(&chat).is_empty(), "boilerplate must not turn Try again into Continue");
-    assert!(error.contains("No project tools ran"), "{error}");
-    assert_eq!(reply_text(&retry), "Hello.");
-    assert_eq!(retry.messages.len(), 4);
+    assert!(error.contains("asked 6 times") && error.contains("Your chat is safe"), "{error}");
+    let retry = scene.send(Some(&chat.id), "Say hello", Permission::FullAccess).await;
+    let last = sim.sends().pop().unwrap();
+    assert_eq!(last.conversation, None, "do not resume a conversation containing only an error");
+    assert!(last.prompt.contains("Say hello"));
+    assert_eq!((reply_text(&retry).as_str(), retry.messages.len()), ("Hello.", 4));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1832,12 +1882,12 @@ async fn a_chat_past_the_threshold_hands_off_to_a_new_conversation() {
     ]);
     let first = scene.send(None, "Remember the word marmalade", Permission::Auto).await;
     store::update_chat_atomic(&first.id, |c| {
-        c.messages.last_mut().unwrap().tokens = Some(450_000);
+        c.messages.last_mut().unwrap().tokens = Some(950_000);
         Ok(())
     })
     .unwrap();
     let before = crate::tokens::chat(store::context_share(&first.id).unwrap().0, false);
-    assert!(before["tokens"].as_u64().unwrap() > 400_000);
+    assert!(before["tokens"].as_u64().unwrap() > 900_000);
     let second = scene.send(Some(&first.id), "Carry on", Permission::Auto).await;
     let third = scene.send(Some(&first.id), "Which word was it?", Permission::Auto).await;
 

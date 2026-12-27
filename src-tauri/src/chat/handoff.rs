@@ -165,7 +165,7 @@ pub(crate) fn at_rewind_point(
 
 /// Google has stopped the chat's cut-off reply, so its conversation takes the next message.
 pub(super) fn stopped(chat: &Chat) -> bool {
-    chat.url.as_deref().is_some_and(crate::gemini::hollow::stopped_at_google)
+    chat.url.as_deref().is_some_and(|url| chat.stopped_url.as_deref() == Some(url) || crate::gemini::hollow::stopped_at_google(url))
 }
 
 /// Stop, a timeout or a lost page can leave a token from the reply before the one Gemini saw, and a reply that
@@ -817,7 +817,7 @@ mod tests {
 
         let old: crate::api::Settings = serde_json::from_value(json!({})).unwrap();
         let off: crate::api::Settings = serde_json::from_value(json!({"compactAt": null})).unwrap();
-        assert_eq!(old.compact_at, Some(400_000));
+        assert_eq!(old.compact_at, Some(900_000));
         assert_eq!(off.compact_at, None);
     }
 

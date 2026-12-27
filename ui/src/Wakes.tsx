@@ -33,7 +33,6 @@ export function WakeLine({ news }: { news: WakeNews[] }) {
 
 const HELD: Record<Exclude<NonNullable<Wakes['held']>, 'paused'>, (what: string, row: number) => string> = {
   row: (_, n) => `Gemini went on by itself ${n} times. Its next result waits for you.`,
-  usage: what => `Most of your 5-hour Gemini limit is used. The ${what} waits until it resets, or for you.`,
   failed: what => `The last reply did not finish, so the ${what} waits for you.`,
   account: what => `Another Google account is in use now. Continue takes the ${what} there, in a new Gemini conversation.`,
 };

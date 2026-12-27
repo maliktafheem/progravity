@@ -250,24 +250,28 @@ async fn after_five_wakes_in_a_row_the_next_waits_for_continue() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn little_usage_left_holds_a_wake_until_continue_or_the_reset() {
-    let w = Working::new(Permission::FullAccess, &[build("one"), build("two")]).await;
-    *USAGE.lock().unwrap() = sim::usage(90, None);
-    w.sim.set_usage(sim::usage(91, Some(store::now() + 2_500)));
+async fn background_results_and_open_plans_use_the_limit_to_its_end_and_go_on_after_the_reset() {
+    let w = Working::with(Permission::FullAccess, &[build("one")], true, true).await;
+    let title = entry_title(&w.scene, 0);
+    *USAGE.lock().unwrap() = sim::usage(99, Some(store::now() + 60_000));
+    w.sim.set_usage(sim::usage(99, Some(store::now() + 60_000)));
+    let plan = json!({ "plan": [{ "step": "Fix one", "status": "completed" }, { "step": "Fix two", "status": "pending" }] });
+    w.sim.push(calls_then(&title, &[("exec_command", json!({ "cmd": "echo fixed" })), ("update_plan", plan)], "One is fixed. Say continue."));
+    w.sim.push(gated(CONV, REPLY2, "limit", LIMIT_TEXT));
     w.tell("one");
-    until("it is held", || w.held() == "usage").await;
-    assert_eq!(w.sim.sends().len(), 1);
-    w.sim.push(answer(CONV, "One failed."));
-    wake::go_on(&w.id);
-    w.replied(4).await;
-    w.tell("two");
-    until("the next is held too", || w.held() == "usage").await;
-    assert_eq!(w.sim.sends().len(), 2);
-    // The window is new again.
+    until("the result and then the open plan went out", || w.sim.waiting_at("limit")).await;
+    assert!(ends(&w.prompt(1)) == 1 && w.prompt(2).contains("your plan still has open steps"), "{}", w.prompt(2));
+    // Now the limit is really reached.
+    let reset = store::now() + 2_000;
+    w.sim.set_usage(sim::usage(100, Some(reset)));
+    w.sim.open("limit");
+    until("the queue is held", || interaction::held_until() == Some(reset)).await;
+    assert_eq!((w.held(), w.sim.sends().len()), (Value::Null, 3));
     w.sim.set_usage(sim::usage(3, None));
-    w.sim.push(answer(CONV, "Two failed."));
-    w.replied(6).await;
-    assert_eq!((ends(&w.prompt(2)), w.held()), (1, Value::Null));
+    w.sim.push(answer(CONV, "Both are fixed."));
+    let chat = w.replied(8).await;
+    assert!(chat.messages[6].time.unwrap() >= reset + 300 && w.prompt(3).contains("cut your last reply off"), "{}", w.prompt(3));
+    w.quiet(4).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -329,15 +333,15 @@ async fn an_archived_or_deleted_chat_is_not_woken() {
 async fn a_restart_starts_nothing_and_tells_gemini_once_what_was_lost() {
     let w = Working::new(Permission::FullAccess, &[build("one"), build("two")]).await;
     organize_archive(&w.id, false).unwrap();
-    *USAGE.lock().unwrap() = sim::usage(95, None);
+    wake::count_for_test(&w.id, 5);
     w.tell("one");
-    until("its end waits", || w.held() == "usage").await;
+    until("its end waits", || w.held() == "row").await;
     let saved = store::copy_for_test(&w.scene._dir.path().join("chats.json"), &w.scene._dir.path().join("quit"));
     // The app closes: the commands and everything in memory go.
     crate::shell::forget_owned(&w.id);
     until("the command ended with the app", || !crate::shell::running_for(&w.id)).await;
     crate::shell::forget_owned(&w.id);
-    *USAGE.lock().unwrap() = Value::Null;
+    wake::forget(&w.id);
     store::load(saved).unwrap();
     interaction::wake_queue();
     w.quiet(1).await;
@@ -740,12 +744,11 @@ async fn a_removed_worktree_does_not_leave_news_that_wakes_again_and_again() {
         store::ChatWorktree { root: path.clone(), path, branch: "b".into(), base: "0".repeat(40), ..Default::default() }).unwrap();
     let sim = Sim::install(vec![calls_then(&entry_title(&scene, 0), &[build("one")], "Started.")]);
     scene.send(Some(&id), "Build it", Permission::FullAccess).await;
-    // Its result waits because little of the window is left.
-    *USAGE.lock().unwrap() = sim::usage(95, None);
+    // Its result waits because five went out already.
+    wake::count_for_test(&id, 5);
     std::fs::write(root.join("one"), "").unwrap();
-    until("it is held", || wake::state(&id)["held"] == "usage").await;
+    until("it is held", || wake::state(&id)["held"] == "row").await;
     store::set_chat_worktree(&id, None).unwrap(); // git_worktree_remove, git_worktree_handoff
-    *USAGE.lock().unwrap() = Value::Null;
     for _ in 0..8 { sim.push(answer(CONV, "I see no result.")); }
     write_in(&scene, Some(&id), "Go on here");
     tokio::time::sleep(Duration::from_secs(5)).await;

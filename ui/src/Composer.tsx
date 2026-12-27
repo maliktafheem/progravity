@@ -473,7 +473,7 @@ function ContextRing() {
   const r = 7, around = 2 * Math.PI * r;
   const said = `about ${tokenCount(context.tokens)} of ${tokenCount(context.window)} tokens`;
   const conversation = Math.max(0, context.tokens - context.unseen);
-  const handoffAt = compactAt === undefined ? 400_000 : compactAt;
+  const handoffAt = compactAt === undefined ? 900_000 : compactAt;
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Tip label={full ? 'Chat memory is full' : `Chat memory ${pct}% full`}>
