@@ -1929,9 +1929,11 @@ pub(crate) async fn saved_reply(
     }
 }
 
-/// How long a tool list that Google read counts as fresh. Google keeps one for exactly five minutes (measured over
-/// 230 messages, 2026-12-27); the rest is for the message to get there.
-const TOOLS_KEPT: Duration = Duration::from_secs(270);
+/// Google keeps a tool list for exactly five minutes and leaves it unread when asked before that: all 25 requests of
+/// 2026-12-27 fit, up to 298 seconds none was read, from 304 on every one.
+const TOOLS_KEPT: Duration = Duration::from_secs(300);
+/// A list this old may run out while the message is on its way, so the message waits for the five minutes to be over.
+const TOOLS_ENDING: Duration = Duration::from_secs(295);
 /// Google reads all lists within 7 seconds of being asked. One it does not read is still fresh there: the app
 /// started again and knows nothing of the last reading.
 const TOOLS_READ_WITHIN: Duration = Duration::from_secs(12);
@@ -1939,7 +1941,7 @@ const TOOLS_READ_WITHIN: Duration = Duration::from_secs(12);
 const TOOLS_SETTLE: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(3) };
 
 pub fn tools_stale(app: &AppHandle) -> bool {
-    !app.state::<crate::server::Shared>().lock().unwrap().stale_tools(TOOLS_KEPT).is_empty()
+    !app.state::<crate::server::Shared>().lock().unwrap().stale_tools(TOOLS_ENDING).is_empty()
 }
 
 /// Has Google read the tool lists that it would otherwise read again when the next message arrives. A message that
@@ -1951,6 +1953,8 @@ pub async fn freshen_tools(app: &AppHandle, model: (&str, u32, u32)) -> Result<(
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
     let state = app.state::<crate::server::Shared>();
+    let left = state.lock().unwrap().tools_left(TOOLS_ENDING, TOOLS_KEPT);
+    if !left.is_zero() { tokio::time::sleep(left).await; }
     let stale = state.lock().unwrap().stale_tools(TOOLS_KEPT);
     if !stale.is_empty() {
         ensure_bootstrapped(app).await?;

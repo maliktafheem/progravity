@@ -474,6 +474,10 @@ impl Inner {
             up && self.tools_age(i).is_none_or(|age| age >= kept)
         }).collect()
     }
+    /// How long until every list older than `ending` is older than `kept`.
+    pub fn tools_left(&self, ending: Duration, kept: Duration) -> Duration {
+        self.stale_tools(ending).into_iter().filter_map(|i| kept.checked_sub(self.tools_age(i)?)).max().unwrap_or_default()
+    }
     fn tools_age(&self, i: usize) -> Option<Duration> {
         crate::store::now().checked_sub(self.saved.entry(i).tools_read?).map(Duration::from_millis)
     }

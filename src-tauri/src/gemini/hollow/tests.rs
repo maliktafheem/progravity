@@ -154,8 +154,8 @@ async fn google_reads_only_the_tool_lists_that_are_getting_old() {
     assert!(sim.steps().is_empty(), "no entry is connected, so nothing is asked");
 
     let _relays = [0, 1, 3].map(|i| crate::server::test_relay(&state, i));
-    (0..4).for_each(|i| ago(i, 299));
-    ago(1, 200);
+    (0..4).for_each(|i| ago(i, 301));
+    ago(1, 290);
     freshen_tools(&app, model).await.unwrap();
     assert_eq!(sim.warmed(), [[0, 3]], "entry 2 is fresh and entry 3 is not connected");
     assert!(!tools_stale(&app));
@@ -163,7 +163,7 @@ async fn google_reads_only_the_tool_lists_that_are_getting_old() {
     assert_eq!(sim.warmed().len(), 1, "all are fresh now");
 
     // Google leaves the request unread: the message goes out all the same.
-    ago(0, 299);
+    ago(0, 301);
     sim.leave_unread(1);
     freshen_tools(&app, model).await.unwrap();
     assert_eq!(sim.warmed()[1..], [[0]]);
@@ -176,6 +176,20 @@ async fn google_reads_only_the_tool_lists_that_are_getting_old() {
     assert!(!read(&state));
     assert_eq!(sim.closed().len(), 2, "no request stays open");
     assert!(sim.sends().is_empty(), "none of them is a message");
+}
+
+#[tokio::test]
+async fn a_tool_list_about_to_run_out_is_asked_for_only_once_it_has() {
+    let _scene = sim::SCENARIO.lock().await;
+    let app = sim::app();
+    let sim = Sim::install(vec![]);
+    let state = app.state::<crate::server::Shared>().inner().clone();
+    let _relay = crate::server::test_relay(&state, 0);
+    state.lock().unwrap().read_tools_ago(0, Duration::from_millis(299_700));
+    let asked = Instant::now();
+    freshen_tools(&app, (sim::MODEL_HEX, 1, 1)).await.unwrap();
+    assert_eq!(sim.warmed(), [[0]]);
+    assert!(asked.elapsed() >= Duration::from_millis(300), "Google does not read a list that it still keeps");
 }
 
 #[tokio::test]

@@ -2,6 +2,10 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.3.3
+
+- **No needless wait in busy chats.** In 1.3.2, a message could start about 12 seconds late every few minutes, and the next one could be slow too. Progravity asked Gemini to read the project tools again before Gemini was ready to. It now asks at the right moment.
+
 ## 1.3.2
 
 - **Long chats keep working.** Replies in long sessions could start very late, stop halfway or lose access to your project. Four causes were found and fixed. Gemini now reads the project tools before your message instead of during the reply.
