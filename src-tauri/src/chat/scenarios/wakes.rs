@@ -47,7 +47,7 @@ impl Working {
 
     /// The background work is over and what it said is where it belongs; nothing went out since `sends`.
     async fn quiet(&self, sends: usize) {
-        until("no command runs", || !crate::shell::running_for(&self.id)).await;
+        until("no command and no reply runs", || !crate::shell::running_for(&self.id) && idle()).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(idle() && self.sim.sends().len() == sends, "{} messages went out: {}", self.sim.sends().len(), self.sim.sends().last().unwrap().prompt);
     }

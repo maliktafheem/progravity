@@ -1066,6 +1066,27 @@ const runStep = async (step, a) => {
       };
     }
 
+    case 'warm_tools': {
+      // Gemini's own page opens a request with an empty query while its user still types, and commits the
+      // prompt in a second message. An uncommitted one asks Gemini nothing.
+      const opts = Object.assign({}, a, { id: String(a.id), attachments: [] });
+      const salt = hexNonce();
+      const bgRes = await getBotguardToken('', salt, '', '');
+      if (!bgRes.ok) return { ok: false, stage: `botguard_unavailable:${bgRes.stage}`, status: 0 };
+      const opened = await openStreamInternal(opts);
+      if (!opened.ok) return opened;
+      const { entry } = opened;
+      try {
+        const res = await postUplink(entry, 0, buildOfs0Payload(opts, '', bgRes.token, salt), entry.controller.signal);
+        // The core closes it once our server has seen the readings.
+        const until = Date.now() + Number(a.holdMs || 0);
+        while (res.status === 200 && !entry.done && !entry.closed && Date.now() < until) await sleep(50);
+        return { ok: res.status === 200, status: res.status };
+      } finally {
+        dropStream(opened.id);
+      }
+    }
+
     case 'start_turn': {
       const opts = a || {};
       if (!tokens.PI9WOb) {
@@ -1076,32 +1097,6 @@ const runStep = async (step, a) => {
       const cancelled = { ok: false, stage: 'cancelled', status: 0, ofs1Attempted: false };
       if (starts.get(id)?.closed) return cancelled;
       const start = noteStart(id, { closed: false, posted: false });
-      // Experiment switch #1: empty-query ofs=0 pre-request in its own session with its own BotGuard token.
-      if (opts.preRequest) {
-        const preSalt = hexNonce();
-        const preBg = await getBotguardToken('', preSalt, opts.conversationId || '', opts.parentResponseId || '');
-        if (!preBg.ok) {
-          return { ok: false, stage: `pre_botguard_${preBg.stage}`, status: 0, ofs1Attempted: false, bgOk: false, bgStage: preBg.stage };
-        }
-        const preOpts = Object.assign({}, opts, { id: `${opts.id}_pre`, attachments: [] });
-        const preOpened = await openStreamInternal(preOpts);
-        if (preOpened.ok) {
-          const preEntry = preOpened.entry;
-          try {
-            const preOfs0 = buildOfs0Payload(preOpts, '', preBg.token, preSalt);
-            await postUplink(preEntry, 0, preOfs0);
-            const preDeadline = Date.now() + 1500;
-            while (!preEntry.acked && !preEntry.done && Date.now() < preDeadline) {
-              await sleep(25);
-            }
-            await postUplink(preEntry, 1, [null, null, null, [1]]);
-          } catch {} finally {
-            preEntry.closed = true;
-            try { preEntry.controller.abort(); } catch {}
-            streams.delete(preOpened.id);
-          }
-        }
-      }
       const salt = hexNonce();
       const turnUuid = crypto.randomUUID().toUpperCase();
       // Overlap BotGuard snapshot with the WebChannel handshake POST when tokens are present.
@@ -1202,6 +1197,19 @@ const runStep = async (step, a) => {
       const posted = start.posted !== null ? start.posted : streams.has(id);
       dropStream(id);
       return { ok: true, posted };
+    }
+
+    case 'abort_reply': {
+      // Gemini's own Stop button (AbortGeneration): one reply of one conversation, by their ids. Closing the
+      // stream only stops our reading, and Google goes on with the reply and its tool calls.
+      const ids = [String(a.conversation || ''), String(a.reply || '')];
+      if (!/^c_[0-9a-f]{8,64}$/.test(ids[0]) || !/^r_[0-9a-f]{8,64}$/.test(ids[1])) return { ok: false, stage: 'bad_id', status: 0 };
+      // Google says yes without it too, and then goes on (live 2026-12-27).
+      const routing = String(a.routing || '');
+      if (!/^[\w+/=.-]{8,512}$/.test(routing)) return { ok: false, stage: 'bad_routing', status: 0 };
+      if (!tokens.SNlM0e) return { ok: false, stage: 'bootstrap_required', status: 0 };
+      const r = await callRpc('NkpXw', [ids, [routing]]);
+      return { ok: r.status === 200 && r.error == null, status: r.status, error: r.error ?? null };
     }
 
     case 'batchexecute': {

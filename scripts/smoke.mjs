@@ -38,7 +38,7 @@ function geminiFailed(answer) {
     (text.length < 200 && /something went wrong|encounter(ed|ing) an error|having a hard time|try (your request )?again/.test(text));
 }
 
-// An automatic plan continuation has its own synthetic user row. Count only the
+// An automatic continuation (an open plan, a reply that broke off) has its own synthetic user row. Count only the
 // replies after our submission, and never accept a different user's follow-up.
 function savedSequence(messages, previous, prompt) {
   const start = previous == null ? 0 : messages.findIndex(m => m.id === previous) + 1;
@@ -49,7 +49,7 @@ function savedSequence(messages, previous, prompt) {
   for (let i = 0; i < rows.length; i += 2) {
     const user = rows[i], reply = rows[i + 1];
     if (user.role !== 'user' || reply.role !== 'gemini' || !reply.id || !reply.done) return null;
-    if (i && (!user.wake?.length || !user.wake.every(w => w.plan) || rows[i - 1].error)) return null;
+    if (i && (!user.wake?.length || !user.wake.every(w => w.plan || w.cut) || (rows[i - 1].error && !user.wake.some(w => w.cut)))) return null;
     steps.push(...(reply.tools ?? []));
   }
   return steps;

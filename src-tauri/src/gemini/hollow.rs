@@ -46,19 +46,14 @@ static HOLLOW_BOOTSTRAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::A
 static HOLLOW_SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOLLOW_PRIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOLLOW_CRASH_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
-static EXPERIMENT_PRE_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static EXPERIMENT_BATCH_OFS01: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 #[cfg(debug_assertions)]
-pub fn set_experiment_config(pre_request: Option<bool>, batch_ofs01: Option<bool>) -> Value {
-    if let Some(v) = pre_request {
-        EXPERIMENT_PRE_REQUEST.store(v, Ordering::Relaxed);
-    }
+pub fn set_experiment_config(batch_ofs01: Option<bool>) -> Value {
     if let Some(v) = batch_ofs01 {
         EXPERIMENT_BATCH_OFS01.store(v, Ordering::Relaxed);
     }
     json!({
-        "preRequest": EXPERIMENT_PRE_REQUEST.load(Ordering::Relaxed),
         "batchOfs01": EXPERIMENT_BATCH_OFS01.load(Ordering::Relaxed),
     })
 }
@@ -105,10 +100,100 @@ pub fn next_stream_id() -> u64 {
 /// The newest streams whose `start_turn` was handed to the page.
 static STARTED: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// A reply Google is writing now, as its Stop needs it.
+#[derive(Clone, Default)]
+struct Writing { stream: String, entry: Option<usize>, conversation: String, reply: String, routing: String }
+static WRITING: std::sync::Mutex<Vec<Writing>> = std::sync::Mutex::new(Vec::new());
+/// The replies that are being stopped at Google.
+static ABORTING: std::sync::LazyLock<tokio::sync::watch::Sender<Vec<Writing>>> = std::sync::LazyLock::new(Default::default);
+/// The conversations whose last reply Google has stopped. Such a conversation takes the next message, and Gemini still
+/// knows the reply as far as it came, with or without a token (live 2026-12-27).
+static STOPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// Whether the chat at `path` (`/app/…`) goes on in its conversation though its last reply never came to an end. One
+/// still being stopped counts: the next message waits for that.
+pub fn stopped_at_google(path: &str) -> bool {
+    STOPPED.lock().unwrap().iter().any(|c| is_at(c, path)) || ABORTING.borrow().iter().any(|w| is_at(&w.conversation, path))
+}
+fn is_at(conversation: &str, path: &str) -> bool { conversation.strip_prefix("c_").is_some_and(|c| path.strip_prefix("/app/") == Some(c)) }
+#[cfg(test)]
+pub(crate) fn forget_stopped() { STOPPED.lock().unwrap().clear(); QUITTING.store(false, Ordering::Relaxed); }
+/// A page that crashed has to load again first, and a connection has to come back.
+const ABORT_WITHIN: Duration = Duration::from_secs(20);
+
+/// Google goes on with a reply that nobody reads any more, and its tool calls then meet those of the next one
+/// (live 2026-12-27: after Stop it wrote its reply to the end, after a crash of the page it called for 40 seconds).
+/// So a reply that ends here before its end is stopped there too, if need be from a new page. The next message
+/// through the same connector waits for that ([`aborted`]); Stop does not.
+fn abort_reply(app: &AppHandle, stream_id: &str) {
+    let Some(w) = ({
+        let mut all = WRITING.lock().unwrap();
+        all.iter().position(|w| w.stream == stream_id).map(|i| all.swap_remove(i))
+    }) else { return };
+    struct Listed(String);
+    impl Drop for Listed { fn drop(&mut self) { ABORTING.send_modify(|all| all.retain(|w| w.stream != self.0)); } }
+    ABORTING.send_modify(|all| all.push(w.clone()));
+    let listed = Listed(w.stream.clone());
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _listed = listed;
+        let asked = Instant::now();
+        let args = json!({ "conversation": w.conversation, "reply": w.reply, "routing": w.routing });
+        let (mut said, mut tries) = ("err=timeout".to_owned(), 0);
+        let _ = tokio::time::timeout(ABORT_WITHIN, async {
+            loop {
+                tries += 1;
+                let answer = match ensure_bootstrapped(&app).await {
+                    Ok(()) => run_step(&app, "abort_reply", args.clone()).await,
+                    Err(e) => Err(e),
+                };
+                match answer {
+                    Ok(v) => {
+                        said = format!("ok={} status={} error={}", v["ok"], v["status"], v["error"]);
+                        // Only a connection or a server that failed is worth asking again.
+                        if v["ok"] == true {
+                            STOPPED.lock().unwrap().push(w.conversation.clone());
+                            if let Some(entry) = w.entry { crate::binding::stopped(entry); }
+                        }
+                        let refused = v["stage"].as_str().is_some_and(|s| s.starts_with("bad_"));
+                        if refused || matches!(v["status"].as_u64(), Some(1..500)) { return; }
+                    }
+                    Err(_) => said = "err=step".into(),
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }).await;
+        append_hollow_log(&format!("abort {} {said} tries={tries} after_ms={}", w.stream, asked.elapsed().as_millis()));
+    });
+}
+
+/// The app is about to end. Google closes a stopped reply like a finished one, and this one must stay interrupted.
+pub(crate) static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The app quits or leaves the account: whatever Google writes now would go on and call tools of an app that is gone,
+/// or of its next start.
+pub async fn stop_all(app: &AppHandle) {
+    let streams: Vec<_> = WRITING.lock().unwrap().iter().map(|w| w.stream.clone()).collect();
+    for stream in streams { abort_reply(app, &stream); }
+    let _ = tokio::time::timeout(Duration::from_secs(6), ABORTING.subscribe().wait_for(Vec::is_empty)).await;
+}
+
+/// Wait until no reply that called tools through `entry`, and none of the conversation at `path`, is still being
+/// stopped at Google. A subagent that goes on can have another entry than before (live 2026-12-27).
+pub async fn aborted(entry: usize, path: Option<&str>) {
+    let busy = |w: &Writing| w.entry == Some(entry) || path.is_some_and(|p| is_at(&w.conversation, p));
+    let _ = ABORTING.subscribe().wait_for(|all| !all.iter().any(busy)).await;
+}
+
 /// Abort and remove an in-page stream, or a start still on its way (bounded to 2 s so Stop can
-/// never hang). Returns whether the prompt was posted, or None when nobody can tell (the page went
-/// away with it).
+/// never hang), and stop its reply at Google. Returns whether the prompt was posted, or None when nobody can tell
+/// (the page went away with it).
 pub async fn close_stream(app: &AppHandle, stream_id: &str) -> Option<bool> {
+    let posted = close_in_page(app, stream_id).await;
+    abort_reply(app, stream_id);
+    posted
+}
+
+async fn close_in_page(app: &AppHandle, stream_id: &str) -> Option<bool> {
     let closed = tokio::time::timeout(Duration::from_secs(2), run_step(app, "close_stream", json!({ "id": stream_id }))).await;
     if !STARTED.lock().unwrap().iter().any(|id| id == stream_id) { return Some(false); }
     closed.ok()?.ok()?["posted"].as_bool()
@@ -250,8 +335,6 @@ pub struct HollowTurnRequest {
     /// request after a card, where Gemini waits for the tool.
     #[serde(default)]
     pub first_secs: Option<u64>,
-    #[serde(default)]
-    pub pre_request: Option<bool>,
     #[serde(default)]
     pub batch_ofs01: Option<bool>,
     /// Gemini web's media tools: Video 1 landscape or 2 portrait, 3 Create music, 4 a Deep
@@ -1264,16 +1347,28 @@ pub async fn connectors(app: &AppHandle, locale: Option<&str>) -> Result<Vec<Con
     Ok(parsed)
 }
 
+/// Whether Gemini's list, as last read, has an app with this ID.
+pub fn lists(connector_id: &str) -> bool {
+    CONNECTORS_CACHE.lock().unwrap().as_ref().is_some_and(|(_, _, apps)| apps.iter().any(|a| a.connector_id == connector_id))
+}
+
+fn cached_apps(app: &AppHandle) -> Option<Vec<ConnectedApp>> {
+    let (account, at, apps) = CONNECTORS_CACHE.lock().unwrap().clone()?;
+    (account == crate::accounts::active_id(app) && at.elapsed() < CACHE_TTL).then_some(apps)
+}
+
+async fn connected_apps(app: &AppHandle) -> Result<Vec<ConnectedApp>, String> {
+    match cached_apps(app) {
+        Some(apps) => Ok(apps),
+        None => connectors(app, None).await,
+    }
+}
+
 /// Resolve a connected custom MCP app's `[connector_id, title]` pair by exact title via `cYRIkd`,
 /// using the per-account cache and refreshing once if the title is missing.
 pub async fn resolve_connector(app: &AppHandle, title: &str) -> Result<[String; 2], String> {
-    let account = crate::accounts::active_id(app);
-    if let Some((acc, at, cached)) = CONNECTORS_CACHE.lock().unwrap().clone() {
-        if acc == account && at.elapsed() < CACHE_TTL {
-            if let Some(found) = cached.into_iter().find(|a| a.title == title) {
-                return Ok([found.connector_id, found.title]);
-            }
-        }
+    if let Some(found) = cached_apps(app).and_then(|apps| apps.into_iter().find(|a| a.title == title)) {
+        return Ok([found.connector_id, found.title]);
     }
     let apps = connectors(app, None).await?;
     let found = apps
@@ -1834,6 +1929,64 @@ pub(crate) async fn saved_reply(
     }
 }
 
+/// How long a tool list that Google read counts as fresh. Google keeps one for exactly five minutes (measured over
+/// 230 messages, 2026-12-27); the rest is for the message to get there.
+const TOOLS_KEPT: Duration = Duration::from_secs(270);
+/// Google reads all lists within 7 seconds of being asked. One it does not read is still fresh there: the app
+/// started again and knows nothing of the last reading.
+const TOOLS_READ_WITHIN: Duration = Duration::from_secs(12);
+/// A message 1.6 seconds after a reading still met the old list, one after 3 seconds never (live 2026-12-27).
+const TOOLS_SETTLE: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(3) };
+
+pub fn tools_stale(app: &AppHandle) -> bool {
+    !app.state::<crate::server::Shared>().lock().unwrap().stale_tools(TOOLS_KEPT).is_empty()
+}
+
+/// Has Google read the tool lists that it would otherwise read again when the next message arrives. A message that
+/// meets such a reading starts 9 seconds later, and one in ten never gets a reply. Gemini's own page does the same:
+/// while its user types, it opens a request with an empty query, which asks Gemini nothing.
+///
+/// The entry's own server sees each reading, so nothing here is guessed.
+pub async fn freshen_tools(app: &AppHandle, model: (&str, u32, u32)) -> Result<(), String> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let state = app.state::<crate::server::Shared>();
+    let stale = state.lock().unwrap().stale_tools(TOOLS_KEPT);
+    if !stale.is_empty() {
+        ensure_bootstrapped(app).await?;
+        let titles: Vec<String> = stale.iter().map(|&i| crate::server::title(app, i)).collect();
+        let named: Vec<[String; 2]> = connected_apps(app).await?.into_iter()
+            .filter(|a| titles.contains(&a.title)).map(|a| [a.connector_id, a.title]).collect();
+        if named.is_empty() { return Ok(()); }
+        let id = format!("w{}", next_stream_id());
+        let asked = Instant::now();
+        let (hex, mode, think) = model;
+        let ask = run_step(app, "warm_tools", json!({ "id": id, "modelHexId": hex, "mode": mode, "think": think,
+            "toolMentions": named, "holdMs": TOOLS_READ_WITHIN.as_millis() as u64 }));
+        let read = async {
+            while state.lock().unwrap().stale_tools(asked.elapsed()).iter().any(|i| stale.contains(i)) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let said = tokio::select! {
+            biased;
+            () = read => "read".to_owned(),
+            res = ask => res.map_or_else(|_| "no_answer".into(), |v| format!("unread status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-"))),
+        };
+        close_stream(app, &id).await;
+        // Google still has the ones it did not read, for how long nobody knows. Asking again would only cost time.
+        if said != "read" {
+            let mut state = state.lock().unwrap();
+            let kept = state.stale_tools(asked.elapsed());
+            for i in stale.iter().copied().filter(|i| kept.contains(i)) { state.tools_read(i, TOOLS_SETTLE); }
+        }
+        append_hollow_log(&format!("tools {} {said} after_ms={}", stale.iter().map(|i| format!("e{}", i + 1)).collect::<Vec<_>>().join(","), asked.elapsed().as_millis()));
+    }
+    let last = state.lock().unwrap().tools_last_read();
+    if let Some(left) = last.and_then(|age| TOOLS_SETTLE.checked_sub(age)) { tokio::time::sleep(left).await; }
+    Ok(())
+}
+
 pub(crate) async fn run_stream(
     app: &AppHandle,
     stream_id: &str,
@@ -1843,6 +1996,7 @@ pub(crate) async fn run_stream(
     activity: impl Fn() -> Option<TurnActivity>,
 ) -> Result<HollowTurnResult, String> {
     ensure_bootstrapped(app).await?;
+    let entry = req.tool_mentions.first().and_then(|pair| crate::server::entry_titled(app, &pair[1]));
     let state = app.state::<crate::server::Shared>();
     let (titles, before, transport) = {
         let g = state.lock().unwrap();
@@ -1874,7 +2028,6 @@ pub(crate) async fn run_stream(
             v["kind"] = json!(file_kind(&a.mime, &a.filename));
             v
         }).collect::<Vec<_>>(),
-        "preRequest": req.pre_request.unwrap_or_else(|| EXPERIMENT_PRE_REQUEST.load(Ordering::Relaxed)),
         "batchOfs01": req.batch_ofs01.unwrap_or_else(|| EXPERIMENT_BATCH_OFS01.load(Ordering::Relaxed)),
     });
     {
@@ -1960,6 +2113,7 @@ pub(crate) async fn run_stream(
     let mut conversation_id = None;
     let mut reply_id = None;
     let mut continuation_token = None;
+    let mut routing = None;
     let mut consent_card = None;
     let mut model_name = None;
     let mut chat_title = None;
@@ -1993,6 +2147,8 @@ pub(crate) async fn run_stream(
     let mut saw_content = false;
     let mut first_content_ms: Option<u64> = None;
     let mut total_bytes: usize = 0;
+    // When the first chunks came and how long they were: a silent reply says where it stopped.
+    let mut chunks: Vec<String> = Vec::new();
     let mut polls = 0;
     let mut poll_errors = 0;
     let mut reconnecting = false;
@@ -2088,6 +2244,7 @@ pub(crate) async fn run_stream(
                 break;
             }
         };
+        while QUITTING.load(Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(50)).await; }
         polls = drained["polls"].as_u64().unwrap_or(polls);
         poll_errors = drained["pollErrors"].as_u64().unwrap_or(poll_errors);
         let retrying = drained["reconnecting"] == true && drained["done"] != true;
@@ -2098,6 +2255,7 @@ pub(crate) async fn run_stream(
         if let Some(chunk) = drained.get("data").and_then(Value::as_str) {
             if !chunk.is_empty() {
                 total_bytes += chunk.len();
+                if chunks.len() < 12 { chunks.push(format!("{}:{}", started.elapsed().as_millis(), chunk.len())); }
                 if let Err(e) = parser.feed(chunk.as_bytes(), |ev| match ev {
                     WebChannelEvent::Ack => {}
                     WebChannelEvent::Unrecognised => {
@@ -2151,6 +2309,7 @@ pub(crate) async fn run_stream(
                                 cap.record(sent, Instant::now(), rec);
                             }
                         }
+                        if frame.routing.is_some() { routing.clone_from(&frame.routing); }
                         let new_call = tools_seen.new_call(&frame);
                         if frame.tool_announcement.is_some() { last_announcement = frame.tool_announcement; }
                         let mut progress = HollowProgress::default();
@@ -2253,6 +2412,17 @@ pub(crate) async fn run_stream(
                 }
             }
         }
+        // From here on Google writes it, until its end or an error of its own. One that waits for the answer to a
+        // card, or only started a media tool, has to live on.
+        {
+            let mut all = WRITING.lock().unwrap();
+            all.retain(|w| w.stream != stream_id);
+            let writes = status.is_none() && done_at.is_none() && consent_card.is_none() && req.media_tool == 0;
+            if let (true, Some(c), Some(r), Some(to)) = (writes, &conversation_id, &reply_id, &routing) {
+                STOPPED.lock().unwrap().retain(|s| s != c);
+                all.push(Writing { stream: stream_id.into(), entry, conversation: c.clone(), reply: r.clone(), routing: to.clone() });
+            }
+        }
         if let Some(done) = done_at.filter(|_| !finished_sent && !ended) {
             finished_sent = true;
             let finish = run_step(app, "finish_turn", json!({ "id": stream_id }));
@@ -2285,7 +2455,7 @@ pub(crate) async fn run_stream(
         }
     }
 
-    if !stream_done {
+    if !stream_done || done_at.is_none() {
         close_stream(app, stream_id).await;
     }
     touch_activity();
@@ -2320,8 +2490,8 @@ pub(crate) async fn run_stream(
         Some(_) => "stream",
     };
     let summary = format!(
-        "stopped={stopped} done={} ended={ended} card={} err={err} page_err={} unrecognised={unrecognised} why={why} bytes={total_bytes} polls={polls} poll_errors={poll_errors} first_content_ms={first_content_ms:?} first_text_ms={first_text_ms:?} text_updates={text_updates} chars={} conv={}",
-        done_at.is_some(), consent_card.is_some(), page_error.as_deref().unwrap_or("-"), text.len(), conversation_id.is_some()
+        "stopped={stopped} done={} ended={ended} card={} err={err} page_err={} unrecognised={unrecognised} why={why} bytes={total_bytes} polls={polls} poll_errors={poll_errors} first_content_ms={first_content_ms:?} first_text_ms={first_text_ms:?} text_updates={text_updates} chars={} conv={} rx={}",
+        done_at.is_some(), consent_card.is_some(), page_error.as_deref().unwrap_or("-"), text.len(), conversation_id.is_some(), chunks.join(",")
     );
     end_line.write(&summary);
     crate::log::add(format!("hollow: end {stream_id} {summary}"));
@@ -2379,6 +2549,24 @@ fn no_content_reason(limit: Duration) -> String {
     format!("{NO_CONTENT}{} minutes. Press Try again.", limit.as_secs().div_ceil(60))
 }
 
+pub(crate) const UNFINISHED: &str = "Gemini saved an unfinished reply. Check the conversation and recorded steps before continuing.";
+
+/// The reply ended before Gemini was done, through no fault of what was asked: it can go on from what is on record.
+pub(crate) fn broke_off(reason: &str) -> bool {
+    // A reply with text or steps names the other button.
+    let said = reason.replace("ress Continue", "ress Try again");
+    reply_timed_out(&said) || said.starts_with(GEMINI_TROUBLE) || said.starts_with(SERVER_TROUBLE)
+        || [UNFINISHED, HOST_LOST, OFFLINE, SLOW_LOAD, super::protocol::ENDED_EARLY_REASON, super::protocol::CUT_FRAME_REASON].contains(&said.as_str())
+        || ["fetch_failed", "timeout", "bad_frame"].iter().any(|code| said == page_error_text(code))
+}
+/// The app stopped reading a reply that Google may still be writing.
+pub(crate) fn left_unread(reason: &str) -> bool {
+    broke_off(reason) && !reason.starts_with(GEMINI_TROUBLE) && !reason.starts_with(SERVER_TROUBLE)
+}
+/// How the errors on Google's side that pass by themselves start.
+const GEMINI_TROUBLE: &str = "Gemini had a problem on its side";
+const SERVER_TROUBLE: &str = "Gemini's server had a problem";
+
 pub(crate) fn reply_timed_out(reason: &str) -> bool {
     reason.starts_with(NO_CONTENT) || reason.starts_with("Gemini wrote nothing more for ")
         || reason.starts_with("Gemini sent no reply content within ")
@@ -2395,7 +2583,7 @@ pub(crate) fn page_error_text(code: &str) -> String {
         "frame_too_large" => "Gemini sent a reply part too large to read (over 2 MiB). Press Try again.".into(),
         _ => match code.strip_prefix("http_").and_then(|n| n.parse::<u16>().ok()) {
             Some(429) => "Gemini is getting too many requests right now. Wait a minute, then press Try again.".into(),
-            Some(n @ 500..=599) => format!("Gemini's server had a problem (error {n}). Press Try again in a moment."),
+            Some(n @ 500..=599) => format!("{SERVER_TROUBLE} (error {n}). Press Try again in a moment."),
             Some(n) => format!("Gemini refused the reply (error {n}). Press Try again."),
             None => "Gemini's page hit an unexpected error. Press Try again.".into(),
         },
@@ -2408,7 +2596,7 @@ fn gemini_error_text(code: i64) -> String {
     match code {
         7 | 16 | 401 | 403 => "Google no longer accepts this sign-in. Show the Gemini window from Settings and sign in there, then press Try again.".into(),
         8 | 429 => "Gemini is getting too many requests right now. Wait a minute, then press Try again.".into(),
-        1 | 2 | 4 | 10 | 13..=15 | 500..=599 => format!("Gemini had a problem on its side (error {code}). Press Try again in a moment."),
+        1 | 2 | 4 | 10 | 13..=15 | 500..=599 => format!("{GEMINI_TROUBLE} (error {code}). Press Try again in a moment."),
         _ => format!("Gemini refused the message (error {code}). Press Try again."),
     }
 }

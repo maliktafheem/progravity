@@ -79,6 +79,8 @@ pub struct TurnFrame {
     pub model_name: Option<String>,
     pub chat_title: Option<String>,
     pub continuation_token: Option<String>,
+    /// What Gemini's own Stop sends along with the ids of the reply. Kept in memory only, while Google writes it.
+    pub routing: Option<String>,
     pub linked_connectors: Vec<String>,
     pub tool_calls: Vec<(String, String, i64)>,
     /// A slot this parser reads held a value of another type than Gemini has always sent there
@@ -813,6 +815,7 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
     let mut model_name = None;
     let mut chat_title = None;
     let mut continuation_token = None;
+    let mut routing = None;
     let mut linked_connectors = Vec::new();
     let mut tool_calls = Vec::new();
 
@@ -963,6 +966,11 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
             }
         }
 
+        // detail[20] = [routing], in the first frame that has the ids
+        if let Some(to) = d.get(20).and_then(|r| r.get(0)).and_then(Value::as_str).filter(|to| (8..=512).contains(&to.len())) {
+            routing = Some(to.to_string());
+        }
+
         // detail[42] = model label (e.g. "4 Hydrogen", "3.5 Flash-Lite")
         if let Some(model) = d.get(42).and_then(Value::as_str) {
             if !model.is_empty() {
@@ -1044,6 +1052,7 @@ pub fn classify_payload(seq: u64, payload: &Value) -> Option<WebChannelEvent> {
         model_name,
         chat_title,
         continuation_token,
+        routing,
         linked_connectors,
         tool_calls,
         unrecognised,

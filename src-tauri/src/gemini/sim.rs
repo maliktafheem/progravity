@@ -110,6 +110,10 @@ struct State {
     notebooks: Vec<(String, String)>,
     moves: Vec<(String, String)>,
     closed: Vec<String>,
+    /// The replies stopped at Google (`abort_reply`), and how many of the next asks find no connection.
+    aborted: Vec<Value>,
+    aborts_failing: usize,
+    aborts_refused: bool,
     /// Streams whose prompt left the page (`close_stream` says so).
     posted: std::collections::HashSet<String>,
     usage: Option<Value>,
@@ -133,6 +137,9 @@ struct State {
     planless: bool,
     /// While set, uplink POSTs fail as this cut says, and `finish_turn` (`ofs=2`) throws.
     cut: Option<Cut>,
+    /// The entries each `warm_tools` step named, and how many of the next ones Google leaves unread.
+    warmed: Vec<Vec<usize>>,
+    unread: usize,
 }
 
 static SIM: Mutex<Option<State>> = Mutex::new(None);
@@ -145,6 +152,7 @@ pub(crate) struct Sim;
 impl Sim {
     pub(crate) fn install(replies: Vec<Reply>) -> Sim {
         super::hollow::clear_caches();
+        super::hollow::forget_stopped();
         *SIM.lock().unwrap() = Some(State { replies: replies.into(), ..Default::default() });
         Sim
     }
@@ -216,6 +224,17 @@ impl Sim {
     pub(crate) fn closed(&self) -> Vec<String> {
         with(|s| s.closed.clone())
     }
+    /// What each `abort_reply` that got through named, oldest first.
+    pub(crate) fn aborted(&self) -> Vec<Value> {
+        with(|s| s.aborted.clone())
+    }
+    /// Google stops no reply from now on.
+    pub(crate) fn refuse_aborts(&self) {
+        with(|s| s.aborts_refused = true);
+    }
+    pub(crate) fn fail_aborts(&self, n: usize) {
+        with(|s| s.aborts_failing = n);
+    }
     /// Files uploaded, oldest first.
     pub(crate) fn uploads(&self) -> Vec<Upload> {
         with(|s| s.uploads.clone())
@@ -227,6 +246,14 @@ impl Sim {
     /// Whether some stream reached [`Ev::Gate`] `name` and waits there.
     pub(crate) fn waiting_at(&self, name: &'static str) -> bool {
         with(|s| !s.open.contains(&name) && s.at_gate.values().any(|&g| g == name))
+    }
+    /// The entries whose tool lists the engine had Google read, one list per request.
+    pub(crate) fn warmed(&self) -> Vec<Vec<usize>> {
+        with(|s| s.warmed.clone())
+    }
+    /// Google does not read the lists of the next `n` such requests.
+    pub(crate) fn leave_unread(&self, n: usize) {
+        with(|s| s.unread = n);
     }
     /// Cut the network for uplink POSTs (`None`: it is back).
     pub(crate) fn cut_uplinks(&self, cut: Option<Cut>) {
@@ -327,6 +354,23 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             }
             Err(super::NO_ANSWER.into())
         }
+        "warm_tools" => {
+            let mentions = args["toolMentions"].to_string();
+            let named: Vec<usize> = (0..crate::server::ENTRIES).filter(|&e| mentions.contains(&connector_id(e))).collect();
+            let reads = with(|s| {
+                s.warmed.push(named.clone());
+                let reads = s.unread == 0;
+                s.unread = s.unread.saturating_sub(1);
+                reads
+            });
+            for entry in named.into_iter().filter(|_| reads) { rpc(app, entry, "tools/list", json!({})).await; }
+            // As the page: the request stays open until it is closed or its time is over.
+            let over = tokio::time::Instant::now() + Duration::from_millis(args["holdMs"].as_u64().unwrap_or(0));
+            while tokio::time::Instant::now() < over && !with(|s| s.closed.iter().any(|closed| args["id"] == closed.as_str())) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Ok(json!({ "ok": true, "status": 200 }))
+        }
         "drain_stream" => drain(app, args["id"].as_str().unwrap_or_default()).await,
         "finish_turn" => match with(|s| s.cut) {
             Some(_) => Err(super::hollow::StepThrew::new("finish_turn", "NetworkError").to_string()),
@@ -342,6 +386,12 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
                 Ok(json!({ "ok": true, "posted": posted }))
             })
         }
+        "abort_reply" => Ok(with(|s| {
+            if s.aborts_failing > 0 { s.aborts_failing -= 1; return json!({ "ok": false, "status": 0, "error": "fetch_failed" }); }
+            s.aborted.push(args.clone());
+            if s.aborts_refused { return json!({ "ok": false, "status": 200, "error": 5 }); }
+            json!({ "ok": true, "status": 200, "error": null })
+        })),
         "upload_part" if with(|s| !s.parts_failing.is_empty()) => with(|s| s.parts_failing.pop_front().unwrap()),
         "upload_part" => {
             // Checks the parts as `hollow.js` does: in order, every part but the last full-size,
@@ -467,10 +517,14 @@ async fn drain(app: &AppHandle, id: &str) -> Result<Value, String> {
 
 /// Make the MCP request Gemini would make, through the entry's real router.
 async fn call(app: &AppHandle, entry: usize, tool: &str, args: Value) -> Value {
+    rpc(app, entry, "tools/call", json!({ "name": tool, "arguments": args })).await
+}
+
+async fn rpc(app: &AppHandle, entry: usize, method: &str, params: Value) -> Value {
     use tower::ServiceExt;
     let state = app.state::<crate::server::Shared>().inner().clone();
     let token = crate::server::test_access(&state, entry);
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": tool, "arguments": args } });
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let request = axum::http::Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -528,6 +582,9 @@ pub(crate) struct Frame {
     pub token: Option<String>,
     pub model: Option<String>,
 }
+
+/// What `abort_reply` needs besides the ids.
+pub(crate) const ROUTING: &str = "routing-token";
 
 /// Gemini's consent card (`remy-confirmation-card-v2`).
 #[derive(Clone, Debug)]
@@ -587,6 +644,7 @@ impl Frame {
             detail[6] = json!([null, [connector_id(*entry), [null, null, title, null, null, marker], status]]);
         }
         if let Some(t) = &self.title { detail[10] = json!([t]); }
+        if self.reply.is_some() { detail[20] = json!([ROUTING]); }
         if let Some(t) = &self.token { detail[25] = json!(t); }
         if let Some(m) = &self.model { detail[42] = json!(m); }
         let first = json!([if self.done { 1 } else { 0 }, [reply], null, [null, null, null, detail]]);

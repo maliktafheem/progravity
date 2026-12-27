@@ -2,6 +2,16 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.3.2
+
+- **Long chats keep working.** Replies in long sessions could start very late, stop halfway or lose access to your project. Four causes were found and fixed. Gemini now reads the project tools before your message instead of during the reply.
+- **Stop really stops.** Stop, a lost connection, quitting and switching accounts now end the reply at Google as well. Before, it went on unseen, and its tool calls got in the way of your next message. After Stop the chat goes on in the same Gemini conversation and knows what was already done.
+- **A reply that breaks off goes on by itself.** After some work was done, Progravity continues from the recorded steps, up to three times in a row. **Continue by itself** in Settings turns this off.
+- **Fewer "I have no tools" answers.** Gemini could mix up the names of Progravity's tools and then believe for the rest of the chat that they were gone. Each message now holds the right name, and Progravity asks again if it still happens.
+- **Open plans are finished.** A short reply that made progress on an open plan is followed up too.
+- **Very long lines.** Gemini can read on inside a line longer than 256 KB, such as JSON in one line.
+- **After updating**, Progravity refreshes the tools linked to Gemini once. The first connection may take a few minutes.
+
 ## 1.3.1
 
 - **Reconnect after a network interruption.** Progravity keeps reading the same Gemini reply through temporary network failures. If the stable address is unreachable, the app shows the problem and retries automatically. Try again wakes all waiting connections.

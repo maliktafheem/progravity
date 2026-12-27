@@ -1569,11 +1569,11 @@ const allWork = (m: Message): Work => {
   return m.segments ? [...m.segments.work, ...text(m.segments.answer)] : [...(m.tools ?? []).map((_, tool) => ({ tool })), ...text(Array.isArray(m.blocks) ? m.blocks : [])];
 };
 
-/** A reply that ran out of steps, which the app went on with by itself: its words are progress, so they fold with its steps. */
+/** A reply with open steps, which the app went on with by itself: its words are progress, so they fold with its steps. */
 export const asProgress = <T extends Message>(m: T): T => ({ ...m, segments: { work: allWork(m), answer: [] } });
 
 /** Whether the app went on from a reply with its open plan: `next` is the message after it. */
-export const wentOn = (next?: Message): boolean => !!next?.wake?.some(n => n.plan);
+export const wentOn = (next?: Message): boolean => !!next?.wake?.some(n => n.plan || n.cut);
 
 /** A subagent's replies as the one they are to the user. Gemini ends a reply after about ten rounds of steps, and the app
  *  goes on with the task in a new one: what the earlier ones say is progress, and the last one has the answer. `live`: the
@@ -1682,7 +1682,7 @@ export function agentsLeft(agents: Pick<AgentInfo, 'status' | 'paused'>[]): { te
   return { text, stop: them === 1 ? 'Stop it' : 'Stop them' };
 }
 
-/** The last reply ran out of steps with its plan open, and the next one goes out by itself. */
+/** The last reply left its plan open, and the next one goes out by itself. */
 export const goingOn = (w?: Wakes): boolean => !!w?.plan && w.pending && !w.held;
 
 /** What a screen reader needs to know about the open chat, sampled from the store. */

@@ -382,6 +382,14 @@ fn plan_refusal(tool: &str) -> String {
 
 const PLAN_NOTE: &str = "(Plan mode: investigate with read-only tools (list, search and read project files). If the task needs changes, submit your final plan using exit_plan_mode; if it is a question or a review, just answer. Web research with web_fetch, screen capture with screenshot and a memory note for every project (remember, scope global) require user approval for each request. An image, video or music the user asks for can still be made with generate_image, generate_video or generate_music without path, to show only. Use ask_user if you need clarification. Do not try to change files or run commands while in Plan mode.)";
 
+/// Google names our tools `custom_mcp__` and 48 hex digits, with the time of linking in them, so the names of the four
+/// entries look alike and all four are in front of Gemini. It mixed them up in 2 of about 260 replies, with the same
+/// wrong digit, and believed Google's answer that the function does not exist (live 2026-12-27). The name right in
+/// the message is there to copy, and Gemini mends a wrong one by itself.
+fn names_note(connector_id: &str) -> String {
+    format!("(Your Progravity tools are the functions named exactly {connector_id}:<tool>. If a call is answered with \"do not exist\", its name was miscopied and the tools still work: call again with this name.)")
+}
+
 fn mode_note(permission: Permission, worker: bool) -> &'static str {
     match permission {
         Permission::Plan if worker => "(Plan mode: investigate with read-only tools and return your findings to the parent. Web fetches, screenshots and global memory notes require user approval.)",
@@ -1581,7 +1589,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         // A subagent that goes on after a pause, an error or the limit has no finished reply to continue from. Sent to
         // its old address, Gemini would answer in a new conversation, whose calls are refused as another chat's.
         // Another account does not have its conversation, and one that went on often is too long for more.
-        (Some(chat), _) if chat.parent.is_some() => (!harness && (chat.hollow_token.is_none() || chat.account_id != account
+        (Some(chat), _) if chat.parent.is_some() => (!harness && (chat.hollow_token.is_none() && !handoff::stopped(chat) || chat.account_id != account
             || crate::api::settings().compact_at.is_some_and(|n| crate::tokens::conversation(chat.context_share().0) >= u64::from(n))))
             .then(|| handoff::recovery(chat, &root)),
         (Some(chat), Some(reply)) => handoff::prepare_resend(chat, reply).map_err(Fail)?,
@@ -1987,6 +1995,18 @@ pub async fn chat_send(app: AppHandle, webview: tauri::Webview, chat: Option<Str
     send_or_queue(&app, t, mentions, after_agents.unwrap_or(false))
 }
 
+/// The user is typing a message. Google reads our tool lists meanwhile, so the message does not wait for that.
+#[tauri::command]
+pub async fn chat_typing(app: AppHandle, webview: tauri::Webview, mode: Option<String>, level: Option<String>) -> Result<(), String> {
+    use crate::gemini::hollow;
+    attach::main_only(&webview)?;
+    ready()?;
+    if interaction::holding() || !hollow::tools_stale(&app) { return Ok(()); }
+    let catalog = hollow::models(&app).await?;
+    let (hex, mode, think) = crate::gemini::protocol::resolve_model_choice(&catalog, mode.as_deref(), level.as_deref())?;
+    hollow::freshen_tools(&app, (&hex, mode, think)).await
+}
+
 /// A new chat from the message box that opens over any program (ask.rs). It goes through the queue, so it starts as a
 /// scheduled one does: at once when nothing runs, and the window hears of it. Never in a mode that new chats do not
 /// start in by themselves.
@@ -2216,13 +2236,6 @@ pub(crate) fn test_complete_plan(entry: usize) {
     store::add_tool(&chat, &msg, step, 0).unwrap();
 }
 
-/// So many steps in one reply can have used up what Gemini gives a reply. Measured 2026-12-24: 11 rounds of calls in
-/// every subagent, whatever the model and level, and 10 or more in a chat's own replies.
-pub(crate) const FULL_REPLY: usize = 10;
-
-/// The calls that Gemini made itself: those of a script came with one round.
-pub(crate) fn rounds(tools: &[Value]) -> usize { tools.iter().filter(|t| t["script"].is_null()).count() }
-
 /// Run a started turn to its end: send, follow, recover, save the reply and free the page.
 /// `note` goes in front of the prompt Gemini gets (the chat keeps the user's own text).
 pub fn drive(app: AppHandle, started: Started, note: Option<String>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
@@ -2429,7 +2442,8 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
             if gave_up { note = Some(GEMINI_GAVE_UP.into()); }
             break;
         }
-        if !should_retry(blocks, used, blocked, gemini_url, &results) {
+        let misnamed = !blocked && misspelled(blocks, used, &text, &results);
+        if !misnamed && !should_retry(blocks, used, blocked, gemini_url, &results) {
             if gave_up { note = Some(GEMINI_GAVE_UP.into()); }
             break;
         }
@@ -2480,6 +2494,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": false, "blocks": [],
             "status": format!("{status}. Asking again ({attempt} of {max_retries})") }));
         if let Some(r) = RUN.lock().unwrap()[slot].as_mut() { r.tools.clear(); r.results.clear(); }
+        let works = if misnamed { "The tools work. That call failed only because its name was misspelled. " } else { "" };
         result = match &url {
             None => {
                 // Re-read the signed-in page and connector list on the existing paced
@@ -2491,7 +2506,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
                 turn_hollow(&app, page, &chat_id, None, &prompt, uploads, choice.as_ref(), &mut news, true).await
             }
             Some(u) => turn_hollow(&app, page, &chat_id, Some(u.clone()),
-                &format!("Use the {} tools to answer my previous message.", crate::server::title(&app, page.entry())), &[], choice.as_ref(), &mut news, true).await,
+                &format!("{works}Use the {} tools to answer my previous message.", crate::server::title(&app, page.entry())), &[], choice.as_ref(), &mut news, true).await,
         };
     }
     let heard = news.as_ref().and_then(crate::shell::Completions::since);
@@ -2606,14 +2621,15 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     if error.as_deref() == Some(STOPPED) {
         log::add(format!("hollow: drive_turn finishing stopped turn {turn_id}"));
     }
-    if limited { wake::after_limit(&chat_id); } else if error.is_none() && saved.is_ok() { wake::after_reply(&chat_id); }
-    // Its plan is still open and the next reply goes out by itself: nothing has finished yet.
-    let goes_on = error.is_none() && saved.is_ok() && wake::goes_on(&app, &chat_id);
+    let broke_off = !crashed && saved.is_ok() && error.as_deref().is_some_and(gemini::hollow::broke_off);
+    if limited { wake::after_limit(&chat_id); } else if broke_off { wake::after_cut(&chat_id, !steps.is_empty() || blocks.as_array().is_some_and(|b| !b.is_empty())); } else if error.is_none() && saved.is_ok() { wake::after_reply(&chat_id); }
+    // Its work is not done and the next reply goes out by itself: nothing has finished yet, nor failed.
+    let goes_on = (error.is_none() || broke_off) && saved.is_ok() && wake::goes_on(&app, &chat_id);
     let goes_on = goes_on || !harness && !crashed && apart::come_back(&app, &chat_id, &msg, error.is_none() && saved.is_ok(), goes_on).await;
     autocheck::worked(RUN.lock().unwrap()[slot].as_ref().and_then(|r| r.worker.as_ref()).map_or(chat_id.as_str(), |w| &w.parent), &steps);
     let check = (error.is_none() && saved.is_ok() && !goes_on).then(|| autocheck::due(&chat_id, &msg)).flatten();
     let checks = check.is_some();
-    let mut ended = finish_run(page, error.is_some() || saved.is_err()).await;
+    let mut ended = finish_run(page, error.is_some() && !goes_on || saved.is_err()).await;
     // Another reply follows by itself: this one is not where Gemini stops.
     let ending = ended.as_mut().and_then(|r| r.ending.take()).filter(|_| !goes_on);
     if check.is_some() && ended.as_ref().is_none_or(|r| r.stopped) { autocheck::cancel(&chat_id); }
@@ -3409,6 +3425,12 @@ static CARD_CLICK: [tokio::sync::Mutex<()>; PAGES] = [const { tokio::sync::Mutex
 #[cfg(test)]
 fn denies_access(blocks: &Value, used_tools: bool) -> bool { denial(blocks, used_tools).is_some() }
 
+fn tool_name(name: &str) -> bool {
+    tools::READ_ONLY.contains(&name) || agents::TOOLS.contains(&name) || matches!(name,
+        "remember" | "exit_plan_mode" | "edit_file" | "edit_many_files" | "write_file" | "delete_file" | "move_file" | "save_image" | "generate_image" | "generate_video" | "generate_music" | "deep_research" | "exec_command" |
+        "write_stdin" | "run_action" | "run_script" | "web_fetch" | "screenshot" | "mcp_list_tools" | "mcp_call")
+}
+
 /// The words of the reply that say so, in small letters.
 fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
     use regex::Regex;
@@ -3442,12 +3464,6 @@ fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
     static PASSIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
         r" (?:is not|are not|isn't|aren't) (?:currently )?(?:available|exposed|registered)$| (?:is|are) unavailable$"
     ).unwrap());
-
-    fn tool_name(name: &str) -> bool {
-        tools::READ_ONLY.contains(&name) || agents::TOOLS.contains(&name) || matches!(name,
-            "remember" | "exit_plan_mode" | "edit_file" | "edit_many_files" | "write_file" | "delete_file" | "move_file" | "save_image" | "generate_image" | "generate_video" | "generate_music" | "deep_research" | "exec_command" |
-            "write_stdin" | "run_action" | "run_script" | "web_fetch" | "screenshot" | "mcp_list_tools" | "mcp_call")
-    }
 
     fn target(s: &str) -> bool {
         let s = match s.split_once(' ') {
@@ -3532,10 +3548,10 @@ fn read_it(claim: &str, results: &[String]) -> bool {
     results.iter().any(|r| flat(r.split_once('\n').map_or("", |(_, shown)| shown)).contains(&claim))
 }
 
-/// The plan of a chat's own reply says whether there is more to do: it is complete, or the reply was as long as one can be.
+/// A recorded plan owns continuation. Avoid retries based on prose about tool availability.
 fn plan_decides(tools: &[Value]) -> bool {
-    let work = work(&[store::Message { tools: tools.to_vec(), ..Default::default() }]);
-    work.open.is_some_and(|open| open == 0 || rounds(tools) >= FULL_REPLY)
+    tools.iter().any(|t| t["ok"] == true && t["name"] == "update_plan"
+        && t["args"]["plan"].as_array().is_some_and(|p| !p.is_empty()))
 }
 
 fn short_plain_reply(blocks: &Value) -> Option<String> {
@@ -3560,9 +3576,30 @@ pub(crate) fn gemini_failed(blocks: &Value) -> bool {
     short_plain_reply(blocks).is_some_and(|text| FAILURES.contains(&text))
 }
 
+/// Gemini called one of our tools by a wrong name (`names_note`) and did not mend it. It would believe for the rest
+/// of the chat that it has no tools. Nothing in Gemini's stream says so, but the reply cannot be right: it says that
+/// a tool of ours failed, and no call came. Or it quotes a name that none of our entries has, which no reply does for
+/// another reason. What the user or a tool wrote is no sign of either.
+/// ponytail: the first sign needs an English answer. In another language Gemini has only the note to mend it.
+fn misspelled(blocks: &Value, used: bool, asked: &str, results: &[String]) -> bool {
+    use std::sync::LazyLock;
+    static NAME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new("custom_mcp__[0-9a-f]{40,}").unwrap());
+    static FAILED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(
+        r"\b(?:errors?|invalid|fail(?:s|ed|ure)?|(?:do|does|did) not exist|(?:don't|doesn't|didn't) exist|not (?:recogni[sz]ed|found|registered))\b").unwrap());
+    let all = blocks.to_string();
+    if NAME.find_iter(&all).map(|m| m.as_str()).any(|name| !asked.contains(name) && !read_it(name, results)
+        && (all.contains("not exist") || !crate::gemini::hollow::lists(name))) { return true; }
+    !used && blocks.as_array().into_iter().flatten().filter(|b| b["t"] == "p").any(|b| {
+        let text = b["c"].as_array().into_iter().flatten().filter_map(|s| s["s"].as_str()).collect::<String>().to_lowercase().replace('\u{2019}', "'");
+        text.split(". ").any(|sentence| FAILED.is_match(sentence) && sentence.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word.contains('_') && tool_name(word) && !asked.contains(word)))
+    })
+}
+
 // A reply that already used tools can only continue in its own Gemini conversation.
 fn should_retry(blocks: &Value, used: bool, blocked: bool, url: &str, results: &[String]) -> bool {
-    !blocked && (!used || url.starts_with("/app/")) && (denial(blocks, used).is_some_and(|claim| !read_it(&claim, results)) || gemini_failed(blocks))
+    !blocked && (!used || url.starts_with("/app/"))
+        && (denial(blocks, used).is_some_and(|claim| !read_it(&claim, results)) || gemini_failed(blocks))
 }
 
 /// Cap automatic retries on immediate boilerplate Gemini errors so a transient or anti-abuse
@@ -3851,6 +3888,14 @@ async fn turn_hollow(
             .map(|r| r.permission).ok_or_else(|| fail(STOPPED.into()))?
     };
     let mut prompt_text = format!("{} {text}", mode_note(permission, request_prefix.is_none()));
+    // The last thing before the message goes out, so that no upload or wait lets a list get old again. A reply that
+    // was cut off before must not call tools into this one.
+    let quiet = async { hollow::aborted(page.entry(), url.as_deref()).await; crate::binding::takes_calls(page.entry()).await };
+    tokio::select! {
+        biased;
+        _ = wait_for_stop(turn_id) => return Err(fail(STOPPED.into())),
+        fresh = async { quiet.await; hollow::freshen_tools(app, (&model_hex_id, model_mode, model_think)).await } => fresh.map_err(fail)?,
+    }
     if let Some(prefix) = request_prefix {
         prompt_text = format!("({} {prefix} followed by a dash and a fresh number for each card.) {prompt_text}", crate::store::CARD_KEY_NOTE);
     }
@@ -3861,7 +3906,7 @@ async fn turn_hollow(
     if let Some(notice) = news.as_ref().filter(|_| with_news).and_then(crate::shell::Completions::text) {
         prompt_text = format!("{notice}\n\n{prompt_text}");
     }
-    let full_prompt = format!("@{entry_title} {prompt_text}");
+    let full_prompt = format!("@{entry_title} {} {prompt_text}", names_note(&connector_pair[0]));
     journal.typed(&full_prompt);
     journal.arm(permission, follow_up).map_err(fail)?;
 
@@ -3920,7 +3965,6 @@ async fn turn_hollow(
         first_secs: starts_soon(files.len(), full_prompt.len()).then_some(FIRST_CONTENT_SECS),
         // Normal follow-ups start a fresh response (prsid = ""); only consent-card hops set parent_response_id.
         parent_response_id: None,
-        pre_request: None,
         batch_ofs01: None,
         media_tool: 0,
     };
@@ -4350,8 +4394,7 @@ async fn turn_hollow(
     }
     if !res.ok {
         let interrupted = (res.uplink_sent && !res.done && res.status_error.is_none())
-            || res.status_error.as_deref().is_some_and(|e| hollow::reply_timed_out(e)
-            || matches!(e, gemini::protocol::ENDED_EARLY_REASON | gemini::protocol::CUT_FRAME_REASON));
+            || res.status_error.as_deref().is_some_and(hollow::broke_off);
         if interrupted && !harness && res.consent_card.is_none() && saved_images.is_empty() {
             let rid = res.reply_id.as_deref();
             let prior = saved_chat.as_ref().and_then(|c| c.hollow_reply_id.as_deref());
@@ -4379,7 +4422,7 @@ async fn turn_hollow(
                         return Ok((crate::gemini::blocks::markdown_to_blocks(&text), conv_path));
                     }
                     hollow::SavedReply::Unfinished(1..) | hollow::SavedReply::Card => return Err((blocks,
-                        "Gemini saved an unfinished reply. Check the conversation and recorded steps before continuing.".into())),
+                        hollow::UNFINISHED.into())),
                     hollow::SavedReply::Unsupported => return Err((blocks,
                         "Gemini saved a reply that Progravity could not display. Check the conversation in Gemini before continuing.".into())),
                     _ => {}
@@ -4624,7 +4667,7 @@ pub mod tests {
         let opened = json!({ "name": "exec_command", "ok": true, "args": { "cmd": "gh pr create" }, "pulls": [{ "repo": "acme/shop", "number": 18 }] });
         let w = work(&[done, asks, reply(json!([read, opened, opened]))]);
         assert_eq!((w.said, w.pulls.iter().map(|p| p.url()).collect::<Vec<_>>()), (vec!["And b?".into(), "Quickly".into()], vec!["https://github.com/acme/shop/pull/18".into()]));
-        assert!(plan_decides(&[plan("completed", "completed")]) && !plan_decides(&first.tools), "a short reply with an open plan is not cut off");
+        assert!(plan_decides(&[plan("completed", "completed")]) && plan_decides(&first.tools) && !plan_decides(&[refused, empty]));
     }
 
     #[test]

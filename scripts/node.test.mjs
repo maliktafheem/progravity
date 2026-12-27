@@ -491,6 +491,10 @@ test('smoke counts a plan continuation without accepting an unrelated follow-up'
   assert.deepEqual([...match(rows, 'old', 'read')], [1, 2, 3]);
   assert.equal(match(rows, 'old', 'wrong'), null);
   assert.equal(match(rows.slice(0, -1), 'old', 'read'), false);
+  rows[2].error = 'broke off';
+  assert.equal(match(rows, 'old', 'read'), null);
+  rows[3].wake = [{cut: true}];
+  assert.deepEqual([...match(rows, 'old', 'read')], [1, 2, 3]);
   rows[3] = {role: 'user', text: 'read'};
   assert.equal(match(rows, 'old', 'read'), null);
 });
@@ -1269,6 +1273,52 @@ test('closing a hollow start before its prompt goes out stops the prompt and lea
     assert.equal(state.streams.size, 0, point);
     assert.equal((await step('ping', {})).streams, 0);
   }
+});
+
+test('hollow asks Google to read the tool lists without ever committing a prompt', async () => {
+  const state = { streams: new Map(), tokens: { d2zJAe: 'test', PI9WOb: 'test' }, bgMgrKey: 'stub' };
+  const posts = [], asked = [];
+  let status = 200;
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async q => { asked.push(q); return '!mock'; } }) } },
+    document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    setTimeout: (fn, ms) => ms < 1000 ? setTimeout(fn, ms) : setTimeout(fn, ms).unref(),
+    fetch: async (_, opts) => {
+      if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'secret-gsid' }, text: async () => '["c","secret-sid"]' };
+      if (opts.method === 'GET') return new Promise((_, reject) => opts.signal.addEventListener('abort', () => reject(new Error('closed'))));
+      posts.push(decodeURIComponent(opts.body));
+      return { status };
+    },
+  });
+  const args = { id: 'w1', prompt: 'never this', toolMentions: [['custom_mcp__7', 'Progravity']], holdMs: 60_000 };
+  const warm = step('warm_tools', args);
+  while (!posts.length) await new Promise(r => setTimeout(r, 5));
+  await step('close_stream', { id: 'w1' });
+  assert.deepEqual({ ...await warm }, { ok: true, status: 200 }, 'closed early, and nothing of the session comes back');
+  assert.equal(posts.length, 1);
+  assert.ok(posts[0].startsWith('count=1&ofs=0') && posts[0].includes('custom_mcp__7') && !posts[0].includes('never this'), posts[0]);
+  status = 503;
+  assert.deepEqual({ ...await step('warm_tools', { ...args, id: 'w2' }) }, { ok: false, status: 503 });
+  assert.equal(state.streams.size, 0);
+});
+
+test('hollow stops one reply at Google by its ids and routing, and says only how that went', async () => {
+  const posts = [];
+  let answer = [['wrb.fr', 'NkpXw', '[]', null, null, null, 'generic']];
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: { streams: new Map(), starts: new Map(), reqId: 1, tokens: { SNlM0e: 'secret', FdrFJe: 'sid' } } },
+    document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' }, URL, URLSearchParams, setTimeout,
+    fetch: async (url, o) => { posts.push(new URLSearchParams(o.body).get('f.req')); return { ok: true, status: 200, text: async () => `)]}'\n\n12\n${JSON.stringify(answer)}\n` }; },
+  });
+  const args = { conversation: 'c_0123456789abcdef', reply: 'r_fedcba9876543210', routing: 'AbC-_=token' };
+  assert.deepEqual({ ...await step('abort_reply', args) }, { ok: true, status: 200, error: null });
+  assert.deepEqual(JSON.parse(posts[0]), [[['NkpXw', JSON.stringify([[args.conversation, args.reply], [args.routing]]), null, 'generic']]]);
+  answer = [['wrb.fr', 'NkpXw', null, null, null, [5, null, []], 'generic']];
+  assert.deepEqual({ ...await step('abort_reply', args) }, { ok: false, status: 200, error: 5 });
+  for (const bad of [{ conversation: 'x' }, { reply: 'c_0123456789abcdef' }, { routing: '' }, { routing: 'a b"]' }])
+    assert.match((await step('abort_reply', { ...args, ...bad })).stage, /^bad_/);
+  assert.equal(posts.length, 2, 'nothing went out for those');
 });
 
 test('ping drops a stream nobody reads any more, and never one that is read', async () => {

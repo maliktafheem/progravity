@@ -337,10 +337,10 @@ export interface Attachment { id: string; name: string; size: number; image: boo
 export interface FileRecord { name: string; size: number; image?: boolean }
 export interface Added { files: Attachment[]; refused: string[] }
 /** What background work told (chat/wake.rs): the line for the thread, and the output behind it. */
-export interface WakeNews { text: string; output?: string; /** The usage limit cut the reply off that this goes on with. */ limit?: boolean; /** The reply before it ran out of steps with its plan open, and this goes on with that. */ plan?: boolean }
+export interface WakeNews { text: string; output?: string; /** The usage limit cut the reply off that this goes on with. */ limit?: boolean; /** The reply before it left its plan open, and this goes on with that. */ plan?: boolean; /** Gemini broke the reply before it off, and this goes on with it. */ cut?: boolean }
 /** `pending`: Gemini still goes on by itself in this chat. `held`: why its news waits for the user: `row` wakes
  *  went out in a row, little of the usage limit is left, the last reply failed, or another account is active.
- *  `limit`: it goes on with a reply that the usage limit cut off, once that has reset. `plan`: it goes on with the open plan of the last reply. */
+ *  `limit`: it goes on with a reply that the usage limit cut off, once that has reset. `plan`: it goes on with the last reply's task, whose plan is open or which Gemini broke off. */
 export interface Wakes { chat: string; pending: boolean; held: 'row' | 'usage' | 'failed' | 'account' | 'paused' | null; row: number; limit?: boolean; plan?: boolean }
 export type DragDrop = { type: 'enter' | 'drop'; paths: string[] } | { type: 'over' } | { type: 'leave' };
 export interface Message {
@@ -862,6 +862,7 @@ export interface Commands {
   command_watch_end: [{ chat: string; id: number }, void];
   /** Continue: Gemini goes on with the background news that waited. */
   chat_wake_go: [{ chat: string }, void];
+  chat_typing: [{ mode?: string | null; level?: string | null }, void];
   terminal_open: [{ project: string; chat?: string; cols: number; rows: number; restart?: boolean }, TerminalSnapshot];
   terminal_write: [{ project: string; id: number; data: string }, void];
   terminal_resize: [{ project: string; id: number; cols: number; rows: number }, void];

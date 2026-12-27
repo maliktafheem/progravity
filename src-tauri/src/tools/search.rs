@@ -506,7 +506,7 @@ fn read_batch(
         let rel = path.strip_prefix(root).ok().and_then(Path::to_str).ok_or("Path is not Unicode.")?.replace('\\', "/");
         let (text, time) = read_plain(path)?;
         let version = if context { None } else { FileVersion::of(time, &text) };
-        let part = read_result(&rel, text, range.start_line, range.end_line);
+        let part = read_result(&rel, text, range.start_line, range.end_line, 0)?;
         if part["truncated"] == true { return Err(TOO_LARGE.into()); }
         let whole = part.get("total_lines").is_none();
         if !results.add(MAX_BATCH, part) { return Ok(false); }

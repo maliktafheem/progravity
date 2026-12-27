@@ -244,6 +244,8 @@ export function parseArgs([notes, ...flags]) {
 }
 
 async function buildInstaller(root, tauriDir, signing, keyFile) {
+  // The tests are debug builds: what only those have would otherwise be missed until after all of them.
+  execFileSync('cargo', ['check', '--release', '--locked', '--no-default-features'], { cwd: tauriDir, stdio: 'inherit' });
   // Releases leave out the default features, the team's own tools: tested as developed and as shipped.
   for (const features of [[], ['--no-default-features']]) await rustTests(tauriDir, features);
   execSync('npm test', { cwd: join(root, 'ui'), stdio: 'inherit' });

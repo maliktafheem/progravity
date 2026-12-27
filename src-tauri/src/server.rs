@@ -76,7 +76,6 @@ pub fn title(app: &tauri::AppHandle, i: usize) -> String {
 }
 
 /// The entry saved under `title`, when exactly one is.
-#[cfg(debug_assertions)]
 pub fn entry_titled(app: &tauri::AppHandle, title: &str) -> Option<usize> {
     let mut found = (0..ENTRIES).filter(|&i| self::title(app, i) == title);
     let first = found.next();
@@ -181,12 +180,16 @@ pub struct Entry {
     /// The stable address, once set up (relay.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<crate::relay::Conf>,
+    /// When Google last read this entry's tool list for this account (Unix ms). Google keeps it for five minutes, also
+    /// while the app starts again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tools_read: Option<u64>,
 }
 
 impl Entry {
     pub fn new() -> Self {
         Entry { client_id: format!("progravity-{}", &random_token()[..16]), client_secret: random_token(), refresh_hashes: vec![],
-                access_hashes: vec![], recovery_hash: None, relay: None }
+                access_hashes: vec![], recovery_hash: None, relay: None, tools_read: None }
     }
 
     pub fn title(&self, i: usize) -> String {
@@ -205,6 +208,7 @@ impl Entry {
         self.refresh_hashes.clear();
         self.access_hashes.clear();
         self.recovery_hash = None;
+        self.tools_read = None;
         if let Some(relay) = &mut self.relay { relay.linked = None; }
     }
 }
@@ -454,6 +458,27 @@ impl Inner {
             && !*live.repair.borrow()
             && live.transport.upgrade().is_some_and(|up| !up.is_closed() && up.borrow().is_ok())
     }
+
+    /// Tests only: Google read entry `i`'s tool list so long ago.
+    #[cfg(test)]
+    pub fn read_tools_ago(&mut self, i: usize, ago: Duration) { self.tools_read(i, ago) }
+    /// Google read entry `i`'s tool list so long ago.
+    pub fn tools_read(&mut self, i: usize, ago: Duration) {
+        self.saved.entry_mut(i).tools_read = Some(crate::store::now().saturating_sub(ago.as_millis() as u64));
+    }
+
+    /// The connected entries whose tool list Google read longer than `kept` ago, or nobody knows when.
+    pub fn stale_tools(&self, kept: Duration) -> Vec<usize> {
+        (0..ENTRIES).filter(|&i| {
+            let up = if self.saved.entry(i).relay.is_some() { self.relay_ready(i) } else { self.live[i].origin.is_some() };
+            up && self.tools_age(i).is_none_or(|age| age >= kept)
+        }).collect()
+    }
+    fn tools_age(&self, i: usize) -> Option<Duration> {
+        crate::store::now().checked_sub(self.saved.entry(i).tools_read?).map(Duration::from_millis)
+    }
+    /// How long ago Google last read any tool list.
+    pub fn tools_last_read(&self) -> Option<Duration> { (0..ENTRIES).filter_map(|i| self.tools_age(i)).min() }
 
     pub fn save(&self) -> Result<(), String> {
         crate::store::save_critical(&self.save_path, &Stored { saved: self.saved.clone(), protected: true }, valid_stored)
@@ -1263,6 +1288,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
     let Some(id) = req.get("id").cloned() else { return StatusCode::ACCEPTED.into_response() }; // notification
     if method == "tools/list" {
         let mut g = s.lock().unwrap();
+        g.tools_read(i, Duration::ZERO);
         let l = &mut g.live[i];
         // Only a token from the attempt now running counts; an older one never overwrites it.
         if let Some((a, _)) = bearer.as_ref().and_then(|b| l.linked.get(&sha256_b64(b))).copied() {

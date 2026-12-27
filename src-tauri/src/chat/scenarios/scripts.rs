@@ -31,7 +31,7 @@ async fn a_script_changes_what_a_search_found_in_one_round() {
     let of: Vec<_> = tools.iter().map(|t| (t["name"].as_str().unwrap(), t["script"].is_string())).collect();
     assert_eq!(of[..4], [("grep_search", true), ("edit_file", true), ("edit_file", true), ("run_script", false)]);
     assert!(tools[1]["script"] == tools[3]["run"] && tools[1]["detail"].as_str().unwrap().contains("+max = 5"), "{}", tools[3]);
-    assert_eq!(rounds(tools), 5);
+    assert_eq!(tools.iter().filter(|t| t["script"].is_null()).count(), 5);
 
     assert!(refusal(&calls[1].1).contains("SyntaxError"));
     for (call, name) in [(2, "require"), (3, "start_agent")] { assert!(refusal(&calls[call].1).contains(&format!("'{name}' is not defined")) || refusal(&calls[call].1).contains(&format!("{name} is not defined")), "{}", calls[call].1); }

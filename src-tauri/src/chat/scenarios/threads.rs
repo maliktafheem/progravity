@@ -122,6 +122,9 @@ async fn an_interrupted_subagent_goes_on_in_its_own_chat() {
     // As after a restart: its turn is gone, and nothing says how it ended.
     agents::test_interrupt(&d.jobs[0]);
     until("it stopped", idle).await;
+    until("Google stopped it", || d.sim.aborted().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    crate::gemini::hollow::forget_stopped(); // The new session cannot know.
     let job = agents::test_job(&d.jobs[0]).unwrap();
     assert_eq!(job.status, Status::Interrupted);
     tokio::time::sleep(Duration::from_millis(300)).await;

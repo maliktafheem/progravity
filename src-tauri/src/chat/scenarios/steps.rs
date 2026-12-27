@@ -120,10 +120,9 @@ async fn a_subagent_goes_on_after_a_dropped_stream() {
     assert_eq!((job.status, job.result.as_deref(), sends.len()), (Status::Done, Some("One line."), 3), "{:?}", job.error);
 }
 
-/// The chat's own replies: a full one with an open plan goes on, however often that takes. A short one, a complete plan
-/// and the user's own message do not.
+/// Both long and short replies can leave work open. Repeating the same work must stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_chat_goes_on_with_its_open_plan_when_a_reply_ran_out_of_steps() {
+async fn a_chat_goes_on_with_its_open_plan_while_making_progress() {
     let scene = Scene::new().await;
     let _settings = crate::api::test_settings(|s| s.wake_chats = true);
     std::fs::write(scene.root.join("notes.txt"), (1..200).map(|n| format!("line {n}\n")).collect::<String>()).unwrap();
@@ -144,15 +143,17 @@ async fn a_chat_goes_on_with_its_open_plan_when_a_reply_ran_out_of_steps() {
     assert_eq!((sim.sends().len(), chat.messages.len()), (3, 6), "a complete plan ends it");
     let told = || crate::notifications::SHOWN.lock().unwrap().iter().filter(|(chat, _)| *chat == id).filter_map(|(_, body)| *body).collect::<Vec<_>>();
     assert_eq!(told(), ["Gemini finished."], "once, at the end of the task");
-    assert_eq!(chat.messages[2].wake[0].text, "The reply ran out of steps with its plan still open.");
+    assert_eq!(chat.messages[2].wake[0].text, "The plan still has open steps.");
     let prompt = &sim.sends()[1].prompt;
     assert!(prompt.contains("your plan still has open steps") && !prompt.contains("background work"), "{prompt}");
 
-    // Three steps and an open plan: Gemini stopped by itself, and it is the user's turn.
-    sim.push(steps(&scene, 0, CONV, "5e1f0021", &[plan("completed", "pending"), read(120), read(121)], "Shall I write it?"));
+    let short = [plan("in_progress", "pending"), read(120), read(121)];
+    sim.push(steps(&scene, 0, CONV, "5e1f0021", &short, "All done."));
+    sim.push(steps(&scene, 0, CONV, "5e1f0023", &short, "Continue."));
     scene.send(Some(&id), "And now?", Permission::AcceptEdits).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(sim.sends().len() == 4 && wake::state(&id)["pending"] == false);
+    until("one short follow-up ends without new work", || sim.sends().len() >= 5 && idle() && told().len() >= 2).await;
+    assert_eq!(sim.sends().len(), 5);
+    assert_eq!(wake::state(&id)["pending"], false);
     assert_eq!(told(), ["Gemini finished."; 2]);
 
     // The rest of the plan waits for the user: this reply is the last one for now.
@@ -160,5 +161,5 @@ async fn a_chat_goes_on_with_its_open_plan_when_a_reply_ran_out_of_steps() {
     sim.push(full(130, "5e1f0022", "pending"));
     scene.send(Some(&id), "Write it", Permission::AcceptEdits).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!((sim.sends().len(), told().len()), (5, 3));
+    assert_eq!((sim.sends().len(), told().len()), (6, 3));
 }

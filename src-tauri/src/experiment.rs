@@ -71,7 +71,6 @@ pub async fn act(app: &AppHandle, action: &str, body: &Value) -> Result<Value, S
         }
         "hollow_config" => {
             Ok(crate::gemini::hollow::set_experiment_config(
-                body["preRequest"].as_bool(),
                 body["batchOfs01"].as_bool(),
             ))
         }

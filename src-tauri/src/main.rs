@@ -223,7 +223,7 @@ fn main() {
         chat::interaction::chat_step_decide,
         chat::interaction::chat_request_dismiss,
         chat::interaction::chat_queue, chat::interaction::chat_steer,
-        chat::interaction::chat_queue_edit, chat::wake::chat_wake_go, chat::interaction::chat_queue_move, chat::interaction::chat_queue_join, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
+        chat::interaction::chat_queue_edit, chat::wake::chat_wake_go, chat::chat_typing, chat::interaction::chat_queue_move, chat::interaction::chat_queue_join, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
         chat::models_get,
         attach::attach_pick, attach::attach_add, attach::attach_paste, attach::attach_read, attach::attach_remove,
         chrome::chrome_snap, chrome::context_menu_pick, chrome::spell_suggest, chrome::spell_add,
@@ -326,11 +326,12 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to start Progravity")
-        .run(|_, event| {
+        .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { code: None, api, .. } = &event {
                 if REBUILDING_MAIN.load(std::sync::atomic::Ordering::Acquire) { api.prevent_exit(); }
             }
             if let tauri::RunEvent::Exit = event {
+                app.state::<server::Shared>().lock().unwrap().persist(); // when Google last read the tool lists
                 store::close();
                 terminal::close_all();
                 mcp_client::shutdown_all();

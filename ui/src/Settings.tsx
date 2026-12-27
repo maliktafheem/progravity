@@ -147,7 +147,7 @@ function OnItsOwn() {
   return (
     <Group title="While Gemini works">
       <Switch label="Continue by itself" on={wakes} set={v => void setWakeChats(v)}
-        text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 5 such replies in a row it waits for you. It also goes on when a reply ran out of steps before its plan was done.' : 'A result waits and goes with your next message, and a long task waits for you when a reply runs out of steps.'} />
+        text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 5 such replies in a row it waits for you. It also continues an unfinished plan when the last reply made new progress, and a reply that Gemini broke off, up to 3 times in a row.' : 'A result waits and goes with your next message. Unfinished plans and replies that broke off wait for you.'} />
       <Switch label="Keep the computer awake" text="Windows does not go to sleep during a reply. The screen can still turn off, and closing the lid still lets it sleep." on={awake} set={v => void setKeepAwake(v)} />
       <Row label="Also after a reply" text={awake ? 'While a build, a test or the checks of a pull request still run. A server that only stays up does not count.' : 'Works only with “Keep the computer awake” on.'}>
         <Segmented label="Also after a reply" value={after == null ? 'end' : String(after)} items={items} onChange={v => void setAwakeAfter(v === 'end' ? null : Number(v))} />

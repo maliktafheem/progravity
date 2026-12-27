@@ -983,7 +983,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m: reply, live, request, st
   onStop?: () => void;
   /** A subagent's reply: nobody writes in its chat, so an unclear delivery is said and not asked about. */
   subagent?: boolean;
-  /** It ran out of steps and the app goes on with its open plan: its words fold with its steps, and the reply after it has the answer. */
+  /** The app goes on with its open plan: its words fold with its steps, and the reply after it has the answer. */
   progress?: boolean;
 }) {
   const m = useMemo(() => (progress && !live ? asProgress(reply) : reply), [reply, progress, live]);
@@ -1029,8 +1029,8 @@ export const GeminiTurn = memo(function GeminiTurn({ m: reply, live, request, st
   const goesOn = useApp(s => (last && !live && !subagent && !!m.error && !!s.chat && !!s.wakes[s.chat]?.limit && !!s.input?.queue.some(afterLimit) ? s.queue?.held_until ?? 0 : null));
   const uncertain = !live && delivery === 'uncertain' && !!m.id && !subagent;
   /** It ended before Gemini was done, for whatever reason but the user's own Stop. */
-  const short = !stopped && !uncertain && (cutOff || !!m.error);
-  const failed = !!m.error && goesOn == null && !stopped && !cutOff && !(uncertain && m.error === UNCERTAIN);
+  const short = !stopped && !uncertain && !progress && (cutOff || !!m.error);
+  const failed = !!m.error && !progress && goesOn == null && !stopped && !cutOff && !(uncertain && m.error === UNCERTAIN);
   const again = (label: NextAction) => (label === 'Try again' && prompt
     ? <Button variant="you" onClick={() => tryAgain(prompt)}><RotateCcw size={13} />Try again</Button>
     : <Button variant="you" onClick={continueReply}><Play size={13} />Continue</Button>);

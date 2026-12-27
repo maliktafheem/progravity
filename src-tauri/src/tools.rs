@@ -839,34 +839,48 @@ fn tree_result(rel: String, tree: Tree) -> Value {
 
 /// What a read returns: the whole file, or the asked lines, as many as fit. A part says how long the
 /// file is and, when it stopped early, the line to go on from.
-fn read_result(path: &str, text: String, start: Option<u64>, end: Option<u64>) -> Value {
+fn read_result(path: &str, text: String, start: Option<u64>, end: Option<u64>, offset: usize) -> Result<Value, String> {
     const LIMIT: usize = MAX_READ as usize;
-    if start.is_none() && end.is_none() && text.len() <= LIMIT {
-        return json!({ "path": path, "content": text });
+    if start.is_none() && end.is_none() && offset == 0 && text.len() <= LIMIT {
+        return Ok(json!({ "path": path, "content": text }));
     }
     let total = text.lines().count();
     let start = usize::try_from(start.unwrap_or(1).max(1)).unwrap_or(usize::MAX);
     let end = end.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX).min(total);
     let mut part = String::new();
     let mut last = end;
+    let mut next = None;
+    if offset > 0 && start > end { return Err("start_byte needs a line in the requested range.".into()); }
     for (i, line) in text.lines().enumerate().take(end).skip(start - 1) {
         let first = i + 1 == start;
-        if part.len() + line.len() + 1 > LIMIT {
-            // A line that is too long on its own still shows its start.
-            if first { part.push_str(&line[..line.floor_char_boundary(LIMIT)]); }
-            last = if first { i + 1 } else { i };
-            break;
+        if first {
+            let tail = line.get(offset..).filter(|s| offset == 0 || !s.is_empty())
+                .ok_or("start_byte must point to a UTF-8 character in start_line.")?;
+            if tail.len() > LIMIT {
+                let cut = tail.floor_char_boundary(LIMIT);
+                part.push_str(&tail[..cut]);
+                last = i + 1;
+                next = Some((last, offset + cut));
+                break;
+            }
+            part.push_str(tail);
+        } else {
+            if part.len() + 1 + line.len() > LIMIT {
+                last = i;
+                next = Some((i + 1, 0));
+                break;
+            }
+            part.push('\n');
+            part.push_str(line);
         }
-        if !first { part.push('\n'); }
-        part.push_str(line);
     }
-    let cut = part.len() == LIMIT || last < end;
     let mut result = json!({ "path": path, "start_line": start, "end_line": last, "total_lines": total, "content": part });
-    if cut {
+    if let Some((line, byte)) = next {
         result["truncated"] = json!(true);
-        if last < total { result["next_start_line"] = json!(last + 1); }
+        result["next_start_line"] = json!(line);
+        if byte != 0 { result["next_start_byte"] = json!(byte); }
     }
-    result
+    Ok(result)
 }
 
 pub(crate) fn open_plain_file(f: &Path, _share: u32) -> Result<(std::fs::File, std::fs::Metadata), String> {
@@ -1144,9 +1158,10 @@ fn build_list() -> Value {
         {
             "name": "read_file",
             "title": "Read project file",
-            "description": "Read a UTF-8 text file (up to 8 MB). Optional 1-based start_line/end_line. One result carries up to 256 KB: when it is truncated, call again with start_line set to next_start_line. For several files, use one read_many_files call instead.",
+            "description": "Read a UTF-8 text file (up to 8 MB). Optional 1-based start_line/end_line. One result carries up to 256 KB: when truncated, keep end_line and pass next_start_line as start_line and next_start_byte (default 0) as start_byte. This is a zero-based UTF-8 byte offset within start_line. Join fragments of the same line without a newline. For several files, use one read_many_files call instead.",
             "inputSchema": { "type": "object", "required": ["path"], "properties": {
-                "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" } } },
+                "path": { "type": "string" }, "start_line": { "type": "integer" }, "end_line": { "type": "integer" },
+                "start_byte": { "type": "integer", "minimum": 0 } } },
             "annotations": ro
         },
         {
@@ -1621,7 +1636,11 @@ async fn call(name: &str, args: &Value) -> Result<Value, String> {
             let (a, b) = (args.get("start_line").and_then(Value::as_u64), args.get("end_line").and_then(Value::as_u64));
             let version = FileVersion::of(modified, &text);
             let total = text.lines().count();
-            let mut result = read_result(&s("path"), text, a, b);
+            let offset = match args.get("start_byte") {
+                None => 0,
+                Some(n) => n.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or("Invalid start_byte.")?,
+            };
+            let mut result = read_result(&s("path"), text, a, b, offset)?;
             if result.get("total_lines").is_none() {
                 mark_seen(&f, version);
                 result["total_lines"] = json!(total);
@@ -2508,11 +2527,29 @@ mod tests {
         // Parts are not the whole file, so it cannot be replaced unseen.
         let error = call("write_file", json!({"path": "big.rs", "content": "x"})).await.unwrap_err();
         assert!(error.contains("edit_file"), "{error}");
-        // A line longer than a result shows its start.
-        std::fs::write(root.join("min.js"), format!("{}é\nnext", "x".repeat(MAX_READ as usize - 1))).unwrap();
-        let part = call("read_file", json!({"path": "min.js"})).await.unwrap();
-        assert_eq!((part["content"].as_str().unwrap().len(), &part["next_start_line"]), (MAX_READ as usize - 1, &json!(2)));
-        assert_eq!(part["truncated"], true);
+        // Long UTF-8 lines can span multiple pages, even at EOF.
+        let line = format!("{}é{}🚀", "x".repeat(MAX_READ as usize - 1), "y".repeat(MAX_READ as usize - 3));
+        std::fs::write(root.join("min.js"), &line).unwrap();
+        let mut got = String::new();
+        for _ in 0..3 {
+            let part = call("read_file", json!({"path":"min.js","start_line":1,"start_byte":got.len()})).await.unwrap();
+            let chunk = part["content"].as_str().unwrap();
+            assert!(!chunk.is_empty() && chunk.len() <= MAX_READ as usize);
+            got.push_str(chunk);
+            if got == line { assert!(part.get("truncated").is_none()); break; }
+            assert_eq!(part["next_start_line"], 1);
+            assert_eq!(part["next_start_byte"], got.len());
+        }
+        assert_eq!(got, line);
+        assert!(call("read_file", json!({"path":"min.js","start_byte":MAX_READ})).await.is_err());
+        assert!(call("write_file", json!({"path":"min.js","content":"x"})).await.is_err());
+        let exact = "x".repeat(MAX_READ as usize);
+        std::fs::write(root.join("lines.txt"), format!("{exact}é\nnext")).unwrap();
+        let first = call("read_file", json!({"path":"lines.txt"})).await.unwrap();
+        let rest = call("read_file", json!({"path":"lines.txt","start_line":first["next_start_line"],
+            "start_byte":first["next_start_byte"]})).await.unwrap();
+        assert_eq!(rest["content"], "é\nnext");
+        assert!(rest.get("truncated").is_none());
         std::fs::write(root.join("small.txt"), "a\nb\n").unwrap();
         assert_eq!(call("read_file", json!({"path": "small.txt"})).await.unwrap(), json!({"path": "small.txt", "content": "a\nb\n", "total_lines": 2}));
         call("write_file", json!({"path": "small.txt", "content": "c"})).await.unwrap();

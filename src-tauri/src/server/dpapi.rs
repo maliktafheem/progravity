@@ -67,7 +67,8 @@ mod imp {
         }
         let mut key = [0u8; 32];
         getrandom::fill(&mut key).map_err(|e| format!("random key failed: {e}"))?;
-        crate::store::write_atomic(&path, &key)?;
+        crate::store::write_atomic(&path, &key)
+            .map_err(|e| format!("Could not save the connection key ({}).", e.kind()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

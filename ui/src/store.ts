@@ -995,7 +995,15 @@ useApp.subscribe((s, before) => { if (s.chat !== before.chat && s.chat && s.othe
 // ---------- sending ----------
 let queued: (() => void)[] | null = null;
 
-export function setDraft(text: string) { set({ draft: text }); }
+let typedAt = -Infinity;
+export function setDraft(text: string) {
+  set({ draft: text });
+  // Gemini gets ready for the message meanwhile. The core knows whether there is anything to do.
+  if (!text.trim() || text.trimStart().startsWith('!') || get().conn !== 'connected' || performance.now() - typedAt < 60_000) return;
+  typedAt = performance.now();
+  const { mode, level } = get().choice;
+  bridge.invoke('chat_typing', { mode, level }).catch(() => {}); // sending does the same and says what is wrong
+}
 /** What the message box says, with every folded paste in full. */
 const whole = (text: string) => unfold(text, get().pastes);
 /** Folds a long paste: the mark that goes into the message box for it. */

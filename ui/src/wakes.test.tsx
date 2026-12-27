@@ -77,10 +77,10 @@ describe('background work in the chat', () => {
   });
 });
 
-describe('a reply that ran out of steps with its plan open', () => {
+describe('a reply that left its plan open', () => {
   const p = (s: string) => ({ t: 'p' as const, c: [{ s }] });
   const said = (id: string, s: string): Message => ({ id, role: 'gemini', time: 1000, done: 61_000, tools: [{ name: 'read_file', args: { path: `${id}.ts` }, ok: true, summary: '3 lines' }], segments: { work: [{ tool: 0 }], answer: [p(s)] }, blocks: [p(s)] });
-  const on: Message = { role: 'user', text: 'x', wake: [{ text: 'The reply ran out of steps with its plan still open.', plan: true }] };
+  const on: Message = { role: 'user', text: 'x', wake: [{ text: 'The plan still has open steps.', plan: true }] };
   const answers = () => [...document.querySelectorAll('#thread [data-answer]')].map(e => e.textContent);
 
   it('folds with its words once Gemini goes on, and the last reply has the answer', async () => {

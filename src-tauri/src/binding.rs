@@ -79,6 +79,28 @@ static SLOTS: Mutex<[Slot; PAGES]> = Mutex::new(
 /// Per entry: until when it takes no call, because a turn on it ended unfinished with an
 /// announced call still unaccounted for. Locked after `SLOTS` and `HOLLOW_SLOTS`.
 static OWED: Mutex<[Option<Instant>; server::ENTRIES]> = Mutex::new([None; server::ENTRIES]);
+/// How long an announced call may still be on its way once Google has stopped the reply that made it.
+const STOPPED_SETTLES: Duration = Duration::from_secs(5);
+/// Per entry: until when the turn now on it can still make a call, once Google has stopped its reply. Locked last.
+static STOPPED: Mutex<[Option<Instant>; server::ENTRIES]> = Mutex::new([None; server::ENTRIES]);
+/// Google has stopped the reply on `entry` (`hollow::close_stream`): it makes no new call any more. The turn may have
+/// ended here before this word or may still end after it, so what is written down gets shorter, and `settles` knows.
+pub(crate) fn stopped(entry: usize) {
+    let until = Instant::now() + STOPPED_SETTLES;
+    STOPPED.lock().unwrap()[entry] = Some(until);
+    if let Some(owed) = &mut OWED.lock().unwrap()[entry] { *owed = until.min(*owed); }
+    if let Some(Ended { rests: Some(rests), .. }) = &mut ENDED.lock().unwrap()[entry] { *rests = until.min(*rests); }
+}
+/// Until when a call of the unfinished turn that ends on `entry` now can still come.
+fn settles(entry: usize, now: Instant) -> Instant { STOPPED.lock().unwrap()[entry].unwrap_or(now + OWED_FOR) }
+/// Wait until `entry` takes calls again, so that a message does not go out only to have its calls refused.
+pub(crate) async fn takes_calls(entry: usize) {
+    loop {
+        let until = OWED.lock().unwrap()[entry].filter(|&until| until > Instant::now());
+        let Some(until) = until else { return };
+        tokio::time::sleep_until(until.into()).await;
+    }
+}
 /// Wakes single-turn `lookup()` calls immediately when a new announcement is recorded instead of polling every 50 ms.
 static ANNOUNCED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Notify::new);
 
@@ -87,6 +109,7 @@ static ANNOUNCED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Not
 #[cfg(test)]
 pub(crate) fn forget_owed() {
     *OWED.lock().unwrap() = [None; server::ENTRIES];
+    *STOPPED.lock().unwrap() = [None; server::ENTRIES];
     *ENDED.lock().unwrap() = [None; server::ENTRIES]; // nor rest because that turn was cut off
 }
 
@@ -94,7 +117,7 @@ pub(crate) fn forget_owed() {
 fn owe(attempt: &Attempt, now: Instant) {
     let mut owed = OWED.lock().unwrap();
     for a in attempt.announcements.iter().filter(|a| !a.spent) {
-        let until = now + OWED_FOR;
+        let until = settles(a.entry, now);
         let slot = &mut owed[a.entry];
         if slot.is_none_or(|u| u < until) {
             *slot = Some(until);
@@ -102,24 +125,24 @@ fn owe(attempt: &Attempt, now: Instant) {
         log::add(format!(
             "binding: {} owed for {} s: a call announced before the turn ended never arrived",
             server::name(a.entry),
-            OWED_FOR.as_secs()
+            until.saturating_duration_since(now).as_secs()
         ));
     }
 }
 
-/// Per entry: when the last turn on it ended, and whether Gemini had finished its reply then.
+/// Per entry: when the last turn on it ended, and until when it rests if Gemini had not finished its reply then.
 /// Locked after `HOLLOW_SLOTS`, and never together with `OWED`.
 static ENDED: Mutex<[Option<Ended>; server::ENTRIES]> = Mutex::new([None; server::ENTRIES]);
 
 #[derive(Clone, Copy, Debug)]
 struct Ended {
     at: Instant,
-    finished: bool,
+    rests: Option<Instant>,
 }
 
 fn ended(entry: Option<usize>, finished: bool, now: Instant) {
     if let Some(entry) = entry.filter(|&e| e < server::ENTRIES) {
-        ENDED.lock().unwrap()[entry] = Some(Ended { at: now, finished });
+        ENDED.lock().unwrap()[entry] = Some(Ended { at: now, rests: (!finished).then(|| settles(entry, now)) });
     }
 }
 
@@ -129,8 +152,7 @@ fn ended(entry: Option<usize>, finished: bool, now: Instant) {
 /// entry announced a call just then, that late call would bind to the next turn. An owed entry
 /// waits until its owed time ends.
 fn unsettled(ended: Option<Ended>, owed_until: Option<Instant>, now: Instant) -> Option<Duration> {
-    let quiet = ended.filter(|e| !e.finished).map(|e| e.at + OWED_FOR);
-    [quiet, owed_until]
+    [ended.and_then(|e| e.rests), owed_until]
         .into_iter()
         .flatten()
         .max()
@@ -184,6 +206,7 @@ pub(crate) struct HollowCapture {
 impl HollowCapture {
     /// `entry` is the one entry this turn's prompt mentions; `None` lets it take no call.
     pub fn open(stream_id: u64, entry: Option<usize>) -> Self {
+        if let Some(entry) = entry { STOPPED.lock().unwrap()[entry] = None; }
         let mut slots = HOLLOW_SLOTS.lock().unwrap();
         let slot = slots.entry(stream_id).or_default();
         slot.retire();
@@ -978,6 +1001,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_held_call_across_stop_and_reuse_is_refused() {
+        let _entries = crate::gemini::sim::SCENARIO.lock().await;
         // Entry index 3 ("Progravity 4") is used by no other test, so the global owed state
         // is this test's alone.
         let start = Instant::now();
@@ -1013,11 +1037,44 @@ mod tests {
         b.close(true);
     }
 
+    /// Seen live 2026-12-27: the next turn's first call was refused 15 s after Google had confirmed the stop.
+    #[tokio::test]
+    async fn once_google_has_stopped_a_reply_its_entry_soon_takes_calls_again() {
+        let _entries = crate::gemini::sim::SCENARIO.lock().await;
+        let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "eeee", reply, entry: Some(1) };
+        let rest = || (OWED.lock().unwrap()[1], ENDED.lock().unwrap()[1].unwrap().rests);
+        let soon = |until: Option<Instant>| until.is_some_and(|until| until <= Instant::now() + STOPPED_SETTLES);
+        // Google's word comes after the turn ended here, and before.
+        for (stream, before) in [(7201, false), (7202, true)] {
+            let turn = HollowCapture::open(stream, Some(1));
+            let sent = Instant::now();
+            turn.begin(sent, None);
+            turn.record(sent, sent, rec("1111"));
+            if before { stopped(1); }
+            turn.close(false);
+            if !before {
+                assert!(!soon(rest().0) && !soon(rest().1), "without its word a call can come for longer");
+                stopped(1);
+            }
+            assert!(soon(rest().0) && soon(rest().1), "only a call on its way can still come");
+            // The next turn on the entry does not bring the long wait back.
+            let next = HollowCapture::open(stream + 10, Some(1));
+            assert!(soon(rest().0));
+            next.close(true);
+            OWED.lock().unwrap()[1] = None;
+        }
+        // The word was about that turn only.
+        let turn = HollowCapture::open(7203, Some(1));
+        turn.close(false);
+        assert!(!soon(rest().1));
+        HollowCapture::open(7204, Some(1)).close(true);
+    }
+
     #[test]
     fn an_entry_stopped_mid_reply_settles_for_the_owed_time_even_with_nothing_announced() {
         let now = Instant::now();
-        let stopped = Some(Ended { at: now, finished: false });
-        let done = Some(Ended { at: now, finished: true });
+        let stopped = Some(Ended { at: now, rests: Some(now + OWED_FOR) });
+        let done = Some(Ended { at: now, rests: None });
         assert_eq!(unsettled(None, None, now), None);
         assert_eq!(unsettled(done, None, now), None, "a finished reply leaves no call to come");
         assert_eq!(unsettled(stopped, None, now), Some(OWED_FOR));
@@ -1035,17 +1092,17 @@ mod tests {
         let now = Instant::now();
         let mut ended = [None; server::ENTRIES];
         let owed = [None; server::ENTRIES];
-        ended[1] = Some(Ended { at: now - Duration::from_secs(5), finished: true });
-        ended[2] = Some(Ended { at: now - Duration::from_secs(50), finished: true });
+        ended[1] = Some(Ended { at: now - Duration::from_secs(5), rests: None });
+        ended[2] = Some(Ended { at: now - Duration::from_secs(50), rests: None });
         assert_eq!(rank(&[1, 2, 3], &ended, &owed, now), Ok(vec![3, 2, 1]), "never used, then idle longest");
 
-        ended[3] = Some(Ended { at: now - Duration::from_secs(10), finished: false });
+        ended[3] = Some(Ended { at: now - Duration::from_secs(10), rests: Some(now + OWED_FOR - Duration::from_secs(10)) });
         assert_eq!(rank(&[1, 2, 3], &ended, &owed, now), Ok(vec![2, 1]), "a stopped entry rests");
         assert_eq!(rank(&[3], &ended, &owed, now), Err(OWED_FOR - Duration::from_secs(10)));
 
         let mut owed = owed;
         owed[1] = Some(now + Duration::from_secs(3));
-        ended[2] = Some(Ended { at: now - Duration::from_secs(1), finished: false });
+        ended[2] = Some(Ended { at: now - Duration::from_secs(1), rests: Some(now + OWED_FOR - Duration::from_secs(1)) });
         assert_eq!(rank(&[1, 2, 3], &ended, &owed, now), Err(Duration::from_secs(3)), "the shortest wait");
         assert_eq!(rank(&[1, 2, 3], &ended, &owed, now + OWED_FOR), Ok(vec![3, 1, 2]), "all rested: idle longest first");
         assert_eq!(rank(&[], &ended, &owed, now), Err(Duration::ZERO));
@@ -1054,6 +1111,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stop_with_nothing_announced_still_rests_the_entry() {
+        let _entries = crate::gemini::sim::SCENARIO.lock().await;
         // Entry index 2 has no other hollow capture in the tests.
         let start = Instant::now();
         let quiet = HollowCapture::open(7101, Some(2));
@@ -1091,6 +1149,7 @@ mod tests {
 
     #[tokio::test]
     async fn hollow_streams_have_dedicated_slots_isolated_from_real_pages() {
+        let _entries = crate::gemini::sim::SCENARIO.lock().await;
         // Page 3 and entry 1: the protocol tests reopen the main page's slot at any time.
         let start = Instant::now();
         let page = Page::from_entry(2);

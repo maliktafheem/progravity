@@ -87,9 +87,10 @@ fn reason(manual: bool, threshold: Option<u32>, total: u64) -> Option<Reason> {
 }
 
 /// Force a context handoff when continuing a legacy page-engine chat (`url.is_some()` and
-/// `hollow_token.is_none()`) on the hollow engine so prior conversation context is preserved.
+/// `hollow_token.is_none()`) on the hollow engine so prior conversation context is preserved. So does one whose last
+/// reply was cut off after steps, unless Google has stopped that reply.
 pub(crate) fn prepare_legacy_hollow(chat: &Chat, project: &std::path::Path) -> Option<Handoff> {
-    if chat.parent.is_some() || chat.url.is_none() || chat.hollow_token.is_some() || chat.messages.is_empty() {
+    if chat.parent.is_some() || chat.url.is_none() || chat.hollow_token.is_some() || chat.messages.is_empty() || stopped(chat) {
         return None;
     }
     Some(recovery(chat, project))
@@ -162,11 +163,16 @@ pub(crate) fn at_rewind_point(
     preamble(chat, None, None, reason, scrub).0
 }
 
-/// Stop and timeout can leave a token from the reply before the one Gemini saw.
-/// A later user message must carry the work that happened after that token.
+/// Google has stopped the chat's cut-off reply, so its conversation takes the next message.
+pub(super) fn stopped(chat: &Chat) -> bool {
+    chat.url.as_deref().is_some_and(crate::gemini::hollow::stopped_at_google)
+}
+
+/// Stop, a timeout or a lost page can leave a token from the reply before the one Gemini saw, and a reply that
+/// Google still writes. A later user message must carry the work that happened after that token to a new conversation.
 pub(super) fn stale_continuation(chat: &Chat) -> bool {
-    chat.url.is_some() && chat.messages.iter().rev().find(|m| m.role == "gemini").is_some_and(|m| {
-        m.error.as_deref().is_some_and(|e| e == super::STOPPED || crate::gemini::hollow::reply_timed_out(e))
+    chat.url.is_some() && !stopped(chat) && chat.messages.iter().rev().find(|m| m.role == "gemini").is_some_and(|m| {
+        m.error.as_deref().is_some_and(|e| e == super::STOPPED || crate::gemini::hollow::left_unread(e))
             && m.receipt.as_ref().is_some_and(|r| r.delivery == super::receipt::Delivery::Delivered)
     })
 }

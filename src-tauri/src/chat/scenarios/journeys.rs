@@ -242,10 +242,11 @@ async fn a_crash_at_any_moment_loses_nothing_that_was_there() {
     let scene = Scene::new().await;
     let data = scene._dir.path().to_path_buf();
     let done = std::sync::Arc::new(AtomicBool::new(false));
+    let taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     // What each moment left on the disk, and how many messages of each chat had been finished before it.
     let finished = std::sync::Arc::new(Mutex::new((Vec::<(String, usize)>::new(), None::<String>)));
     let watcher = {
-        let (data, done, finished) = (data.clone(), done.clone(), finished.clone());
+        let (data, done, finished, taken) = (data.clone(), done.clone(), finished.clone(), taken.clone());
         std::thread::spawn(move || {
             let mut moments = vec![];
             // The files on both sides of the bin. A copy during which one of them came or went is no moment that was.
@@ -262,6 +263,7 @@ async fn a_crash_at_any_moment_loses_nothing_that_was_there() {
                 // A slow copy can span both a move and its undo. The source names then agree
                 // while the copy missed the file in both directories.
                 if names(&data) == before && names(&to) == before { moments.push((path, known)); } else { std::fs::remove_dir_all(&to).unwrap(); }
+                taken.store(moments.len(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(rest));
             }
             moments
@@ -278,11 +280,14 @@ async fn a_crash_at_any_moment_loses_nothing_that_was_there() {
     }
     // One goes to the bin and comes back, again and again, and one goes there for good.
     finished.lock().unwrap().1 = Some(ids[0].clone());
-    for _ in 0..12 {
+    // Until enough moments were caught: on a busy machine a copy takes longer than a short pause, so the pauses grow.
+    for n in 0.. {
+        if n >= 12 && taken.load(Ordering::Relaxed) > 20 { break; }
+        assert!(n < 200, "the watcher took {} moments", taken.load(Ordering::Relaxed));
         store::bin_chat(&ids[0]).unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(5 + n)).await;
         bin::restore(std::slice::from_ref(&ids[0])).unwrap();
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        tokio::time::sleep(Duration::from_millis(5 + n)).await;
     }
     finished.lock().unwrap().1 = Some(ids[1].clone());
     store::bin_chat(&ids[1]).unwrap();

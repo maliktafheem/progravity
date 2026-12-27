@@ -141,3 +141,51 @@ async fn an_upload_goes_on_after_a_dropped_part_and_stops_at_a_refused_one() {
     assert_eq!(sim.steps().iter().filter(|s| *s == "upload_part").count(), 7 + 6);
     assert_eq!(sim.uploads().len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn google_reads_only_the_tool_lists_that_are_getting_old() {
+    let _scene = sim::SCENARIO.lock().await;
+    let app = sim::app();
+    let sim = Sim::install(vec![]);
+    let state = app.state::<crate::server::Shared>().inner().clone();
+    let ago = |i, secs| state.lock().unwrap().read_tools_ago(i, Duration::from_secs(secs));
+    let model = (sim::MODEL_HEX, 1, 1);
+    freshen_tools(&app, model).await.unwrap();
+    assert!(sim.steps().is_empty(), "no entry is connected, so nothing is asked");
+
+    let _relays = [0, 1, 3].map(|i| crate::server::test_relay(&state, i));
+    (0..4).for_each(|i| ago(i, 299));
+    ago(1, 200);
+    freshen_tools(&app, model).await.unwrap();
+    assert_eq!(sim.warmed(), [[0, 3]], "entry 2 is fresh and entry 3 is not connected");
+    assert!(!tools_stale(&app));
+    freshen_tools(&app, model).await.unwrap();
+    assert_eq!(sim.warmed().len(), 1, "all are fresh now");
+
+    // Google leaves the request unread: the message goes out all the same.
+    ago(0, 299);
+    sim.leave_unread(1);
+    freshen_tools(&app, model).await.unwrap();
+    assert_eq!(sim.warmed()[1..], [[0]]);
+    assert!(!tools_stale(&app), "and the next one does not ask again: Google still has the list");
+
+    // Kept with the account's entries, so a new start knows it, and a new link does not.
+    let read = |state: &crate::server::Shared| serde_json::to_value(state.lock().unwrap().saved.entry(0)).unwrap()["tools_read"].is_u64();
+    assert!(read(&state));
+    state.lock().unwrap().save_link(0, None).unwrap();
+    assert!(!read(&state));
+    assert_eq!(sim.closed().len(), 2, "no request stays open");
+    assert!(sim.sends().is_empty(), "none of them is a message");
+}
+
+#[tokio::test]
+async fn a_message_waits_for_the_stop_of_its_entry_and_of_its_conversation() {
+    let _scenario = super::super::sim::SCENARIO.lock().await;
+    ABORTING.send_modify(|all| all.push(Writing { stream: "h1".into(), entry: Some(1), conversation: "c_5c0ffee0".into(), ..Writing::default() }));
+    let goes = |entry, path| async move { tokio::time::timeout(Duration::from_millis(50), aborted(entry, path)).await.is_ok() };
+    assert!(!goes(1, None).await, "the same entry");
+    assert!(!goes(2, Some("/app/5c0ffee0")).await, "the same conversation through another entry");
+    assert!(goes(2, Some("/app/5c0ffee1")).await && goes(2, None).await, "neither");
+    ABORTING.send_modify(Vec::clear);
+    assert!(goes(1, Some("/app/5c0ffee0")).await);
+}

@@ -219,6 +219,7 @@ async fn change_profile(app: &AppHandle, conn: &server::Shared, id: Option<&str>
     for page in gemini::Page::all() { guards.push(chat::engine_lock(page).lock().await); }
     let _beside = chat::beside::all().await;
     crate::connect::status(app, "switching Google account");
+    gemini::hollow::stop_all(app).await; // Only this account's page can stop its replies.
     gemini::close_pages(app).await?;
     let result = conn.lock().unwrap().activate(id, next);
     startup::reset(app);

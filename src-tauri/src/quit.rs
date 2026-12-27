@@ -2,7 +2,7 @@
 //! or a command runs, the main window asks once first.
 use serde::Serialize;
 use std::{sync::Mutex, time::{Duration, Instant}};
-use tauri::{AppHandle, Emitter, Webview};
+use tauri::{AppHandle, Emitter, Manager, Webview};
 
 /// What a quit would end: chats Gemini works in (a subagent counts for its chat), and whether a shell
 /// command runs.
@@ -34,7 +34,13 @@ pub fn request(app: &AppHandle) {
 
 fn now(app: &AppHandle) {
     crate::chat::keep_all_text();
-    app.exit(0);
+    if let Some(main) = app.get_webview_window("main") { let _ = main.hide(); }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::gemini::hollow::QUITTING.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::gemini::hollow::stop_all(&app).await;
+        app.exit(0);
+    });
 }
 
 /// The answer to `quit-asked`: quit anyway, or keep running (a later Quit then asks again).

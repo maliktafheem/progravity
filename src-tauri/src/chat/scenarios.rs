@@ -12,6 +12,7 @@ mod asides;
 mod autochecks;
 mod bangs;
 mod copies;
+mod cut;
 mod scripts;
 mod hooks;
 mod journeys;
@@ -159,9 +160,9 @@ async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it()
     assert_eq!(reply_text(&partial), "Partial");
     assert_eq!(sim.sends().len(), 4, "visible partial output is not replayed");
     let resumed = scene.send(Some(&partial.id), "Continue where you stopped.", Permission::Auto).await;
-    assert_eq!(resumed.messages[2].handoff.as_ref().unwrap().reason, handoff::Reason::Recovery);
+    assert!(resumed.messages[2].handoff.is_none(), "Google stopped it, so its conversation goes on");
     let sends = sim.sends();
-    assert_eq!(sends[4].conversation, None);
+    assert_eq!(sends[4].conversation.as_deref(), Some(format!("c_{CONV}").as_str()));
     assert!(sends[4].prompt.contains("saved.txt") && sends[4].prompt.contains("Partial"));
     assert_eq!(sim.calls().len(), 2, "one read and one write across all sends");
     assert_eq!(std::fs::read_to_string(scene.root.join("saved.txt")).unwrap(), "once");
@@ -289,7 +290,7 @@ async fn interrupted_followup_never_reuses_the_token_before_a_write() {
     let cut = scene.send(Some(&chat.id), "Write saved.txt", Permission::Auto).await;
     assert!(cut.hollow_token.is_none());
     scene.send(Some(&chat.id), "Check it", Permission::Auto).await;
-    assert!(sim.sends()[2].conversation.is_none());
+    assert_eq!(sim.sends()[2].conversation, Some(format!("c_{CONV}")));
     assert!(sim.sends()[2].prompt.contains("saved.txt"));
     assert_eq!(sim.calls().len(), 1);
 }
@@ -408,7 +409,10 @@ async fn recovery_hands_back_tool_results_and_a_second_stall_stops() {
     assert!(sends[1].prompt.contains("first line"));
     assert_eq!(sim.calls().len(), 1);
     assert_eq!(chat.messages.last().unwrap().tools.len(), 1);
-    assert!(handoff::stale_continuation(&chat));
+    until("Google stopped it", || sim.aborted().len() == 2).await;
+    assert!(!handoff::stale_continuation(&chat), "its conversation takes the next message");
+    crate::gemini::hollow::forget_stopped();
+    assert!(handoff::stale_continuation(&chat), "not when nobody knows");
     assert!(sim.deleted().is_empty());
 }
 
@@ -470,6 +474,34 @@ async fn a_plain_answer_takes_one_request() {
     assert_eq!(sim.sends()[0].tool_mentions, 1, "the turn names its connector");
     assert_eq!(chat.turn_choice, Some(json!({ "mode": sim::MODEL, "level": null })), "a manual snapshot reuses it");
     drop(scene);
+}
+
+/// A message that meets Google's reading of old tool lists may never get a reply (2026-12-27).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_message_goes_out_while_a_tool_list_is_old() {
+    let scene = Scene::new().await;
+    let state = scene.app.state::<crate::server::Shared>().inner().clone();
+    let _relays = [0, 1].map(|entry| crate::server::test_relay(&state, entry));
+    let old = || (0..2).for_each(|i| state.lock().unwrap().read_tools_ago(i, Duration::from_secs(299)));
+    old();
+    let sim = Sim::install(vec![answer(CONV, "One."), answer(CONV, "Two."), answer(CONV, "Three.")]);
+    let order = |sim: &Sim| sim.steps().into_iter().filter(|s| s == "warm_tools" || s == "start_turn").collect::<Vec<_>>();
+    let chat = scene.send(None, "First", Permission::Auto).await;
+    scene.send(Some(&chat.id), "Right after", Permission::Auto).await;
+    assert_eq!(order(&sim), ["warm_tools", "start_turn", "start_turn"], "a second message soon after finds them fresh");
+    assert_eq!(sim.warmed(), [[0, 1]], "every connected entry, not only the one the message uses");
+    old();
+    scene.send(Some(&chat.id), "Later", Permission::Auto).await;
+    assert_eq!(order(&sim)[3..], ["warm_tools", "start_turn"]);
+
+    // Stop meanwhile: the message never left.
+    old();
+    sim.leave_unread(9);
+    let running = scene.spawn(scene.start(Some(&chat.id), "Stopped", Permission::Auto));
+    until("Google is asked", || sim.warmed().len() == 3).await;
+    chat_stop(None);
+    running.await.unwrap();
+    assert_eq!(sim.sends().len(), 3);
 }
 
 /// While Gemini thinks, the running reply gets one plain line of it: also after a step, never beside new
@@ -875,6 +907,34 @@ async fn a_no_tools_refusal_in_an_ongoing_chat_asks_for_the_tools() {
     assert!(sends[2].prompt.contains("tools to answer my previous message."), "{}", sends[2].prompt);
     assert!(sim.deleted().is_empty(), "an ongoing chat is never deleted");
     assert_eq!(reply_text(&chat), "It says first line.");
+}
+
+/// Live 2026-12-27: Gemini copied one of the 48 digits in the tool's internal name wrong, Google refused the call, and
+/// every later reply of the chat said that the tool does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_misspelled_tool_name_is_asked_again() {
+    const WRONG: &str = "I was unable to read notes.txt because the call (custom_mcp__0123456789abcdef0123456789abcdef0123456789abcdef:read_file) returned an error stating that the function is invalid.";
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![answer(CONV, WRONG), answer("5c0ffee1", "First line."), answer("5c0ffee1", WRONG), answer("5c0ffee1", "Still first line.")]);
+    let first = scene.send(None, "What does notes.txt say?", Permission::Auto).await;
+    assert_eq!((reply_text(&first).as_str(), sim.deleted()), ("First line.", vec![format!("c_{CONV}")]), "the first message starts over");
+    let chat = scene.send(Some(&first.id), "And now?", Permission::Auto).await;
+    let prompt = &sim.sends()[3].prompt;
+    assert!(prompt.contains("failed only because its name was misspelled. Use the "), "{prompt}");
+    assert!(sim.sends().iter().all(|s| s.prompt.contains(&format!("named exactly {}:<tool>", sim::connector_id(0)))), "the right name is in every message");
+    assert_eq!(reply_text(&chat), "Still first line.");
+
+    let says = |text: &str| json!([{ "t": "p", "c": [{ "s": text }] }]);
+    assert!(misspelled(&says(WRONG), true, "", &["read_file {}\nother text".into()]));
+    assert!(!misspelled(&says(WRONG), true, "", &["read_file {}\nid = custom_mcp__0123456789abcdef0123456789abcdef0123456789abcdef".into()]), "it quotes a file");
+    assert!(!misspelled(&says(WRONG), true, WRONG, &[]), "it quotes the user");
+    assert!(!misspelled(&says("The prefix is custom_mcp__7."), false, "", &[]));
+    // Live too: it says that a tool failed, without the name it used, though no call came.
+    let failed = "I wasn't able to start the subagent because the start_agent tool returned an error indicating the function call is invalid or unavailable. Because of that, I couldn't read ash.txt.";
+    assert!(misspelled(&says(failed), false, "Start one subagent", &[]));
+    assert!(!misspelled(&says(failed), true, "Start one subagent", &[]), "a call came, so a tool can have failed");
+    assert!(!misspelled(&says(failed), false, "Why did start_agent fail?", &[]), "it answers a question about it");
+    assert!(!misspelled(&says("I can use read_file and start_agent here. The build failed twice."), false, "What can you do?", &[]));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1326,18 +1386,30 @@ async fn try_again_after_a_dropped_reply_asks_once_more_in_the_same_chat() {
     assert_eq!(chat.messages.last().unwrap().error, None);
 }
 
-/// Try again after the chat's first reply dropped: no continuation token was saved, so the
-/// message goes to a new Gemini chat with a handoff (`handoff::prepare_legacy_hollow`). Pinned
-/// as it is today; the task 11 PR notes it.
+/// Try again after the chat's first reply dropped, before any continuation token. When Google does not stop that
+/// reply, the message goes to a new Gemini chat with a handoff (`handoff::prepare_legacy_hollow`). Otherwise it stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn try_again_after_a_dropped_first_reply_hands_off_to_a_new_chat() {
     let scene = Scene::new().await;
+    let sim = Sim::install(vec![
+        Reply::Stream(vec![Downlink::new().chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Fail("TypeError".into())]),
+        answer(CONV, "Hello there."),
+    ]);
+    let first = scene.send(None, "Say hello", Permission::Auto).await;
+    let chat = scene.send(Some(&first.id), "Say hello", Permission::Auto).await;
+    assert_eq!(sim.sends()[1].conversation.as_deref(), Some(format!("c_{CONV}").as_str()));
+    assert!(chat.messages[2].handoff.is_none() && chat.url.as_deref() == Some(&format!("/app/{CONV}")));
+    drop(sim);
+
     let mut d = Downlink::new();
     let sim = Sim::install(vec![
         Reply::Stream(vec![d.chunk(&[frame().model(sim::MODEL).text("Half an")]), Ev::Fail("TypeError".into())]),
         answer("5c0ffee1", "Hello there."),
     ]);
+    sim.refuse_aborts();
     let first = scene.send(None, "Say hello", Permission::Auto).await;
+    until("Google answered", || sim.aborted().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
     let chat = scene.send(Some(&first.id), "Say hello", Permission::Auto).await;
 
     let sends = sim.sends();
@@ -1711,6 +1783,7 @@ async fn a_quit_mid_reply_is_listed_and_resume_continues_in_its_chat() {
     let sim = Sim::install(vec![cut_off(&scene, "Never seen."), answer("5c0ffee1", "Picking up where I stopped.")]);
     let (id, saved) = quit_mid_reply(&scene, &sim).await;
     store::load(saved).unwrap();
+    crate::gemini::hollow::forget_stopped(); // The new session cannot know.
     assert_eq!(listed_interrupted(), std::slice::from_ref(&id), "the start-up card lists the cut-off chat");
     let chat = scene.send(Some(&id), "Continue where you stopped.", Permission::Auto).await;
 
@@ -2065,11 +2138,11 @@ async fn a_late_call_from_a_stopped_turn_is_refused_in_the_next_turn() {
     let late = json!({ "path": "late.txt", "content": "from the stopped turn" });
     let sim = Sim::install(vec![
         Reply::Stream(vec![d1.chunk(&[frame().model(sim::MODEL).text("Writing.").tool(0, &title, 1)]), Ev::Hang]),
-        Reply::Stream(vec![
-            d2.chunk(&[Frame::of(CONV, REPLY2).model(sim::MODEL)]),
-            Ev::Call { entry: 0, tool: "write_file".into(), args: late },
-            d2.chunk(&[Frame::of(CONV, REPLY2).text("Nothing was written.").token("t2").done()]),
-        ]),
+        Reply::Stream([
+            vec![d2.chunk(&[Frame::of(CONV, REPLY2).model(sim::MODEL)]), Ev::Call { entry: 0, tool: "write_file".into(), args: late }],
+            tool_call(&mut d2, &Frame::of(CONV, REPLY2), 0, &title, "read_file", json!({ "path": "notes.txt" })),
+            vec![d2.chunk(&[Frame::of(CONV, REPLY2).text("Nothing was written.").token("t2").done()])],
+        ].concat()),
     ]);
     let started = scene.start(None, "Write late.txt", Permission::Ask);
     let (id, turn_id) = (started.chat.clone(), started.turn);
@@ -2080,8 +2153,9 @@ async fn a_late_call_from_a_stopped_turn_is_refused_in_the_next_turn() {
     let chat = scene.send(Some(&id), "What happened?", Permission::Ask).await;
 
     let calls = sim.calls();
-    assert_eq!(calls.len(), 1);
-    assert!(refusal(&calls[0].1).contains("may still arrive"), "{}", calls[0].1);
+    assert_eq!(calls.len(), 2);
+    assert!(refusal(&calls[0].1).contains("No single running chat"), "{}", calls[0].1);
+    assert_eq!((calls[1].0.as_str(), &calls[1].1["result"]["isError"]), ("read_file", &json!(false)), "the new reply's own call is not refused for the old one: {}", calls[1].1);
     assert!(asks().is_empty(), "the late call never asked");
     assert!(!scene.root.join("late.txt").exists(), "the stopped turn's call never ran");
     assert_eq!(chat.messages[1].error.as_deref(), Some(STOPPED));
@@ -2956,21 +3030,24 @@ fn writes_then_waits(scene: &Scene) -> Reply {
 /// message says what was asked, what ran and how far the text came. Once: a finished reply ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_message_after_a_stopped_reply_says_what_was_cut_off() {
+  for refused in [false, true] {
     let scene = Scene::new().await;
     let sim = Sim::install(vec![answer(CONV, "Hi."), writes_then_waits(&scene), answer(CONV, "Done."), answer(CONV, "Yes.")]);
     let id = scene.send(None, "Hi", Permission::Auto).await.id;
+    if refused { sim.refuse_aborts(); }
     let started = scene.start(Some(&id), "Create new.txt and check it", Permission::Auto);
     let turn_id = started.turn;
     let turn = scene.spawn(started);
     until("the reply reached the gate", || sim.waiting_at("cut")).await;
     chat_stop(Some(turn_id));
     turn.await.unwrap();
+    if refused { tokio::time::sleep(Duration::from_millis(100)).await; }
     scene.send(Some(&id), "Continue where you stopped.", Permission::Auto).await;
     scene.send(Some(&id), "And now?", Permission::Auto).await;
 
     let sends = sim.sends();
     let prompt = &sends[2].prompt;
-    assert_eq!(sends[2].conversation, None, "the previous token predates the stopped write");
+    assert_eq!(sends[2].conversation, (!refused).then(|| format!("c_{CONV}")), "Google may still write there unless it said that it stopped");
     assert_eq!(sim.calls().len(), 1, "Continue did not repeat the write");
     for part in ["Create new.txt and check it", "write_file new.txt", "Now I check the second"] {
         assert!(prompt.contains(part), "{part:?} is missing: {prompt}");
@@ -2978,6 +3055,7 @@ async fn the_message_after_a_stopped_reply_says_what_was_cut_off() {
     assert!(prompt.ends_with("Continue where you stopped."), "{prompt}");
     assert!(!sends[3].prompt.contains("Create new.txt and check it"), "told once: {}", sends[3].prompt);
     crate::binding::forget_owed();
+  }
 }
 
 /// The same after a quit in the middle of a later reply: what was saved goes with Resume.
