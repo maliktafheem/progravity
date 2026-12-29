@@ -13,6 +13,9 @@ const TEXT: usize = 100_000;
 const SILENCE: Duration = Duration::from_secs(60);
 /// So long a new chat waits for the list of models. Without it the app has nothing to pick from, and works all the same.
 const MODELS: Duration = Duration::from_secs(25);
+/// T3 Code sends what the user writes during a reply as a cancel and then that message, as soon as the reply ends. A
+/// cancel with no message within this time was the Stop button.
+const STEER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 const MODES: [(&str, &str, &str); 5] = [
     ("plan", "Plan", "Reads and plans. No edits, no commands."),
@@ -46,6 +49,8 @@ struct Session {
     /// Clients without forms must confirm a new folder in a user message.
     folder: Option<(String, String)>,
     task: Option<String>,
+    /// Messages so far: a cancel that no message followed was a Stop.
+    prompts: u64,
 }
 
 #[derive(Default)]
@@ -340,10 +345,18 @@ impl Turn {
                     let _ = bridge_call("account_limit", json!({"chat":key,"task":task,"turn":turn,"accept":accept})).await;
                 });
             }
-            // The app shows nothing else until its turn comes.
+            // A question or approval open here says by itself what the task waits for.
+            "beat" if data["waits"]["rest"] == true && (self.request.is_some() || !self.asks.is_empty()) => {}
+            // The app shows nothing else until its turn comes, or what the task waits for once the reply is over.
             "beat" if data["waits"].is_object() => {
                 let waits = &data["waits"];
-                let (title, why) = if let Some(chat) = waits["chat"].as_str() {
+                let (title, why) = if let Some(commands) = waits["commands"].as_array() {
+                    let list: Vec<String> = commands.iter().filter_map(Value::as_str).map(|c| format!("`{}`", c.split_whitespace().collect::<Vec<_>>().join(" ").replace('`', "'"))).collect();
+                    let title = if list.len() == 1 { "Waiting for a command in the background".to_owned() } else { format!("Waiting for {} commands in the background", list.len()) };
+                    (title, format!("{}\n\nGemini goes on by itself when it ends. Writing here does not stop it; Stop does.", list.join("\n")))
+                } else if waits["rest"] == true {
+                    ("Waiting for the rest of this task".to_owned(), "Subagents, checks or questions of this task are still open. Gemini goes on by itself.".into())
+                } else if let Some(chat) = waits["chat"].as_str() {
                     ("Waiting in line behind another chat".to_owned(), format!("Gemini works on one chat at a time. This one starts by itself after \u{201c}{chat}\u{201d}."))
                 } else if waits["user"] == true {
                     (waits["connect"].as_str().unwrap_or_default().to_owned(), "Progravity's window is open for that, because your Google sign-in and its setup stay there. This message goes on by itself afterwards.".into())
@@ -359,10 +372,13 @@ impl Turn {
                 self.rows.pop();
                 self.line = Some((title, call));
             }
-            "started" if self.line.is_some() => if let Some((_, call)) = self.line.take() { self.row_done(&call, true, Some(vec![words("Its turn came.")]), Value::Null)?; },
-            "started" if data["wake"] == true => {
-                say(&key, self.text.next(&self.last, true))?;
-                (self.text, self.last) = (Text::after(), String::new());
+            "started" => {
+                let wake = data["wake"] == true;
+                if let Some((_, call)) = self.line.take() { self.row_done(&call, true, Some(vec![words(if wake { "Gemini goes on." } else { "Its turn came." })]), Value::Null)?; }
+                if wake {
+                    say(&key, self.text.next(&self.last, true))?;
+                    (self.text, self.last) = (Text::after(), String::new());
+                }
             }
             "text" => {
                 self.last = data["text"].as_str().unwrap_or_default().into();
@@ -378,6 +394,7 @@ impl Turn {
             "closed" => if let Some((_, asked)) = self.request.take_if(|(request, _)| data["request"] == request.as_str()) { asked.abort(); },
             "agent" => self.agent(data)?,
             "done" => {
+                if let Some((_, call)) = self.line.take() { self.row_done(&call, true, None, Value::Null)?; }
                 say(&key, self.text.next(data["text"].as_str().unwrap_or_default(), true))?;
                 // As under the reply in Progravity: an account skill can change how Gemini works.
                 if data["skills"] == true { say(&key, format!("\n\n{SKILLS_NOTE}"))?; }
@@ -752,6 +769,8 @@ impl App {
         let confirmed = s.confirmation(&mut text);
         let (signal, cancel) = oneshot::channel();
         (s.active, s.cancel) = (true, Some(signal));
+        s.prompts += 1;
+        let prompts = s.prompts;
         let input = json!({"app":*self.name.lock().unwrap(),"project":s.cwd,"chat":(!s.new).then_some(&key),"new_chat":s.new.then_some(&key),
             "prompt":text,"mode":s.mode,"model":s.model,"level":s.level,"tools":s.tools});
         let mut turn = Turn { app: self.clone(), key, task: String::new(), confirmed, root: s.cwd.clone(), text: Text::default(), last: String::new(), rows: vec![], asks: HashMap::new(),
@@ -766,7 +785,16 @@ impl App {
                 if s.closing { sessions.remove(&turn.key); }
             }
             drop(sessions);
+            let stopped = matches!(&result, Err(error) if error.code == "stopped") && !turn.task.is_empty();
             let _ = output(&ended(id, result, turn.resets));
+            // Progravity left the commands running, in case the user only had more to say.
+            if stopped {
+                tokio::spawn(async move {
+                    tokio::time::sleep(STEER).await;
+                    let more = turn.app.sessions.lock().unwrap().get(&turn.key).is_none_or(|s| s.prompts != prompts);
+                    if !more { let _ = bridge_call("chat_stop_work", json!({"chat":turn.key,"task":turn.task})).await; }
+                });
+            }
         });
         Ok(())
     }

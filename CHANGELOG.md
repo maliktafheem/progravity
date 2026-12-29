@@ -2,6 +2,13 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.5.2
+
+- **Writing in T3 Code during a long command no longer stops it.** T3 Code sends what you write while Gemini works as a Stop followed by your message, and Progravity ended every background command on that Stop, so asking "working?" could kill a training run. Now your message reaches Gemini with the command still running, and Gemini decides what to do.
+- **Stop in another app still stops everything.** When no message follows within a few seconds, the background work ends too, as with Progravity's own Stop.
+- **A waiting row in other apps.** While the app waits for a command Gemini left running, a row says which command it waits for, instead of showing it as finished.
+- **Quitting or restarting the other app** no longer ends the commands it started. Their result comes with your next message there.
+
 ## 1.5.1
 
 - **Long commands go on by themselves in T3 Code and other apps.** When Gemini leaves a command running, such as a training run, the other app now waits for it to end, and its end starts Gemini's next reply there, as in Progravity. Before, the app stopped waiting after ten minutes and the chat went silent until you wrote again.

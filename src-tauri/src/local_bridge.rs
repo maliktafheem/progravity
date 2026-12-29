@@ -354,6 +354,12 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
             chat::stop_bridge_turn(&chat.id, field(&params, "task")?).map_err(|_| busy("That turn is no longer active."))?;
             Ok(json!({}))
         }
+        // After `chat_stop` of the same task, when no message of the app followed: it was a Stop, not words to add.
+        "chat_stop_work" => {
+            let chat = chat_details(field(&params, "chat")?)?;
+            chat::stop_left_work(&chat.id, field(&params, "task")?).map_err(|_| Error::new("gone", "The chat went on since."))?;
+            Ok(json!({}))
+        }
         "chat_approve" => {
             #[derive(Deserialize)]
             struct Approval { chat: String, id: u64, allow: bool, reason: Option<String> }
@@ -648,6 +654,12 @@ async fn gemini(app: &AppHandle, model: bool, id: &str, writer: &mut Writer) -> 
     Ok(())
 }
 
+/// What the task still waits for once its reply is over, so the app does not look stuck.
+fn left(chat: &str) -> Value {
+    let commands = crate::shell::left_running(chat);
+    if commands.is_empty() { json!({"rest": true}) } else { json!({"commands": commands}) }
+}
+
 /// Shows Progravity once for what only the user can do there.
 fn open_window(app: &AppHandle, waits: &Value, opened: bool) -> bool {
     if opened || waits["user"] != true { return opened; }
@@ -758,7 +770,8 @@ impl Turn<'_> {
                 _ = beat.tick(), if self.stays => {
                     if said.elapsed() >= BEAT {
                         said = tokio::time::Instant::now();
-                        let waits = if self.active.is_none() { chat::interaction::waits_for(self.app, self.chat) } else { Value::Null };
+                        let waits = if self.active.is_none() { chat::interaction::waits_for(self.app, self.chat) }
+                            else if ended.is_some() && self.goes_on() { left(self.chat) } else { Value::Null };
                         self.opened = open_window(self.app, &waits, self.opened);
                         send_event(writer, self.id, "beat", json!({"waits":scrub_value(&waits, self.root, 200)})).await?;
                     }

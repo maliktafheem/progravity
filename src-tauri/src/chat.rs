@@ -2799,17 +2799,33 @@ pub(crate) fn stop_bridge_turn(chat: &str, task: &str) -> Result<(), String> {
     if let Some(run) = runs.iter_mut().flatten().find(|r| r.chat == chat && r.turn == turn && !r.harness && r.worker.is_none()) {
         if run.stop { return Ok(()); }
         if app { ONE_ONLY.lock().unwrap().insert(run.turn); }
-        stop_run(run);
+        end_run(run, app);
         STOP_SIGNAL.notify_waiters();
         refresh_awake(&runs);
         show_asks(&*runs);
     } else if app && runs.iter().flatten().all(|r| r.chat != chat) {
+        // The reply is over and the app only waits for what it left running: that goes on, and its news waits for
+        // the next message.
         let since = wake::stopped(chat);
         late::stopped(chat, since.min(turn));
-        let id = chat.to_owned();
-        tauri::async_runtime::spawn(async move { crate::shell::stop_background(&id, since) });
     } else { return Err("That reply has already finished.".into()); }
-    if app { interaction::cancel_continuation(chat)?; }
+    if app {
+        crate::connected::stopped(chat, task);
+        interaction::cancel_continuation(chat)?;
+    }
+    Ok(())
+}
+
+/// Another app's Stop that no message followed: the user meant all of it, so the background work since their last
+/// message ends as with Stop here. Nothing when the app sent something since, or the user went on here.
+#[cfg(windows)]
+pub(crate) fn stop_left_work(chat: &str, task: &str) -> Result<(), String> {
+    let _runs = RUN.lock().unwrap();
+    if !crate::connected::ends_left_work(chat, task) { return Err("The chat went on since.".into()); }
+    let since = wake::stopped(chat);
+    late::stopped(chat, since);
+    let id = chat.to_owned();
+    tauri::async_runtime::spawn(async move { crate::shell::stop_background(&id, since) });
     Ok(())
 }
 
@@ -2828,31 +2844,36 @@ pub(crate) fn interrupt_page(page: Page) {
     let mut runs = RUN.lock().unwrap();
     if let Some(run) = runs[page.i()].as_mut().filter(|run| !run.stop) {
         run.page_failed = true;
-        cancel_run(run);
+        cancel_run(run, false);
     }
     refresh_awake(&runs);
     show_ask_in(&*runs, page);
 }
 
-fn stop_run(r: &mut Run) {
+fn stop_run(r: &mut Run) { end_run(r, false) }
+
+/// `keep`: another app stopped the reply. T3 Code also does so to send the user's next words while it runs, so the
+/// commands go on as if started in the background, and Gemini hears how they end and decides about them.
+fn end_run(r: &mut Run, keep: bool) {
     if r.stop { return; }
-    cancel_run(r);
+    if keep && !r.snapshot { crate::shell::keep_turn(r.turn); }
+    cancel_run(r, keep);
     if !r.snapshot && !r.harness && r.worker.is_none() {
         let (chat, since) = (r.chat.clone(), wake::stopped(&r.chat));
         late::stopped(&chat, since);
-        tauri::async_runtime::spawn(async move { crate::shell::stop_background(&chat, since) });
+        if !keep { tauri::async_runtime::spawn(async move { crate::shell::stop_background(&chat, since) }); }
     }
     if r.worker.is_some() { late::turn_stopped(r.turn); }
     if !r.snapshot && !r.harness { interaction::finish(r, false); }
 }
 
-fn cancel_run(r: &mut Run) {
+fn cancel_run(r: &mut Run, keep: bool) {
     r.stop = true;
     r.asks.clear(); // their calls end as stopped
     r.gate = None;
     STOP_SIGNAL.notify_waiters(); // a wait inside its tool calls ends now
     // Stop ends the commands this turn started; a wait ends its own command.
-    if !r.snapshot { tauri::async_runtime::spawn(crate::shell::kill_turn(r.turn)); }
+    if !r.snapshot && !keep { tauri::async_runtime::spawn(crate::shell::kill_turn(r.turn)); }
 }
 
 /// Notified when a turn is stopped. Register (`notified` + `enable`) before checking `stopping`.

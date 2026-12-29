@@ -25,6 +25,9 @@ struct Task {
     tools: BTreeMap<String, Value>,
 }
 static OPEN: Mutex<BTreeMap<String, Task>> = Mutex::new(BTreeMap::new());
+/// The task whose Stop left the chat's commands running, until the app says more there.
+#[cfg_attr(not(windows), allow(dead_code))]
+static STOPPED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 pub fn sent_from(chat: &str, app: &str) { CHATS.lock().unwrap().insert(chat.into(), app.into()); }
 
@@ -32,6 +35,21 @@ pub fn sent_from(chat: &str, app: &str) { CHATS.lock().unwrap().insert(chat.into
 pub fn sent_here(chat: &str) {
     CHATS.lock().unwrap().remove(chat);
     OPEN.lock().unwrap().remove(chat);
+    STOPPED.lock().unwrap().remove(chat);
+}
+
+/// The app stopped task `queued`: what it left running goes on until we know whether the user only had more to say.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn stopped(chat: &str, queued: &str) { STOPPED.lock().unwrap().insert(chat.into(), queued.into()); }
+
+/// The app asks that what the Stop of `queued` left running ends too. True when no message came there since: a new
+/// one takes the record away ([`Showing::chat`], [`sent_here`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn ends_left_work(chat: &str, queued: &str) -> bool {
+    let mut stopped = STOPPED.lock().unwrap();
+    if stopped.get(chat).is_none_or(|q| q != queued) || !has(chat) { return false; }
+    stopped.remove(chat);
+    true
 }
 
 /// Whether the chat's last message came from another app.
@@ -43,6 +61,7 @@ impl Showing {
     /// Called under RUN after checking availability and before the queue can dispatch.
     pub fn chat(chat: &str, queued: &str, tools: BTreeMap<String, Value>) -> Self {
         OPEN.lock().unwrap().insert(chat.into(), Task { queued: queued.into(), turn: None, tools });
+        STOPPED.lock().unwrap().remove(chat);
         Self { chat: chat.into(), queued: queued.into(), cancel_on_drop: false }
     }
 }

@@ -219,6 +219,83 @@ async fn stop_from_another_app_leaves_its_other_chats_alone() {
     loop { match other.next().await { (e, r) if e == "result" => { assert_eq!(r["text"], "Done here."); break; } (e, r) => assert_ne!(e, "failed", "{r}") } }
 }
 
+/// A command Gemini left running, and the app's request that waits for it.
+async fn training(f: &mut Front, background: bool) -> String {
+    let mut run = json!({ "cmd": super::wakes::until_told("go", "trained", 0) });
+    if background { run["background"] = json!(true); }
+    f.sim.push(calls_then(&f.title, &[("exec_command", run)], "It trains."));
+    f.send("Train it", "auto").await;
+    let chat = f.to("queued").await.0["chat"].as_str().unwrap().to_owned();
+    // Allowed in the app, as its user would.
+    let ask = f.to("approval").await.0;
+    f.beside("chat_approve", json!({ "chat": chat, "id": ask["ask"]["id"], "allow": true })).await.unwrap();
+    until("the command runs", || crate::shell::running_for(&chat)).await;
+    chat
+}
+
+/// The app's request ends, as after its Stop.
+async fn ended(f: &mut Front) { loop { let (event, _) = f.client.next().await; if event == "result" || event == "failed" { break; } } }
+
+fn kept(chat: &str) -> bool { crate::shell::list(chat).first().is_some_and(|c| c["ended_at"].is_null() && c["background"] == true) }
+
+/// T3 Code sends what the user writes during a reply as Stop and then that message. Stop alone ends it all afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_from_the_app_leaves_the_command_until_no_message_follows() {
+    let mut f = Front::new().await;
+    let chat = training(&mut f, true).await;
+    let waits = loop { let (data, _) = f.to("beat").await; if !data["waits"].is_null() { break data["waits"].clone(); } };
+    assert!(waits["commands"][0].as_str().unwrap().contains("trained"), "{waits}");
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(kept(&chat), "{:?}", crate::shell::list(&chat));
+    assert_eq!(f.beside("chat_stop_work", json!({ "chat": chat, "task": "other" })).await.unwrap_err()["code"], "gone");
+    f.beside("chat_stop_work", json!({ "chat": chat })).await.unwrap();
+    until("Stop ended it", || !crate::shell::running_for(&chat)).await;
+    assert_eq!(crate::shell::list(&chat)[0]["stop_reason"], "user");
+    assert_eq!(f.beside("chat_stop_work", json!({ "chat": chat })).await.unwrap_err()["code"], "gone", "once");
+    crate::shell::drop_for_test(&chat);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_after_the_apps_stop_leave_the_command_to_gemini() {
+    let mut f = Front::new().await;
+    let chat = training(&mut f, true).await;
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    let stopped = f.task.clone();
+    f.sim.push(answer(CONV, "It still trains."));
+    let mut more = f.message("Working?", "auto");
+    more["chat"] = json!(chat);
+    f.client.send("chat_send", more).await;
+    let (text, _) = f.to("text").await;
+    assert_eq!(text["text"], "It still trains.");
+    assert_eq!(f.beside("chat_stop_work", json!({ "chat": chat, "task": stopped })).await.unwrap_err()["code"], "gone");
+    assert!(kept(&chat));
+    // The same request goes on with its end.
+    f.sim.push(answer(CONV, "Trained."));
+    std::fs::write(f.scene.root.join("go"), "").unwrap();
+    assert_eq!(f.to("result").await.0["text"], "Trained.");
+    let prompt = f.sim.sends().last().unwrap().prompt.clone();
+    assert!(prompt.contains("trained") && !prompt.contains("stopped this command"), "{prompt}");
+}
+
+/// A command the reply waits for when the app stops it goes on as if started in the background.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_under_way_outlives_the_apps_stop() {
+    let mut f = Front::new().await;
+    let chat = training(&mut f, false).await;
+    assert!(running_turn(&chat).is_some(), "the reply waits for it");
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(kept(&chat), "{:?}", crate::shell::list(&chat));
+    std::fs::write(f.scene.root.join("go"), "").unwrap();
+    until("it ended by itself", || !crate::shell::running_for(&chat)).await;
+    assert!(crate::shell::list(&chat)[0]["exit_code"] == 0, "{:?}", crate::shell::list(&chat));
+    crate::shell::drop_for_test(&chat);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_that_waits_in_line_says_for_what_and_stops_at_once() {
     let mut f = Front::new().await;

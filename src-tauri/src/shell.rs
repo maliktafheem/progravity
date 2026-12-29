@@ -566,6 +566,13 @@ pub(crate) fn background_chats() -> BTreeSet<String> {
     chats
 }
 
+/// The commands of this chat whose end its next reply waits for, oldest first.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn left_running(owner: &str) -> Vec<String> {
+    COMMANDS.lock().unwrap().running.iter().filter(|s| s.owner == owner && (s.background() && !s.keep_running || s.is_watched()))
+        .map(|s| s.command.clone()).collect()
+}
+
 /// Something runs that ends by itself, and the user or Gemini waits for it (awake.rs). Not a server that just stays up.
 pub(crate) fn work_alone() -> bool {
     let commands = COMMANDS.lock().unwrap().running.iter().any(|s| !s.keep_running || s.is_watched());
@@ -1297,6 +1304,20 @@ pub async fn kill_turn(turn: u64) {
     kill_where(|s| s.turn == Some(turn) && !s.keep_running, StopReason::Turn);
 }
 
+/// Another app stopped the reply of `turn`, maybe only to say more: its commands go on as if started in the
+/// background, so their end is news and the reply's end does not limit them.
+pub(crate) fn keep_turn(turn: u64) {
+    let registry = COMMANDS.lock().unwrap();
+    for s in registry.running.iter().filter(|s| s.turn == Some(turn) && !s.action && !s.keep_running) {
+        let mut state = s.state.lock().unwrap();
+        if state.job.is_none() || state.stop_reason.is_some() { continue; }
+        s.background.store(true, Ordering::Relaxed);
+        if state.expires.is_some_and(|e| e.reason == StopReason::TurnEndLimit) {
+            state.expires = Some(Expiry::new(s.started, s.started_at, TOTAL_LIMIT, StopReason::TotalLimit));
+        }
+    }
+}
+
 /// The user stopped a reply of this chat: the background commands and the watches since turn `since` end too.
 pub(crate) fn stop_background(owner: &str, since: u64) {
     let since = |turn: Option<u64>| turn.is_none_or(|turn| turn >= since);
@@ -1371,7 +1392,8 @@ async fn wait(s: &Session, mut cursor: tokio::sync::OwnedMutexGuard<Cursor>, yie
             }
         }
         if let Some(turn) = crate::chat::stopped_turn(&s.owner) {
-            if s.turn != Some(turn) || s.keep_running {
+            // Kept by another app's Stop (`keep_turn`): only the wait ends.
+            if s.turn != Some(turn) || s.keep_running || s.background() {
                 return_now = true;
                 continue;
             }
