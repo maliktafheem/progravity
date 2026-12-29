@@ -23,6 +23,9 @@ struct Task {
     queued: String,
     turn: Option<u64>,
     tools: BTreeMap<String, Value>,
+    /// What the user wrote in the app while a reply ran: it goes to Gemini beside a step's result, or as the next
+    /// message of this same task.
+    steers: Vec<String>,
 }
 static OPEN: Mutex<BTreeMap<String, Task>> = Mutex::new(BTreeMap::new());
 /// The task whose Stop left the chat's commands running, until the app says more there.
@@ -71,7 +74,7 @@ pub struct Showing { chat: String, queued: String, pub cancel_on_drop: bool }
 impl Showing {
     /// Called under RUN after checking availability and before the queue can dispatch.
     pub fn chat(chat: &str, queued: &str, tools: BTreeMap<String, Value>) -> Self {
-        OPEN.lock().unwrap().insert(chat.into(), Task { queued: queued.into(), turn: None, tools });
+        OPEN.lock().unwrap().insert(chat.into(), Task { queued: queued.into(), turn: None, tools, steers: vec![] });
         STOPPED.lock().unwrap().remove(chat);
         Self { chat: chat.into(), queued: queued.into(), cancel_on_drop: false }
     }
@@ -95,6 +98,15 @@ pub fn started(chat: &str, turn: u64) {
 }
 
 pub fn turn(chat: &str) -> Option<u64> { OPEN.lock().unwrap().get(chat)?.turn }
+
+/// The app's user wrote `id` into the reply of task `queued`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn steered(chat: &str, queued: &str, id: &str) {
+    if let Some(task) = OPEN.lock().unwrap().get_mut(chat).filter(|t| t.queued == queued) { task.steers.push(id.into()); }
+}
+
+/// The message `id` is what the app's user wrote into a reply of the task that shows the chat.
+pub fn is_steer(chat: &str, id: &str) -> bool { OPEN.lock().unwrap().get(chat).is_some_and(|t| t.steers.iter().any(|s| s == id)) }
 
 /// Whether a program would see a reply of this chat now.
 pub fn shown(chat: &str) -> bool { OPEN.lock().unwrap().contains_key(chat) }

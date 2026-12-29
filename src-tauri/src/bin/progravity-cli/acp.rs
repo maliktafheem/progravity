@@ -3,7 +3,7 @@
 //! sign-in and the chats stay in Progravity, which starts in the tray when it is closed.
 use super::{Bridge, Error, Frame, Text, Value, awake, adapters::{requests, rpc, rpc_error}, bridge_call, invalid, json, output};
 use std::{collections::{BTreeMap, HashMap}, path::Path, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
-use tokio::{sync::oneshot, task::JoinSet, time::timeout};
+use tokio::{sync::{mpsc, oneshot}, task::JoinSet, time::timeout};
 
 /// A picture arrives inside its message.
 const LINE: usize = 48 * 1024 * 1024;
@@ -11,6 +11,9 @@ const LINE: usize = 48 * 1024 * 1024;
 const TEXT: usize = 100_000;
 /// Progravity says every few seconds that it is still there.
 const SILENCE: Duration = Duration::from_secs(60);
+/// T3 Code sends what its user writes while Gemini works as a Stop and then the message, about 0.2 s later. So long
+/// the reply goes on after a Stop, for words that are meant for it.
+const STEER_WAIT: Duration = Duration::from_secs(2);
 /// So long a new chat waits for the list of models. Without it the app has nothing to pick from, and works all the same.
 const MODELS: Duration = Duration::from_secs(25);
 
@@ -48,6 +51,21 @@ struct Session {
     task: Option<String>,
     /// When it was opened or written in last, by the app's count.
     used: u64,
+    /// The app stopped the message just now: its next one may be words for the reply that still runs.
+    held: Option<oneshot::Sender<Next>>,
+}
+
+/// A message of the app, before it goes to Progravity.
+struct Next { id: Value, input: Value, files: Vec<Upload>, confirmed: Option<String>, text: String, cancel: oneshot::Receiver<()> }
+
+/// How a message ended.
+enum Ending {
+    /// Its answer to the app.
+    Done(Value, Result<(), Error>),
+    /// Answered at the app's Stop, and stopped.
+    Answered,
+    /// Answered at the app's Stop, and the message after it is a message of its own.
+    Next(Next),
 }
 
 #[derive(Default)]
@@ -303,6 +321,19 @@ struct Turn {
     agents: HashMap<String, (String, String)>,
     /// When a usage limit ends, in milliseconds.
     resets: Option<u64>,
+    /// Approvals that the app took back at its Stop, to ask again when its user's words go on in the reply.
+    again: mpsc::UnboundedSender<(u64, Value)>,
+    asked_again: mpsc::UnboundedReceiver<(u64, Value)>,
+    /// The reply is being stopped: nothing is asked any more.
+    stopping: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Turn {
+    fn new(app: Arc<App>, key: String, root: String, confirmed: Option<String>) -> Self {
+        let (again, asked_again) = mpsc::unbounded_channel();
+        Turn { app, key, task: String::new(), confirmed, root, text: Text::default(), last: String::new(), rows: vec![], asks: HashMap::new(),
+            line: None, request: None, agents: HashMap::new(), resets: None, again, asked_again, stopping: Default::default() }
+    }
 }
 
 impl Turn {
@@ -475,12 +506,15 @@ impl Turn {
         }
         let call = self.row(&title, kind, at.clone(), raw_input(kind, args), content.clone())?;
         let (chat, task) = (self.key.clone(), self.task.clone());
+        let (again, asked_data) = (self.again.clone(), data.clone());
         let asked = self.ask("session/request_permission", json!({
             "toolCall":{"toolCallId":call,"title":title,"kind":kind,"status":"pending","locations":at,"rawInput":raw_input(kind, args),"content":content},
             "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]
         }), move |answer| async move {
-            // No answer, an error or a closed app is a no.
             let outcome = &answer["result"]["outcome"];
+            // The app takes its questions back at a Stop. Words that go on in the reply ask it again, and a Stop ends it.
+            if outcome["outcome"] == "cancelled" { let _ = again.send((id, asked_data)); return; }
+            // No answer, an error or a closed app is a no.
             let allow = outcome["outcome"] == "selected" && outcome["optionId"] == "allow";
             deliver(&chat, "chat_approve", json!({"chat":chat,"task":task,"id":id,"allow":allow})).await;
         })?;
@@ -722,8 +756,31 @@ async fn work(turn: &mut Turn, mut input: Value, files: Vec<Upload>) -> Result<(
     for file in &files { sent.push(send_file(&mut bridge, file).await?); }
     input["files"] = json!(sent);
     let id = bridge.send("chat_send", input).await?;
+    // Read on its own, so that asking again never cuts a frame in half. It ends with this message.
+    let (frames_in, mut frames) = mpsc::unbounded_channel();
+    let reader = tokio::spawn(async move {
+        loop {
+            let frame = bridge.read().await;
+            let end = frame.is_err();
+            if frames_in.send(frame).is_err() || end { break; }
+        }
+    });
+    let _reader = Aborts(reader.abort_handle());
     loop {
-        let frame = timeout(SILENCE, bridge.read()).await.map_err(|_| Error::new("internal", "Progravity stopped answering. Look at this chat in Progravity."))?;
+        let next = tokio::select! {
+            biased;
+            again = turn.asked_again.recv() => Err(again),
+            frame = timeout(SILENCE, frames.recv()) => Ok(frame),
+        };
+        let frame = match next {
+            Err(Some((ask, data))) => {
+                if !turn.stopping.load(Ordering::Relaxed) && turn.asks.remove(&ask).is_some() { turn.approval(ask, &data)?; }
+                continue;
+            }
+            Err(None) => continue,
+            Ok(frame) => frame.map_err(|_| Error::new("internal", "Progravity stopped answering. Look at this chat in Progravity."))?
+                .unwrap_or_else(|| Err(Error::new("disabled", ""))),
+        };
         match frame {
             Ok(Frame::Event { id: of, event, data }) if of == id => {
                 if event == "error" && data["code"] == "usage_limit" { turn.resets = data["resets_at"].as_u64(); }
@@ -736,6 +793,9 @@ async fn work(turn: &mut Turn, mut input: Value, files: Vec<Upload>) -> Result<(
         }
     }
 }
+
+struct Aborts(tokio::task::AbortHandle);
+impl Drop for Aborts { fn drop(&mut self) { self.0.abort(); } }
 
 /// Seconds since 1970 as the protocol writes a time.
 fn iso(seconds: u64) -> String {
@@ -776,31 +836,81 @@ impl Session {
 }
 
 impl App {
-    /// Watch for Stop from startup through the last frame. Before queue admission, dropping the pipe
-    /// withdraws the request. Afterwards give the stop and the remaining reply one shared deadline.
-    async fn cancellable(&self, key: &str, cancel: oneshot::Receiver<()>, work: impl std::future::Future<Output = Result<(), Error>>) -> Result<(), Error> {
-        tokio::pin!(work);
-        tokio::select! {
-            biased;
-            _ = cancel => {}
-            result = &mut work => return result,
+    /// The app's messages in a session, from the first until the task is over. Words that its user writes into a
+    /// running reply go on in it ([`Self::drive`]); a message that cannot gets a turn of its own afterwards.
+    async fn serve(self: Arc<Self>, key: String, root: String, first: Next) {
+        let (mut next, mut answer) = (Some(first), None);
+        while let Some(message) = next.take() {
+            let mut turn = Turn::new(self.clone(), key.clone(), root.clone(), message.confirmed.clone());
+            let stopping = turn.stopping.clone();
+            let (id, cancel, files) = (message.id.clone(), message.cancel, message.files);
+            let ending = self.drive(&key, id, cancel, &stopping, work(&mut turn, message.input, files)).await;
+            match ending {
+                Ending::Done(id, result) => answer = Some(ended(id, result, turn.resets)),
+                Ending::Answered => {}
+                Ending::Next(message) => next = Some(message),
+            }
+            turn.close();
         }
-        let task = self.sessions.lock().unwrap().get(key).and_then(|s| s.task.clone());
-        if let Some(task) = task {
-            let _ = timeout(Duration::from_secs(5), async {
-                let _ = bridge_call("chat_stop", json!({"chat":key,"task":task})).await;
-                // Resume the same read, which may already have consumed part of a frame.
-                work.await
-            }).await;
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(s) = sessions.get_mut(&key) {
+            (s.active, s.cancel, s.task, s.held) = (false, None, None, None);
+            if s.closing { sessions.remove(&key); }
         }
-        Err(Error::new("stopped", ""))
+        drop(sessions);
+        if let Some(answer) = answer { let _ = output(&answer); }
+    }
+
+    /// Watches for the app's Stop from the start through the last frame. Before the queue has the message, dropping
+    /// the pipe withdraws it. Afterwards the Stop is answered at once and the reply goes on for a moment: T3 Code
+    /// sends what its user writes as a Stop and then the message, which then reaches the reply as Steer does in
+    /// Progravity's window. With no message, or one with files, the reply stops as before.
+    async fn drive(&self, key: &str, mut id: Value, mut cancel: oneshot::Receiver<()>, stopping: &std::sync::atomic::AtomicBool,
+                   work: impl std::future::Future<Output = Result<(), Error>>) -> Ending {
+        let mut work = std::pin::pin!(work);
+        loop {
+            let finished = tokio::select! {
+                biased;
+                _ = &mut cancel => None,
+                result = &mut work => Some(result),
+            };
+            if let Some(result) = finished { return Ending::Done(id, result); }
+            let Some(task) = self.sessions.lock().unwrap().get(key).and_then(|s| s.task.clone()) else {
+                return Ending::Done(id, Err(Error::new("stopped", "")));
+            };
+            let (held, mut words) = oneshot::channel();
+            if let Some(s) = self.sessions.lock().unwrap().get_mut(key) { s.held = Some(held); }
+            let _ = output(&ended(id.clone(), Err(Error::new("stopped", "")), None));
+            let next = match timeout(STEER_WAIT, &mut words).await {
+                Ok(next) => next.ok(),
+                // A message that came in just now is on its way.
+                Err(_) => if self.sessions.lock().unwrap().get_mut(key).is_some_and(|s| s.held.take().is_none()) { words.await.ok() } else { None },
+            };
+            match next {
+                Some(message) if message.files.is_empty() && message.confirmed.is_none()
+                    && bridge_call("chat_steer", json!({"chat":key,"task":task,"text":message.text})).await.is_ok() => {
+                    (id, cancel) = (message.id, message.cancel);
+                }
+                next => {
+                    stopping.store(true, Ordering::Relaxed);
+                    let _ = timeout(Duration::from_secs(5), async {
+                        let _ = bridge_call("chat_stop", json!({"chat":key,"task":task})).await;
+                        // The same read goes on to the end of the reply.
+                        work.as_mut().await
+                    }).await;
+                    return next.map_or(Ending::Answered, Ending::Next);
+                }
+            }
+        }
     }
 
     fn prompt(self: &Arc<Self>, id: Value, params: &Value, tasks: &mut JoinSet<()>) -> Result<(), Error> {
         let key = params["sessionId"].as_str().unwrap_or_default().to_owned();
         let mut sessions = self.sessions.lock().unwrap();
         let s = sessions.get_mut(&key).ok_or_else(|| invalid("That session does not exist."))?;
-        if s.active { return Err(Error::new("busy", "Gemini still works on the last message of this chat.")); }
+        // Right after the app's Stop, the reply still runs and waits for these words.
+        let held = s.held.take();
+        if s.active && held.is_none() { return Err(Error::new("busy", "Gemini still works on the last message of this chat.")); }
         let (mut text, files) = message(&s.cwd, params)?;
         let confirmed = s.confirmation(&mut text);
         let (signal, cancel) = oneshot::channel();
@@ -808,22 +918,12 @@ impl App {
         s.used = self.next.fetch_add(1, Ordering::Relaxed);
         let input = json!({"app":*self.name.lock().unwrap(),"app_decides":*self.plain.lock().unwrap(),"project":s.cwd,"chat":(!s.new).then_some(&key),"new_chat":s.new.then_some(&key),
             "prompt":text,"mode":s.mode,"model":s.model,"level":s.level,"tools":s.tools});
-        let mut turn = Turn { app: self.clone(), key, task: String::new(), confirmed, root: s.cwd.clone(), text: Text::default(), last: String::new(), rows: vec![], asks: HashMap::new(),
-            line: None, request: None, agents: HashMap::new(), resets: None };
+        let root = s.cwd.clone();
         drop(sessions);
+        let message = Next { id, input, files, confirmed, text, cancel };
+        let message = match held { Some(held) => match held.send(message) { Ok(()) => return Ok(()), Err(message) => message }, None => message };
         let app = self.clone();
-        let chat = turn.key.clone();
-        tasks.spawn(async move {
-            let result = app.cancellable(&chat, cancel, work(&mut turn, input, files)).await;
-            turn.close();
-            let mut sessions = turn.app.sessions.lock().unwrap();
-            if let Some(s) = sessions.get_mut(&turn.key) {
-                (s.active, s.cancel, s.task) = (false, None, None);
-                if s.closing { sessions.remove(&turn.key); }
-            }
-            drop(sessions);
-            let _ = output(&ended(id, result, turn.resets));
-        });
+        tasks.spawn(async move { app.serve(key, root, message).await });
         Ok(())
     }
 
@@ -1088,8 +1188,50 @@ mod tests {
             panic!("the cancelled message would have been sent");
         };
         let start = tokio::time::Instant::now();
-        assert_eq!(app.cancellable("chat", cancel, preparing).await.unwrap_err().code, "stopped");
+        let Ending::Done(_, result) = app.drive("chat", json!(1), cancel, &Default::default(), preparing).await else { panic!("not answered") };
+        assert_eq!(result.unwrap_err().code, "stopped");
         assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    fn next_message(id: u64, files: usize) -> (Next, oneshot::Sender<()>) {
+        let (stop, cancel) = oneshot::channel();
+        let files = (0..files).map(|_| Upload { name: "a.png".into(), data: String::new() }).collect();
+        (Next { id: json!(id), input: Value::Null, files, confirmed: None, text: "more".into(), cancel }, stop)
+    }
+
+    /// The app's Stop is answered at once, and the reply waits a moment for words meant for it. None came: it stops.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_with_no_words_after_it_stops_the_reply() {
+        let app = App::default();
+        app.sessions.lock().unwrap().insert("chat".into(), Session { active: true, task: Some("q".into()), ..Session::default() });
+        let (stop, cancel) = oneshot::channel();
+        let stopping = std::sync::atomic::AtomicBool::default();
+        let replying = async { stop.send(()).unwrap(); std::future::pending::<Result<(), Error>>().await };
+        let start = tokio::time::Instant::now();
+        assert!(matches!(app.drive("chat", json!(1), cancel, &stopping, replying).await, Ending::Answered));
+        assert!(start.elapsed() >= STEER_WAIT && stopping.load(Ordering::Relaxed), "it waited, then stopped");
+        assert!(app.sessions.lock().unwrap()["chat"].held.is_none(), "no words are awaited any more");
+    }
+
+    /// Words with files cannot go into the running reply. It stops, and they are a message of their own.
+    #[tokio::test(start_paused = true)]
+    async fn words_with_files_after_a_stop_are_a_message_of_their_own() {
+        let app = Arc::new(App::default());
+        app.sessions.lock().unwrap().insert("chat".into(), Session { active: true, task: Some("q".into()), ..Session::default() });
+        let (stop, cancel) = oneshot::channel();
+        let stopping = std::sync::atomic::AtomicBool::default();
+        // The app's next message comes while the reply waits.
+        let other = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let held = other.sessions.lock().unwrap().get_mut("chat").and_then(|s| s.held.take());
+                if let Some(held) = held { assert!(held.send(next_message(2, 1).0).is_ok()); break; }
+            }
+        });
+        let replying = async move { stop.send(()).unwrap(); std::future::pending::<Result<(), Error>>().await };
+        let Ending::Next(next) = app.drive("chat", json!(1), cancel, &stopping, replying).await else { panic!("not handed on") };
+        assert!(next.id == json!(2) && stopping.load(Ordering::Relaxed));
     }
 
     #[test]

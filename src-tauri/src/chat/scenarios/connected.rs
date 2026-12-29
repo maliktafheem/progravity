@@ -445,3 +445,48 @@ async fn a_question_is_answered_in_the_other_app() {
     assert_eq!(f.to("result").await.0["text"], "Blue it is.");
     assert!(f.sim.sends().last().unwrap().prompt.contains("Blue"));
 }
+
+/// What the user writes in the app while a reply runs reaches it with the next step's result, as Steer in Progravity's
+/// window does: the same reply goes on, and no new request goes to Gemini.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_written_in_the_app_reach_the_running_reply() {
+    let mut f = Front::new().await;
+    let mut d = Downlink::new();
+    f.sim.push(Reply::Stream(vec![
+        d.chunk(&[frame().model(sim::MODEL).text("Reading.")]),
+        Ev::Gate("steer"),
+        d.chunk(&[frame().text("Reading.").tool(0, &f.title, 1)]),
+        Ev::Call { entry: 0, tool: "read_file".into(), args: json!({ "path": "notes.txt" }) },
+        d.chunk(&[frame().text("Reading.").tool(0, &f.title, 4)]),
+        d.chunk(&[frame().text("Reading. It has one line.").token("t1").done()]),
+    ]));
+    f.send("Read notes.txt", "auto").await;
+    let chat = f.to("started").await.0["chat"].as_str().unwrap().to_owned();
+    until("the reply reached the gate", || f.sim.waiting_at("steer")).await;
+    let steered = f.beside("chat_steer", json!({ "chat": chat, "text": "Also count the lines" })).await.unwrap();
+    assert!(steered["id"].is_string(), "{steered}");
+    f.sim.open("steer");
+    assert!(f.to("result").await.0["text"].as_str().unwrap().contains("one line"));
+    assert_eq!(f.sim.sends().len(), 1, "the same reply went on");
+    let result = f.sim.calls()[0].1.to_string();
+    assert!(result.contains("userSteering") && result.contains("Also count the lines"), "{result}");
+    assert!(f.beside("chat_steer", json!({ "chat": chat, "text": "Late" })).await.is_err(), "the task is over");
+}
+
+/// Words that find no step left go out as the next message when the reply ends, in the same request of the app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn words_written_after_the_last_step_go_on_in_the_same_request() {
+    let mut f = Front::new().await;
+    f.sim.push(gated(CONV, REPLY, "steer", "Done."));
+    f.send("Say done", "auto").await;
+    let chat = f.to("started").await.0["chat"].as_str().unwrap().to_owned();
+    until("the reply reached the gate", || f.sim.waiting_at("steer")).await;
+    f.beside("chat_steer", json!({ "chat": chat, "text": "Then say more" })).await.unwrap();
+    f.sim.push(answer(CONV, "More."));
+    f.sim.open("steer");
+    let (next, seen) = f.to("started").await;
+    assert!(next["wake"] == true && !seen.iter().any(|e| e == "done"), "{seen:?}");
+    assert_eq!(f.to("result").await.0["text"], "More.");
+    assert!(f.sim.sends()[1].prompt.contains("Then say more"), "{}", f.sim.sends()[1].prompt);
+    assert!(crate::connected::has(&chat), "the chat is still the app's");
+}

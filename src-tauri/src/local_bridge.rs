@@ -513,11 +513,13 @@ async fn handle(app: AppHandle, request: Request, mut writer: Writer) -> io::Res
         Err(Error::new("disabled", UNAVAILABLE))
     } else if request.method == "chat_send" {
         stream_request(&app, &request.id, request.params, full_access, &mut writer).await
-    } else if matches!(request.method.as_str(), "chat_approve" | "chat_answer" | "chat_dismiss" | "chat_mode" | "chat_step" | "chat_agents" | "chat_plan" | "account_limit" | "chat_stop")
+    } else if matches!(request.method.as_str(), "chat_approve" | "chat_answer" | "chat_dismiss" | "chat_mode" | "chat_step" | "chat_agents" | "chat_plan" | "account_limit" | "chat_stop" | "chat_steer")
         && !owns_task(&request.method, &request.params) {
         Err(Error::new("gone", "That request no longer owns this chat."))
     } else if request.method == "chat_mode" {
         change_mode(request.params, full_access).await
+    } else if request.method == "chat_steer" {
+        steer(request.params).await
     } else if request.method == "chat_plan" {
         decide_plan(request.params, full_access).await
     } else {
@@ -555,6 +557,13 @@ async fn change_mode(params: Value, full_access: bool) -> Result<Value, Error> {
     let mode = permission(Some(parameters(params["mode"].clone())?), full_access)?;
     chat::bridge_mode(field(&params, "chat")?, field(&params, "task")?, mode).await.map_err(|e| invalid(&e))?;
     Ok(json!({}))
+}
+
+async fn steer(params: Value) -> Result<Value, Error> {
+    let text = field(&params, "text")?.trim();
+    if text.is_empty() { return Err(invalid("Provide a non-empty prompt.")); }
+    let id = chat::bridge_steer(field(&params, "chat")?, field(&params, "task")?, text).await.map_err(|e| busy(&e))?;
+    Ok(json!({"id": id}))
 }
 
 async fn decide_plan(params: Value, full_access: bool) -> Result<Value, Error> {
@@ -783,7 +792,8 @@ impl Turn<'_> {
                     if !ours {
                         let Some((result, ..)) = ended.take() else { continue };
                         // The user wrote in Progravity: that is a task of its own.
-                        if payload["wake"] != true && payload["answer"] != true { return self.done(writer, result).await; }
+                        let steer = payload["id"].as_str().is_some_and(|id| connected::is_steer(self.chat, id));
+                        if payload["wake"] != true && payload["answer"] != true && !steer { return self.done(writer, result).await; }
                     }
                     self.active = turn;
                     self.reply = payload["reply"].as_str().unwrap_or_default().to_owned();
@@ -853,7 +863,9 @@ impl Turn<'_> {
     /// More of this task comes: the user is asked, or news of it starts the next reply, also when Gemini
     /// only left a command running.
     fn goes_on(&self) -> bool {
-        chat::late::unfinished(self.chat) || store::chat(self.chat).is_some_and(|c| c.input.waits() || c.input.answered())
+        chat::late::unfinished(self.chat) || store::chat(self.chat).is_some_and(|c| c.input.waits() || c.input.answered()
+            // What the user wrote into the reply goes out after it.
+            || c.input.said().any(|(id, _)| connected::is_steer(self.chat, id)))
             || chat::wake::follows(self.chat, true) || chat::at_work(self.chat)
     }
 

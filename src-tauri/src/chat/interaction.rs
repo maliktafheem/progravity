@@ -1087,6 +1087,17 @@ pub(crate) fn check_queued_text(text: &str) -> Result<(), String> {
 const STOPPING: &str = "This reply is stopping. Send it again in a moment.";
 
 fn enqueue(turn: u64, text: Option<String>, kind: Kind, queued_id: Option<&str>) -> Result<String, String> {
+    enqueue_then(turn, text, kind, queued_id, |_| {})
+}
+
+/// The words that the user of another app wrote while the reply runs. `then` notes them for that app before anything
+/// can send them, since a reply that ends first sends them as its next message.
+#[cfg(windows)]
+pub(crate) fn steer_from_app(turn: u64, text: &str, then: impl FnOnce(&str)) -> Result<String, String> {
+    enqueue_then(turn, Some(text.into()), Kind::Steer, None, then)
+}
+
+fn enqueue_then(turn: u64, text: Option<String>, kind: Kind, queued_id: Option<&str>, then: impl FnOnce(&str)) -> Result<String, String> {
     let text = text.as_deref().map(str::trim);
     if queued_id.is_none() && !text.is_some_and(|text| bounded(text, TEXT_LIMIT)) {
         return Err("Enter a message up to 120,000 bytes. Attach longer text as a file.".into());
@@ -1126,6 +1137,7 @@ fn enqueue(turn: u64, text: Option<String>, kind: Kind, queued_id: Option<&str>)
         }
         Ok(id)
     })?;
+    then(&id);
     r.has_input = true;
     r.steering |= kind == Kind::Steer;
     if kind == Kind::Steer { wake::user_wrote(&r.chat, r.turn); }
@@ -1932,7 +1944,8 @@ fn dispatch_step(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::A
         Ok(mut started) => {
             started.engine = engine.map(|guard| Engine::new(Page::MAIN, guard));
             apart::started(&next.chat);
-            let continuation = item.wake().is_some() || item.kind == Kind::Answer;
+            // Words the app's user wrote into a reply that ended first: the same task goes on in that app.
+            let continuation = item.wake().is_some() || item.kind == Kind::Answer || crate::connected::is_steer(&next.chat, &item.id);
             if matches!(item.background, Some(BackgroundOrigin::Bridge)) || continuation {
                 crate::connected::started(&next.chat, started.turn);
             } else { crate::connected::sent_here(&next.chat); }

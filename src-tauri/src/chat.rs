@@ -3208,6 +3208,22 @@ pub(crate) async fn bridge_mode(chat: &str, task: &str, mode: Permission) -> Res
     }
 }
 
+/// What the user wrote in the other app while the reply runs: it reaches Gemini with the next step's result, as the
+/// window's Steer does, or as the next message of the same task when no step comes. Refused once the reply ended or
+/// is stopping, and the app then sends it as a message of its own.
+#[cfg(windows)]
+pub(crate) async fn bridge_steer(chat: &str, task: &str, text: &str) -> Result<String, String> {
+    let turn = {
+        let runs = RUN.lock().unwrap();
+        if !crate::connected::owns(chat, task) || !crate::connected::has(chat) { return Err("The task ended.".into()); }
+        let turn = crate::connected::turn(chat).ok_or("The reply ended.")?;
+        runs.iter().flatten().find(|r| r.chat == chat && r.turn == turn && r.worker.is_none() && !r.stop).ok_or("The reply ended.")?;
+        turn
+    };
+    interaction::steer_allowed(turn, Some(text), None).await?;
+    interaction::steer_from_app(turn, text, |id| crate::connected::steered(chat, task, id))
+}
+
 /// The user chose a mode for a chat that runs no reply of its own. Its subagents may still work.
 pub(crate) fn choose_permission(chat: &str, permission: Permission) -> Result<Value, String> {
     let mut runs = RUN.lock().unwrap();

@@ -1307,7 +1307,7 @@ pub fn start_turn_for_account(chat: Option<&str>, _active: &[String], parent: Op
         next.tokens_trimmed = 0;
         next.tokens_trimmed_estimated = false;
     }
-    next.updated = now();
+    next.updated = changed(next.updated);
     for msg in &mut messages { msg.time.get_or_insert(next.updated); }
     next.messages.extend(messages);
     trim_messages(path, &mut next)?;
@@ -1683,13 +1683,17 @@ pub fn update_chat_memory<R>(id: &str, f: impl FnOnce(&mut Chat) -> Result<R, St
     res
 }
 
+/// A chat's time after a change: later than the one before, also within one millisecond, since what reads the chat
+/// again (search) knows a change by it.
+fn changed(before: u64) -> u64 { now().max(before + 1) }
+
 /// Change a chat. When the file cannot be written, the change stays in memory and the next save writes it.
 pub fn update_chat(id: &str, f: impl FnOnce(&mut Chat) -> Result<(), String>) -> Result<(), String> {
     let mut g = ready(&[id])?;
     let (path, data) = g.as_mut().expect("store not loaded");
     let mut chat = data.held.remove(id).ok_or(NO_CHAT)?.chat;
     let updated = f(&mut chat);
-    if updated.is_ok() { chat.updated = now(); }
+    if updated.is_ok() { chat.updated = changed(chat.updated); }
     data.put(chat);
     updated.and_then(|()| data.save(path, &[id]))
 }

@@ -2,6 +2,13 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.5.4
+
+- **Writing in T3 Code while Gemini works now steers the reply,** as in Progravity's own window. T3 Code sends your words as a Stop followed by your message, and Progravity used to stop the reply and start a new one. Now the reply goes on, and your words reach Gemini with the result of its next step. When no step is left, they go out right after the reply, in the same turn in T3 Code. A message with files still starts a reply of its own.
+- **An approval that was open when you wrote** is asked again in T3 Code, instead of being refused.
+- **Stop in T3 Code** now waits about 2 seconds before it stops Gemini, since that is how Progravity tells a Stop from a steer.
+- **Search** no longer misses a change when a chat changes twice within one millisecond.
+
 ## 1.5.3
 
 - **Full access in T3 Code is full access.** An edit with a line Progravity blanks for other apps, such as a path or a name from your Google account, was sent to Progravity's window for approval, so T3 Code never saw it and Gemini waited. T3 Code now answers it by its own setting; the approval says some lines are blanked there. Gemini is also no longer told "ask first" when the other app decides, so it carries the work through as in Progravity.
