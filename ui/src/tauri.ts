@@ -415,7 +415,9 @@ export interface Context { tokens: number; window: number; unseen: number; estim
 export interface Aside { id: number; question: string; state: 'asking' | 'answered' | 'failed' | 'stopped'; blocks: Block[]; model: string | null; error: string | null }
 
 /** `recall_archived`: how many older messages left the chat at its limit (`chat_earlier` reads them). */
-export interface Chat extends ChatSummary { messages: Message[]; recall_archived?: number; input?: Input; compact_notes?: string | null; fork_preamble?: string | null; detached?: Detached | null; pending_bangs?: BangEntry[]; asks?: OpenAsk[]; wakes?: Wakes }
+export interface Chat extends ChatSummary { messages: Message[]; recall_archived?: number;
+  /** The model and level its last message went with, wherever it was sent from. */
+  turn_choice?: { mode?: string | null; level?: string | null } | null; input?: Input; compact_notes?: string | null; fork_preamble?: string | null; detached?: Detached | null; pending_bangs?: BangEntry[]; asks?: OpenAsk[]; wakes?: Wakes }
 
 /** What a queued item runs with: the turn's model, level and mode when it was queued. */
 export interface RunConfig { mode?: string | null; level?: string | null; permission: TurnPermission | null }

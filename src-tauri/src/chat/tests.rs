@@ -935,6 +935,20 @@ fn gemini_failure_answers_are_recognised_and_real_answers_are_not() {
 }
 
 #[test]
+fn a_chat_whose_app_decides_is_not_told_ask_first() {
+    use Permission::*;
+    crate::connected::sent_from("decides-chat", "T3 Code", true);
+    assert_eq!(chat_mode_note("decides-chat", Ask, false), APP_DECIDES_NOTE);
+    assert_eq!(chat_mode_note("decides-chat", Plan, false), mode_note(Plan, false), "Plan stays Plan");
+    assert_eq!(chat_mode_note("decides-chat", Ask, true), mode_note(Ask, true), "a subagent cannot be asked there");
+    crate::connected::sent_from("decides-chat", "Zed", false);
+    assert_eq!(chat_mode_note("decides-chat", Ask, false), mode_note(Ask, false));
+    crate::connected::sent_from("decides-chat", "T3 Code", true);
+    crate::connected::sent_here("decides-chat");
+    assert_eq!(chat_mode_note("decides-chat", Ask, false), mode_note(Ask, false), "written here, the window's mode counts");
+}
+
+#[test]
 fn every_mode_has_its_own_note() {
     use Permission::*;
     let notes = [Plan, Ask, AcceptEdits, Auto, FullAccess].map(|p| mode_note(p, false));

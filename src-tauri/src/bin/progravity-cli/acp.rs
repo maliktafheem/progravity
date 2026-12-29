@@ -1,7 +1,7 @@
 //! Progravity as an agent inside another app (T3 Code, Zed, JetBrains and others) through the Agent Client Protocol,
 //! version 1, on stdin and stdout. The app shows the chat and passes on what its user does. The work, the Google
 //! sign-in and the chats stay in Progravity, which starts in the tray when it is closed.
-use super::{Bridge, Error, Frame, Target, Text, Value, awake, adapters::{requests, rpc, rpc_error}, bridge_call, invalid, json, output};
+use super::{Bridge, Error, Frame, Text, Value, awake, adapters::{requests, rpc, rpc_error}, bridge_call, invalid, json, output};
 use std::{collections::{BTreeMap, HashMap}, path::Path, sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}}, time::Duration};
 use tokio::{sync::oneshot, task::JoinSet, time::timeout};
 
@@ -13,9 +13,6 @@ const TEXT: usize = 100_000;
 const SILENCE: Duration = Duration::from_secs(60);
 /// So long a new chat waits for the list of models. Without it the app has nothing to pick from, and works all the same.
 const MODELS: Duration = Duration::from_secs(25);
-/// T3 Code sends what the user writes during a reply as a cancel and then that message, as soon as the reply ends. A
-/// cancel with no message within this time was the Stop button.
-const STEER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 const MODES: [(&str, &str, &str); 5] = [
     ("plan", "Plan", "Reads and plans. No edits, no commands."),
@@ -49,8 +46,8 @@ struct Session {
     /// Clients without forms must confirm a new folder in a user message.
     folder: Option<(String, String)>,
     task: Option<String>,
-    /// Messages so far: a cancel that no message followed was a Stop.
-    prompts: u64,
+    /// When it was opened or written in last, by the app's count.
+    used: u64,
 }
 
 #[derive(Default)]
@@ -129,6 +126,23 @@ fn update(session: &str, update: Value) -> Result<(), Error> {
     output(&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}}))
 }
 
+/// The user's answer goes to Progravity on its own, so that the question closing here cannot cut it off, and one that
+/// does not arrive is said: the task still waits for it there. False when it did not arrive.
+async fn deliver(chat: &str, method: &str, params: Value) -> bool {
+    let (chat, method) = (chat.to_owned(), method.to_owned());
+    tokio::spawn(async move {
+        match bridge_call(&method, params).await {
+            Ok(_) => true,
+            // The question had ended already, here or in Progravity.
+            Err(error) if error.code == "gone" => false,
+            Err(error) => {
+                let _ = say(&chat, format!("\n\nProgravity did not get your answer ({}). Answer in Progravity's window, or press Stop and write again.\n\n", error.message));
+                false
+            }
+        }
+    }).await.unwrap_or(false)
+}
+
 fn say(session: &str, text: String) -> Result<(), Error> {
     if text.is_empty() { return Ok(()); }
     update(session, json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}))
@@ -191,7 +205,17 @@ fn choose(s: &mut Session, menu: &Value, what: &str, value: &str) -> Result<(), 
         "model" => { s.model = Some(value.into()); s.level = None; }
         _ => { s.level = Some(value.into()); }
     }
+    bind(s, menu);
     Ok(())
+}
+
+/// What the app shows is what the next message goes with, also before the user picks anything: an app sends a choice
+/// only when it differs from the one shown.
+fn bind(s: &mut Session, menu: &Value) {
+    for option in options(s, menu).as_array().into_iter().flatten() {
+        let now = option["currentValue"].as_str().map(str::to_owned);
+        match option["id"].as_str() { Some("model") => s.model = now, Some("thinking") => s.level = now, _ => {} }
+    }
 }
 
 // ---------- steps ----------
@@ -324,7 +348,7 @@ impl Turn {
                 self.wait("folder", async move {
                     let body = format!("Gemini has not worked in this folder yet:\n\n{path}\n\nIt will read and change files there, in the mode you choose here.");
                     let allow = confirmed || app.decide(&key, "Let Gemini work in this folder?", &body, &["Allow this folder", "Do not allow"]).await == Some(0);
-                    let _ = bridge_call("folder_answer", json!({"id":id,"allow":allow})).await;
+                    deliver(&key, "folder_answer", json!({"id":id,"allow":allow})).await;
                 });
             }
             "queued" => {
@@ -342,7 +366,7 @@ impl Turn {
                 let (body, switch) = (format!("{from} has reached Gemini's usage limit. {to} still has some left."), format!("Go on with {to}"));
                 self.wait("account", async move {
                     let accept = app.decide(&key, "Go on with your other account?", &body, &[&switch, "Wait for the limit to reset"]).await == Some(0);
-                    let _ = bridge_call("account_limit", json!({"chat":key,"task":task,"turn":turn,"accept":accept})).await;
+                    deliver(&key, "account_limit", json!({"chat":key,"task":task,"turn":turn,"accept":accept})).await;
                 });
             }
             // A question or approval open here says by itself what the task waits for.
@@ -364,13 +388,16 @@ impl Turn {
                     ("Waiting for Gemini".to_owned(), format!("{why} This message goes on by itself."))
                 } else {
                     let at = waits["until"].as_u64().map(|at| format!(", at {} UTC", &iso(at / 1000)[11..16])).unwrap_or_default();
-                    ("Waiting for Gemini's usage limit".to_owned(), format!("The usage limit is reached. Progravity sends this when it resets{at}."))
+                    ("Waiting for Gemini's usage limit".to_owned(), format!("This account's Gemini usage is used up. Gemini goes on by itself when it resets{at}, \
+                        or at once on another account when you switch in Progravity. Stop ends it."))
                 };
-                if self.line.as_ref().is_some_and(|(shown, _)| *shown == title) { return Ok(()); }
+                // Another command in the place of one says so, under the same title.
+                let shows = format!("{title}\n{why}");
+                if self.line.as_ref().is_some_and(|(shown, _)| *shown == shows) { return Ok(()); }
                 if let Some((_, call)) = self.line.take() { self.row_done(&call, true, None, Value::Null)?; }
                 let call = self.row(&title, "other", json!([]), json!({}), vec![words(&why)])?;
                 self.rows.pop();
-                self.line = Some((title, call));
+                self.line = Some((shows, call));
             }
             "started" => {
                 let wake = data["wake"] == true;
@@ -441,8 +468,9 @@ impl Turn {
         let (tool, args) = (ask["tool"].as_str().unwrap_or("tool"), &ask["args"]);
         let (title, kind, at) = describe(&self.root, tool, args);
         let mut content = ask["diff"].as_array().cloned().unwrap_or_default();
+        if ask["hidden"] == true { content.push(words("Lines with a path or account details are blanked here. Progravity shows them in full.")); }
         if ask["here"] == true {
-            content.push(words("Review this in Progravity. Your settings require it or the full arguments cannot be shown here."));
+            content.push(words("Review this in Progravity: your settings keep commands there."));
             return self.row(&title, kind, at, raw_input(kind, args), content).map(|_| ());
         }
         let call = self.row(&title, kind, at.clone(), raw_input(kind, args), content.clone())?;
@@ -454,7 +482,7 @@ impl Turn {
             // No answer, an error or a closed app is a no.
             let outcome = &answer["result"]["outcome"];
             let allow = outcome["outcome"] == "selected" && outcome["optionId"] == "allow";
-            let _ = bridge_call("chat_approve", json!({"chat":chat,"task":task,"id":id,"allow":allow})).await;
+            deliver(&chat, "chat_approve", json!({"chat":chat,"task":task,"id":id,"allow":allow})).await;
         })?;
         self.asks.insert(id, asked);
         Ok(())
@@ -479,9 +507,9 @@ impl Turn {
                         Ok(form) => answers_of(&questions, &app.ask(&chat, "elicitation/create", json!({"mode":"form","message":"Gemini has a question for you.","requestedSchema":form})).await["result"]),
                         Err(()) => one_by_one(&app, &chat, &questions).await,
                     };
-                    let _ = match answers {
-                        Some(answers) => bridge_call("chat_answer", json!({"chat":chat,"task":task,"request":answered,"answers":answers})).await,
-                        None => bridge_call("chat_dismiss", json!({"chat":chat,"task":task,"request":answered})).await,
+                    match answers {
+                        Some(answers) => deliver(&chat, "chat_answer", json!({"chat":chat,"task":task,"request":answered,"answers":answers})).await,
+                        None => deliver(&chat, "chat_dismiss", json!({"chat":chat,"task":task,"request":answered})).await,
                     };
                 });
             }
@@ -495,13 +523,16 @@ impl Turn {
                         else { (&["Start, and ask before each change", "Start, and edit without asking", "Keep planning"], &["ask", "accept_edits"]) };
                     let picked = app.decide(&chat, "Start with this plan?", &format!("Gemini's plan is ready.\n\n{plan}"), answers).await;
                     let mode = picked.and_then(|i| modes.get(i).copied());
-                    if bridge_call("chat_plan", json!({"chat":chat,"task":task,"request":answered,"mode":mode})).await.is_err() { return; }
-                    let (Some(mode), Ok(menu)) = (mode, app.menu().await) else { return };
-                    let mut all = app.sessions.lock().unwrap();
-                    let Some(s) = all.get_mut(&chat) else { return };
-                    s.mode = mode.into();
-                    let _ = update(&chat, json!({"sessionUpdate":"current_mode_update","currentModeId":mode}));
-                    let _ = update(&chat, json!({"sessionUpdate":"config_option_update","configOptions":options(s, &menu)}));
+                    // On its own too: the plan's end closes the question here while the new mode is still to show.
+                    let _ = tokio::spawn(async move {
+                        if !deliver(&chat, "chat_plan", json!({"chat":chat,"task":task,"request":answered,"mode":mode})).await { return; }
+                        let (Some(mode), Ok(menu)) = (mode, app.menu().await) else { return };
+                        let mut all = app.sessions.lock().unwrap();
+                        let Some(s) = all.get_mut(&chat) else { return };
+                        s.mode = mode.into();
+                        let _ = update(&chat, json!({"sessionUpdate":"current_mode_update","currentModeId":mode}));
+                        let _ = update(&chat, json!({"sessionUpdate":"config_option_update","configOptions":options(s, &menu)}));
+                    }).await;
                 });
             }
             "step" => {
@@ -510,7 +541,7 @@ impl Turn {
                 say(&self.key, format!("\n\n{body}\n\n"))?;
                 self.wait(&request, async move {
                     let done = app.decide(&chat, "A step for you", &body, &["Done", "Skip it"]).await == Some(0);
-                    let _ = bridge_call("chat_step", json!({"chat":chat,"task":task,"request":answered,"done":done})).await;
+                    deliver(&chat, "chat_step", json!({"chat":chat,"task":task,"request":answered,"done":done})).await;
                 });
             }
             _ => {
@@ -518,7 +549,7 @@ impl Turn {
                 let body = agents.iter().map(|a| format!("- **{}**: {}", a["name"].as_str().unwrap_or_default(), a["brief"].as_str().unwrap_or_default().chars().take(400).collect::<String>())).collect::<Vec<_>>().join("\n");
                 self.wait(&request, async move {
                     let start = app.decide(&chat, "Start these subagents?", &body, &["Start them", "Do not start"]).await == Some(0);
-                    let _ = bridge_call("chat_agents", json!({"chat":chat,"task":task,"request":answered,"keep":start.then(|| (0..agents.len()).collect::<Vec<_>>())})).await;
+                    deliver(&chat, "chat_agents", json!({"chat":chat,"task":task,"request":answered,"keep":start.then(|| (0..agents.len()).collect::<Vec<_>>())})).await;
                 });
             }
         }
@@ -684,37 +715,22 @@ fn tool_servers(params: &Value) -> BTreeMap<String, Value> {
 }
 
 /// Sends the message and shows what comes until the task is over.
-async fn work(turn: &mut Turn, mut input: Value, files: Vec<Upload>, mut cancel: oneshot::Receiver<()>) -> Result<(), Error> {
+async fn work(turn: &mut Turn, mut input: Value, files: Vec<Upload>) -> Result<(), Error> {
     awake().await?;
     let mut bridge = Bridge::connect().await?;
     let mut sent = vec![];
     for file in &files { sent.push(send_file(&mut bridge, file).await?); }
     input["files"] = json!(sent);
-    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) { return Err(Error::new("stopped", "")); }
     let id = bridge.send("chat_send", input).await?;
-    let mut target = Target::default();
-    let mut stopping: Option<tokio::time::Instant> = None;
     loop {
-        let frame = tokio::select! {
-            biased;
-            _ = &mut cancel, if stopping.is_none() => {
-                // Before the message is in the queue there is nothing to stop but the question about the folder.
-                if target.chat.is_none() { return Err(Error::new("stopped", "")); }
-                target.stop().await;
-                stopping = Some(tokio::time::Instant::now() + Duration::from_secs(5));
-                continue;
-            }
-            _ = tokio::time::sleep_until(stopping.unwrap_or_else(tokio::time::Instant::now)), if stopping.is_some() => return Err(Error::new("stopped", "")),
-            frame = timeout(SILENCE, bridge.read()) => frame.map_err(|_| Error::new("internal", "Progravity stopped answering. Look at this chat in Progravity."))?,
-        };
+        let frame = timeout(SILENCE, bridge.read()).await.map_err(|_| Error::new("internal", "Progravity stopped answering. Look at this chat in Progravity."))?;
         match frame {
             Ok(Frame::Event { id: of, event, data }) if of == id => {
-                target.consider(&event, &data);
                 if event == "error" && data["code"] == "usage_limit" { turn.resets = data["resets_at"].as_u64(); }
                 turn.event(&event, &data)?;
             }
-            Ok(Frame::Result { id: of, .. }) if of == id => return if stopping.is_some() { Err(Error::new("stopped", "")) } else { Ok(()) },
-            Ok(Frame::Error { id: of, error }) if of == id => return Err(if stopping.is_some() { Error::new("stopped", "") } else { error }),
+            Ok(Frame::Result { id: of, .. }) if of == id => return Ok(()),
+            Ok(Frame::Error { id: of, error }) if of == id => return Err(error),
             Ok(_) => {}
             Err(_) => return Err(Error::new("disabled", "Progravity closed while it worked on this. Look at what changed, then write again. It starts by itself.")),
         }
@@ -760,6 +776,26 @@ impl Session {
 }
 
 impl App {
+    /// Watch for Stop from startup through the last frame. Before queue admission, dropping the pipe
+    /// withdraws the request. Afterwards give the stop and the remaining reply one shared deadline.
+    async fn cancellable(&self, key: &str, cancel: oneshot::Receiver<()>, work: impl std::future::Future<Output = Result<(), Error>>) -> Result<(), Error> {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = cancel => {}
+            result = &mut work => return result,
+        }
+        let task = self.sessions.lock().unwrap().get(key).and_then(|s| s.task.clone());
+        if let Some(task) = task {
+            let _ = timeout(Duration::from_secs(5), async {
+                let _ = bridge_call("chat_stop", json!({"chat":key,"task":task})).await;
+                // Resume the same read, which may already have consumed part of a frame.
+                work.await
+            }).await;
+        }
+        Err(Error::new("stopped", ""))
+    }
+
     fn prompt(self: &Arc<Self>, id: Value, params: &Value, tasks: &mut JoinSet<()>) -> Result<(), Error> {
         let key = params["sessionId"].as_str().unwrap_or_default().to_owned();
         let mut sessions = self.sessions.lock().unwrap();
@@ -769,15 +805,16 @@ impl App {
         let confirmed = s.confirmation(&mut text);
         let (signal, cancel) = oneshot::channel();
         (s.active, s.cancel) = (true, Some(signal));
-        s.prompts += 1;
-        let prompts = s.prompts;
-        let input = json!({"app":*self.name.lock().unwrap(),"project":s.cwd,"chat":(!s.new).then_some(&key),"new_chat":s.new.then_some(&key),
+        s.used = self.next.fetch_add(1, Ordering::Relaxed);
+        let input = json!({"app":*self.name.lock().unwrap(),"app_decides":*self.plain.lock().unwrap(),"project":s.cwd,"chat":(!s.new).then_some(&key),"new_chat":s.new.then_some(&key),
             "prompt":text,"mode":s.mode,"model":s.model,"level":s.level,"tools":s.tools});
         let mut turn = Turn { app: self.clone(), key, task: String::new(), confirmed, root: s.cwd.clone(), text: Text::default(), last: String::new(), rows: vec![], asks: HashMap::new(),
             line: None, request: None, agents: HashMap::new(), resets: None };
         drop(sessions);
+        let app = self.clone();
+        let chat = turn.key.clone();
         tasks.spawn(async move {
-            let result = work(&mut turn, input, files, cancel).await;
+            let result = app.cancellable(&chat, cancel, work(&mut turn, input, files)).await;
             turn.close();
             let mut sessions = turn.app.sessions.lock().unwrap();
             if let Some(s) = sessions.get_mut(&turn.key) {
@@ -785,16 +822,7 @@ impl App {
                 if s.closing { sessions.remove(&turn.key); }
             }
             drop(sessions);
-            let stopped = matches!(&result, Err(error) if error.code == "stopped") && !turn.task.is_empty();
             let _ = output(&ended(id, result, turn.resets));
-            // Progravity left the commands running, in case the user only had more to say.
-            if stopped {
-                tokio::spawn(async move {
-                    tokio::time::sleep(STEER).await;
-                    let more = turn.app.sessions.lock().unwrap().get(&turn.key).is_none_or(|s| s.prompts != prompts);
-                    if !more { let _ = bridge_call("chat_stop_work", json!({"chat":turn.key,"task":turn.task})).await; }
-                });
-            }
         });
         Ok(())
     }
@@ -823,9 +851,11 @@ impl App {
             // silently apply the old thinking level to a different model.
             s.model = page["choice"]["mode"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
             s.level = page["choice"]["level"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+            // A model this account no longer offers, or a level its model has not, is not a reason to lose the chat:
+            // what the menu has instead is shown, and the app sends its own choice next.
             if menu["modes"].as_array().is_some_and(|m| !m.is_empty()) {
-                if let Some(name) = s.model.clone() { choose(&mut s, &menu, "model", &name)?; }
-                if let Some(level) = page["choice"]["level"].as_str().filter(|s| !s.is_empty()) { choose(&mut s, &menu, "thinking", level)?; }
+                if let Some(name) = s.model.clone() { if choose(&mut s, &menu, "model", &name).is_err() { s.model = None; } }
+                if let Some(level) = page["choice"]["level"].as_str().filter(|s| !s.is_empty()) { let _ = choose(&mut s, &menu, "thinking", level); }
             }
             if method == "session/load" {
                 let mut pages = vec![];
@@ -842,14 +872,18 @@ impl App {
             }
             key
         };
+        bind(&mut s, &menu);
         let mut result = json!({"modes":modes(&s, &menu),"configOptions":options(&s, &menu)});
         if method == "session/new" { result["sessionId"] = json!(key); }
         let mut sessions = self.sessions.lock().unwrap();
-        if sessions.len() >= 64 && !sessions.contains_key(&key) {
-            // An app that never closes its sessions keeps the ones at work.
-            if let Some(old) = sessions.iter().find(|(_, s)| !s.active).map(|(id, _)| id.clone()) { sessions.remove(&old); }
-        }
         if sessions.get(&key).is_some_and(|s| s.active) { return Err(Error::new("busy", "Gemini still works on this chat.")); }
+        if sessions.len() >= 64 && !sessions.contains_key(&key) {
+            // An app that never closes its sessions keeps the ones at work, and loses the one left longest.
+            let old = sessions.iter().filter(|(_, s)| !s.active).min_by_key(|(_, s)| s.used).map(|(id, _)| id.clone())
+                .ok_or_else(|| Error::new("busy", "Gemini works on 64 chats of this app at once. Wait until one ends."))?;
+            sessions.remove(&old);
+        }
+        s.used = self.next.fetch_add(1, Ordering::Relaxed);
         sessions.insert(key, s);
         Ok(result)
     }
@@ -875,6 +909,8 @@ impl App {
         let mode = method == "session/set_mode";
         let (what, value) = if mode { ("mode", &params["modeId"]) } else { (params["configId"].as_str().unwrap_or_default(), &params["value"]) };
         let value = value.as_str().ok_or_else(|| invalid("Provide a value."))?;
+        // Progravity may have closed since the session opened.
+        awake().await?;
         let menu = self.menu().await?;
         let task = {
             let sessions = self.sessions.lock().unwrap();
@@ -1039,6 +1075,21 @@ mod tests {
         assert_eq!((title.as_str(), kind, at), ("npm test", "execute", json!([])));
         let both = sides(&root, "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n same\n--- old\n+++ new\n");
         assert_eq!((both.len(), both[0]["oldText"].as_str(), both[0]["newText"].as_str()), (1, Some("same\n-- old\n"), Some("same\n++ new\n")));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_interrupts_preparation_before_the_message_is_queued() {
+        let app = App::default();
+        app.sessions.lock().unwrap().insert("chat".into(), Session { active: true, ..Session::default() });
+        let (stop, cancel) = oneshot::channel();
+        let preparing = async {
+            stop.send(()).unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            panic!("the cancelled message would have been sent");
+        };
+        let start = tokio::time::Instant::now();
+        assert_eq!(app.cancellable("chat", cancel, preparing).await.unwrap_err().code, "stopped");
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[test]

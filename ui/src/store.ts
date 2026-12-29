@@ -1,5 +1,5 @@
 // App state and every call to the core. Components read from here and call the actions.
-import { bridge, type Aside, type PlanEdit, type Added, type BinBack, type Ask, type Attachment, type OpenAsk, type BangEntry, type CheckSummary, type ChatSummary, type Detached, type Events, type FileScope, type GitScope, type GoalCheck, type Input, type McpServerInfo, type Project, type ProjectConfigName, type QuestionAnswer, type RelayInfo, type RewindMode, type RewindResult, type RuleEffect, type RuleKind, type ScheduleInput, type StartupState, type Message, type Perm, type ToolEvent, type UndoFile, type WorktreeHandoff, type Exported, type FoundMessage, type ImportChoices, type Imported } from './tauri';
+import { bridge, type Aside, type PlanEdit, type Added, type BinBack, type Ask, type Attachment, type OpenAsk, type BangEntry, type Chat, type CheckSummary, type ChatSummary, type Detached, type Events, type FileScope, type GitScope, type GoalCheck, type Input, type McpServerInfo, type Project, type ProjectConfigName, type QuestionAnswer, type RelayInfo, type RewindMode, type RewindResult, type RuleEffect, type RuleKind, type ScheduleInput, type StartupState, type Message, type Perm, type ToolEvent, type UndoFile, type WorktreeHandoff, type Exported, type FoundMessage, type ImportChoices, type Imported } from './tauri';
 import { styleName, afterLimit, appendDraft, bulkPlan, chatRoot, COMMAND_ASKS, chatAtSlot, findChat, isNewChatPerm, PLAIN, inputWaits, nextWaitingChat, ownComment, PERMS, plainText, searchWords, sendChoice, share, stepChat, stricter, waitingChats, withComments, type DiffComment, type ModeChoice } from './logic';
 import { buildFixAllPrompt, buildFixPrompt, buildReviewPrompt, snapshotCheckBaseline, type ReviewFinding } from './review';
 import { buildGoalContinuePrompt, buildGoalStartPrompt, clampGoalTurns, checkToRun, evaluateGoalTurn, waitForRunningCheck, type GoalRun } from './goal';
@@ -228,7 +228,7 @@ async function loadMessages(id: string, with_: () => Partial<State> = () => ({})
   };
   cacheChat(id, entry);
   if (read === messageRead && get().chat === id) {
-    set({ messages: entry.messages, messagesOf: id, earlier: entry.earlier, pendingBangs: entry.pendingBangs, compactNotes: entry.compactNotes, detached: entry.detached, forkPreamble: entry.forkPreamble, ...(inputAtStart === inputEvent ? { input: entry.input } : {}), ...with_() });
+    set({ messages: entry.messages, messagesOf: id, earlier: entry.earlier, pendingBangs: entry.pendingBangs, compactNotes: entry.compactNotes, detached: entry.detached, forkPreamble: entry.forkPreamble, ...(inputAtStart === inputEvent ? { input: entry.input } : {}), ...chatChoice(chat), ...with_() });
   }
 }
 
@@ -322,6 +322,13 @@ async function loadContext(id: string) {
   if (read === contextRead && get().chat === id) set({ context });
 }
 
+/** A chat shows the model and level its last message went with, also one sent from another app. A new chat starts
+ *  with the ones picked last. */
+function chatChoice(chat: Chat): Partial<State> {
+  const c = chat.turn_choice;
+  return c?.mode ? { choice: c.level ? { mode: c.mode, level: c.level } : { mode: c.mode } } : {};
+}
+
 /** The chat that could not be opened last: Ctrl+Tab goes on from it. */
 let unopened: string | null = null;
 export async function selectChat(id: string | null) {
@@ -345,6 +352,7 @@ export async function selectChat(id: string | null) {
     checkpoints: [], removed: [],
     // A new chat starts in the mode for new chats. One just made keeps the mode picked for it until it is listed.
     ...(id && !nextChat ? {} : { perm: null }),
+    ...(id ? {} : { choice: prefs.get<ModeChoice>('progravity.mode', {}) }),
     compactNotes: cached ? cached.compactNotes : null,
     detached: cached ? cached.detached : null,
     forkPreamble: cached ? cached.forkPreamble : null,
@@ -2007,11 +2015,12 @@ export async function loadModes(attempt = 0, again = false) {
     if (get().accounts?.activeId !== account) return;
     // Forget a saved model this account no longer offers (a stale level is ignored when shown).
     // Not while a model is at its usage limit: Gemini then hides that model's name.
+    const stale = (choice: ModeChoice) => !!choice.mode && !modes.modes.some(m => m.label === choice.mode || m.limited);
     const choice = get().choice;
-    const stale = !!choice.mode && !modes.modes.some(m => m.label === choice.mode || m.limited);
-    set({ modes, modesFailed: false, choice: stale ? {} : choice });
-    // Forgotten on disk too, so it cannot come back by itself if Gemini offers it again later.
-    if (stale) prefs.set('progravity.mode', {});
+    set({ modes, modesFailed: false, choice: stale(choice) ? {} : choice });
+    // Forgotten on disk too, so it cannot come back by itself if Gemini offers it again later. The open chat's own
+    // choice is not the one on disk.
+    if (stale(prefs.get<ModeChoice>('progravity.mode', {}))) prefs.set('progravity.mode', {});
   } catch {
     // Right after connecting the engine may still be leaving Gemini's settings page.
     if (attempt < MODE_RETRIES) setTimeout(() => void loadModes(attempt + 1, again), 3000);

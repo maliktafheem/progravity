@@ -29,11 +29,22 @@ static OPEN: Mutex<BTreeMap<String, Task>> = Mutex::new(BTreeMap::new());
 #[cfg_attr(not(windows), allow(dead_code))]
 static STOPPED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
-pub fn sent_from(chat: &str, app: &str) { CHATS.lock().unwrap().insert(chat.into(), app.into()); }
+/// Chats whose app answers what Progravity asks it by its own setting (T3 Code's Supervised and Full access).
+static DECIDES: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+pub fn sent_from(chat: &str, app: &str, decides: bool) {
+    CHATS.lock().unwrap().insert(chat.into(), app.into());
+    let mut deciding = DECIDES.lock().unwrap();
+    if decides { deciding.insert(chat.into()); } else { deciding.remove(chat); }
+}
+
+/// The chat's app decides by its own setting what it approves without a question.
+pub fn decides(chat: &str) -> bool { has(chat) && DECIDES.lock().unwrap().contains(chat) }
 
 /// The user wrote in Progravity's window: the chat is theirs here again.
 pub fn sent_here(chat: &str) {
     CHATS.lock().unwrap().remove(chat);
+    DECIDES.lock().unwrap().remove(chat);
     OPEN.lock().unwrap().remove(chat);
     STOPPED.lock().unwrap().remove(chat);
 }
@@ -69,7 +80,7 @@ impl Drop for Showing {
     fn drop(&mut self) {
         // A lost connection must withdraw even a message whose queued event never arrived.
         #[cfg(windows)]
-        if self.cancel_on_drop { let _ = crate::chat::stop_bridge_turn(&self.chat, &self.queued); }
+        if self.cancel_on_drop { let _ = crate::chat::stop_bridge_turn(&self.chat, &self.queued, false); }
         let mut open = OPEN.lock().unwrap();
         if open.get(&self.chat).is_some_and(|t| t.queued == self.queued) { open.remove(&self.chat); }
     }
@@ -184,7 +195,7 @@ mod tests {
 
     #[test]
     fn the_app_answers_everything_unless_the_user_prefers_commands_here() {
-        sent_from("from-an-app", "T3 Code");
+        sent_from("from-an-app", "T3 Code", false);
         let _showing = Showing::chat("from-an-app", "q", BTreeMap::new());
         let settings = api::test_settings(|s| s.local_bridge_ask_here = false);
         for tool in ["edit_file", "exec_command", "mcp_call", "a_new_tool"] { assert!(may_answer("from-an-app", tool), "{tool}"); }
@@ -201,7 +212,7 @@ mod tests {
 
     #[test]
     fn a_chat_is_unseen_when_its_app_shows_nothing_of_it() {
-        sent_from("shown-chat", "T3 Code");
+        sent_from("shown-chat", "T3 Code", false);
         assert!(unseen("shown-chat") && !unseen("a-chat-of-this-window"));
         let one = Showing::chat("shown-chat", "q", BTreeMap::from([("editor".into(), Value::Null)]));
         started("shown-chat", 23);

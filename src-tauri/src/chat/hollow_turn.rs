@@ -174,6 +174,8 @@ pub(super) async fn turn_hollow(
     if let Some(r) = RUN.lock().unwrap()[slot].as_mut() {
         r.seen = Some((chosen_model_name.clone(), chosen_level_name.clone()));
     }
+    // Harness runs keep usage limits of their own.
+    if let Some(limit) = super::used_up().filter(|_| !harness) { return Err(fail(limit)); }
 
     // Resolve this slot's connected custom MCP app via cYRIkd.
     let entry_title = crate::server::title(app, page.entry());
@@ -236,7 +238,7 @@ pub(super) async fn turn_hollow(
         runs[slot].as_ref().filter(|r| r.turn == turn_id && !r.stop)
             .map(|r| r.permission).ok_or_else(|| fail(STOPPED.into()))?
     };
-    let mut prompt_text = format!("{} {text}", mode_note(permission, request_prefix.is_none()));
+    let mut prompt_text = format!("{} {text}", chat_mode_note(chat, permission, request_prefix.is_none()));
     // The last thing before the message goes out, so that no upload or wait lets a list get old again. A reply that
     // was cut off before must not call tools into this one.
     let quiet = async { hollow::aborted(page.entry(), url.as_deref()).await; crate::binding::takes_calls(page.entry()).await };

@@ -2,6 +2,13 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.5.3
+
+- **Full access in T3 Code is full access.** An edit with a line Progravity blanks for other apps, such as a path or a name from your Google account, was sent to Progravity's window for approval, so T3 Code never saw it and Gemini waited. T3 Code now answers it by its own setting; the approval says some lines are blanked there. Gemini is also no longer told "ask first" when the other app decides, so it carries the work through as in Progravity.
+- **Gemini at 100% usage stops and says so.** When an account's usage is used up, Gemini web still answers, but on a much lighter model, with short shallow replies. Progravity now holds the message instead, says so in Progravity and in the other app, and goes on by itself when the limit resets, or at once when you switch to an account with usage left.
+- **The model you pick in another app is the one Progravity shows.** An open chat in Progravity's window shows the model and thinking level of its last message; a new chat shows the one you picked last. A command's end goes on with the chat's latest model, not the one from when the command started. T3 Code's model and thinking picker is used from the first message, and a chat whose saved model is gone opens anyway.
+- **Stop and answers in other apps are more reliable.** Stop works also while a message is still being prepared, Stop after a steer ends the work from before it, and an answer to an approval, question or plan that does not arrive in Progravity now says so instead of being lost.
+
 ## 1.5.2
 
 - **Writing in T3 Code during a long command no longer stops it.** T3 Code sends what you write while Gemini works as a Stop followed by your message, and Progravity ended every background command on that Stop, so asking "working?" could kill a training run. Now your message reaches Gemini with the command still running, and Gemini decides what to do.

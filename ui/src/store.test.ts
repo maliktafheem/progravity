@@ -1834,3 +1834,17 @@ it('keeps terminal keys in order and releases the queue after a failed write', a
   pending.terminal_write.resolve(null);
   await next;
 });
+
+it('an open chat shows the model its last message went with, and a new chat the one picked last', async () => {
+  store.pick('mode', 'Helium');
+  store.pick('level', 'Low');
+  // The chat's last message came from another app, on another model.
+  holdChat = Promise.resolve({ messages: [], asks: [], turn_choice: { mode: 'Neon', level: 'High' } });
+  try {
+    await store.selectChat('c');
+    expect(store.useApp.getState().choice).toEqual({ mode: 'Neon', level: 'High' });
+    expect(JSON.parse(disk.get('progravity.mode')!)).toEqual({ mode: 'Helium', level: 'Low' });
+    await store.selectChat(null);
+    expect(store.useApp.getState().choice).toEqual({ mode: 'Helium', level: 'Low' });
+  } finally { holdChat = null; }
+});

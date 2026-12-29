@@ -47,6 +47,8 @@ impl Scene {
         let store_lock = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *RUN.lock().unwrap() = [const { None }; PAGES];
         crate::binding::forget_owed();
+        // A full pool that an earlier scenario read would hold every message of this one.
+        *USAGE.lock().unwrap() = Value::Null;
         let dir = crate::test_dir::test_dir();
         store::load(dir.path().join("chats.json")).unwrap();
         let root = dir.path().join("project");

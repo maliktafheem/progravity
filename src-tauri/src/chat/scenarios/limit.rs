@@ -100,3 +100,31 @@ async fn after_three_times_in_a_row_it_waits_for_the_user() {
     assert!(l.sim.sends().len() == 4 && queued(&l.id).0.is_empty(), "{} sends", l.sim.sends().len());
     assert_eq!(wake::state(&l.id)["pending"], false);
 }
+
+/// At a full pool Gemini answers on a much lighter model instead of refusing. Nothing goes out then, the user is told,
+/// and the message goes on after the reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_pool_stops_the_message_before_it_goes_out() {
+    let scene = Scene::new().await;
+    interaction::TEST_RESET_MARGIN.store(200, Ordering::Relaxed);
+    let _settings = crate::api::test_settings(|s| (s.go_on_after_limit, s.wake_chats) = (true, false));
+    let _runner = QueueRunner::start(&scene);
+    let sim = Sim::install(vec![answer(CONV, "Your notes say one.")]);
+    let reset = store::now() + 4_000;
+    sim.set_usage(sim::usage(100, Some(reset)));
+    *USAGE.lock().unwrap() = sim::usage(100, Some(reset));
+    let id = scene.send(None, "Sum up my notes", Permission::AcceptEdits).await.id;
+    let error = store::chat(&id).unwrap().messages[1].error.clone().unwrap();
+    assert!(error.starts_with(USAGE_LIMIT) && error.contains("100% of this account's usage"), "{error}");
+    assert!(sim.sends().is_empty(), "nothing went to Gemini");
+    until("it waits in the queue", || queued(&id).0.len() == 1).await;
+    sim.set_usage(sim::usage(3, None));
+    until("the chat was answered", || { let c = store::chat(&id).unwrap(); c.messages.len() == 4 && c.messages[3].done.is_some() && idle() }).await;
+    let chat = store::chat(&id).unwrap();
+    assert!(chat.messages[2].time.unwrap() >= reset, "not before the reset");
+    assert_eq!(reply_text(&chat), "Your notes say one.");
+    crate::shell::forget_owned(&id);
+    interaction::clear_hold(&scene.app);
+    interaction::TEST_RESET_MARGIN.store(interaction::RESET_MARGIN_MS, Ordering::Relaxed);
+    *USAGE.lock().unwrap() = Value::Null;
+}

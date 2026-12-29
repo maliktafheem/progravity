@@ -272,6 +272,8 @@ struct View {
     stopped: bool,
     account: String,
     permission: Option<Permission>,
+    /// The model and level of the chat's last message.
+    choice: Option<Value>,
     waiting: Option<(Vec<News>, Config)>,
 }
 
@@ -282,18 +284,24 @@ impl View {
             theirs: c.input.has_other_work() || c.input.waits() || c.unresolved.is_some(),
             paused: c.input.paused().is_some(),
             failed: c.broke == Some(store::Broke::Failed), stopped: c.broke == Some(store::Broke::Stopped),
-            account: c.account_id.clone(), permission: c.permission,
+            account: c.account_id.clone(), permission: c.permission, choice: c.choice.clone(),
             waiting: c.input.waiting_wake().map(|(news, config)| (news.to_vec(), config.clone())),
         }
     }
 }
 
-/// How a wake goes: as the replies went that started the work, in the strictest of their modes, and never looser
-/// than the chat's own mode now.
-fn config(asked: &[Config], chat: Option<Permission>) -> Config {
+/// How a wake goes: in the strictest mode of the replies that started the work, never looser than the chat's own mode
+/// now, and on the model and level of the chat's last message (`choice`). A command started on another model must
+/// not take the chat back to it after the user chose a new one.
+fn config(asked: &[Config], chat: Option<Permission>, choice: Option<&Value>) -> Config {
     let last = asked.iter().rev().find(|c| c.mode.is_some());
     let permission = asked.iter().map(|c| c.permission.unwrap_or(Permission::Ask)).chain(chat).min_by_key(|p| p.rank());
-    Config { mode: last.and_then(|c| c.mode.clone()), level: last.and_then(|c| c.level.clone()), permission: Some(permission.unwrap_or(Permission::Ask)) }
+    let text = |key: &str| choice.and_then(|c| c[key].as_str()).filter(|s| !s.is_empty()).map(str::to_owned);
+    let (mode, level) = match text("mode") {
+        Some(mode) => (Some(mode), text("level")),
+        None => (last.and_then(|c| c.mode.clone()), last.and_then(|c| c.level.clone())),
+    };
+    Config { mode, level, permission: Some(permission.unwrap_or(Permission::Ask)) }
 }
 
 /// What keeps the due news of a chat from Gemini until the user says so. Usage does not: it is used to the end, and at
@@ -364,7 +372,7 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
             (due.filter(|_| soon.is_none()), before, (held, pending), soon)
         });
         if let Some(at) = soon { look_at(at); }
-        let mut next = due.map(|due| (due.news.clone(), config(&due.asked, v.permission)));
+        let mut next = due.map(|due| (due.news.clone(), config(&due.asked, v.permission, v.choice.as_ref())));
         if let Some((_, config)) = &mut next {
             if let Err(e) = interaction::bind_model(config, &models()) {
                 log::add(format!("queue: background work waits ({e})"));
@@ -394,11 +402,15 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
 /// runs whose end is news.
 pub(crate) fn follows(chat: &str, patient: bool) -> bool {
     let news = crate::shell::news();
+    // One after the usage limit has its own switch, which `after_limit` asked already.
     let limit = news.get(chat).is_some_and(|due| due.limit);
     let works = news.contains_key(chat) || patient && crate::shell::background_chats().contains(chat);
     let (stopped, held) = CHATS.lock().unwrap().get(chat).map_or((false, None), |w| (w.stopped, w.held));
-    works && !limit && !stopped && held.is_none() && crate::api::settings().wake_chats && !store::chat_is_archived(chat)
+    works && !stopped && held.is_none() && (limit || crate::api::settings().wake_chats) && !store::chat_is_archived(chat)
 }
+
+/// The chat goes on after the usage limit resets.
+pub(crate) fn at_limit(chat: &str) -> bool { crate::shell::news().get(chat).is_some_and(|due| due.limit) }
 
 /// A chat's background work for the window: whether a wake can still come, so that a goal's next step waits for
 /// it, and what holds one. Asked for right after a reply, before the queue has looked.
@@ -482,13 +494,18 @@ mod tests {
         let asked = |mode: &str, permission| Config { mode: Some(mode.into()), level: Some("High".into()), permission: Some(permission) };
         let both = [asked("Old", Permission::AcceptEdits), asked("New", Permission::FullAccess)];
         for (chat, goes) in [(Some(Permission::FullAccess), Permission::AcceptEdits), (Some(Permission::Plan), Permission::Plan), (None, Permission::AcceptEdits)] {
-            let config = config(&both, chat);
+            let config = config(&both, chat, None);
             assert_eq!((config.mode.as_deref(), config.level.as_deref(), config.permission), (Some("New"), Some("High"), Some(goes)));
         }
+        // The chat's last message chose another model since the work started: that one, and its level.
+        let chosen = json!({ "mode": "Neon", "level": "High" });
+        let new = config(&[asked("Helium", Permission::Auto)], None, Some(&chosen));
+        assert_eq!((new.mode.as_deref(), new.level.as_deref(), new.permission), (Some("Neon"), Some("High"), Some(Permission::Auto)));
+        assert_eq!(config(&both, None, Some(&json!({ "mode": null, "level": null }))).mode.as_deref(), Some("New"), "nothing on record");
         // Without a reply on record it takes the chat's mode, and the careful one when that is unknown too.
-        assert_eq!(config(&[], Some(Permission::Auto)).permission, Some(Permission::Auto));
-        assert_eq!(config(&[], None).permission, Some(Permission::Ask));
-        assert_eq!(config(&[Config::default()], Some(Permission::Auto)).permission, Some(Permission::Ask));
+        assert_eq!(config(&[], Some(Permission::Auto), None).permission, Some(Permission::Auto));
+        assert_eq!(config(&[], None, None).permission, Some(Permission::Ask));
+        assert_eq!(config(&[Config::default()], Some(Permission::Auto), None).permission, Some(Permission::Ask));
     }
 
     #[test]

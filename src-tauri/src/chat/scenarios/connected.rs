@@ -73,6 +73,23 @@ async fn an_answer_after_gemini_gave_up_still_counts_and_ends_the_same_request()
     assert!(f.beside("chat_approve", json!({ "chat": chat, "id": ask["ask"]["id"], "allow": true })).await.unwrap_err()["code"] == "gone");
 }
 
+/// A line with a path or account details is blanked for the app, which answers the approval all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_with_a_blanked_line_is_still_answered_in_the_app() {
+    let mut f = Front::new().await;
+    let private = json!({ "path": "notes.txt", "old_string": "first line", "new_string": "data in C:\\Users\\someone\\set" });
+    f.sim.push(calls_then(&f.title, &[("edit_file", private)], "Changed."));
+    f.send("Change it", "ask").await;
+    let chat = f.to("queued").await.0["chat"].as_str().unwrap().to_owned();
+    let ask = f.to("approval").await.0["ask"].clone();
+    assert_eq!((&ask["here"], &ask["hidden"]), (&json!(false), &json!(true)), "{ask}");
+    assert!(!ask["args"]["new_string"].as_str().unwrap().contains("someone"), "{ask}");
+    f.beside("chat_approve", json!({ "chat": chat, "id": ask["id"], "allow": true })).await.unwrap();
+    let (done, _) = f.to("done").await;
+    assert_eq!(done["text"], "Changed.");
+    assert!(f.notes().contains("someone"), "the file has the whole line");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_is_approved_in_the_app_unless_the_user_prefers_it_here() {
     let mut f = Front::new().await;
@@ -249,11 +266,43 @@ async fn a_stop_from_the_app_leaves_the_command_until_no_message_follows() {
     ended(&mut f).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(kept(&chat), "{:?}", crate::shell::list(&chat));
-    assert_eq!(f.beside("chat_stop_work", json!({ "chat": chat, "task": "other" })).await.unwrap_err()["code"], "gone");
-    f.beside("chat_stop_work", json!({ "chat": chat })).await.unwrap();
+    // No message came: Progravity ends it, also with the app's program gone.
     until("Stop ended it", || !crate::shell::running_for(&chat)).await;
     assert_eq!(crate::shell::list(&chat)[0]["stop_reason"], "user");
-    assert_eq!(f.beside("chat_stop_work", json!({ "chat": chat })).await.unwrap_err()["code"], "gone", "once");
+    crate::shell::drop_for_test(&chat);
+}
+
+/// A Stop after a steer ends the first message's command too: the waiting row named it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_after_a_steer_ends_what_the_first_message_started() {
+    let mut f = Front::new().await;
+    let chat = training(&mut f, true).await;
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    f.sim.push(answer(CONV, "It still trains."));
+    let mut more = f.message("Working?", "auto");
+    more["chat"] = json!(chat);
+    f.client.send("chat_send", more).await;
+    assert_eq!(f.to("text").await.0["text"], "It still trains.");
+    assert!(kept(&chat));
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    until("Stop ended it", || !crate::shell::running_for(&chat)).await;
+    assert_eq!(crate::shell::list(&chat)[0]["stop_reason"], "user");
+    crate::shell::drop_for_test(&chat);
+}
+
+/// The app's program closed: no Stop was pressed, and the command goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_app_keeps_the_command() {
+    let mut f = Front::new().await;
+    let chat = training(&mut f, true).await;
+    drop(f.client);
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!(kept(&chat), "{:?}", crate::shell::list(&chat));
+    std::fs::write(f.scene.root.join("go"), "").unwrap();
+    until("it ended by itself", || !crate::shell::running_for(&chat)).await;
+    assert_eq!(crate::shell::list(&chat)[0]["exit_code"], 0);
     crate::shell::drop_for_test(&chat);
 }
 
@@ -263,14 +312,13 @@ async fn words_after_the_apps_stop_leave_the_command_to_gemini() {
     let chat = training(&mut f, true).await;
     f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
     ended(&mut f).await;
-    let stopped = f.task.clone();
     f.sim.push(answer(CONV, "It still trains."));
     let mut more = f.message("Working?", "auto");
     more["chat"] = json!(chat);
     f.client.send("chat_send", more).await;
     let (text, _) = f.to("text").await;
     assert_eq!(text["text"], "It still trains.");
-    assert_eq!(f.beside("chat_stop_work", json!({ "chat": chat, "task": stopped })).await.unwrap_err()["code"], "gone");
+    tokio::time::sleep(Duration::from_millis(2_500)).await; // past the time a Stop alone has
     assert!(kept(&chat));
     // The same request goes on with its end.
     f.sim.push(answer(CONV, "Trained."));
@@ -354,16 +402,23 @@ async fn a_picture_and_a_chat_id_come_from_the_other_app() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_usage_limit_says_when_it_ends() {
+async fn a_usage_limit_says_when_it_ends_and_the_task_goes_on_there() {
     let mut f = Front::new().await;
-    let reset = store::now() + 60 * 60 * 1000;
+    interaction::TEST_RESET_MARGIN.store(200, Ordering::Relaxed);
+    let reset = store::now() + 4_000;
     f.sim.set_usage(sim::usage(100, Some(reset)));
     f.sim.push(answer(CONV, "You've reached your usage limit. Limit resets at 5 PM."));
     f.send("Say hello", "auto").await;
-    let error = f.to("error").await.0;
-    assert_eq!((&error["code"], &error["resets_at"]), (&json!("usage_limit"), &json!(reset)));
-    assert_eq!(f.client.next().await.1["code"], "usage_limit");
+    // The request stays open with a row that says what it waits for, and the reply after the reset comes in it.
+    let waits = loop { let (data, _) = f.to("beat").await; if !data["waits"].is_null() { break data["waits"].clone(); } };
+    assert_eq!((&waits["limit"], &waits["until"]), (&json!(true), &json!(reset)), "{waits}");
+    f.sim.push(answer(CONV, "Hello."));
+    f.sim.set_usage(sim::usage(3, None));
+    let done = f.to("done").await.0;
+    assert_eq!(done["text"], "Hello.");
+    assert!(store::now() >= reset, "not before the reset");
     interaction::clear_hold(&f.scene.app);
+    interaction::TEST_RESET_MARGIN.store(interaction::RESET_MARGIN_MS, Ordering::Relaxed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

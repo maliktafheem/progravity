@@ -351,13 +351,7 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
         }
         "chat_stop" => {
             let chat = chat_details(field(&params, "chat")?)?;
-            chat::stop_bridge_turn(&chat.id, field(&params, "task")?).map_err(|_| busy("That turn is no longer active."))?;
-            Ok(json!({}))
-        }
-        // After `chat_stop` of the same task, when no message of the app followed: it was a Stop, not words to add.
-        "chat_stop_work" => {
-            let chat = chat_details(field(&params, "chat")?)?;
-            chat::stop_left_work(&chat.id, field(&params, "task")?).map_err(|_| Error::new("gone", "The chat went on since."))?;
+            chat::stop_bridge_turn(&chat.id, field(&params, "task")?, true).map_err(|_| busy("That turn is no longer active."))?;
             Ok(json!({}))
         }
         "chat_approve" => {
@@ -369,12 +363,8 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
             let ask = chat::open_asks(&chat.id).into_iter().find(|open| open["ask"]["id"] == p.id)
                 .ok_or_else(|| Error::new("gone", "That question is no longer open."))?;
             // A no is always welcome.
-            if p.allow {
-                let root = crate::files::workspace_root(&chat.project, Some(&chat.id)).map_err(|_| invalid("The project folder changed."))?;
-                let args = &ask["ask"]["args"];
-                if !connected::may_answer(&chat.id, ask["ask"]["tool"].as_str().unwrap_or_default()) || scrub_value(args, &root, 64 * 1024) != *args {
-                    return Err(Error::new("ask_here", "Approve this in Progravity."));
-                }
+            if p.allow && !connected::may_answer(&chat.id, ask["ask"]["tool"].as_str().unwrap_or_default()) {
+                return Err(Error::new("ask_here", "Approve this in Progravity."));
             }
             chat::approve_from(app, Some(&chat.id), p.id, p.allow, p.reason.as_deref(), false).map_err(|_| invalid("That approval or reason is invalid."))?;
             Ok(json!({}))
@@ -495,6 +485,9 @@ struct TurnInput {
     /// until the task is over: through questions that wait for the user, and replies that go on by themselves.
     #[serde(default)]
     app: Option<String>,
+    /// That app answers approvals by its own setting, which Progravity cannot read.
+    #[serde(default)]
+    app_decides: bool,
     /// The id that a new chat gets, because the app already calls it by that.
     #[serde(default)]
     new_chat: Option<String>,
@@ -656,6 +649,7 @@ async fn gemini(app: &AppHandle, model: bool, id: &str, writer: &mut Writer) -> 
 
 /// What the task still waits for once its reply is over, so the app does not look stuck.
 fn left(chat: &str) -> Value {
+    if chat::wake::at_limit(chat) { return json!({"limit": true, "until": chat::interaction::held_until()}); }
     let commands = crate::shell::left_running(chat);
     if commands.is_empty() { json!({"rest": true}) } else { json!({"commands": commands}) }
 }
@@ -705,7 +699,7 @@ async fn stream_request(app: &AppHandle, id: &str, params: Value, full_access: b
     let (mut state, mut stream, mut showing) = chat::enqueue_background(app, turn, None, input.new_chat.as_deref(), None, chat::interaction::BackgroundOrigin::Bridge, |state| {
         let chat = state["chat"].as_str().ok_or("The queued chat is unavailable.")?;
         let queued = state["queued"].as_str().ok_or("The queued item is unavailable.")?;
-        if let Some(name) = &name { connected::sent_from(chat, name); } else { connected::sent_here(chat); }
+        if let Some(name) = &name { connected::sent_from(chat, name, input.app_decides); } else { connected::sent_here(chat); }
         Ok((state.clone(), Stream::new(app, chat), connected::Showing::chat(chat, queued, input.tools)))
     })
         .map_err(|message| Error::new("busy", scrub(&message, &root, 512)))?;
@@ -804,7 +798,7 @@ impl Turn<'_> {
                     let input = &payload["input"];
                     if self.active.is_none() && input["paused"].as_str().is_some() {
                         // Left there, it would go out later with nobody waiting for it.
-                        if self.stays { let _ = chat::stop_bridge_turn(self.chat, queued); }
+                        if self.stays { let _ = chat::stop_bridge_turn(self.chat, queued, false); }
                         return Err(busy("Progravity's queue is paused. Press Continue there, then send this again."));
                     }
                     // A step for the user has a place of its own there.
@@ -835,7 +829,9 @@ impl Turn<'_> {
                         self.event(writer, "text", json!({"text":self.text})).await?;
                     }
                     if !done { continue; }
-                    let follows = self.stays && payload["goes_on"] == true;
+                    // At the usage limit the task goes on after the reset, or on another account: the app waits for it.
+                    let limited = saved.as_ref().and_then(|m| m.error.as_deref()).is_some_and(|e| e.starts_with(chat::USAGE_LIMIT));
+                    let follows = self.stays && (payload["goes_on"] == true || limited && self.goes_on());
                     if let Some(error) = saved.as_ref().and_then(|m| m.error.as_deref()).filter(|_| !follows) {
                         return Err(self.failed(writer, error).await?);
                     }
@@ -910,18 +906,25 @@ impl Turn<'_> {
         }
         let Some(id) = id.filter(|_| !known) else { return Ok(()) };
         let tool = ask["tool"].as_str().unwrap_or("tool");
+        let mut hidden = false;
         let diff = if self.stays && ask["worker"].is_null() {
             crate::tools::changes::preview(self.root, tool, &ask["args"]).into_iter()
                 .map(|mut d| {
-                    for key in ["oldText", "newText"] { d[key] = scrub_value(&d[key], self.root, 256 * 1024); }
+                    for key in ["oldText", "newText"] {
+                        let shown = scrub_value(&d[key], self.root, 256 * 1024);
+                        hidden |= shown != d[key];
+                        d[key] = shown;
+                    }
                     d
                 }).collect::<Vec<_>>()
         } else { vec![] };
         let arguments = scrub_value(&ask["args"], self.root, 64 * 1024);
-        let hidden = arguments != ask["args"];
+        hidden |= arguments != ask["args"];
+        // Lines with a path or account details are blanked for the app, and it answers all the same: in its own full
+        // access it does by itself, and a person there can look in Progravity first.
         let ask = json!({"id":id, "diff":diff, "tool":safe_title(tool), "args_preview":scrub(&ask["args"].to_string(), self.root, 4096),
-            "args":arguments, "left_ms":ask["left_ms"].as_u64(), "worker":ask["worker"],
-            "here":hidden || !connected::may_answer(self.chat, tool)});
+            "args":arguments, "left_ms":ask["left_ms"].as_u64(), "worker":ask["worker"], "hidden":hidden,
+            "here":!connected::may_answer(self.chat, tool)});
         self.event(writer, "approval", json!({"ask":ask, "id":id})).await
     }
 

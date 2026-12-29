@@ -264,6 +264,14 @@ pub(super) fn names_note(connector_id: &str) -> String {
     format!("(Your Progravity tools are the functions named exactly {connector_id}:<tool>. If a call is answered with \"do not exist\", its name was miscopied and the tools still work: call again with this name.)")
 }
 
+/// For a chat whose app approves by its own setting, which Progravity cannot see. Ask first only routes every
+/// question there; "Ask first" would make Gemini hold back where the app answers by itself.
+pub(super) const APP_DECIDES_NOTE: &str = "(The user's app approves your edits, commands and other actions by its own setting, often without asking. Use the tools the task needs and carry the work through; a call it refuses comes back as refused. Commit or push with Git only when the user asks.)";
+
+pub(super) fn chat_mode_note(chat: &str, permission: Permission, worker: bool) -> &'static str {
+    if permission == Permission::Ask && !worker && crate::connected::decides(chat) { APP_DECIDES_NOTE } else { mode_note(permission, worker) }
+}
+
 pub(super) fn mode_note(permission: Permission, worker: bool) -> &'static str {
     match permission {
         Permission::Plan if worker => "(Plan mode: investigate with read-only tools and return your findings to the parent. Web fetches, screenshots and global memory notes require user approval.)",

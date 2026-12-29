@@ -67,6 +67,9 @@ pub struct Row {
     /// How the last reply ended, when it ended in an error (chat/wake.rs asks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) broke: Option<Broke>,
+    /// The model and level of its last message (`Chat::turn_choice`): what a reply that starts by itself goes with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) choice: Option<Value>,
     /// The chat was left with work under way (`Chat::left_open`): the next start reads it.
     #[serde(default)]
     pub(super) open: bool,
@@ -108,6 +111,7 @@ impl Row {
             input: c.input.clone(), unread: c.unread(), messages: c.messages.len(), recall_archived: c.recall_archived,
             broke: c.messages.iter().rfind(|m| m.role == "gemini").and_then(|m| m.error.as_deref())
                 .map(|e| if e == crate::chat::STOPPED { Broke::Stopped } else { Broke::Failed }),
+            choice: c.turn_choice.clone(),
             unresolved: receipt::unresolved(c).filter(|_| c.parent.is_none() && c.harness_run.is_none()).map(str::to_owned), research, tried, open: c.left_open(), busy: c.cut_off_reply().is_some() || c.left_open(), stamp: None, here: false, unread_file: None,
             interrupted: c.interrupted_reply().map(str::to_owned),
         }

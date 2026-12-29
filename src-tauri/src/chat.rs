@@ -852,6 +852,15 @@ pub async fn refresh_account(app: &AppHandle) {
     }
 }
 
+/// At a full pool Gemini does not refuse: it answers the chosen model with a much lighter one (3.5 Flash-Lite, seen
+/// 2026-12-29). So a pool at 100 % is the limit before anything goes out, with the reset still to come. A switch of
+/// account forgets the read.
+pub(crate) fn used_up() -> Option<String> {
+    interaction::limit_reset(&USAGE.lock().unwrap(), store::now())?;
+    Some(format!("{USAGE_LIMIT}{USED_UP}"))
+}
+const USED_UP: &str = "100% of this account's usage is used, so Gemini would answer on a much lighter model.";
+
 #[tauri::command]
 pub fn usage_get() -> Value {
     USAGE.lock().unwrap().clone()
@@ -2790,8 +2799,10 @@ static ONE_ONLY: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collec
 
 fn stopped_alone(turn: u64) -> bool { ONE_ONLY.lock().unwrap().contains(&turn) }
 
+/// `pressed`: the user stopped it in the other app. Otherwise the app's request is gone (its program closed, or it
+/// stopped waiting), and what Gemini left running goes on.
 #[cfg(windows)]
-pub(crate) fn stop_bridge_turn(chat: &str, task: &str) -> Result<(), String> {
+pub(crate) fn stop_bridge_turn(chat: &str, task: &str, pressed: bool) -> Result<(), String> {
     let mut runs = RUN.lock().unwrap();
     if !crate::connected::owns(chat, task) { return Err("That task ended.".into()); }
     let Some(turn) = crate::connected::turn(chat) else { return interaction::remove_bridge_queue_item(chat, task) };
@@ -2812,20 +2823,32 @@ pub(crate) fn stop_bridge_turn(chat: &str, task: &str) -> Result<(), String> {
     if app {
         crate::connected::stopped(chat, task);
         interaction::cancel_continuation(chat)?;
+        // Kept here, not in the app's program, which may close before the time is up.
+        let (chat, task) = (chat.to_owned(), task.to_owned());
+        if pressed { tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(APP_STOP_GRACE).await;
+            let _ = stop_left_work(&chat, &task);
+        }); }
     }
     Ok(())
 }
 
-/// Another app's Stop that no message followed: the user meant all of it, so the background work since their last
-/// message ends as with Stop here. Nothing when the app sent something since, or the user went on here.
+/// T3 Code sends what the user writes during a reply as a Stop and then that message. A Stop with no message within
+/// this time was the Stop button.
+#[cfg(windows)]
+const APP_STOP_GRACE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
+/// Another app's Stop that no message followed: the user meant all of it, so everything the app waited for in the
+/// background ends, also what a message before a steer started. Nothing when the app sent something since, or the
+/// user went on here.
 #[cfg(windows)]
 pub(crate) fn stop_left_work(chat: &str, task: &str) -> Result<(), String> {
     let _runs = RUN.lock().unwrap();
     if !crate::connected::ends_left_work(chat, task) { return Err("The chat went on since.".into()); }
-    let since = wake::stopped(chat);
-    late::stopped(chat, since);
+    wake::stopped(chat);
+    late::stopped(chat, 0);
     let id = chat.to_owned();
-    tauri::async_runtime::spawn(async move { crate::shell::stop_background(&id, since) });
+    tauri::async_runtime::spawn(async move { crate::shell::stop_background(&id, 0) });
     Ok(())
 }
 
