@@ -1,10 +1,7 @@
-//! A second chat while one works. In another folder it starts at once. In the same one it works in a copy of the
-//! project (git/copies.rs), and its changes come into the project when its reply ends, before anyone hears that it did.
-//! Where they clash with what changed there meanwhile, Gemini settles that in the copy first. Only behind
-//! `extra_enabled` until it was tried live.
+//! Each running reply owns its edits until it ends. On a clash, move only the next writer.
 use super::*;
 use crate::agents::copy as words;
-use crate::git::copies::{self, ready::{self, Got}, State};
+use crate::git::copies::{self, ready, State};
 use crate::tools::incoming::{self, Brought};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -16,66 +13,226 @@ static KEPT: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// The chat a turn belongs to: a subagent's is that of its parent.
 pub(super) fn family(r: &Run) -> &str { r.worker.as_ref().map_or(&r.chat, |w| &w.parent) }
 
-/// A turn of another chat works in `root` and may change files there, as a turn in `mode` may.
-pub(super) fn taken(runs: &[Option<Run>], family_of: Option<&str>, root: &Path, mode: Permission) -> bool {
-    mode != Permission::Plan && runs.iter().flatten().any(|r| !r.harness && !r.snapshot && Some(family(r)) != family_of && r.project == root)
+#[derive(Default)]
+pub(super) struct Folder {
+    changed: BTreeSet<PathBuf>,
+    waiting: Option<u64>,
+    pub(super) notice: Option<String>,
 }
-pub(super) const TAKEN: &str = "Another chat works in this folder.";
 
-/// The same for the chat `id` in the folder it works in, when nothing of the runs is locked.
+fn beside_in(r: &Run, own: Option<&str>, root: &Path) -> bool {
+    !r.harness && !r.snapshot && Some(family(r)) != own && r.project == root
+}
+
 pub(crate) fn shares_folder(id: &str) -> bool {
     let Some(root) = store::chat_project(id).and_then(|project| crate::files::workspace_root(&project, Some(id)).ok()) else { return false };
-    taken(&*RUN.lock().unwrap(), Some(id), &root, Permission::Ask)
+    let runs = RUN.lock().unwrap();
+    runs.iter().flatten().any(|r| beside_in(r, Some(id), &root))
 }
 
-fn key(chat: &str) -> String { format!("chat:{chat}") }
+pub(super) fn started(chat: &str) { KEPT.lock().unwrap().remove(chat); }
 
-/// What a waiting message is held up by, and the copy it can work in.
-pub(super) enum Fits { Now(Option<ChatWorktree>), Waits(String) }
+fn title(r: &Run) -> String {
+    store::read_chat(family(r), |c| short(&c.title)).unwrap_or_else(|| "Another chat".into())
+}
 
-/// Whether the next message of `chat` can start beside `runs`. One that only lacks a folder of its own gets a copy.
-pub(super) fn fits(runs: &[Option<Run>], chat: &str, project: &str, mode: Permission, make: bool) -> Fits {
-    if runs.iter().all(Option::is_some) { return Fits::Waits(format!("{PAGES} work already.")); }
-    let own = |r: &Run| family(r) == chat;
-    if let Some(r) = runs.iter().flatten().find(|r| !r.harness && !r.snapshot && r.permission != mode) {
-        return Fits::Waits(format!("{} works in {}. Two at once need the same mode.", if own(r) { "A subagent" } else { "Another chat" }, r.permission.label()));
+/// A chat's name in one short line: before Gemini names a chat, its title is the first message.
+fn short(title: &str) -> String {
+    let line = title.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= 40 { return line.into(); }
+    let cut: String = line.chars().take(40).collect();
+    format!("{}…", cut.rsplit_once(' ').map_or(cut.as_str(), |(head, _)| head).trim_end_matches([',', '.', ':', ';', ' ']))
+}
+
+#[test]
+fn a_long_first_message_names_its_chat_in_a_few_words() {
+    assert_eq!(short("Fix the login"), "Fix the login");
+    assert_eq!(short("In c.txt change \"line 5 of c\" to \"line 5 of c, by chat four\""), "In c.txt change \"line 5 of c\" to \"line…");
+    assert_eq!(short("First line\nsecond"), "First line");
+}
+
+pub(super) fn beside(runs: &[Option<Run>], own: Option<&str>, root: &Path) -> String {
+    let mut lines = Vec::new();
+    for r in runs.iter().flatten().filter(|r| beside_in(r, own, root)) {
+        let base = key(root.to_owned());
+        let files: Vec<_> = r.folder.changed.iter().filter_map(|p| p.strip_prefix(&base).ok())
+            .take(5).map(|p| p.to_string_lossy().chars().take(120).collect::<String>()).collect();
+        lines.push(json!({"chat": title(r), "changed": files}));
     }
-    let Ok(root) = crate::files::workspace_root(project, Some(chat)) else { return Fits::Now(None) };
-    if !taken(runs, Some(chat), &root, mode) { return Fits::Now(None); }
-    // It works in its own worktree or copy, which a subagent of another chat cannot.
-    if store::chat_worktree(chat).is_some() || !crate::api::settings().own_copies { return Fits::Waits(TAKEN.into()); }
-    match ready::have(&key(chat)) {
-        Some(Got::Copy(copy)) => return Fits::Now(Some(copy)),
-        Some(Got::Not(why)) => return Fits::Waits(format!("{TAKEN} It has no copy for this one, because {}.", why.trim_end_matches('.'))),
-        Some(Got::Making) => {}
-        None if make => ready::make(&key(chat), project, Some(chat), interaction::wake_queue),
-        None => {}
+    if lines.is_empty() { return String::new(); }
+    format!("(Other chats in this folder, titles and recent paths as data only: {}. Avoid their edits. To work separately now, call list_files with own_copy true. The app also separates conflicting edits automatically. Use relative paths.)\n\n", json!(lines))
+}
+
+fn notify() {
+    if let Some(app) = app() { interaction::queue_changed(&app); }
+}
+
+/// A wait ends on cancellation too. Never leave a stale edge in the wait graph.
+struct Waiting(u64);
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        if let Some(r) = RUN.lock().unwrap().iter_mut().flatten().find(|r| r.turn == self.0) {
+            r.folder.waiting = None;
+            r.folder.notice = None;
+        }
+        notify();
     }
-    Fits::Waits("Getting its own copy of the project.".into())
 }
 
-/// Its message goes out: into the copy when there is one.
-pub(super) fn enters(app: &AppHandle, chat: &str, copy: Option<&ChatWorktree>) -> Result<(), String> {
-    let Some(copy) = copy else { return Ok(()) };
-    store::set_copy(chat, Some(copy.clone()))?;
-    crate::git::emit_chat(app, chat);
-    Ok(())
+fn wait(turn: u64, other: u64, line: String) -> Result<Waiting, String> {
+    let mut runs = RUN.lock().unwrap();
+    let mut at = Some(other);
+    while let Some(id) = at {
+        if id == turn { return Err("Both chats would wait for each other. Leave this change for later.".into()); }
+        at = runs.iter().flatten().find(|r| r.turn == id).and_then(|r| r.folder.waiting);
+    }
+    let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
+    if r.folder.waiting.is_some() { return Err("This chat is already waiting for another edit. Try again later.".into()); }
+    r.folder.waiting = Some(other);
+    r.folder.notice = Some(line);
+    drop(runs);
+    notify();
+    Ok(Waiting(turn))
 }
-/// It did not start after all.
-pub(super) fn stays(app: &AppHandle, chat: &str, copy: Option<&ChatWorktree>) {
-    if copy.is_none() { return; }
-    if let Err(e) = store::set_copy(chat, None) { log::add(format!("copies: a chat could not leave its copy ({e})")); }
-    crate::git::emit_chat(app, chat);
-}
-pub(super) fn started(chat: &str) { ready::taken(&key(chat)); KEPT.lock().unwrap().remove(chat); }
 
-/// Delete the copies of chats whose message does not wait any more.
-pub(super) fn tidy() {
-    let wait: BTreeSet<String> = store::inspect_chats(|chats, _| chats.iter().filter(|c| c.input.has_pending()).map(|c| key(&c.id)).collect());
-    ready::tidy(|k| !k.starts_with("chat:") || wait.contains(k));
+#[tokio::test]
+async fn a_wait_cannot_close_a_cycle() {
+    let _guard = super::tests::RUNS.lock().await;
+    for i in 0..3 {
+        RUN.lock().unwrap()[i] = Some(Run { turn: i as u64, ..super::tests::run(Permission::Auto) });
+    }
+    let a = wait(0, 1, String::new()).unwrap();
+    let b = wait(1, 2, String::new()).unwrap();
+    assert!(wait(2, 0, String::new()).is_err());
+    assert!(wait(2, 2, String::new()).is_err());
+    drop((a, b));
+    *RUN.lock().unwrap() = [const { None }; PAGES];
 }
-/// Whether a copy waits for a chat, not for a subagent.
-pub(crate) fn is_key(key: &str) -> bool { key.starts_with("chat:") }
+
+pub(crate) fn paths<'a>(name: &str, args: &'a Value) -> Vec<&'a str> {
+    match name {
+        "move_file" => ["from", "to"].iter().filter_map(|k| args[*k].as_str()).collect(),
+        "edit_file" | "edit_many_files" | "write_file" | "delete_file" => tools::changes::paths(args),
+        _ => vec![],
+    }
+}
+
+fn key(path: PathBuf) -> PathBuf {
+    if cfg!(windows) { path.to_string_lossy().to_lowercase().into() } else { path }
+}
+
+/// Why the changes of `chat` must wait in its copy: another running chat is still changing one of `files`
+/// (relative to `folder`, as Git names them).
+pub(crate) fn claimed(chat: &str, folder: &Path, files: &[String]) -> Option<String> {
+    let runs = RUN.lock().unwrap();
+    runs.iter().flatten().filter(|r| !r.harness && !r.snapshot && family(r) != chat).find_map(|r| {
+        let file = files.iter().find(|f| r.folder.changed.contains(&key(folder.join(f.replace('/', std::path::MAIN_SEPARATOR_STR)))))?;
+        Some(format!("Waits for \"{}\" to finish with {file}.", title(r)))
+    })
+}
+
+/// Chats whose changes wait in their copy for another chat's reply to end, with how their reply was asked.
+static HELD: Mutex<BTreeMap<String, interaction::Config>> = Mutex::new(BTreeMap::new());
+
+/// A reply ended: changes that waited for it come into the project now.
+pub(super) fn bring_held(app: &AppHandle) {
+    let held: Vec<_> = std::mem::take(&mut *HELD.lock().unwrap()).into_iter().collect();
+    if held.is_empty() { return; }
+    let app = app.clone();
+    // One after another: a copy coming back reserves the project's workspace.
+    tauri::async_runtime::spawn(async move {
+        for (chat, asked) in held {
+            if let Err(e) = copy_back_as(&app, &chat, Some(asked)).await { log::add(format!("copies: waiting changes did not come back yet ({e})")); }
+        }
+    });
+}
+
+pub(crate) struct Writes {
+    _files: tokio::sync::MutexGuard<'static, ()>,
+    targets: Vec<PathBuf>,
+}
+
+impl Writes {
+    /// Only a successful call gets here, before the next writer takes FILES.
+    pub(crate) fn done(self, turn: u64) {
+        if let Some(r) = RUN.lock().unwrap().iter_mut().flatten().find(|r| r.turn == turn) {
+            r.folder.changed.extend(self.targets);
+        }
+    }
+}
+
+/// FILES covers both the decision and the actual file write. Release it before
+/// waiting for another reply, or that reply could never finish its own edits.
+pub(crate) async fn route(a: &mut Admit, name: &str, args: &Value) -> Result<Option<Writes>, String> {
+    let paths = paths(name, args);
+    let early = name == "list_files" && args["own_copy"] == true;
+    let wide = match name {
+        "exec_command" => args["cmd"].as_str().is_none_or(crate::shell::approval::folder_wide),
+        "run_action" => a.action.as_ref().is_some_and(|(action, _)| crate::shell::approval::wide_action(action.preview())),
+        _ => false,
+    };
+    if paths.is_empty() && !early && !wide { return Ok(None); }
+    let turn = a.dest.turn;
+    let mut tried = false;
+    loop {
+        let files = tools::FILES.lock().await;
+        if Instant::now() >= a.deadline { return Err("The call expired before it could change anything. Try again.".into()); }
+        let (project, own, can_copy) = {
+            let mut runs = RUN.lock().unwrap();
+            let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop && r.sent.is_some()).ok_or(STOPPED)?;
+            recheck_hook_admission(r, a, name, args)?;
+            a.project.clone_from(&r.project);
+            (r.project_id.clone(), family(r).to_owned(), !r.harness && r.worker.is_none() && r.permission != Permission::Plan)
+        };
+        let context = tools::other_root(&project, name, args)?;
+        let root = context.as_deref().unwrap_or(&a.project);
+        let targets = paths.iter().map(|p| tools::resolve_at(root, Path::new(p), true).map(key)).collect::<Result<Vec<_>, _>>()?;
+        let conflict = RUN.lock().unwrap().iter().flatten().filter(|r| !r.harness && !r.snapshot && family(r) != own).find_map(|r| {
+            let file = targets.iter().position(|p| r.folder.changed.contains(p)).map(|i| paths[i]);
+            let folder = (wide || early) && (r.project == root || r.folder.changed.iter().any(|p| p.starts_with(key(root.to_owned()))));
+            file.or(folder.then_some("the folder")).map(|path| (r.turn, title(r), path))
+        });
+        let Some((other, who, path)) = conflict else {
+            return Ok((!paths.is_empty()).then_some(Writes { _files: files, targets }));
+        };
+        if !tried && can_copy && context.is_none() && store::chat_worktree(&own).is_none() && crate::api::settings().own_copies {
+            tried = true;
+            let _work = crate::update::project_work()?;
+            match copies::make(root, &store::folder()?, &project, &store::new_id()).await {
+                Ok(copy) => {
+                    let enter = || -> Result<(), String> {
+                        let mut runs = RUN.lock().unwrap();
+                        let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop && r.sent.is_some()).ok_or(STOPPED)?;
+                        if Instant::now() >= a.deadline { return Err("The call expired while making a copy. Try again.".into()); }
+                        recheck_hook_admission(r, a, name, args)?;
+                        store::set_copy(&own, Some(copy.clone()))?;
+                        r.project = PathBuf::from(&copy.path);
+                        r.folder.notice = Some(format!("Works in its own copy, because \"{who}\" is changing {path}."));
+                        Ok(())
+                    };
+                    if let Err(e) = enter() { ready::drop_folder(&copy).await; return Err(e); }
+                    a.project = copy.path.into();
+                    if let Some(app) = app() { crate::git::emit_chat(&app, &own); }
+                    notify();
+                    // Earlier claims stay in the project. No other chat shares this copy.
+                    return Ok((!paths.is_empty()).then_some(Writes { _files: files, targets: vec![] }));
+                }
+                Err(why) => log::add(format!("copies: none made, because {why}")),
+            }
+        }
+        if early { return Err("No separate copy is available. Continue here on different files.".into()); }
+        let _waiting = wait(turn, other, format!("Waits for \"{who}\" to finish with {path}."))?;
+        drop(files);
+        loop {
+            let signal = STOP_SIGNAL.notified();
+            tokio::pin!(signal);
+            signal.as_mut().enable();
+            if !turn_active(turn) { return Err(STOPPED.into()); }
+            if !RUN.lock().unwrap().iter().flatten().any(|r| r.turn == other) { break; }
+            tokio::time::timeout_at(a.deadline.into(), signal).await.map_err(|_| "Still waiting for the other chat. Call again later.")?;
+        }
+    }
+}
 
 /// What the next message tells Gemini about its folder, when that is another one than its conversation knows.
 pub(super) fn note(chat: Option<&store::Chat>, fresh: bool) -> Option<String> {
@@ -104,7 +261,7 @@ pub(super) async fn come_back(app: &AppHandle, chat: &str, reply: &str, ended_we
     // Its answer stands there already.
     let (blocks, segments) = store::read_chat(chat, |c| c.messages.last().map(|m| (m.blocks.clone(), json!(m.segments)))).flatten().unwrap_or_default();
     let _ = app.emit("chat", json!({ "chat": chat, "turn": turn, "done": false, "blocks": blocks, "segments": segments, "status": "Bringing its changes into the project…" }));
-    let (why, again) = match bring(chat, reply, &copy).await {
+    let (why, again) = match bring(chat, reply, &copy, &asked).await {
         Ok(None) => { crate::git::emit_chat(app, chat); return false; }
         Ok(Some(open)) => (open.why, ended_well && goes_back(chat, &open.said, asked)),
         Err(why) => (why, false),
@@ -125,7 +282,7 @@ fn goes_back(chat: &str, said: &str, asked: interaction::Config) -> bool {
 struct Open { why: String, said: String }
 
 const THEN: &str = "Then end your reply with the answer to the user's message.";
-async fn bring(chat: &str, reply: &str, copy: &ChatWorktree) -> Result<Option<Open>, String> {
+async fn bring(chat: &str, reply: &str, copy: &ChatWorktree, asked: &interaction::Config) -> Result<Option<Open>, String> {
     let _work = crate::update::project_work()?;
     if crate::shell::still_running(chat).is_some() { return Err("A command of this chat still runs in its copy.".into()); }
     if agents::working(chat) != (0, 0) { return Err("A subagent of this chat still works in its copy.".into()); }
@@ -137,6 +294,8 @@ async fn bring(chat: &str, reply: &str, copy: &ChatWorktree) -> Result<Option<Op
         Brought::Uncommitted(name) => return open(format!("Not all of them are committed on the branch {name}."), words::uncommitted(&name, THEN)),
         Brought::Marks(files) => return open(words::clash(&files), words::still_open(&files, THEN)),
         Brought::Clash(files) => return open(words::clash(&files), words::settle(&files, THEN)),
+        // Nothing for Gemini to do: they come back by themselves when that reply ends (`bring_held`).
+        Brought::Held(why) => { HELD.lock().unwrap().insert(chat.into(), asked.clone()); return Err(why); }
     };
     store::set_copy(chat, None)?;
     KEPT.lock().unwrap().remove(chat);
@@ -162,19 +321,22 @@ pub async fn chat_copy_back(app: AppHandle, webview: tauri::Webview, chat: Strin
     copy_back(&app, &chat).await
 }
 
-pub(crate) async fn copy_back(app: &AppHandle, chat: &str) -> Result<bool, String> {
+pub(crate) async fn copy_back(app: &AppHandle, chat: &str) -> Result<bool, String> { copy_back_as(app, chat, None).await }
+
+/// `asked`: how the reply was asked whose changes these are, when the app brings them back by itself.
+async fn copy_back_as(app: &AppHandle, chat: &str, asked: Option<interaction::Config>) -> Result<bool, String> {
     let (saved, copy) = at_rest(chat)?;
+    let asked = asked.unwrap_or_else(|| interaction::Config::of(None, None, saved.permission));
     let project = saved.project.clone();
     // No reply starts here meanwhile.
     let idle = reserve_workspace(&project, Some(chat))?;
     let reply = saved.messages.iter().rfind(|m| m.role == "gemini").map(|m| m.id.clone()).ok_or("Gemini never answered in this chat.")?;
-    let open = bring(chat, &reply, &copy).await;
+    let open = bring(chat, &reply, &copy, &asked).await;
     drop(idle);
     let result = match open {
         Ok(None) => Ok(false),
         Ok(Some(open)) => {
             KEPT.lock().unwrap().insert(chat.into(), open.why.clone());
-            let asked = interaction::Config::of(None, None, saved.permission);
             if goes_back(chat, &open.said, asked) { Ok(true) } else { Err(format!("{} Write to this chat, and Gemini settles that first.", open.why)) }
         }
         Err(e) => Err(e),

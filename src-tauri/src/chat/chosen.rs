@@ -1,5 +1,5 @@
 //! The mode a chat keeps as its own (`store::Chat::permission`): what the user chose there. A running turn
-//! has its own copy (`Run::chosen`), so a schedule or the local bridge can work in another mode without
+//! has its own copy (`Run::permission`), so a schedule or the local bridge can work in another mode without
 //! changing the chat's.
 use super::{store::Chat, Permission};
 

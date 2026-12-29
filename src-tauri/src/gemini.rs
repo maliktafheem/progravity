@@ -20,9 +20,12 @@ pub(crate) use recovery::recovery_listeners;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Page(u8);
 
-/// The most pages: the main page and three extra pages (subagents use up to `api::MAX_SUBAGENTS`).
-pub const PAGES: usize = crate::server::ENTRIES;
-const LABELS: [&str; PAGES] = ["gemini", "gemini2", "gemini3", "gemini4"];
+/// One identity per possible entry. Admission limits are independent of this ceiling.
+pub const PAGES: usize = crate::server::MAX_ENTRIES;
+const LABELS: [&str; PAGES] = [
+    "gemini", "gemini2", "gemini3", "gemini4", "gemini5", "gemini6", "gemini7", "gemini8",
+    "gemini9", "gemini10", "gemini11", "gemini12", "gemini13", "gemini14", "gemini15", "gemini16",
+];
 
 impl Page {
     pub const MAIN: Page = Page(0);

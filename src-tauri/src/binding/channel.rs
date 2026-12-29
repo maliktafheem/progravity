@@ -24,7 +24,7 @@ pub(crate) struct Record<'a> {
 /// Only an incomplete frame remains between callbacks.
 #[cfg(test)]
 pub(crate) struct Decoder {
-    titles: Arc<[String; crate::server::ENTRIES]>,
+    titles: Arc<[String; crate::server::MAX_ENTRIES]>,
     frame: Vec<u8>,
     length: Option<usize>,
     prefixed: bool,
@@ -35,7 +35,7 @@ pub(crate) struct Decoder {
 
 #[cfg(test)]
 impl Decoder {
-    pub fn new(titles: Arc<[String; crate::server::ENTRIES]>) -> Self {
+    pub fn new(titles: Arc<[String; crate::server::MAX_ENTRIES]>) -> Self {
         Self { titles, frame: Vec::new(), length: None, prefixed: false, depth: 0, quoted: false, escaped: false }
     }
 
@@ -376,7 +376,7 @@ pub(super) mod tests {
 
     #[test]
     fn only_the_calling_status_at_its_exact_path_can_authorize() {
-        let titles = std::array::from_fn::<_, { crate::server::ENTRIES }, _>(crate::server::name);
+        let titles = std::array::from_fn::<_, { crate::server::MAX_ENTRIES }, _>(crate::server::name);
         let calling = tool(0, 1);
         for extra in [
             part(7, &part(2, &tool(0, 5))),

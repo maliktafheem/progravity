@@ -6,7 +6,7 @@
 //!
 //! Like Codex's spawn_agent / wait_agent, the parent gets a handle at once and waits in calls
 //! that each end before Gemini's 60 s limit for a tool call. Like Gemini CLI and OpenCode's
-//! general agent, a subagent cannot start subagents: with one to three pages, a subagent waiting
+//! general agent, a subagent cannot start subagents: a subagent waiting
 //! for a queued child could hold the page that child needs.
 use crate::{chat::{self, NewTurn, Outcome, Permission, Pick, Refused, Worker}, log, store};
 use serde::{Deserialize, Serialize};
@@ -1563,6 +1563,12 @@ pub(crate) fn test_hold(parent: &str, paused: bool) -> Result<(), String> { orde
 
 #[cfg(test)]
 pub(crate) fn test_look(parent: &str, handle: &str) { order::look(parent, handle).unwrap() }
+
+/// Tests only: a job still counts as running.
+#[cfg(test)]
+pub(crate) fn test_any_running() -> bool {
+    JOBS.lock().unwrap().list.iter().any(|j| j.status == Status::Running)
+}
 
 /// Tests only: a job as it stands now.
 #[cfg(test)]

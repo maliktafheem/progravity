@@ -85,7 +85,7 @@ pub(crate) fn hand_over(chat: &str, copy: &ChatWorktree) -> Result<(), String> {
 /// Delete the copies of jobs that will not start.
 pub(super) fn tidy() {
     let known: BTreeMap<String, bool> = JOBS.lock().unwrap().list.iter().map(|j| (j.id.clone(), j.status == Status::Queued)).collect();
-    ready::tidy(|id| chat::apart::is_key(id) || known.get(id).copied().unwrap_or_default());
+    ready::tidy(|id| known.get(id).copied().unwrap_or_default());
 }
 
 /// When the app starts: copies that no chat has.
@@ -162,6 +162,8 @@ async fn bring(job: &str, chat: &str, reply: &str, copy: ChatWorktree) -> Result
         Brought::Uncommitted(name) => return Ok(Some(uncommitted(&name, THEN))),
         Brought::Marks(files) => return Ok(Some(still_open(&files, THEN))),
         Brought::Clash(files) => { with(job, |_| {}); return Ok(Some(settle(&files, THEN))); }
+        // Only a chat's own changes wait for another chat (incoming::bring).
+        Brought::Held(why) => return Err(why),
     };
     store::set_copy(chat, None)?;
     with(job, |f| *f = fate);

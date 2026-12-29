@@ -87,6 +87,8 @@ pub async fn call_admitted(mut a: crate::chat::Admit, name: &str, args: &Value) 
             result = crate::mcp_client::call(&info.project_id, &a.project, name, args, a.deadline) => result,
         };
     }
+    let before = a.project.clone();
+    let writes = crate::chat::apart::route(&mut a, name, args).await?;
     if let Some((prepared, approval)) = a.action.take() {
         context_argument(name, args)?;
         return DEADLINE.scope(a.deadline, async {
@@ -94,8 +96,12 @@ pub async fn call_admitted(mut a: crate::chat::Admit, name: &str, args: &Value) 
             crate::shell::run_action(prepared, approval, a, wait).await
         }).await;
     }
-    let run = REPLY.scope(a.dest.msg, call_in(a.dest.chat, a.project, a.deadline, name, args));
-    match a.replaces { Some(version) => PENDING_WRITE.scope(version, run).await, None => run.await }
+    let turn = a.dest.turn;
+    let run = REPLY.scope(a.dest.msg, call_unlocked(a.dest.chat, a.project.clone(), a.deadline, name, args));
+    let mut result = match a.replaces { Some(version) => PENDING_WRITE.scope(version, run).await, None => run.await }?;
+    if let Some(writes) = writes { writes.done(turn); }
+    if before != a.project { result["workspace"] = json!("You now work in your own copy. Use relative paths. Changes return automatically at reply end."); }
+    Ok(result)
 }
 
 /// Run a tool for the reply that asked for it, also after that reply has ended (chat/late.rs).
@@ -105,6 +111,11 @@ pub(crate) async fn call_for(dest: &crate::chat::Dest, root: PathBuf, deadline: 
 
 /// Run a tool for `owner` in its canonical project folder, answering before `deadline`.
 pub async fn call_in(owner: String, root: PathBuf, deadline: std::time::Instant, name: &str, args: &Value) -> Result<Value, String> {
+    let _files = if crate::chat::apart::paths(name, args).is_empty() { None } else { Some(FILES.lock().await) };
+    call_unlocked(owner, root, deadline, name, args).await
+}
+
+async fn call_unlocked(owner: String, root: PathBuf, deadline: std::time::Instant, name: &str, args: &Value) -> Result<Value, String> {
     let context = context_argument(name, args)?;
     arguments::check(name, args)?;
     if name == "view_media" {
@@ -1152,7 +1163,8 @@ fn build_list() -> Value {
             "name": "list_files",
             "title": "List project folder",
             "description": "List files and folders. path is relative to the project root (default: root). depth 2 to 4 also lists subfolders in the same call (default 1); depth 3 shows a project's layout at once. Up to 1000 entries.",
-            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "depth": { "type": "integer", "minimum": 1, "maximum": 4 } } },
+            "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "depth": { "type": "integer", "minimum": 1, "maximum": 4 },
+                "own_copy": { "type": "boolean", "description": "When sharing the project with another chat, work in a separate copy before making conflicting changes." } } },
             "annotations": ro
         },
         {
@@ -1605,7 +1617,7 @@ fn invalidate_checks() -> Result<(), String> {
 }
 
 async fn call(name: &str, args: &Value) -> Result<Value, String> {
-    let _files = if matches!(name, "read_file" | "edit_file" | "edit_many_files" | "write_file" | "delete_file" | "move_file" | "save_image" | "save_report") { Some(FILES.lock().await) } else { None };
+    let _files = if matches!(name, "read_file" | "save_image" | "save_report") { Some(FILES.lock().await) } else { None };
     let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match name {
         "list_context_folders" => {

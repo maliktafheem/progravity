@@ -233,6 +233,18 @@ async fn a_silent_reply_that_google_did_not_stop_is_left_with_a_summary() {
     assert_eq!(sim.deleted(), ["c_5c0ffee1"], "the chat's own conversation is kept");
 }
 
+/// Live 2026-12-28: a summary that opened new conversations went unanswered three times, and Google had kept it.
+#[tokio::test(start_paused = true)]
+async fn a_message_that_opened_a_conversation_is_asked_again_there() {
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![silence(CONV, REPLY), answer(CONV, "Hello.")]);
+    let chat = scene.send(None, "Remember ALPHA", Permission::Auto).await;
+    assert_eq!((reply_text(&chat).as_str(), sim.unused()), ("Hello.", 0));
+    let sends = sim.sends();
+    assert_eq!((sends[0].conversation.as_deref(), sends[1].conversation.as_deref()), (None, Some(format!("c_{CONV}").as_str())));
+    assert!(sends[1].prompt.contains("ALPHA") && sim.deleted().is_empty() && chat.previous_urls.is_empty());
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_message_google_never_answers_ends_after_the_last_try_and_stays_in_its_conversation() {
     let scene = Scene::new().await;
@@ -453,20 +465,20 @@ async fn recovery_hands_back_tool_results_through_a_second_stall() {
             d.chunk(&[frame().tool(0, &title, 4)]),
             Ev::Wait(Duration::from_secs(250)),
         ]),
-        Reply::Stream(vec![Downlink::new().chunk(&[Frame::of("5c0ffee1", REPLY2)]), Ev::Wait(Duration::from_secs(250))]),
-        answer("5c0ffee2", "It says first line."),
+        Reply::Stream(vec![Downlink::new().chunk(&[Frame::of(CONV, REPLY2)]), Ev::Wait(Duration::from_secs(250))]),
+        answer(CONV, "It says first line."),
     ]);
     let chat = scene.send(None, "Read notes", Permission::Auto).await;
     let sends = sim.sends();
     assert_eq!((sends.len(), reply_text(&chat).as_str()), (3, "It says first line."));
     for again in &sends[1..] {
-        assert_eq!(again.conversation, None);
+        assert_eq!(again.conversation.as_deref(), Some(format!("c_{CONV}").as_str()), "the conversation Google opened");
         assert_eq!(again.prompt.matches("first line").count(), 1, "{}", again.prompt);
     }
     assert_eq!(sim.calls().len(), 1);
     assert_eq!(chat.messages.last().unwrap().tools.len(), 1);
     until("Google stopped it", || sim.aborted().len() == 2).await;
-    assert_eq!(sim.deleted(), [format!("c_{CONV}"), "c_5c0ffee1".into()], "the answer has what they had");
+    assert!(sim.deleted().is_empty() && chat.previous_urls.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -1242,7 +1254,7 @@ async fn a_message_queued_during_the_snapshot_waits_for_the_notes() {
 async fn a_subagent_runs_on_its_own_worker_page() {
     let scene = Scene::new().await;
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
-    let _relay = crate::server::test_relay(&state, 1);
+    let _relay = [0,1].map(|i| crate::server::test_relay(&state, i));
     let worker_title = entry_title(&scene, 1);
     let mut d = Downlink::new();
     let sim = Sim::install(vec![
@@ -1354,8 +1366,10 @@ async fn until(what: &str, mut ok: impl FnMut() -> bool) {
 }
 
 /// No turn holds a page any more (a turn the queue started runs in the background).
+/// No reply runs, and every subagent whose reply ended has heard how (that comes just after the run ends).
 fn idle() -> bool {
-    RUN.lock().unwrap().iter().all(Option::is_none)
+    let runs = RUN.lock().unwrap().iter().all(Option::is_none);
+    runs && !agents::test_any_running()
 }
 
 /// The queue runner `chat::init` starts, for one scenario, with the engine reading as connected.
@@ -3179,7 +3193,7 @@ async fn subagents_wait_at_the_usage_limit_and_run_after_the_reset() {
     let _quiet = crate::api::test_settings(|s| s.wake_chats = false); // no report of their own
     interaction::TEST_RESET_MARGIN.store(300, Ordering::Relaxed);
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
-    let _relay = crate::server::test_relay(&state, 1);
+    let _relay = [0,1].map(|i| crate::server::test_relay(&state, i));
     let sim = Sim::install(vec![answer(CONV, "I'll ask two subagents."), answer("5c0ffee7", LIMIT_TEXT), answer("5c0ffee8", "One."), answer("5c0ffee9", "Two.")]);
     let parent = scene.send(None, "Use two subagents", Permission::Auto).await;
     let runner = QueueRunner::start(&scene);
@@ -3212,7 +3226,7 @@ async fn a_waiting_message_goes_before_the_next_queued_subagent() {
     let scene = Scene::new().await;
     let _quiet = crate::api::test_settings(|s| s.wake_chats = false); // no report of their own
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
-    let _relay = crate::server::test_relay(&state, 1);
+    let _relay = [0,1].map(|i| crate::server::test_relay(&state, i));
     let sim = Sim::install(vec![answer(CONV, "I'll ask two subagents."), gated("5c0ffee8", REPLY, "job", "One."),
         answer(CONV, "Here I am."), answer("5c0ffee9", "Two.")]);
     let parent = scene.send(None, "Use two subagents", Permission::Auto).await;
@@ -3241,7 +3255,7 @@ async fn stop_on_the_main_reply_says_that_subagents_still_work() {
     use tauri::Listener;
     let scene = Scene::new().await;
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
-    let _relay = crate::server::test_relay(&state, 1);
+    let _relay = [0,1,2].map(|i| crate::server::test_relay(&state, i));
     let sim = Sim::install(vec![gated(CONV, REPLY, "main", "Never seen."), gated("5c0ffee8", REPLY, "job", "Never seen.")]);
     let started = scene.start(None, "Use a subagent", Permission::Auto);
     let (id, turn_id) = (started.chat.clone(), started.turn);
@@ -3290,7 +3304,7 @@ impl Delegated {
         let state = scene.app.state::<crate::server::Shared>().inner().clone();
         let replies = replies(&scene);
         let pages = replies.len().max(2);
-        let _relays = (1..=pages).map(|entry| crate::server::test_relay(&state, entry)).collect();
+        let _relays = (0..=pages).map(|entry| crate::server::test_relay(&state, entry)).collect();
         let _settings = Box::new(crate::api::test_settings(move |s| (s.subagents, s.wake_chats) = (pages as _, reports)));
         let sim = Sim::install(vec![answer(CONV, "I'll ask subagents.")]);
         let chat = scene.send(None, "Use subagents", mode).await.id;
@@ -3381,25 +3395,12 @@ async fn a_message_goes_out_beside_the_chats_own_subagents() {
     d.end().await;
 }
 
-/// Everything else waits for them as before, in the queue's order: another chat's message, one in another
-/// mode, one that the app sends by itself, a schedule's run. The message that waits first goes beside them
-/// as soon as nothing but its own chat's subagents runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn only_the_chats_own_message_in_their_mode_goes_beside_subagents() {
+async fn a_message_runs_beside_subagents_but_an_automatic_goal_waits() {
     let d = Delegated::new(Permission::Auto, |_| vec![gated("5c0ffee8", REPLY, "one", "One.")]).await;
     let agents = |d: &Delegated| json!({ "chat": d.chat, "permission": "auto" }) == interaction::queue_snapshot()["agents"];
     assert!(agents(&d), "the message box can say that a message goes out now: {}", interaction::queue_snapshot());
-    let other = start_turn(&d.scene.app, d.scene.turn(None, "Another chat", Permission::Auto), Pick::User).map(|s| s.chat);
-    assert!(matches!(&other, Err(Refused::Wait(why)) if why.contains("another chat")), "{other:?}");
-
-    let other_parent = store::start_turn(None, &[], None, &d.scene.project, "Other", Default::default(), None).unwrap();
-    let mut foreign = d.scene.turn(None, "Foreign worker", Permission::Auto);
-    foreign.worker = Some(Worker { job: "other/agent-1".into(), handle: "agent-1".into(), parent: other_parent, tools: None, said: 0, copy: None });
-    let other = start_turn(&d.scene.app, foreign, Pick::Worker(3)).map(|s| s.chat);
-    assert!(matches!(&other, Err(Refused::Wait(why)) if why.contains("another chat")), "{other:?}");
-
-    let waits = [d.message(None, "Another chat", Permission::Auto, false), d.message(Some(&d.chat), "Plan it", Permission::Plan, false),
-        d.message(Some(&d.chat), "Next step of a goal", Permission::Auto, true)];
+    let waits = [d.message(Some(&d.chat), "Next step of a goal", Permission::Auto, true)];
     let schedule = interaction::enqueue_with_title(&d.scene.app, d.scene.turn(Some(&d.chat), "Every day", Permission::Auto), vec![], &mut RUN.lock().unwrap(),
         None, Some(interaction::BackgroundOrigin::Schedule("daily".into())), false).unwrap();
     for item in waits.iter().chain([&schedule]) {
@@ -3706,7 +3707,7 @@ async fn a_note_for_every_project_is_saved_only_after_the_user_allows_it() {
 async fn a_subagents_note_for_every_project_asks_in_the_parent_chat() {
     let scene = Scene::new().await;
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
-    let _relay = crate::server::test_relay(&state, 1);
+    let _relay = [0,1].map(|i| crate::server::test_relay(&state, i));
     let text = format!("From a subagent {}", store::new_id());
     let args = json!({ "scope": "global", "text": text });
     let title = entry_title(&scene, 1);
@@ -3873,7 +3874,6 @@ async fn first_uses_ask_in_auto_only_and_rules_go_before() {
     // Held in Ask first: that card names no first use, and an Allow there is for this call only.
     let turn = run.turn;
     run.permission = Permission::Ask;
-    run.chosen = Permission::Ask;
     RUN.lock().unwrap()[0] = Some(run);
     let call = || { let args = args.clone(); tokio::spawn(async move { authorize("exec_command", &args, Instant::now()).await.map(|_| ()) }) };
     let held = call();
@@ -4047,11 +4047,6 @@ async fn a_mode_chosen_during_a_reply_stays_with_its_chat() {
     turn.await.unwrap();
     assert_eq!(own_mode(&id), Some(Permission::Auto));
 
-    // Another chat's message meanwhile: one mode at a time, and the refusal names the running one.
-    let running = scene.start(Some(&id), "Again", Permission::Auto);
-    let refused = start_turn(&scene.app, scene.turn(None, "Elsewhere", Permission::Ask), Pick::User).err();
-    assert_eq!(refused, Some(Refused::Wait("Waiting: Another chat is running in Auto. Use the same mode, or wait for it.".into())));
-    drop(running);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4112,7 +4107,7 @@ async fn a_subagents_unclear_delivery_does_not_shut_the_queue() {
     let scene = Scene::new().await;
     let _quiet = crate::api::test_settings(|s| s.wake_chats = false); // no report of their own
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
-    let _relay = crate::server::test_relay(&state, 1);
+    let _relay = [0,1].map(|i| crate::server::test_relay(&state, i));
     let sim = Sim::install(vec![answer(CONV, "I'll ask a subagent."), Reply::Stream(vec![Ev::Fail("the page dropped the stream".into())]), answer("5c0ffee4", "Hi.")]);
     let parent = scene.send(None, "Use a subagent", Permission::Auto).await;
     let runner = QueueRunner::start(&scene);
@@ -4138,7 +4133,7 @@ async fn a_subagents_unclear_delivery_does_not_shut_the_queue() {
 async fn stopping_a_subagent_early_does_not_shut_the_queue() {
     let scene = Scene::new().await;
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
-    let _relay = crate::server::test_relay(&state, 1);
+    let _relay = [0,1].map(|i| crate::server::test_relay(&state, i));
     let mut d = Downlink::new();
     let late = Reply::Stream(vec![Ev::Gate("job"), d.chunk(&[Frame::of("5c0ffee8", REPLY).model(sim::MODEL).text("Late.").token("t").done()])]);
     let sim = Sim::install(vec![answer(CONV, "I'll ask a subagent."), late]);

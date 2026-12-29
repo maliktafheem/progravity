@@ -912,6 +912,7 @@ pub(crate) struct Checking(Arc<Session>);
 pub(crate) struct Ended {
     pub check: String,
     pub unverified: Option<String>,
+    pub unrelated: bool,
     /// Not by itself, nor at its time limit.
     pub stopped: bool,
     /// Empty when it passed.
@@ -936,10 +937,12 @@ impl Checking {
             done.await;
         }
         let scrub = action_scrub(&s.project);
-        let (whole, tail, exit, reason, recorded) = {
+        let (mut whole, mut tail, exit, reason, recorded) = {
             let state = s.state.lock().unwrap();
             (state.output.recall(&scrub), recent_lines(&state.output, Some(&scrub), true), state.finished.as_ref().and_then(|f| f.exit_code), state.stop_reason, state.finished.as_ref().and_then(|f| f.check.clone()))
         };
+        let shared = crate::chat::autocheck::own_output(&s.owner, &mut whole);
+        if shared { crate::chat::autocheck::own_output(&s.owner, &mut tail); }
         let how = match (reason, exit) {
             (Some(StopReason::Timeout), _) => format!("it was stopped after {}, its time limit", ran(s.started.elapsed())),
             (_, Some(0)) => String::new(),
@@ -954,7 +957,7 @@ impl Checking {
             Some(Err(_)) | None => Some("the result could not be saved".into()),
             _ => None,
         };
-        Ended { unverified, check: s.check_id.clone().unwrap_or_default(), stopped: reason.is_some_and(|r| r != StopReason::Timeout), how, tail, recall }
+        Ended { unverified, unrelated: shared && whole.is_empty(), check: s.check_id.clone().unwrap_or_default(), stopped: reason.is_some_and(|r| r != StopReason::Timeout), how, tail, recall }
     }
 }
 
@@ -1113,6 +1116,7 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
                     .then(|| "Windows could not report the command's exit status.".into()),
             }
         };
+        if session.turn.is_none() { crate::chat::autocheck::own_output(&session.owner, &mut finished.output_tail); }
         let current = if finished.stop_reason == checks::StopReason::Exited
             && matches!(check.workspace, checks::Workspace::Git { .. })
         {
@@ -1464,6 +1468,9 @@ pub(crate) struct ScriptOutput {
     pub truncated: bool,
 }
 
+/// How long a script cut off at its deadline may take to end once its job is closed.
+const SCRIPT_GRACE: Duration = Duration::from_secs(5);
+
 pub(crate) async fn capture_script(
     cmd: &str, root: &Path, data: Vec<u8>, deadline: std::time::Instant, limit: usize,
 ) -> Result<ScriptOutput, String> {
@@ -1501,14 +1508,24 @@ pub(crate) async fn capture_script(
     let exit = tokio::time::timeout_at(deadline.into(), &mut wait).await;
     // Descendants can hold a pipe after the shell exits. Closing the job ends those too.
     drop(job);
+    // Another process can keep a pipe open, or the process can take long to end (a test hung here twice on
+    // 2026-12-29): never wait for that past a short grace. The blocking reads end when the pipes close.
+    let grace = || tokio::time::Instant::now() + SCRIPT_GRACE;
     let exit_code = match exit {
         Ok(Ok(Ok(code))) => Some(code),
         Ok(_) => return Err("Could not read the local shell exit code.".into()),
-        Err(_) => { let _ = wait.await; None }
+        Err(_) => { let _ = tokio::time::timeout_at(grace(), wait).await; None }
     };
-    let _ = writer.await;
-    let (stdout, a) = stdout.await.ok().and_then(Result::ok).ok_or("Could not read local shell output.")?;
-    let (stderr, b) = stderr.await.ok().and_then(Result::ok).ok_or("Could not read local shell errors.")?;
+    let until = grace();
+    let _ = tokio::time::timeout_at(until, writer).await;
+    let (stdout, stderr) = (tokio::time::timeout_at(until, stdout).await, tokio::time::timeout_at(until, stderr).await);
+    let ((stdout, a), (stderr, b)) = match (stdout, stderr) {
+        (Ok(Ok(Ok(out))), Ok(Ok(Ok(err)))) => (out, err),
+        // Cut off at its deadline and not ended yet: what it said is lost with it.
+        _ if exit_code.is_none() => return Ok(timeout()),
+        (Ok(Ok(Ok(_))), _) => return Err("Could not read local shell errors.".into()),
+        _ => return Err("Could not read local shell output.".into()),
+    };
     let scrub = private_output(root);
     let bound = |text: String| {
         let mut text = scrub(&text);

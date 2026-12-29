@@ -307,7 +307,7 @@ pub async fn prepare(engine: &Arc<Engine>, app: &AppHandle, entry: usize) -> Res
     step(engine, app, "open_connectors", &json!({}), None).await?;
     let cleanup = entry == 0 && state.lock().unwrap().saved.remove_legacy_cards;
     if cleanup {
-        for i in 0..crate::server::ENTRIES { remove_title(engine, app, &crate::server::legacy_title(i)).await?; }
+        for i in 0..crate::server::BASE_ENTRIES { remove_title(engine, app, &crate::server::legacy_title(i)).await?; }
         state.lock().unwrap().update_saved(|saved| saved.remove_legacy_cards = false)
             .map_err(|e| Reason::saved_state(&e))?;
     }

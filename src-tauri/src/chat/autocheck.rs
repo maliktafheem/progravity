@@ -51,6 +51,8 @@ pub struct Checked {
 struct Work {
     /// Gemini changed files since the check last ran to its end.
     dirty: bool,
+    files: BTreeSet<String>,
+    shared: bool,
     run: Option<Running>,
 }
 
@@ -71,8 +73,13 @@ static WORK: Mutex<BTreeMap<String, Work>> = Mutex::new(BTreeMap::new());
 /// A reply of the chat, or of one of its subagents, ended with these steps.
 pub(super) fn worked(chat: &str, steps: &[Value]) {
     let picked = || store::chat_project(chat).and_then(|id| store::project(&id)).is_some_and(|p| p.auto_check.is_some());
-    if steps.iter().any(|s| s["ok"] == true && matches!(s["name"].as_str(), Some("edit_file" | "write_file"))) && picked() {
-        WORK.lock().unwrap().entry(chat.into()).or_default().dirty = true;
+    let files: Vec<_> = steps.iter().filter(|s| s["ok"] == true && s["args"]["context_folder"].is_null())
+        .flat_map(|s| apart::paths(s["name"].as_str().unwrap_or_default(), &s["args"])).map(normal).collect();
+    if !files.is_empty() && picked() {
+        let mut work = WORK.lock().unwrap();
+        let w = work.entry(chat.into()).or_default();
+        w.dirty = true;
+        w.files.extend(files);
     }
 }
 
@@ -85,16 +92,53 @@ pub(super) fn due(chat: &str, reply: &str) -> Option<Due> {
     let asked = RUN.lock().unwrap().iter().flatten().find(|r| r.chat == chat && !r.stop && !r.harness && !r.snapshot
         && r.worker.is_none() && r.permission != Permission::Plan).map(Config::from)?;
     if !WORK.lock().unwrap().get(chat).is_some_and(|w| w.dirty && w.run.is_none()) { return None; }
-    // It would check the other one's half done work with it. The next reply is checked.
-    if apart::shares_folder(chat) { return None; }
+    let shared = apart::shares_folder(chat);
     let c = store::chat(chat)?;
     let project = store::project(&c.project)?;
     let name = project.auto_check?;
     if c.input.has_pending() || shell::background_chats().contains(chat) || shell::news().contains_key(chat) { return None; }
-    *WORK.lock().unwrap().entry(chat.into()).or_default() = Work { dirty: false,
-        run: Some(Running { project: project.id, name: name.clone(), reply: reply.into(), session: None, over: false, goal: false }) };
+    {
+        let mut work = WORK.lock().unwrap();
+        let w = work.get_mut(chat)?;
+        w.shared = shared;
+        w.dirty = false;
+        w.run = Some(Running { project: project.id, name: name.clone(), reply: reply.into(), session: None, over: false, goal: false });
+    }
     save(chat, reply, Checked { name: name.clone(), state: State::Running, id: None, why: String::new(), fix: None, fingerprint: None });
     Some(Due { chat: chat.into(), reply: reply.into(), name, asked })
+}
+
+fn normal(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    let path = path.trim_start_matches("./");
+    if cfg!(windows) { path.to_lowercase() } else { path.to_owned() }
+}
+
+/// Shared checks still report the real exit status. Only diagnostics naming
+/// our paths may be shown or sent back for a repair.
+pub(crate) fn own_output(chat: &str, output: &mut String) -> bool {
+    let shared = apart::shares_folder(chat);
+    let work = WORK.lock().unwrap();
+    let Some(w) = work.get(chat).filter(|w| (shared || w.shared) && w.run.as_ref().is_some_and(|r| !r.goal)) else { return false };
+    *output = output.lines().filter(|line| {
+        let line = normal(line);
+        w.files.iter().any(|file| !file.is_empty() && line.match_indices(file).any(|(at, _)| {
+            let boundary = |c: char| !c.is_alphanumeric() && !"._-/".contains(c);
+            line[..at].chars().next_back().is_none_or(boundary) && line[at+file.len()..].chars().next().is_none_or(boundary)
+        }))
+    }).collect::<Vec<_>>().join("\n");
+    true
+}
+
+#[test]
+fn shared_diagnostics_name_the_exact_file() {
+    let chat = "diagnostic-filter";
+    WORK.lock().unwrap().insert(chat.into(), Work { shared: true, files: BTreeSet::from(["src/a.rs".into()]),
+        run: Some(Running { project: String::new(), name: String::new(), reply: String::new(), session: None, over: false, goal: false }), ..Default::default() });
+    let mut text = "src/a.rs:4: error\nsrc/a.rs.bak:3\nsrc/b.rs:1\nother/src/a.rs\nsrc\\a.rs(5): error".to_owned();
+    assert!(own_output(chat, &mut text));
+    forget(chat);
+    assert_eq!(text, "src/a.rs:4: error\nsrc\\a.rs(5): error");
 }
 
 /// The chats whose check runs or is about to: more may come of it by itself.
@@ -153,13 +197,17 @@ async fn result(chat: &str, reply: &str, name: &str) -> (Checked, Option<shell::
         // It says nothing about the files as they are now.
         End::Over(shell::Ended { unverified: Some(why), check, .. }) => (checked(State::Stopped, why, Some(check)), None, false),
         End::Over(end) if end.how.is_empty() => (checked(State::Passed, String::new(), Some(end.check)), None, false),
+        End::Over(end) if end.unrelated => (checked(State::Failed, "No diagnostic named a file changed by this chat.".into(), Some(end.check)), None, false),
         End::Over(end) => (checked(State::Failed, end.how.clone(), Some(end.check.clone())), Some(end), false),
     }
 }
 
 /// `dirty`: the next reply is checked, whatever it does.
 fn ended(chat: &str, dirty: bool) {
-    if let Some(work) = WORK.lock().unwrap().get_mut(chat) { (work.run, work.dirty) = (None, work.dirty || dirty); }
+    if let Some(work) = WORK.lock().unwrap().get_mut(chat) {
+        (work.run, work.dirty) = (None, work.dirty || dirty);
+        if !work.dirty { work.files.clear(); }
+    }
 }
 
 pub(super) async fn run(app: AppHandle, due: Due) {

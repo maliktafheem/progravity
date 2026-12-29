@@ -11,16 +11,19 @@ type Queue = Pick<QueueSnapshot, 'items' | 'paused' | 'held_until' | 'agents' | 
  *  works, a reply runs, or the queue is in front of it anyway). */
 export function besideAgents(queue: Queue, chat: string | null, perm: Perm): 'now' | 'mode' | 'other' | null {
   if (!queue?.agents || queue.items.length || queue.held_until) return null;
-  // Where several chats may work at once, another chat's subagents hold nothing up.
-  if (queue.holds && queue.agents.chat !== chat) return null;
+  // Several chats work at once, each in its own mode: another chat's subagents hold nothing up, and
+  // a message to their own chat goes out beside them in any mode (they keep the stricter one).
+  if (queue.holds) return queue.agents.chat === chat ? 'now' : null;
   return queue.agents.chat !== chat ? 'other' : queue.agents.permission === perm ? 'now' : 'mode';
 }
 
 /** Whether a message to the open chat waits for a reply of another chat, where one runs. Without several at once
- *  every reply does that; with them only one in another mode (the core has the last word, and says what it waits for). */
+ *  every reply does that; with them none does (the core has the last word, and says what it waits for). */
 export function waitsForReply(s: { queue: Queue; chat: string | null; running: string | null; turnPerm: Perm | null; others: Record<string, { turnPerm: Perm | null }> }, perm: Perm): boolean {
   if (s.running == null || s.running === s.chat) return false;
-  return !s.queue?.holds || [s, ...Object.values(s.others)].some(t => t.turnPerm != null && t.turnPerm !== perm);
+  // Each chat keeps its own mode beside the others; the core says if anything holds it up.
+  void perm;
+  return !s.queue?.holds;
 }
 
 /** What the line about the working subagents says about the next message (after the count), if anything. */

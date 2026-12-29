@@ -137,6 +137,13 @@ function Notifications() {
   );
 }
 
+/** The choices for subagents at once (up to `api::MAX_SUBAGENTS`), with a number the settings file has and no button. */
+export function subagentChoices(now: number) {
+  const values = [1, 2, 3, 5, 8, 15];
+  if (!values.includes(now)) values.push(now);
+  return values.sort((a, b) => a - b).map(v => ({ value: String(v), label: String(v) }));
+}
+
 /** Whether work that ends may start a reply (chat/wake.rs), and how many subagents work at once. */
 function OnItsOwn() {
   const { core, note } = useApp(useShallow(s => ({ core: s.core!, note: s.subagentNote })));
@@ -153,9 +160,9 @@ function OnItsOwn() {
         <Segmented label="Also after a reply" value={after == null ? 'end' : String(after)} items={items} onChange={v => void setAwakeAfter(v === 'end' ? null : Number(v))} />
       </Row>
       {core.subagentsAvailable && (
-        <Row label="Subagents at once" text="More at once is faster and uses your Gemini limit faster too.">
-          <Segmented label="Subagents at once" value={String(Math.min(core.settings.subagents ?? 1, 3)) as '1' | '2' | '3'} onChange={v => void setSubagents(Number(v))}
-            items={(['1', '2', '3'] as const).map(v => ({ value: v, label: v }))} />
+        <Row label="Subagents at once" text="More at once is faster and uses your Gemini limit faster too. Your own messages always go first.">
+          <Segmented label="Subagents at once" value={String(core.settings.subagents ?? 1)} onChange={v => void setSubagents(Number(v))}
+            items={subagentChoices(core.settings.subagents ?? 1)} />
         </Row>
       )}
       {core.subagentsAvailable && (

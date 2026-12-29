@@ -57,13 +57,13 @@ async fn a_command_waits_for_the_user_and_its_result_goes_on_the_chat() {
     a.sim.push(answer(CONV, "All tests pass."));
     a.click(true, None).unwrap();
     assert!(a.cards().is_empty() && late::answer(cards[0]["ask"]["id"].as_u64().unwrap(), true, None, false).is_none(), "a second click runs nothing");
-    until("the command runs", || crate::shell::running_for(&a.id)).await;
+    // The step has its answer before the command may end: a shell that starts fast would otherwise put the end in it.
+    let step = a.step().await;
     std::fs::write(a.scene.root.join("go"), "").unwrap();
     let chat = a.replied(4).await;
     let prompt = a.prompt(1);
     assert!(prompt.contains("Exit code 0.") && prompt.contains("3 tests pass"), "{prompt}");
     assert_eq!((chat.messages[2].wake.len(), reply_text(&chat).as_str()), (1, "All tests pass."));
-    let step = a.step().await;
     assert!(step["ok"] == true && step["summary"] == "still running", "{step}");
     assert!(chat.background.is_empty() && a.sim.sends().len() == 2);
 }

@@ -153,11 +153,11 @@ async fn google_reads_only_the_tool_lists_that_are_getting_old() {
     freshen_tools(&app, model).await.unwrap();
     assert!(sim.steps().is_empty(), "no entry is connected, so nothing is asked");
 
-    let _relays = [0, 1, 3].map(|i| crate::server::test_relay(&state, i));
-    (0..4).for_each(|i| ago(i, 301));
+    let _relays = [0, 1, 3, 15].map(|i| crate::server::test_relay(&state, i));
+    (0..16).for_each(|i| ago(i, 301));
     ago(1, 290);
     freshen_tools(&app, model).await.unwrap();
-    assert_eq!(sim.warmed(), [[0, 3]], "entry 2 is fresh and entry 3 is not connected");
+    assert_eq!(sim.warmed(), [[0, 3, 15]], "entry 2 is fresh and entry 3 is not connected");
     assert!(!tools_stale(&app));
     freshen_tools(&app, model).await.unwrap();
     assert_eq!(sim.warmed().len(), 1, "all are fresh now");

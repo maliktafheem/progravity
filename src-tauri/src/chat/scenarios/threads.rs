@@ -226,6 +226,9 @@ async fn one_does_not_start_without_the_work_it_builds_on() {
     agents::test_interrupt(&d.jobs[0]);
     agents::test_requeue(&second);
     until("the first one stopped", idle).await;
+    // Its stopped turn reports last: Continue before that would be overwritten, which the app never sees, since there
+    // the interrupt comes only at a start, with nothing running.
+    until("its stop is recorded", || !agents::test_job(&d.jobs[0]).unwrap().error.unwrap_or_default().starts_with("The app closed")).await;
     until("it still waits", || agents::test_waiting(&second).is_some_and(|w| w == "Starts after First task, which did not finish.")).await;
     d.sim.push(gated(ONE, REPLY2, "one", "One."));
     agents::test_go_on(&d.chat, "agent-1").unwrap();

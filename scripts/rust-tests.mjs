@@ -10,6 +10,8 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const FEW = 12;
+/** No batch takes this long unless a test in it hangs. */
+const HUNG = 5 * 60_000;
 
 /** The names in a test program's `--list --format terse`. */
 export const testNames = (list, ignored = new Set()) => list.split(/\r?\n/).filter(line => line.endsWith(': test'))
@@ -38,7 +40,9 @@ export async function rustTests(tauriDir, features = []) {
   const work = async () => {
     for (let part; (part = tests.shift());) {
       const { program, names } = part;
-      await run(program, ['--exact', ...names], options).catch(error => {
+      await run(program, ['--exact', ...names], { ...options, timeout: HUNG }).catch(error => {
+        // A batch that hangs is stopped, and libtest has named the test that runs too long.
+        if (error.killed) console.error(`Stopped a batch after ${HUNG / 1000} s:\n${(error.stdout ?? '').split(/\r?\n/).filter(line => line.includes('has been running')).join('\n')}`);
         const failed = failedTests(error.stdout ?? '');
         for (const name of failed.length ? failed : names) suspects.push({ program, name });
       });
@@ -47,7 +51,7 @@ export async function rustTests(tauriDir, features = []) {
   await Promise.all(Array.from({ length: Math.min(8, Math.max(1, availableParallelism() >> 1)) }, work));
   const failed = [];
   for (const { program, name } of suspects) {
-    try { await run(program, ['--exact', name], options); console.log(`${name} failed beside others and passed alone.`); }
+    try { await run(program, ['--exact', name], { ...options, timeout: HUNG }); console.log(`${name} failed beside others and passed alone.`); }
     catch (error) { failed.push(name); console.error(error.stdout || error.message); }
   }
   console.log(`${count - failed.length} of ${count} Rust tests passed in ${Math.round((Date.now() - started) / 1000)} s. ${skipped} ignored.`);

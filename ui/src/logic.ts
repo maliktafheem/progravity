@@ -2004,6 +2004,8 @@ export function chatMark(c: ChatSummary, { waiting, running, others, step, queue
   const waits = !!queue?.items.some(q => q.chat === c.id);
   const why = queue?.holds?.[c.id];
   if (waits && queue!.paused) return m('hold', 'A message waits, paused', 'A message waits here until you press Continue');
+  // Changes that wait for another chat come back by themselves: nothing for the user to do.
+  if (c.copy?.why?.startsWith('Waits for ') && !waits) return m('todo', 'Its changes wait', c.copy.why.replace(/\.$/, ''));
   if (c.copy && !waits) return m('you', 'Its changes are not in the project', 'Its changes are still in its own copy of the project');
   if (c.unread && c.id !== open) return m('new', 'New reply', `Finished ${ago(c.updated, now)}`);
   return waits ? m('todo', 'A message waits its turn', queue!.held_until ? `A message goes out ${resetTime(queue!.held_until, now)}, when the usage limit resets` : why ? `A message waits: ${why[0].toLowerCase()}${why.slice(1).replace(/\.$/, '')}` : 'A message goes out when Gemini is free') : null;

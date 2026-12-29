@@ -63,6 +63,26 @@ pub async fn act(app: &AppHandle, action: &str, body: &Value) -> Result<Value, S
             let apps = crate::gemini::hollow::connectors(app, body["locale"].as_str()).await?;
             Ok(json!({ "connectors": apps }))
         }
+        "accounts" => serde_json::to_value(crate::accounts::snapshot(app)).map_err(|e| e.to_string()),
+        "account_switch" => {
+            crate::accounts::switch(app, body["id"].as_str().ok_or("missing id")?.to_string()).await?;
+            serde_json::to_value(crate::accounts::snapshot(app)).map_err(|e| e.to_string())
+        }
+        "hollow_delete" => {
+            crate::gemini::hollow::delete_conversation(app, body["path"].as_str().ok_or("missing path")?).await?;
+            Ok(json!({ "deleted": true }))
+        }
+        "entries_hold" => {
+            let n = body["count"].as_u64().ok_or("missing count")? as usize;
+            crate::server::HOLD.store(n, std::sync::atomic::Ordering::Relaxed);
+            crate::server::DEMAND.notify_one();
+            Ok(json!({ "held": n }))
+        }
+        "entries_state" => {
+            let state = app.state::<crate::server::Shared>();
+            let entries = state.lock().unwrap().entries_state();
+            Ok(json!({ "entries": entries }))
+        }
         "hollow_usage" => {
             crate::gemini::hollow::usage(app).await
         }

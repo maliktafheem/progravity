@@ -344,6 +344,21 @@ pub struct WebSocket {
     _session: Handle,
     read: Mutex<(mpsc::Receiver<ReadResult>, Vec<u8>)>,
     write: Mutex<mpsc::Receiver<Result<(), u32>>>,
+    /// Why `recv` last gave up, as a fixed word for the log.
+    ended: Mutex<&'static str>,
+}
+
+/// A WebSocket close code as a fixed word (RFC 6455, 7.4.1).
+fn close_kind(code: u16) -> &'static str {
+    match code {
+        1000 => "closed_normal",
+        1001 => "closed_going_away",
+        1006 => "closed_abnormal",
+        1011 => "closed_server_error",
+        1012 => "closed_restart",
+        1013 => "closed_try_later",
+        _ => "closed_other",
+    }
 }
 
 impl WebSocket {
@@ -385,7 +400,7 @@ impl WebSocket {
             let context = Box::into_raw(events);
             let ws = handle(WinHttpWebSocketCompleteUpgrade(req.0, Some(context as usize)), "upgrade");
             if ws.is_err() { drop(Box::from_raw(context)); }
-            Ok(WebSocket { relay_version, ws: Mutex::new(Some(ws?)), _conn: conn, _session: session, read: Mutex::new((read, vec![0u8; 64 << 10])), write: Mutex::new(write) })
+            Ok(WebSocket { relay_version, ws: Mutex::new(Some(ws?)), _conn: conn, _session: session, read: Mutex::new((read, vec![0u8; 64 << 10])), write: Mutex::new(write), ended: Mutex::new("unknown") })
         }
     }
 
@@ -400,29 +415,44 @@ impl WebSocket {
         if e == 0 { wait_write(&write) } else { Err(format!("send: {}", io_error(e))) }
     }
 
-    /// The next text message; None when the connection closed or was aborted.
+    /// The next text message; None when the connection closed or was aborted (`ended` says which).
     pub fn recv(&self) -> Option<String> {
+        let result = self.receive();
+        if let Err(why) = &result { *self.ended.lock().unwrap() = why; }
+        result.ok()
+    }
+
+    /// Why the last `recv` gave none.
+    pub fn ended(&self) -> &'static str { *self.ended.lock().unwrap() }
+
+    fn receive(&self) -> Result<String, &'static str> {
         let mut msg = Vec::new();
         let mut read_guard = self.read.lock().unwrap();
         let (read, buf) = &mut *read_guard;
         loop {
             let e = {
                 let ws = self.ws.lock().unwrap();
-                let ws = ws.as_ref()?;
+                let ws = ws.as_ref().ok_or("shut_down")?;
                 unsafe { WinHttpWebSocketReceive(ws.0, buf.as_mut_ptr().cast(), buf.len() as u32, std::ptr::null_mut(), std::ptr::null_mut()) }
             };
-            if e != 0 { return None; }
-            let result = read.recv().ok()?.ok()?;
+            if e != 0 { return Err("receive_refused"); }
+            let result = read.recv().map_err(|_| "shut_down")?.map_err(|_| "connection_lost")?;
             let n = result.dwBytesTransferred as usize;
-            if n > buf.len() || msg.len() + n > 13 << 20 { return None; }
+            if n > buf.len() || msg.len() + n > 13 << 20 { return Err("too_large"); }
             match result.eBufferType {
                 WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE => msg.extend_from_slice(&buf[..n]),
                 WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE => {
                     msg.extend_from_slice(&buf[..n]);
-                    return String::from_utf8(msg).ok();
+                    return String::from_utf8(msg).map_err(|_| "bad_text");
                 }
-                WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE => return None,
-                _ => return None,
+                WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE => {
+                    let ws = self.ws.lock().unwrap();
+                    let ws = ws.as_ref().ok_or("shut_down")?;
+                    let (mut code, mut used) = (0u16, 0u32);
+                    let e = unsafe { WinHttpWebSocketQueryCloseStatus(ws.0, &mut code, None, 0, &mut used) };
+                    return Err(if e == 0 { close_kind(code) } else { "closed_unknown" });
+                }
+                _ => return Err("binary"),
             }
         }
     }
@@ -759,6 +789,8 @@ mod unix_imp {
         pub fn recv(&self) -> Option<String> {
             self.rx.lock().unwrap().blocking_recv()
         }
+
+        pub fn ended(&self) -> &'static str { "closed" }
 
         pub fn shutdown(&self) {
             // `notify_one` keeps the wake-up if the thread is not waiting yet.

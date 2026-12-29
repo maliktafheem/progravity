@@ -739,6 +739,65 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+type RelaySlots = Arc<tokio::sync::Semaphore>;
+type RelayStatus = tokio::sync::watch::Receiver<Result<(), String>>;
+
+fn start_transport(app: &AppHandle, conn: &server::Shared, i: usize, r: &relay::Conf, slots: RelaySlots)
+    -> (tokio::task::JoinHandle<()>, RelayStatus)
+{
+    let (tx, up) = tokio::sync::watch::channel(Err(relay::CONNECTING.to_string()));
+    let tx = Arc::new(tx);
+    let mut g = conn.lock().unwrap();
+    if g.saved.entry(i).relay.as_ref().is_some_and(|saved| saved.secret == r.secret) {
+        g.live[i].origin = Some(r.origin.clone());
+        g.live[i].transport = Arc::downgrade(&tx);
+    }
+    let task = tokio::spawn(relay::keep(app.clone(), i, r.clone(), server::router(conn.clone(), i), tx, slots));
+    (task, up)
+}
+
+/// An extra Worker can be installed or updated while entry 1 serves its parent.
+/// Join its socket before reuse, an account switch or a shared relay update.
+async fn serve_extra(app: AppHandle, conn: server::Shared, i: usize, slots: RelaySlots,
+                     mut stop: tokio::sync::oneshot::Receiver<()>) {
+    let mut update = false;
+    loop {
+        let conf = conn.lock().unwrap().saved.entry(i).relay.clone();
+        let r = match conf {
+            Some(r) if !update => r,
+            _ => match relay::provision(&app, i).await {
+                Ok(r) => r,
+                Err(reason) => {
+                    report_connection_issue(&app, i, reason);
+                    conn.lock().unwrap().failed_extra(i, false);
+                    chat::interaction::wake_queue();
+                    agents::wake();
+                    return;
+                }
+            },
+        };
+        if stop.try_recv().is_ok() { return; }
+        let (transport, up) = start_transport(&app, &conn, i, &r, slots.clone());
+        let result = tokio::select! {
+            _ = &mut stop => Ok(()),
+            result = run_relay(&app, &conn, i, r, up) => result,
+        };
+        if transport.await.is_err() { log::add(format!("connection {}: transport stopped", i + 1)); }
+        match result {
+            Err(Reason::RelayOutdated) if !update => { update = true; continue; }
+            Err(reason) => {
+                let refused = reason == Reason::CustomAppRefused;
+                if !refused { report_connection_issue(&app, i, reason); }
+                conn.lock().unwrap().failed_extra(i, refused);
+                chat::interaction::wake_queue();
+                agents::wake();
+            }
+            Ok(()) => {}
+        }
+        return;
+    }
+}
+
 /// Local server on a random loopback port, then forever a public address in front of it and the
 /// custom-app entries in Gemini pointing at it: the stable address once it is set up (run_relay,
 /// one relay and one entry per Gemini page), else a quick tunnel for entry 1 only, where
@@ -761,78 +820,68 @@ async fn run_connection(app: &AppHandle, conn: server::Shared, mut changes: toki
     let mut recovered = gemini::recovery_changes();
     let mut retry = startup::retries(app, Step::Tools);
     let mut update_attempted = false;
-    let slots: [_; server::ENTRIES] = std::array::from_fn(|_| Arc::new(tokio::sync::Semaphore::new(relay::SLOTS)));
+    let mut slots: [Option<RelaySlots>; server::MAX_ENTRIES] = std::array::from_fn(|_| None);
+    let new_slots = || Arc::new(tokio::sync::Semaphore::new(relay::SLOTS));
     loop {
         recovered.borrow_and_update();
-        let (relays, update_pending) = {
-            let mut g = conn.lock().unwrap();
-            // Setup publishes the change under this same lock.
+        let (first, update_pending) = {
+            let g = conn.lock().unwrap();
             changed.borrow_and_update();
-            let relays: Vec<(usize, relay::Conf)> = (0..server::ENTRIES).filter_map(|i| Some((i, g.saved.entry(i).relay.clone()?))).collect();
-            for (i, r) in &relays { g.live[*i].origin = Some(r.origin.clone()); }
-            (relays, relay::update_pending(&g.saved))
+            (g.saved.entry(0).relay.clone(), relay::update_pending(&g.saved))
         };
-        // Entry 1's relay decides the mode; the other entries exist only next to it.
-        if relays.first().is_some_and(|(i, _)| *i == 0) {
-            let (mut transports, mut entries) = (vec![], vec![]);
-            for (i, r) in relays {
-                let (tx, up) = tokio::sync::watch::channel(Err(relay::CONNECTING.to_string()));
-                let tx = Arc::new(tx);
-                {
-                    let mut g = conn.lock().unwrap();
-                    if g.saved.entry(i).relay.as_ref().is_some_and(|saved| saved.secret == r.secret) {
-                        g.live[i].transport = Arc::downgrade(&tx);
-                    }
-                }
-                let task = tokio::spawn(relay::keep(app.clone(), i, r.clone(), server::router(conn.clone(), i), tx, slots[i].clone()));
-                transports.push((i, task));
-                entries.push((i, r, up));
-            }
-            let mut entries = entries.into_iter();
-            let (_, first, up) = entries.next().expect("entry 1");
-            // The other entries' trouble is their own: logged, never the app's connection status,
-            // except RelayOutdated which triggers the shared worker update.
-            let other_outdated = Arc::new(tokio::sync::Notify::new());
-            let others: Vec<_> = entries.map(|(i, r, up)| {
-                let (app, conn, outdated) = (app.clone(), conn.clone(), other_outdated.clone());
-                tokio::spawn(async move {
-                    if let Err(reason) = run_relay(&app, &conn, i, r, up).await {
-                        if reason == Reason::RelayOutdated {
-                            outdated.notify_one();
-                        } else {
-                            report_connection_issue(&app, i, reason);
-                        }
-                    }
-                })
-            }).collect();
+        if let Some(first) = first {
+            let (transport, up) = start_transport(app, &conn, 0, &first, slots[0].get_or_insert_with(new_slots).clone());
+            let mut others = std::collections::BTreeMap::new();
             let mut account_change = None;
-            let result = tokio::select! {
-                biased;
-                Some(request) = changes.recv() => {
-                    account_change = Some(request);
-                    Ok(())
+            let mut result = {
+                let primary = run_relay(app, &conn, 0, first, up);
+                tokio::pin!(primary);
+                loop {
+                    // During an account continuation RUN can still hold a turn. The new
+                    // account must finish sign-in before any secondary linking starts.
+                    let wanted = if others.is_empty() && connect::current() != "connected" {
+                        Vec::new()
+                    } else { chat::wanted_entries(&conn) };
+                    for &i in &wanted {
+                        others.entry(i).or_insert_with(|| {
+                            let (stop, stopped) = tokio::sync::oneshot::channel();
+                            let slot = slots[i].get_or_insert_with(new_slots).clone();
+                            let task = tokio::spawn(serve_extra(app.clone(), conn.clone(), i, slot, stopped));
+                            (stop, task)
+                        });
+                    }
+                    let idle: Vec<_> = others.keys().copied().filter(|i| !wanted.contains(i)).collect();
+                    for i in idle {
+                        let (stop, task) = others.remove(&i).unwrap();
+                        let _ = stop.send(());
+                        let _ = task.await;
+                    }
+                    tokio::select! {
+                        biased;
+                        Some(request) = changes.recv() => {
+                            account_change = Some(request);
+                            break Ok(());
+                        }
+                        _ = changed.changed() => {
+                            update_attempted = false;
+                            startup::work(app, startup::connection_step(app), "Applying the connection settings", 5);
+                            break Ok(());
+                        },
+                        _ = std::future::ready(()), if update_pending => break Err(Reason::RelayOutdated),
+                        result = &mut primary => break result,
+                        _ = server::DEMAND.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)), if !others.is_empty() || conn.lock().unwrap().cooling() => {}
+                    }
                 }
-                _ = changed.changed() => {
-                    update_attempted = false;
-                    startup::work(app, startup::connection_step(app), "Applying the connection settings", 5);
-                    Ok(())
-                },
-                _ = std::future::ready(()), if update_pending => Err(Reason::RelayOutdated),
-                _ = other_outdated.notified() => Err(Reason::RelayOutdated),
-                result = run_relay(app, &conn, 0, first, up) => result,
             };
-            // Dropping the status receivers stops the old transports before the next upgrade.
-            for o in others { o.abort(); let _ = o.await; }
-            let mut result = result;
-            for (i, transport) in transports {
-                if transport.await.is_err() {
-                    if i == 0 { result = Err(Reason::ConnectionStopped); }
-                    else { log::add(format!("connection {}: transport stopped", i + 1)); }
-                }
+            for (stop, task) in others.into_values() {
+                let _ = stop.send(());
+                let _ = task.await;
             }
+            if transport.await.is_err() { result = Err(Reason::ConnectionStopped); }
             if let Some(request) = account_change {
                 // Wait for detached requests authenticated under the old account to finish.
-                for slot in &slots { let _ = slot.acquire_many(relay::SLOTS as u32).await; }
+                for slot in slots.iter().flatten() { let _ = slot.acquire_many(relay::SLOTS as u32).await; }
                 accounts::apply(app, &conn, request).await;
             } else if let Err(reason) = result {
                 if reason == Reason::RelayOutdated {
@@ -1045,16 +1094,10 @@ async fn sign_in(app: &AppHandle) -> Result<(), Reason> {
 /// once per relay address. After a restart Google only refreshes its token, so this is connected
 /// at once.
 async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::Conf, mut up: tokio::sync::watch::Receiver<Result<(), String>>) -> Result<(), Reason> {
-    let (mut repair, mut wanted) = {
-        let g = conn.lock().unwrap();
-        (g.live[i].repair.subscribe(), g.live[i].wanted.subscribe())
-    };
+    let mut repair = conn.lock().unwrap().live[i].repair.subscribe();
     let url = format!("{}/mcp", r.origin);
     // Linked with an older tool list counts as not linked (relay::Conf::tools).
     let mut linked = r.linked.as_deref() == Some(url.as_str()) && r.tools.as_deref() == Some(tools::fingerprint());
-    if i != 0 && !linked {
-        wanted.wait_for(|want| *want).await.map_err(|_| Reason::ConnectionStopped)?;
-    }
     if i == 0 {
         if !crate::accounts::needs_sign_in(app) {
             // Overlap relay WebSocket handshake with hollow WebView2 bootstrap on normal startup.
@@ -1122,6 +1165,9 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
                 Ok(None) => return Ok(()),
                 Err(reason) => {
                     if i == 0 && reason == Reason::EngineWakeFailed { return Err(reason); }
+                    if i != 0 && (reason == Reason::CustomAppRefused || !reason.retryable() && reason != Reason::EngineWakeFailed) {
+                        return Err(reason);
+                    }
                     report_connection_issue(app, i, reason);
                     if !reason.retryable() && reason != Reason::EngineWakeFailed { return std::future::pending().await; }
                     let pause = [60, 300, 900][round.min(2)];
@@ -1137,11 +1183,11 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
             }
         }
         say(app, i, "connected");
+        chat::interaction::wake_queue();
+        agents::wake();
         if i == 0 {
             accounts::linked(app);
-            // Prepare the configured slots after sign-in, without holding up the main chat.
-            let count = api::subagents();
-            conn.lock().unwrap().prepare_workers(count);
+            server::DEMAND.notify_one();
             report_relay_transport(app, i, up.borrow().as_ref().err().map(String::as_str), !*repair.borrow());
         }
         let refresh = refresh_connection(app);
@@ -1158,7 +1204,12 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
                     if matches!(&now, Err(error) if error == relay::OUTDATED) { return Err(Reason::RelayOutdated); }
                     let linked = !*repair.borrow();
                     report_relay_transport(app, i, now.as_ref().err().map(String::as_str), linked);
-                    if now.is_ok() && linked { say(app, i, "connected"); }
+                    if now.is_ok() && linked {
+                        say(app, i, "connected");
+                        if i == 0 { server::DEMAND.notify_one(); }
+                        chat::interaction::wake_queue();
+                        agents::wake();
+                    }
                 }
                 changed = repair.changed() => {
                     changed.map_err(|_| Reason::ConnectionStopped)?;
@@ -1181,6 +1232,7 @@ async fn wait_up(app: &AppHandle, i: usize, up: &mut tokio::sync::watch::Receive
         let now = up.borrow_and_update().clone();
         let Err(e) = now else { return Ok(()) };
         if e == relay::OUTDATED { return Err(Reason::RelayOutdated); }
+        if i != 0 && e == relay::SETUP_AGAIN { return Err(Reason::RelayRefused); }
         report_relay_transport(app, i, Some(&e), false);
         up.changed().await.map_err(|_| Reason::ConnectionStopped)?;
     }
@@ -1218,7 +1270,7 @@ fn startup_distinguishes_relay_setup_from_an_outage() {
     assert_eq!(relay_problem(relay::PUBLISHING), None);
     assert_eq!(relay_problem(relay::SETUP_AGAIN), Some(Reason::RelayRefused));
     assert_eq!(relay_problem(relay::OUTDATED), Some(Reason::RelayOutdated));
-    assert_eq!(relay_problem("the connection to the relay dropped"), Some(Reason::RelayUnavailable));
+    assert_eq!(relay_problem("dns"), Some(Reason::RelayUnavailable), "a reconnect that failed");
 }
 
 /// Link entry `i`, save the proof, then close the temporary real Gemini page.
@@ -1239,7 +1291,8 @@ async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, u
             let attempt = match first {
                 Ok(attempt) => attempt,
                 Err(reason) if matches!(reason, Reason::CustomAppRefused | Reason::CustomAppLinkFailed) => {
-                    // One retry from a fresh page clears half-finished dialogs.
+                    // One retry from a fresh page clears half-finished dialogs. Google refused entry 5 once and took
+                    // it on the retry (2026-12-29), so only a refusal of the retry counts as its limit.
                     gemini::hollow::append_hollow_log(&format!("link e{} retry={reason:?}", i + 1));
                     if i == 0 { startup::work(app, Step::Tools, "Retrying Gemini’s custom app setup", 60); }
                     gemini::eval_on(app, page, format!("location.href = '{}'", connect::CHAT_URL), None).await.ok();

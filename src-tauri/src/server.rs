@@ -59,7 +59,13 @@ fn same_secret(presented: &str, saved: &str) -> bool {
 
 /// Custom-app entries, one per Gemini page that can run at once. Each has its own
 /// OAuth client, tokens and relay host; a credential of one entry is refused by every other.
-pub const ENTRIES: usize = 4;
+pub const MAX_ENTRIES: usize = 16;
+/// The original setup and connection file have four entries, including on inactive accounts.
+pub const BASE_ENTRIES: usize = 4;
+pub static DEMAND: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Entries 2 to n kept wanted whatever the demand, for the live check of how many custom apps
+/// Google takes (`/experiment entries_hold`). Zero outside that check.
+pub static HOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The default title for a new custom app.
 pub fn name(entry: usize) -> String {
@@ -77,7 +83,10 @@ pub fn title(app: &tauri::AppHandle, i: usize) -> String {
 
 /// The entry saved under `title`, when exactly one is.
 pub fn entry_titled(app: &tauri::AppHandle, title: &str) -> Option<usize> {
-    let mut found = (0..ENTRIES).filter(|&i| self::title(app, i) == title);
+    use tauri::Manager;
+    let g = app.state::<Shared>();
+    let g = g.lock().unwrap();
+    let mut found = (0..g.live.len()).filter(|&i| g.saved.entry(i).title(i) == title);
     let first = found.next();
     found.next().is_none().then_some(first).flatten()
 }
@@ -87,9 +96,11 @@ pub fn entry_titled(app: &tauri::AppHandle, title: &str) -> Option<usize> {
 pub struct Saved {
     #[serde(flatten)]
     first: Entry,
-    /// Entries 2 and up.
+    /// Entries 2 through 4.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     more: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra: Vec<Entry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_setup: Option<crate::relay::Setup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,16 +117,18 @@ pub struct Saved {
 struct InactiveAccount {
     account: crate::accounts::Account,
     entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extra: Vec<Entry>,
     #[serde(default)]
     remove_legacy_cards: bool,
 }
 
 impl Saved {
     pub fn entry(&self, i: usize) -> &Entry {
-        if i == 0 { &self.first } else { &self.more[i - 1] }
+        if i == 0 { &self.first } else if i < BASE_ENTRIES { &self.more[i - 1] } else { &self.extra[i - BASE_ENTRIES] }
     }
     pub fn entry_mut(&mut self, i: usize) -> &mut Entry {
-        if i == 0 { &mut self.first } else { &mut self.more[i - 1] }
+        if i == 0 { &mut self.first } else if i < BASE_ENTRIES { &mut self.more[i - 1] } else { &mut self.extra[i - BASE_ENTRIES] }
     }
     pub fn accounts(&self) -> impl Iterator<Item = &crate::accounts::Account> {
         std::iter::once(&self.account).chain(self.inactive_accounts.iter().map(|a| &a.account))
@@ -124,20 +137,22 @@ impl Saved {
         let mut ids = std::collections::HashSet::new();
         self.accounts().all(|a| a.valid() && ids.insert(a.id.as_str()))
             && ids.contains(crate::accounts::DEFAULT)
-            && self.inactive_accounts.iter().all(|a| a.entries.len() == ENTRIES)
+            && self.extra.len() <= MAX_ENTRIES - BASE_ENTRIES
+            && self.inactive_accounts.iter().all(|a| a.entries.len() == BASE_ENTRIES && a.extra.len() <= MAX_ENTRIES - BASE_ENTRIES)
     }
     pub fn remove_account(&mut self, id: &str) {
         self.inactive_accounts.retain(|a| a.account.id != id);
     }
     fn activate(&mut self, id: Option<&str>, new: Option<crate::accounts::Account>) {
         let mut target = if let Some(account) = new {
-            InactiveAccount { account, entries: (0..ENTRIES).map(|_| Entry::new()).collect(), remove_legacy_cards: false }
+            InactiveAccount { account, extra: vec![], entries: (0..BASE_ENTRIES).map(|_| Entry::new()).collect(), remove_legacy_cards: false }
         } else {
             let i = self.inactive_accounts.iter().position(|a| Some(a.account.id.as_str()) == id).expect("target account");
             self.inactive_accounts.remove(i)
         };
         // Hosts and relay secrets belong to the install. A saved link only applies to the same host.
-        for (i, entry) in target.entries.iter_mut().enumerate() {
+        target.extra.resize_with(self.extra.len(), Entry::new);
+        for (i, entry) in target.entries.iter_mut().chain(&mut target.extra).enumerate() {
             if let (Some(prior), Some(current)) = (&entry.relay, &self.entry(i).relay) {
                 if i == 0 && prior.is_legacy(i) && !current.is_legacy(i) { target.remove_legacy_cards = true; }
                 if prior.origin != current.origin { *entry = Entry::new(); }
@@ -151,7 +166,7 @@ impl Saved {
                 conf.tools = same.and_then(|p| p.tools.clone());
                 conf
             });
-            if entry.relay.as_ref().is_some_and(|r| r.linked.is_none()) { entry.revoke(); }
+            if entry.relay.as_ref().is_none_or(|r| r.linked.is_none()) { entry.revoke(); }
         }
         target.account.last_used_at = crate::store::now();
         let mut entries = target.entries.into_iter();
@@ -159,7 +174,8 @@ impl Saved {
         let more = std::mem::replace(&mut self.more, entries.collect());
         self.inactive_accounts.push(InactiveAccount {
             account: std::mem::replace(&mut self.account, target.account),
-            entries: std::iter::once(first).chain(more.into_iter().take(ENTRIES - 1)).collect(),
+            extra: std::mem::replace(&mut self.extra, target.extra),
+            entries: std::iter::once(first).chain(more.into_iter().take(BASE_ENTRIES - 1)).collect(),
             remove_legacy_cards: std::mem::replace(&mut self.remove_legacy_cards, target.remove_legacy_cards),
         });
     }
@@ -228,6 +244,8 @@ pub struct Inner {
     save_path: PathBuf,
     /// Per entry, in the order of `Saved::entry`.
     pub live: Vec<Live>,
+    /// Google refused another custom app on the active account.
+    full: bool,
 }
 
 /// Cumulative counts, sampled at both ends of a stream. Concurrent streams can overlap.
@@ -247,7 +265,8 @@ pub struct Live {
     pub origin: Option<String>,
     pub transport: std::sync::Weak<tokio::sync::watch::Sender<Result<(), String>>>,
     pub repair: tokio::sync::watch::Sender<bool>,
-    pub wanted: tokio::sync::watch::Sender<bool>,
+    pub wanted: Option<Instant>,
+    retry_after: Option<Instant>,
     pub relay_version: Option<u32>,
     codes: HashMap<String, Code>,
     /// The link attempt now running (connect::add counts them).
@@ -297,6 +316,15 @@ pub fn begin_link(state: &Shared, i: usize, resource: &str, client_id: &str, sec
 }
 
 impl Live {
+    fn new() -> Self {
+        Self {
+            traffic: Traffic::default(),
+            origin: None, transport: Default::default(), repair: tokio::sync::watch::channel(false).0, codes: HashMap::new(), attempt: 0, linking_until: None,
+            wanted: None, retry_after: None, relay_version: None,
+            linked: HashMap::new(), refreshed: HashMap::new(), listed: None,
+        }
+    }
+
     fn clear_oauth(&mut self) {
         self.codes.clear();
         self.linking_until = None;
@@ -349,7 +377,7 @@ pub fn load(save_path: PathBuf) -> Result<Shared, String> {
     let protected = stored.as_ref().is_none_or(|s| s.protected);
     let mut dirty = !existed || !protected;
     let mut saved = stored.map(|s| s.saved).unwrap_or_else(|| Saved {
-        first: Entry::new(), more: vec![], relay_setup: None, relay_credential: None, remove_legacy_cards: false,
+        first: Entry::new(), more: vec![], extra: vec![], relay_setup: None, relay_credential: None, remove_legacy_cards: false,
         account: Default::default(), inactive_accounts: vec![],
     });
     if saved.account.created_at == 0 {
@@ -357,11 +385,12 @@ pub fn load(save_path: PathBuf) -> Result<Shared, String> {
         dirty = true;
     }
     // An install from before entries gets the new ones with fresh clients; entry 1 is untouched.
-    while saved.more.len() + 1 < ENTRIES {
+    saved.more.truncate(BASE_ENTRIES - 1);
+    while saved.more.len() + 1 < BASE_ENTRIES {
         saved.more.push(Entry::new());
         dirty = true;
     }
-    for i in 0..ENTRIES {
+    for i in 0..BASE_ENTRIES + saved.extra.len() {
         if let Some(relay) = &mut saved.entry_mut(i).relay {
             if relay.title.is_empty() {
                 relay.migrate_title(i);
@@ -369,13 +398,8 @@ pub fn load(save_path: PathBuf) -> Result<Shared, String> {
             }
         }
     }
-    let live = (0..=saved.more.len()).map(|_| Live {
-        traffic: Traffic::default(),
-        origin: None, transport: Default::default(), repair: tokio::sync::watch::channel(false).0, codes: HashMap::new(), attempt: 0, linking_until: None,
-        wanted: tokio::sync::watch::channel(false).0, relay_version: None,
-        linked: HashMap::new(), refreshed: HashMap::new(), listed: None,
-    }).collect();
-    let inner = Inner { saved, save_path, live };
+    let live = (0..BASE_ENTRIES + saved.extra.len()).map(|_| Live::new()).collect();
+    let inner = Inner { saved, save_path, live, full: false };
     // Avoid an unconditional DPAPI encrypt + fsync on every startup when nothing changed.
     if dirty {
         inner.save()?;
@@ -425,37 +449,105 @@ impl Inner {
 
     pub fn activate(&mut self, id: Option<&str>, new: Option<crate::accounts::Account>) -> Result<(), String> {
         self.update_saved(|s| s.activate(id, new))?;
-        for i in 0..ENTRIES {
+        self.full = false;
+        for i in 0..self.live.len() {
             self.reset_relay(i);
         }
         Ok(())
     }
 
-    /// Wake existing relay tasks. Only the connection task can verify a Gemini link.
-    pub fn prepare_workers(&self, count: usize) {
-        for i in 1..=count.min(ENTRIES - 1) {
-            self.request_relay(i);
-        }
+    /// Ready transports (including the main tunnel) and the ceiling with the current setup.
+    /// Occupancy, Stop quarantine and the owner's concurrency policy apply separately.
+    pub fn capacity(&self) -> (usize, usize) {
+        let ready = (0..self.live.len()).filter(|&i| self.connected(i)).count();
+        let max = if self.full { (0..self.live.len()).filter(|&i| self.linked(i)).count() }
+            else if self.saved.first.relay.is_none() { 1 }
+            else if self.saved.relay_credential.is_some() { MAX_ENTRIES }
+            else { (0..self.live.len()).filter(|&i| self.saved.entry(i).relay.is_some()).count() };
+        (ready, max)
     }
 
-    /// An absent relay cannot be linked. Repeated requests leave an in-flight link alone.
-    pub fn request_relay(&self, i: usize) -> bool {
-        if self.saved.entry(i).relay.is_none() { return false; }
-        self.live[i].wanted.send_if_modified(|wanted| {
-            if *wanted { return false; }
-            *wanted = true;
-            true
-        });
-        true
+    /// Retire a failed candidate before waking dispatch. Other linked entries,
+    /// including sleeping ones, remain usable after a provider refusal.
+    pub(crate) fn failed_extra(&mut self, i: usize, refused: bool) {
+        self.live[i].wanted = None;
+        self.live[i].retry_after = Some(Instant::now() + Duration::from_secs(300));
+        if refused && !self.full {
+            self.full = true;
+            for j in 1..self.live.len() {
+                if !self.linked(j) { self.live[j].wanted = None; }
+            }
+            log::add(format!("connection: Google refused another custom app. Keeping {} linked entries.", self.capacity().1));
+        }
+        DEMAND.notify_one();
+    }
+
+    pub(crate) fn cooling(&self) -> bool {
+        !self.full && self.live.iter().any(|entry| entry.retry_after.is_some_and(|at| at > Instant::now()))
+    }
+
+    fn available(&self, i: usize, now: Instant) -> bool {
+        self.live[i].retry_after.is_none_or(|at| at <= now) && (!self.full || self.linked(i))
+    }
+
+    /// Keep entries 2 to `HOLD` wanted, made when the Cloudflare token allows it.
+    pub(crate) fn hold(&mut self, now: Instant) {
+        let n = HOLD.load(std::sync::atomic::Ordering::Relaxed).min(MAX_ENTRIES);
+        while !self.full && self.live.len() < n && self.saved.relay_credential.is_some() { self.grow(); }
+        for i in 1..n.min(self.live.len()) { if self.available(i, now) { self.live[i].wanted = Some(now); } }
+    }
+
+    /// Per entry, for the live check: Worker saved, linked with the current tools, ready, wanted.
+    pub(crate) fn entries_state(&self) -> Vec<serde_json::Value> {
+        (0..self.live.len()).map(|i| json!({
+            "entry": i + 1, "worker": self.saved.entry(i).relay.is_some(), "linked": self.linked(i),
+            "ready": self.relay_ready(i), "wanted": self.live[i].wanted.is_some(), "title": self.saved.entry(i).title(i),
+        })).collect()
+    }
+
+    fn grow(&mut self) {
+        assert!(self.live.len() < MAX_ENTRIES);
+        self.saved.extra.push(Entry::new());
+        self.live.push(Live::new());
+    }
+
+    /// Choose among settled, unoccupied entries. Prefer ready, then already linked, then
+    /// a link in progress. Repeated dispatch of one queued job must not start more links.
+    pub fn request_free(&mut self, free: &[usize]) -> Option<usize> {
+        let now = Instant::now();
+        let i = free.iter().copied().filter(|&i| i > 0 && i < self.live.len() && self.available(i, now))
+            .filter(|&i| self.saved.entry(i).relay.is_some())
+            .min_by_key(|&i| (!self.relay_ready(i), !self.linked(i), self.live[i].wanted.is_none()))
+            .or_else(|| {
+                if self.full { return None; }
+                self.saved.relay_credential.as_ref()?;
+                let (_, max) = self.capacity();
+                free.iter().copied().find(|&i| i >= BASE_ENTRIES && i <= self.live.len() && i < max && (i == self.live.len() || self.available(i, now)))
+            })?;
+        if i == self.live.len() { self.grow(); }
+        self.request_relay(i);
+        Some(i)
+    }
+
+    pub fn request_relay(&mut self, i: usize) {
+        if self.live[i].wanted.replace(Instant::now()).is_none() { DEMAND.notify_one(); }
+    }
+
+    fn linked(&self, i: usize) -> bool {
+        self.saved.entry(i).relay.as_ref().is_some_and(|r| r.linked == Some(format!("{}/mcp", r.origin))
+            && r.tools.as_deref() == Some(crate::tools::fingerprint()))
+    }
+
+    fn connected(&self, i: usize) -> bool {
+        if i == 0 && self.saved.first.relay.is_none() { self.live[0].origin.is_some() }
+        else { self.relay_ready(i) }
     }
 
     /// Entry `i` can take a turn: its relay link is saved, no repair is pending and its
     /// connection is up.
     pub fn relay_ready(&self, i: usize) -> bool {
         let live = &self.live[i];
-        self.saved.entry(i).relay.as_ref().is_some_and(|r| r.linked == Some(format!("{}/mcp", r.origin))
-            && r.tools.as_deref() == Some(crate::tools::fingerprint()))
-            && !*live.repair.borrow()
+        self.linked(i) && !*live.repair.borrow()
             && live.transport.upgrade().is_some_and(|up| !up.is_closed() && up.borrow().is_ok())
     }
 
@@ -469,10 +561,7 @@ impl Inner {
 
     /// The connected entries whose tool list Google read longer than `kept` ago, or nobody knows when.
     pub fn stale_tools(&self, kept: Duration) -> Vec<usize> {
-        (0..ENTRIES).filter(|&i| {
-            let up = if self.saved.entry(i).relay.is_some() { self.relay_ready(i) } else { self.live[i].origin.is_some() };
-            up && self.tools_age(i).is_none_or(|age| age >= kept)
-        }).collect()
+        (0..self.live.len()).filter(|&i| self.connected(i) && self.tools_age(i).is_none_or(|age| age >= kept)).collect()
     }
     /// How long until every list older than `ending` is older than `kept`.
     pub fn tools_left(&self, ending: Duration, kept: Duration) -> Duration {
@@ -482,7 +571,7 @@ impl Inner {
         crate::store::now().checked_sub(self.saved.entry(i).tools_read?).map(Duration::from_millis)
     }
     /// How long ago Google last read any tool list.
-    pub fn tools_last_read(&self) -> Option<Duration> { (0..ENTRIES).filter_map(|i| self.tools_age(i)).min() }
+    pub fn tools_last_read(&self) -> Option<Duration> { (0..self.live.len()).filter(|&i| self.connected(i)).filter_map(|i| self.tools_age(i)).min() }
 
     pub fn save(&self) -> Result<(), String> {
         crate::store::save_critical(&self.save_path, &Stored { saved: self.saved.clone(), protected: true }, valid_stored)
@@ -513,7 +602,8 @@ impl Inner {
         live.relay_version = None;
         live.origin = None;
         live.repair.send_replace(false);
-        live.wanted.send_replace(false);
+        live.wanted = None;
+        live.retry_after = None;
         live.clear_oauth();
     }
     pub fn persist(&self) {
@@ -620,6 +710,7 @@ pub(crate) fn test_relay(state: &Shared, entry: usize) -> TestRelay {
     let (tx, rx) = tokio::sync::watch::channel(Ok(()));
     let tx = Arc::new(tx);
     let mut g = state.lock().unwrap();
+    while g.live.len() <= entry { g.grow(); }
     g.live[entry].transport = Arc::downgrade(&tx);
     g.saved.entry_mut(entry).relay = Some(serde_json::from_value(json!({
         "origin": "https://sim.invalid", "secret": "test", "linked": "https://sim.invalid/mcp", "title": name(entry),
@@ -1588,6 +1679,116 @@ mod tests {
         assert_eq!(wire["structuredContent"]["content"], "1\n2", "the app's own copy keeps every field");
     }
 
+    // Frozen 1.3.4 wire layout. Entry, Account, Credential and Protected are unchanged.
+    #[derive(Serialize, Deserialize)]
+    struct Saved134 {
+        #[serde(flatten)]
+        first: Entry,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more: Vec<Entry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_setup: Option<Setup134>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_credential: Option<crate::relay::Credential>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        remove_legacy_cards: bool,
+        #[serde(default)]
+        account: crate::accounts::Account,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inactive_accounts: Vec<Inactive134>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Inactive134 {
+        account: crate::accounts::Account,
+        entries: Vec<Entry>,
+        #[serde(default)]
+        remove_legacy_cards: bool,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Setup134 {
+        account: String, subdomain: String, version: u32, entries: [Pending134; 4],
+        published: bool, renaming: bool,
+        #[serde(default)]
+        cleanup_legacy: bool,
+        #[serde(default)]
+        automatic: bool,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct Pending134 { secret: String, uploaded: bool, enabled: bool, removed: bool }
+
+    impl Saved134 {
+        fn valid_accounts(&self) -> bool {
+            let mut ids = std::collections::HashSet::new();
+            std::iter::once(&self.account).chain(self.inactive_accounts.iter().map(|a| &a.account))
+                .all(|a| a.valid() && ids.insert(a.id.as_str()))
+                && ids.contains(crate::accounts::DEFAULT)
+                && self.inactive_accounts.iter().all(|a| a.entries.len() == 4)
+        }
+
+        fn read(path: &std::path::Path) -> Self {
+            let envelope: Protected = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let sealed = B64.decode(envelope.dpapi_v1).unwrap();
+            serde_json::from_slice(&dpapi::crypt(&sealed, false).unwrap()).unwrap()
+        }
+    }
+
+    #[test]
+    fn sixteen_entries_saved_by_the_app_pass_the_134_reader_and_validation() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join("connection.json");
+        let state = load(path.clone()).unwrap();
+        let mut g = state.lock().unwrap();
+        while g.live.len() < 16 { g.grow(); }
+        let last = g.saved.entry(15).client_id.clone();
+        g.saved.entry_mut(15).relay = Some(serde_json::from_value(json!({
+            "origin":"https://last.invalid", "secret":"test", "title":"Progravity 16", "linked":"https://last.invalid/mcp"
+        })).unwrap());
+        let token = g.issue_access(15, "test", false).unwrap();
+        g.saved.relay_setup = Some(serde_json::from_value(json!({
+            "account":"test", "subdomain":"example", "version":6, "published":false, "renaming":false,
+            "entries":vec![json!({"secret":"test","uploaded":true,"enabled":false,"removed":false}); 4]
+        })).unwrap());
+        g.activate(None, Some(crate::accounts::Account::new(2))).unwrap();
+        assert!(!g.access_ok(15, &token));
+        let old = Saved134::read(&path);
+        assert!(old.valid_accounts());
+        assert_eq!(old.more.len(), 3);
+        assert!(old.relay_setup.unwrap().entries[3].uploaded);
+        let reload = load(path).unwrap();
+        let mut g = reload.lock().unwrap();
+        assert_eq!(g.live.len(), 16);
+        g.activate(Some(crate::accounts::DEFAULT), None).unwrap();
+        assert_eq!(g.saved.entry(15).client_id, last);
+        assert!(g.access_ok(15, &token));
+        assert!(!g.access_ok(0, &token));
+        g.saved.extra.push(Entry::new());
+        assert!(!g.saved.valid_accounts(), "no seventeenth entry");
+    }
+
+    #[test]
+    fn protected_134_file_loads_without_creating_extra_entries() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join("connection.json");
+        let old = Saved134 {
+            first: Entry::new(), more: (1..4).map(|_| Entry::new()).collect(),
+            account: Default::default(), relay_setup: None, relay_credential: None, remove_legacy_cards: false,
+            inactive_accounts: vec![Inactive134 { account: crate::accounts::Account::new(2),
+                entries: (0..4).map(|_| Entry::new()).collect(), remove_legacy_cards: false }],
+        };
+        let sealed = dpapi::crypt(&serde_json::to_vec(&old).unwrap(), true).unwrap();
+        std::fs::write(&path, serde_json::to_vec(&Protected { dpapi_v1: B64.encode(sealed) }).unwrap()).unwrap();
+        let state = load(path.clone()).unwrap();
+        let mut g = state.lock().unwrap();
+        assert_eq!(g.live.len(), 4);
+        assert_eq!(g.saved.entry(3).client_id, old.more[2].client_id);
+        g.activate(Some(&old.inactive_accounts[0].account.id), None).unwrap();
+        assert_eq!(g.saved.entry(3).client_id, old.inactive_accounts[0].entries[3].client_id);
+        assert!(Saved134::read(&path).valid_accounts());
+    }
+
     #[test]
     fn account_switch_round_trips_credentials_and_rejects_invalid_profiles() {
         let fixture = crate::agent_files::tests::Fixture::new();
@@ -1629,6 +1830,27 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_worker_or_link_yields_to_the_next_and_a_refusal_stops_growth() {
+        let dir = crate::test_dir::test_dir();
+        let state = load(dir.path().join("connection.json")).unwrap();
+        let _linked = [0, 2].map(|i| test_relay(&state, i));
+        let mut g = state.lock().unwrap();
+        g.saved.relay_credential = Some(serde_json::from_value(json!({"token":"synthetic", "account":"123456789012345678901234567890ab"})).unwrap());
+        assert_eq!(g.request_free(&[4,5]), Some(4));
+        g.failed_extra(4, false);
+        assert_eq!(g.request_free(&[4,5]), Some(5));
+        g.saved.entry_mut(1).relay = Some(serde_json::from_value(json!({"origin":"https://sim.invalid","secret":"test"})).unwrap());
+        g.failed_extra(1, false);
+        assert_eq!(g.request_free(&[1,4,5]), Some(5));
+        g.live[1].retry_after = Some(Instant::now());
+        assert_eq!(g.request_free(&[1]), Some(1));
+        g.failed_extra(1, true);
+        assert_eq!(g.capacity(), (2, 2));
+        assert_eq!(g.request_free(&[1,4,5,6]), None);
+        assert_eq!(g.request_free(&[1,2,4,5]), Some(2));
+    }
+
+    #[test]
     fn extra_relay_requires_a_current_link_and_live_socket() {
         let dir = std::env::temp_dir().join(format!("progravity-ready-{}", std::process::id()));
         let state = load(dir.join("connection.json")).unwrap();
@@ -1637,20 +1859,14 @@ mod tests {
         let tx = Arc::new(tx);
         g.live[1].transport = Arc::downgrade(&tx);
         assert!(!g.relay_ready(1));
-        assert!(!g.request_relay(1));
-        let mut wanted = g.live[1].wanted.subscribe();
+        assert_eq!(g.request_free(&[1, 2]), None);
         g.saved.entry_mut(1).relay = Some(serde_json::from_value(json!({"origin":"https://local.invalid","secret":"test"})).unwrap());
-        assert!(!g.relay_ready(1));
-        assert!(!*wanted.borrow());
         g.saved.entry_mut(2).relay = g.saved.entry(1).relay.clone();
-        g.prepare_workers(1);
-        assert!(*wanted.borrow_and_update());
-        assert!(!*g.live[2].wanted.borrow());
+        assert_eq!(g.request_free(&[1, 2]), Some(1));
+        assert_eq!(g.request_free(&[2, 1]), Some(1), "reuse the pending link");
+        assert!(g.live[1].wanted.is_some());
+        assert!(g.live[2].wanted.is_none());
         assert!(!g.relay_ready(1), "requesting a link is not proof");
-        g.prepare_workers(3);
-        assert!(*g.live[2].wanted.borrow());
-        assert!(!*g.live[3].wanted.borrow(), "no relay configured");
-        assert!(!wanted.has_changed().unwrap(), "repeated requests do not restart the link");
         g.save_link(1, Some("https://local.invalid/mcp".into())).unwrap();
         assert!(g.relay_ready(1));
         // Linked before an update changed the tools: Google still routes by the old list.

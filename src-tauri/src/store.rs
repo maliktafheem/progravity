@@ -2020,6 +2020,11 @@ pub(crate) fn copies(wanted: impl Fn(&str, &str, &str) -> bool) -> Vec<(String, 
 pub(crate) fn set_copy(chat_id: &str, copy: Option<ChatWorktree>) -> Result<(), String> {
     update_chat_atomic(chat_id, |chat| {
         if chat.worktree.as_ref().is_some_and(|w| !w.is_copy()) { return Err("This chat has a worktree of its own.".into()); }
+        if chat.parent.is_none() && chat.worktree.is_none() && copy.is_some() {
+            if let Some(reply) = chat.messages.last_mut().filter(|m| m.role == "gemini" && m.done.is_none()) {
+                reply.apart = Some(crate::git::copies::State::Works { settles: vec![] });
+            }
+        }
         chat.worktree = copy;
         Ok(())
     })?;

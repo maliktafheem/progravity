@@ -64,7 +64,7 @@ pub(crate) fn without_text(args: &Value) -> Value {
 }
 
 /// The files that an edit's or a write's arguments name.
-fn paths(args: &Value) -> Vec<&str> {
+pub(crate) fn paths(args: &Value) -> Vec<&str> {
     args["path"].as_str().into_iter().chain(args["files"].as_array().into_iter().flatten().filter_map(|f| f["path"].as_str())).collect()
 }
 

@@ -329,8 +329,8 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
                 }
                 match s.replies.pop_front() {
                     Some(Reply::Stream(mut events)) => {
-                        let mentions = args["toolMentions"].to_string();
-                        let entry = (0..crate::server::ENTRIES).find(|&e| mentions.contains(&connector_id(e)));
+                        let mentions = |e| args["toolMentions"].as_array().is_some_and(|pairs| pairs.iter().any(|p| p[0] == connector_id(e)));
+                        let entry = (0..crate::server::MAX_ENTRIES).find(|&e| mentions(e));
                         if let Some(entry) = entry.filter(|_| !s.planless && args["prompt"].as_str().is_some_and(|p| p.contains("you are a subagent"))
                             && matches!(events.last(), Some(Ev::Chunk(_))) && !events.iter().any(|e| matches!(e, Ev::Call { tool, .. } if tool == "update_plan"))) {
                             events.insert(events.len() - 1, Ev::Plan(entry));
@@ -355,8 +355,8 @@ pub(crate) async fn step(app: &AppHandle, step: &str, args: &Value) -> Result<Va
             Err(super::NO_ANSWER.into())
         }
         "warm_tools" => {
-            let mentions = args["toolMentions"].to_string();
-            let named: Vec<usize> = (0..crate::server::ENTRIES).filter(|&e| mentions.contains(&connector_id(e))).collect();
+            let mentions = |e| args["toolMentions"].as_array().is_some_and(|pairs| pairs.iter().any(|p| p[0] == connector_id(e)));
+            let named: Vec<usize> = (0..crate::server::MAX_ENTRIES).filter(|&e| mentions(e)).collect();
             let reads = with(|s| {
                 s.warmed.push(named.clone());
                 let reads = s.unread == 0;
@@ -556,7 +556,8 @@ fn models_body() -> String {
 }
 
 fn connectors_body(app: &AppHandle) -> String {
-    let apps: Vec<Value> = (0..crate::server::ENTRIES)
+    let count = app.state::<crate::server::Shared>().lock().unwrap().live.len();
+    let apps: Vec<Value> = (0..count)
         .map(|i| {
             let title = crate::server::title(app, i);
             json!([[connector_id(i), title], title, "", null, ""])

@@ -15,6 +15,8 @@ pub(crate) enum Brought {
     Marks(Vec<String>),
     /// These clash. The copy has the project as it is now, with the changes in it.
     Clash(Vec<String>),
+    /// Another running chat is still changing one of these files: why they wait in the copy.
+    Held(String),
 }
 
 /// Bring what `chat` changed in `copy` into the folder of `home`, the chat it belongs to, as the work of `reply`. The
@@ -30,12 +32,20 @@ pub(crate) async fn bring(chat: &str, reply: &str, project: &str, home: Option<&
             Came::Branch { name, open } => return Ok(if open { Brought::Uncommitted(name) } else { Brought::Branch(name) }),
             Came::Clash(clash) => {
                 let files = clash.files.clone();
+                // Settled once the other chat is done with them, not while it still changes them.
+                if home.is_none() {
+                    if let Some(why) = crate::chat::apart::claimed(chat, &folder, &files) { return Ok(Brought::Held(why)); }
+                }
                 store::set_copy(chat, Some(ChatWorktree { base: clash.into_copy(&root).await?, clashed: files.clone(), ..copy.clone() }))?;
                 crate::log::add(format!("copies: changes clash with the project in {} files", files.len()));
                 return Ok(Brought::Clash(files));
             }
             Came::Files { changes, left } => {
                 let files: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
+                // A chat's changes never land in a file another chat's reply is still changing.
+                if home.is_none() {
+                    if let Some(why) = crate::chat::apart::claimed(chat, &folder, &files) { return Ok(Brought::Held(why)); }
+                }
                 if !changes.is_empty() {
                     let (_, own) = store::workspace(project, home)?;
                     let _git = crate::git::wait_for_mutation().await;

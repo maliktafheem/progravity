@@ -1,5 +1,5 @@
 //! Chat turns. One turn at a time per engine page (the main page for the user's chats,
-//! extra pages for subagents (agents.rs) and, in experiments, a second chat):
+//! extra pages for other chats and subagents):
 //! save the user's message, send it with the chat's continuation data through the hollow host
 //! (gemini/hollow.rs), answer Gemini's cards, then stream the reply to the UI and save it. Google
 //! sends no chat ID: a tool call belongs to the running turn whose stream announced it (binding.rs).
@@ -57,9 +57,7 @@ struct Run {
     /// MCP session for every call, so a call is tied to a turn by time only: before this, a call
     /// can only be left over from an earlier chat, and is refused.
     sent: Option<Instant>,
-    /// What Gemini may do without asking (the composer's Plan / Ask first / Auto choice).
-    chosen: Permission,
-    /// What is enforced: `chosen`, or a stricter mode another running turn chose (`rebalance`).
+    folder: apart::Folder,
     permission: Permission,
     permission_version: u64,
     /// The reply this turn writes to; tool events are saved there as they happen.
@@ -516,7 +514,10 @@ pub async fn authorize_in(page: Page, dest: &mut Option<Dest>, denial_reason: &m
                 return Err(agents::copy::ONLY_READS.into());
             }
             let (mut admit, policy) = prepare_admission(r, dest, tool, args, arrived)?;
-            if policy == Policy::Allow { return Ok(admit); }
+            if policy == Policy::Allow {
+                crate::binding::check_mode(r.permission)?;
+                return Ok(admit);
+            }
             let (tx, rx) = tokio::sync::oneshot::channel();
             let id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
             if Instant::now() >= arrived + ask_window() {
@@ -782,6 +783,7 @@ pub async fn authorize_caller(
 fn recheck_hook_admission(run: &mut Run, admit: &Admit, tool: &str, args: &Value) -> Result<(), String> {
     let policy = run_policy(run, tool, args);
     policy_refusal(run, &policy, tool, false)?;
+    if !admit.approved { crate::binding::check_mode(run.permission)?; }
     if run.permission_version != admit.permission_version {
         return Err("The permission mode changed before execution. Request the tool again.".into());
     }
@@ -817,23 +819,37 @@ pub async fn tool_event_caller(
     }
 }
 
-pub(crate) fn reply_is_running(reply: &str) -> bool {
-    RUN.lock().unwrap().iter().flatten().any(|run| run.msg == reply)
+/// Keep one spare while a tool-capable reply runs. Take the locks in admission
+/// order so an idle check cannot retire a newly claimed entry.
+pub(crate) fn wanted_entries(conn: &crate::server::Shared) -> Vec<usize> {
+    let runs = RUN.lock().unwrap();
+    let now = Instant::now();
+    let free = free_entries(&*runs, now);
+    let mut g = conn.lock().unwrap();
+    wanted_for(&*runs, &mut g, &free, now)
 }
 
-/// Hold every running turn to the strictest mode any of them chose. A token names an entry, not
-/// the page that chose it, so a confused page can call the other page's entry; with overlapping
-/// turns in one project (checked at send) and one enforced mode, such a call gains
-/// nothing. When the enforced mode changes, old Allows are retired and held calls are checked
-/// against the new mode. An already-clicked card refusal stays attached to its request.
-fn rebalance(runs: &mut [Option<Run>; PAGES]) {
-    let regular = |r: &Run| !r.snapshot && !r.harness;
-    let Some(strict) = runs.iter().flatten().filter(|r| regular(r)).map(|r| r.chosen).min_by_key(|p| p.rank()) else { return };
-    let mut changed = false;
-    for r in runs.iter_mut().flatten().filter(|r| regular(r)) {
-        if r.permission != strict { apply_mode(r, strict); changed = true; }
-    }
-    if changed { show_asks(runs); }
+fn free_entries(runs: &[Option<Run>], now: Instant) -> Vec<usize> {
+    let free: Vec<_> = Page::all().skip(1).filter(|p| runs[p.i()].is_none() && !p.unavailable()).map(Page::entry).collect();
+    crate::binding::rank_for_new_turn(&free, now).unwrap_or_default()
+}
+
+fn wanted_for(runs: &[Option<Run>], g: &mut crate::server::Inner, free: &[usize], now: Instant) -> Vec<usize> {
+    if runs.iter().flatten().any(|r| !r.stop && !r.snapshot) { g.request_free(free); }
+    g.hold(now);
+    g.live.iter_mut().enumerate().skip(1).filter_map(|(i, live)| {
+        if runs[i].as_ref().is_some_and(|r| !r.snapshot) { live.wanted = Some(now); }
+        if now.saturating_duration_since(live.wanted?) >= Duration::from_secs(90) {
+            live.wanted = None;
+            // Admission must wait for the next socket, even if this one has yet to close.
+            live.transport = Default::default();
+        }
+        live.wanted.map(|_| i)
+    }).collect()
+}
+
+pub(crate) fn reply_is_running(reply: &str) -> bool {
+    RUN.lock().unwrap().iter().flatten().any(|run| run.msg == reply)
 }
 
 /// Enforce `permission` on a running turn. Recheck held calls with their exact arguments.
@@ -1425,8 +1441,7 @@ pub struct Started {
     engine: Option<Engine>,
 }
 
-/// Why a turn could not start: `Wait` clears by itself (a page or the running chats' project or
-/// mode), `Fail` does not.
+/// A temporary wait for an entry or workspace, or a failure that needs attention.
 #[derive(Debug, PartialEq)]
 pub enum Refused {
     Wait(String),
@@ -1439,13 +1454,42 @@ impl From<Refused> for String {
     }
 }
 
-/// Which page a turn may take: the user's (the main page, or a free extra page for a second chat
-/// in experiments), or one of the first `n` extra pages for a subagent.
+/// Users may take any entry. Workers also observe the limit in Settings.
 pub enum Pick {
     User,
     Worker(usize),
     #[cfg(harness)]
     Harness(usize),
+}
+
+fn extra_page(app: &AppHandle, runs: &[Option<Run>], worker: bool) -> Result<Page, Refused> {
+    use Refused::Wait;
+    let free: Vec<_> = Page::all().skip(1).filter(|p| runs[p.i()].is_none() && !p.unavailable()).map(Page::entry).collect();
+    // A page whose last turn was stopped mid-reply rests first, so a late call cannot reach this turn.
+    let free = crate::binding::rank_for_new_turn(&free, Instant::now())
+        .map_err(|wait| Wait(format!("Waiting {} s for a Gemini page to settle after a stop.", wait.as_secs().max(1))))?;
+    let state = app.state::<crate::server::Shared>();
+    let mut conn = state.lock().unwrap();
+    let (_, capacity) = conn.capacity();
+    // An idle main page is reserved for users. Otherwise leave a ready extra.
+    if worker && runs[0].is_some() {
+        let ready = |i: usize| i < conn.live.len() && conn.relay_ready(i);
+        if free.iter().filter(|&&i| ready(i)).count() < 2 {
+            let missing: Vec<_> = free.iter().copied().filter(|&i| !ready(i)).collect();
+            conn.request_free(&missing);
+            return Err(Wait("Keeping the last free connection for your messages.".into()));
+        }
+    }
+    if runs.iter().flatten().filter(|r| !r.snapshot).count() >= capacity {
+        return Err(Wait("Waiting for a free connection.".into()));
+    }
+    let i = conn.request_free(&free).ok_or_else(||
+        Wait("Waiting for a free connection. Extra pages need a stable address (Settings, Connection).".into()))?;
+    if !conn.relay_ready(i) {
+        // Race a new link against another reply finishing. Neither gets reserved.
+        return Err(Wait(format!("Waiting for {} to connect.", conn.saved.entry(i).title(i))));
+    }
+    Ok(Page::from_entry(i))
 }
 
 /// Claim a page, save the user's message (or the brief) and the empty reply, and register the
@@ -1510,75 +1554,26 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     if t.chat.as_ref().is_some_and(|c| g.iter().flatten().any(|r| r.chat == *c)) {
         return Err(Fail("Gemini is still answering in this chat. Wait or stop it first.".into()));
     }
-    // Overlapping turns are of one chat and its subagents, and in one mode. With `extra_enabled` those of other chats may
-    // run too, in the same mode and never in the same folder. Check before requesting a link.
     let family = parent.or(t.chat.as_deref());
-    for r in g.iter().flatten() {
-        if harness || r.harness { continue; }
-        let own = Some(apart::family(r)) == family;
-        if !extra_enabled() && parent.is_some() && !own {
-            return Err(Wait("Waiting: another chat is still working.".into()));
-        }
-        let who = if r.worker.is_some() { "A subagent" } else { "Another chat" };
-        let refuse = |e: String| Wait(format!("Waiting: {e}"));
-        if r.project_id != p.id && (own || !extra_enabled()) { return Err(refuse(format!("{who} is running in a different project. Wait for it or stop it first."))); }
-        if r.permission != t.permission { return Err(refuse(format!("{who} is running in {}. Use the same mode, or wait for it.", r.permission.label()))); }
+    if !harness && g.iter().flatten().any(|r| Some(apart::family(r)) == family && r.project_id != p.id) {
+        return Err(Wait("Waiting for this chat's work in another project.".into()));
     }
-    if !harness && extra_enabled() && apart::taken(g, family, &root, t.permission) { return Err(Wait(format!("Waiting: {}", apart::TAKEN))); }
-    // Subagents run beside their own chat's reply only. A second chat waits until they are done.
-    if matches!(pick, Pick::User) && !extra_enabled()
-        && g.iter().flatten().any(|r| r.worker.as_ref().is_some_and(|w| t.chat.as_ref() != Some(&w.parent))) {
-        return Err(Wait("Waiting: Subagents of another chat are still working. Wait for them or stop them first.".into()));
-    }
-    if mixes_harness(extra_enabled(), g.iter().flatten().map(|r| (r.harness, r.snapshot)), harness) {
+    if mixes_harness(g.iter().flatten().map(|r| (r.harness, r.snapshot)), harness) {
         return Err(Wait(if harness { "Waiting for the running chat to finish." } else { "Waiting for the Harness² run's current step to finish." }.into()));
     }
     let page = match pick {
         Pick::User if g[0].is_none() && Page::MAIN.unavailable() =>
             return Err(Wait("Gemini's page is unavailable. Check the connection before sending.".into())),
         Pick::User if g[0].is_none() => Page::MAIN,
-        // A second chat runs on a free extra page.
-        Pick::User if extra_enabled() => {
-            let free: Vec<Page> = Page::all().skip(1).filter(|&p| g[p.i()].is_none() && !p.unavailable()).collect();
-            if free.is_empty() { return Err(Wait("Gemini is still answering. Wait or stop it first.".into())); }
-            let state = app.state::<crate::server::Shared>();
-            let conn = state.lock().unwrap();
-            if let Some(&page) = free.iter().find(|p| conn.relay_ready(p.entry())) { page }
-            else {
-                free.into_iter().find(|p| conn.request_relay(p.entry())).ok_or_else(||
-                    Wait("A second chat needs a stable address for its own page (Settings, Connection).".into()))?
-            }
-        }
-        Pick::User => return Err(Wait("Gemini is still answering. Wait or stop it first.".into())),
+        Pick::User => extra_page(app, g, false)?,
         Pick::Worker(n) => {
-            // While no main reply runs, the next turn is the message that waits in the queue, so no new
-            // subagent goes ahead of it. Beside a running main reply both have their place: that reply may
-            // be waiting for this job.
-            if !harness && !g.iter().flatten().any(|r| r.worker.is_none() && !r.harness && !r.snapshot) && interaction::message_ready() {
+            if !harness && interaction::message_ready(g) {
                 return Err(Wait("Waiting for your message to go first.".into()));
             }
             if g.iter().flatten().filter(|r| r.worker.is_some() || r.harness).count() >= n {
                 return Err(Wait(format!("Waiting for a free subagent page ({n} at once, see Settings, General).")));
             }
-            let pages: Vec<Page> = Page::all().skip(1).take(n).collect();
-            let free: Vec<usize> = pages.iter().copied().filter(|&p| g[p.i()].is_none() && !p.unavailable()).map(Page::entry).collect();
-            if free.is_empty() { return Err(Wait(format!("Waiting for a free subagent page ({n} at once, see Settings, General)."))); }
-            // A page whose last turn was stopped mid-reply rests first, and the page idle longest
-            // goes first, so a call Gemini still sends for an old turn cannot reach this one.
-            let free: Vec<Page> = crate::binding::rank_for_new_turn(&free, Instant::now())
-                .map_err(|wait| Wait(format!("Waiting {} s for a subagent page to settle after a stop.", wait.as_secs().max(1))))?
-                .into_iter().map(Page::from_entry).collect();
-            let state = app.state::<crate::server::Shared>();
-            let conn = state.lock().unwrap();
-            match free.iter().find(|p| conn.relay_ready(p.entry())) {
-                Some(&page) => page,
-                None => {
-                    // Jobs share a pool. The first free entry is not reserved for this job.
-                    conn.prepare_workers(n);
-                    let ready = pages.iter().filter(|p| conn.relay_ready(p.entry())).count();
-                    return Err(Wait(format!("Waiting for a free connection. {ready} of {n} subagent connections ready.")));
-                }
-            }
+            extra_page(app, g, !harness)?
         }
         #[cfg(harness)]
         Pick::Harness(_) => unreachable!(),
@@ -1621,6 +1616,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         Default::default()
     };
     let (main, main_told) = if t.worker.is_some() || harness || !agents::enabled() { (None, None) } else { crate::main_chat::note(existing.as_ref(), &p, fresh) };
+    if !harness { preamble.push_str(&apart::beside(g, family, &root)); }
     if let Some(note) = apart::note(existing.as_ref().filter(|_| t.worker.is_none() && !harness), fresh) {
         if !preamble.is_empty() && !preamble.ends_with("\n\n") { preamble.push_str("\n\n"); }
         preamble.push_str(&note);
@@ -1695,14 +1691,15 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     let turn = NEXT_TURN.fetch_add(1, Ordering::Relaxed);
     // Written between the choice of this job and now.
     let steering = t.worker.as_ref().is_some_and(|w| !agents::words::unread(&w.job).is_empty());
+    if !harness && t.worker.is_none() { hold_subagents(g, &id, t.permission); }
     g[page.i()] = Some(Run { harness, snapshot: false, confirmed_media: t.confirmed_media, turn, project_id: p.id.clone(), project: root, chat: id.clone(), msg: msg.clone(), tools: vec![], trace: Default::default(), stop: false, page_failed: false, generated: vec![],
                     queued_id: queued.map(str::to_owned),
-                    sent: None, chosen: t.permission, permission: t.permission, permission_version: 0, blocked: false,
+                    sent: None, folder: Default::default(), permission: t.permission, permission_version: 0, blocked: false,
                     asks: vec![], results: vec![], choice: choice.clone(), seen: None, ever_sent: false, worker: t.worker,
                     gate: None, card_error: None, question_keys: Default::default(), has_input: store::chat(&id).is_some_and(|c| c.input.has_pending()), steering, main_told, context_told });
+    crate::server::DEMAND.notify_one();
     crate::awake::set_running(app, true);
     autocheck::cancel(&id);
-    rebalance(g);
     // Its subagents' questions move into this reply.
     let alone: Vec<u64> = workers_of(g, &id).map(|r| r.turn).collect();
     for &turn in &alone { emit_approval(detached_ask(&id, turn, None)); }
@@ -1903,7 +1900,7 @@ pub fn chat_compact(app: AppHandle, webview: tauri::Webview, chat: String, notes
     })?;
     if !runs.iter().flatten().any(|r| r.chat == chat) && crate::api::settings().compact_snapshot {
         let page = store::chat(&chat).and_then(|c| c.last_page)
-            .filter(|&i| i < PAGES).map_or(Page::MAIN, Page::from_entry);
+            .filter(|&i| i < app.state::<crate::server::Shared>().lock().unwrap().live.len()).map_or(Page::MAIN, Page::from_entry);
         let guard = engine_lock(page).try_lock().ok();
         tauri::async_runtime::spawn(snapshot::manual(app, chat, page, guard));
     }
@@ -2032,17 +2029,14 @@ fn held_to_chat(chat: Option<&str>, mode: Permission) -> Permission {
     chat.and_then(|id| store::read_chat(id, |c| c.held(mode))).unwrap_or(mode)
 }
 
-/// Start the message now, or put it in the queue. It starts when no turn runs, and also when the only ones
-/// that do are its own chat's subagents, in its mode (`start_turn` checks project and mode). `alone`: a
-/// message the app sends by itself (a goal's next step) waits for those too.
+/// Preserve order within one chat. A goal also waits for its workers.
 fn send_or_queue(app: &AppHandle, mut t: NewTurn, mentions: Vec<String>, alone: bool) -> Result<Value, String> {
     let started = {
         let mut runs = RUN.lock().unwrap();
         // The user may have made the chat stricter since the goal began.
         if alone { t.permission = held_to_chat(t.chat.as_deref(), t.permission); }
-        let beside = !alone && only_subagents(&*runs).is_some_and(|(parent, _)| t.chat.as_deref() == Some(parent));
         let queue = interaction::has_queue() || interaction::holding()
-            || runs.iter().flatten().any(|r| t.chat.as_ref() == Some(&r.chat) || !(beside || extra_enabled())
+            || runs.iter().flatten().any(|r| t.chat.as_ref() == Some(&r.chat)
                 || alone && t.chat.as_deref() == Some(apart::family(r)));
         if queue { return interaction::enqueue_send(app, t, mentions, &mut runs, alone); }
         let main = if runs[0].is_none() {
@@ -2425,6 +2419,15 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
                 _ = wait_for_stop(turn_id) => { result = Err((json!([]), STOPPED.into())); break; }
                 _ = tokio::time::sleep(*wait) => {}
             }
+            // A message that opened a conversation stays in it as well. Google keeps it there unanswered: after a summary
+            // went out three times into new conversations without an answer, a short message in the last one was
+            // answered with the whole summary known (live 2026-12-28).
+            if silent && url.is_none() {
+                if let Some(u) = opened(&chat_id, &msg) {
+                    gemini::hollow::aborted(page.entry(), Some(&u)).await;
+                    if gemini::hollow::stopped_at_google(&u) { url = Some(u); }
+                }
+            }
             // The conversation goes on when Google has stopped the silent reply. Nobody knows what it still
             // writes otherwise, so the message moves to a new one with a summary.
             if let Some(u) = url.clone().filter(|_| silent) {
@@ -2654,6 +2657,8 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     let check = (error.is_none() && saved.is_ok() && !goes_on).then(|| autocheck::due(&chat_id, &msg)).flatten();
     let checks = check.is_some();
     let mut ended = finish_run(page, error.is_some() && !goes_on || saved.is_err()).await;
+    // Changes of other chats that waited for this reply come into the project now.
+    if !harness { apart::bring_held(&app); }
     // Another reply follows by itself: this one is not where Gemini stops.
     let ending = ended.as_mut().and_then(|r| r.ending.take()).filter(|_| !goes_on);
     if check.is_some() && ended.as_ref().is_none_or(|r| r.stopped) { autocheck::cancel(&chat_id); }
@@ -2725,8 +2730,12 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     }
 }
 
+/// Loads the hidden page again before a message goes out once more. Only a stream or a step at work keeps it. The stop
+/// of the silent reply itself takes about 4.4 seconds, so asking for a quiet second kept the page before most tries
+/// that came 5 seconds later. In the logs of 2026-12-27 and 28, a try after a reload was answered 5 times of 6, one
+/// on the kept page 2 times of 4.
 async fn refresh_idle_host(app: &AppHandle) {
-    match gemini::hollow::sleep_if_idle(app, 1).await {
+    match gemini::hollow::sleep_if_idle(app, 0).await {
         Ok(true) => gemini::hollow::append_hollow_log("recovery host refreshed"),
         Ok(false) => gemini::hollow::append_hollow_log("recovery host retained"),
         Err(_) => log::add("chat: could not refresh the idle host".into()),
@@ -2771,6 +2780,14 @@ fn in_words(wait: Duration) -> String {
 
 /// Whether that holds for a message. One with files or a very long text (a chat's hand-over) may take longer.
 fn starts_soon(files: usize, bytes: usize) -> bool { files == 0 && bytes <= 200_000 }
+
+/// The conversation that Google opened for this reply's last attempt, if it gave one.
+fn opened(chat: &str, reply: &str) -> Option<String> {
+    store::read_chat(chat, |c| {
+        let last = c.messages.last().filter(|m| m.id == reply)?.receipt.as_ref()?.attempts.last()?.conversation_path.clone();
+        last.filter(|path| c.url.as_ref() == Some(path))
+    }).flatten()
+}
 
 /// Nothing else uses the hidden page, so it may be read again.
 fn alone(turn: u64) -> bool {
@@ -2888,12 +2905,14 @@ pub fn diagnostic_mode() -> Option<Permission> {
 
 /// Remove the turn on `page`. The engine guard still covers its usage read and navigation.
 async fn finish_run(page: Page, failed: bool) -> Option<FinishedRun> {
-    // Removing a turn can change the other pages' policy while they answer a card. Page order,
+    // Serialize removing a turn with card decisions. Page order,
     // as in `chat_set_permission`.
     let mut clicks = vec![];
     for other in Page::all().filter(|&p| p != page) { clicks.push(CARD_CLICK[other.i()].lock().await); }
     let mut g = RUN.lock().unwrap();
     let r = g[page.i()].take()?;
+    crate::server::DEMAND.notify_one();
+    agents::wake();
     let harness = r.harness;
     crate::shell::turn_ended(r.turn, &interaction::Config::from(&r));
     crate::vision::turn_ended(r.turn);
@@ -2903,10 +2922,9 @@ async fn finish_run(page: Page, failed: bool) -> Option<FinishedRun> {
     let ending = (!harness && !r.snapshot && r.worker.is_none()).then(|| crate::hooks::Ending::claim(r.hook_scope(), interaction::Config::from(&r))).flatten();
     STOP_SIGNAL.notify_waiters(); // Outstanding web requests belong only to this turn.
     if !harness {
-        if !r.stop || r.page_failed { interaction::finish(&r, failed); }
-        else if r.worker.is_none() { interaction::pause("The turn was stopped."); }
+        // Stop or an error pauses only that chat's own queued messages: other chats go on.
+        interaction::finish(&r, failed);
     }
-    rebalance(&mut g);
     // A subagent's question goes with it, from its parent's reply or from the parent chat.
     if let Some(w) = &r.worker {
         match running_parent(&*g, &w.parent).map(|p| p.turn) {
@@ -3076,34 +3094,17 @@ pub fn attention_changed(app: &AppHandle) {
     crate::tray::wake(app);
 }
 
-/// While overlapping turns are gated (release builds), a Harness² run step and an ordinary turn
-/// never run at once, in either start order (repo review 2026-12-12: the queue waited for a run,
-/// but a run step could start beside a running chat). Snapshots send no tools.
-fn mixes_harness(gate_open: bool, running: impl IntoIterator<Item = (bool, bool)>, harness: bool) -> bool {
-    !gate_open && running.into_iter().any(|(run_harness, snapshot)| !snapshot && run_harness != harness)
+/// A Harness² step never overlaps a regular tool turn, in either start order.
+fn mixes_harness(running: impl IntoIterator<Item = (bool, bool)>, harness: bool) -> bool {
+    running.into_iter().any(|(run_harness, snapshot)| !snapshot && run_harness != harness)
 }
 
 #[test]
-fn a_harness_step_and_a_chat_never_overlap_while_the_gate_is_closed() {
-    assert!(mixes_harness(false, [(false, false)], true), "a run step waits for a running chat");
-    assert!(mixes_harness(false, [(true, false)], false), "a chat waits for a running step");
-    assert!(!mixes_harness(false, [(true, false)], true), "sibling steps are serialized elsewhere");
-    assert!(!mixes_harness(false, [(false, true)], true), "a snapshot sends no tools");
-    assert!(!mixes_harness(true, [(false, false)], true), "the debug experiment may overlap");
-}
-
-#[cfg(test)]
-static SEVERAL: AtomicBool = AtomicBool::new(false);
-
-/// Whether a second chat may work beside another one (apart.rs). Not in a release before it was tried live: debug
-/// builds with PROGRAVITY_EXPERIMENT have it.
-fn extra_enabled() -> bool {
-    let on = false;
-    #[cfg(test)]
-    let on = on || SEVERAL.load(Ordering::Relaxed);
-    #[cfg(debug_assertions)]
-    let on = on || crate::experiment::enabled();
-    on
+fn a_harness_step_and_a_chat_never_overlap() {
+    assert!(mixes_harness([(false, false)], true));
+    assert!(mixes_harness([(true, false)], false));
+    assert!(!mixes_harness([(true, false)], true));
+    assert!(!mixes_harness([(false, true)], true));
 }
 
 /// Stop turn `turn`, or every running turn when none is named.
@@ -3406,15 +3407,14 @@ fn approve_held_for(chat: Option<&str>, id: u64, allow: bool, reason: Option<&st
 
 /// The mode, changed while turn `turn` runs (a later turn is never changed by an old request).
 /// Answers given under the old mode do not carry over, and calls waiting for the user are settled
-/// by the mode now enforced (`apply_mode`). With other turns running, all are held to the
-/// strictest of their modes (`rebalance`).
+/// by the mode now enforced for this chat and its workers.
 #[tauri::command]
 pub async fn chat_set_permission(turn: u64, permission: Permission) -> Result<(), String> {
     // Every page's clicks, in page order: the change can reach any turn.
     let _clicks = lock_card_clicks().await;
     let mut g = RUN.lock().unwrap();
     let r = g.iter_mut().flatten().find(|r| r.turn == turn && !r.snapshot).ok_or("That reply has already finished.")?;
-    if r.chosen == permission { return Ok(()); }
+    if r.permission == permission { return Ok(()); }
     interaction::change_request_mode(r, permission)?;
     set_permission_locked(&mut g, turn, permission)
 }
@@ -3436,7 +3436,7 @@ fn relabel(label: &str, permission: Permission) -> String {
 fn set_permission_locked(g: &mut [Option<Run>; PAGES], turn: u64, permission: Permission) -> Result<(), String> {
     let r = g.iter_mut().flatten().find(|r| r.turn == turn).ok_or("That reply has already finished.")?;
     if r.harness { return Err("Harness runs keep their sandbox permissions for the step.".into()); }
-    if r.chosen == permission { return Ok(()); }
+    if r.permission == permission { return Ok(()); }
     if app().is_some() || store::chat(&r.chat).is_some() {
         store::update_chat_atomic(&r.chat, |c| {
             let reply = c.reply(&r.msg)?;
@@ -3447,11 +3447,11 @@ fn set_permission_locked(g: &mut [Option<Run>; PAGES], turn: u64, permission: Pe
             Ok(())
         })?;
     }
-    r.chosen = permission;
+    apply_mode(r, permission);
     let parent = r.worker.is_none().then(|| r.chat.clone());
     log::add(format!("chat: mode changed to {} during the reply", permission.label()));
     if let Some(parent) = parent { hold_subagents(g, &parent, permission); }
-    rebalance(g);
+    show_asks(g);
     Ok(())
 }
 
@@ -3459,7 +3459,7 @@ fn set_permission_locked(g: &mut [Option<Run>; PAGES], turn: u64, permission: Pe
 fn hold_subagents(g: &mut [Option<Run>; PAGES], parent: &str, permission: Permission) {
     agents::restrict(parent, permission);
     for worker in g.iter_mut().flatten().filter(|r| r.worker.as_ref().is_some_and(|w| w.parent == parent)) {
-        if worker.chosen.rank() > permission.rank() { worker.chosen = permission; }
+        if worker.permission.rank() > permission.rank() { apply_mode(worker, permission); }
     }
 }
 
@@ -3471,7 +3471,7 @@ pub(crate) fn choose_permission(chat: &str, permission: Permission) -> Result<Va
     if let Some(turn) = own { set_permission_locked(&mut runs, turn, permission)?; }
     let summary = store::organize_chat(chat, |c| { c.choose_mode(permission); Ok(()) })?;
     hold_subagents(&mut runs, chat, permission);
-    rebalance(&mut runs);
+    show_asks(&*runs);
     Ok(summary)
 }
 
@@ -4318,10 +4318,11 @@ async fn turn_hollow(
         let mut runs = RUN.lock().unwrap();
         if let Some(r) = runs[slot].as_mut().filter(|r| r.turn == turn_id) { r.sent = None; }
         HOLLOW_PAGE_SLOT.lock().unwrap().remove(&stream_id);
+        // Publish the debt before a call on another entry can pass admission.
+        let mode = runs[slot].as_ref().filter(|r| r.turn == turn_id).map_or(Permission::Plan, |r| r.permission);
+        capture.close_in(stream_err.is_none() && last_res.as_ref().is_some_and(|r| r.done), mode);
     }
-    // A reply Gemini did not complete (Stop, a dropped stream) may still send a call it
-    // announced; its entry is owed until that can no longer happen.
-    capture.close(stream_err.is_none() && last_res.as_ref().is_some_and(|r| r.done));
+
 
     // Count prompt + attachment tokens off the Tokio async worker.
     let prompt_for_tokens = full_prompt.clone();
@@ -4946,8 +4947,37 @@ pub mod tests {
     pub(super) fn run(permission: Permission) -> Run {
         Run { harness: false, snapshot: false, confirmed_media: None, turn: 7, project_id: "p".into(), project: std::env::temp_dir(), chat: "c".into(), msg: "m".into(), tools: vec![], trace: Default::default(), stop: false, page_failed: false, generated: vec![], sent: Some(Instant::now() - Duration::from_secs(90)),
               queued_id: None,
-              chosen: permission, permission, permission_version: 0, blocked: false, asks: vec![], results: vec![],
+              folder: Default::default(), permission, permission_version: 0, blocked: false, asks: vec![], results: vec![],
               choice: None, seen: None, ever_sent: true, worker: None, gate: None, card_error: None, question_keys: Default::default(), has_input: false, steering: false, main_told: None, context_told: None }
+    }
+
+    #[test]
+    fn one_spare_follows_demand_and_a_freed_entry_beats_a_pending_link() {
+        let dir = crate::test_dir::test_dir();
+        let state = crate::server::load(dir.path().join("connection.json")).unwrap();
+        let mut runs: [Option<Run>; PAGES] = [const { None }; PAGES];
+        let mut g = state.lock().unwrap();
+        for i in 0..4 {
+            g.saved.entry_mut(i).relay = Some(serde_json::from_value(json!({
+                "origin":"https://sim.invalid", "secret":"test", "title":crate::server::name(i)
+            })).unwrap());
+        }
+        let now = Instant::now();
+        assert!(wanted_for(&runs, &mut g, &[1, 2, 3], now).is_empty());
+        runs[0] = Some(run(Permission::Ask));
+        assert_eq!(wanted_for(&runs, &mut g, &[1, 2, 3], now), [1]);
+        assert_eq!(wanted_for(&runs, &mut g, &[3, 2, 1], now), [1], "only one pending link");
+        drop(g);
+        let _relay = crate::server::test_relay(&state, 1);
+        let mut g = state.lock().unwrap();
+        runs[1] = Some(run(Permission::Ask));
+        assert_eq!(wanted_for(&runs, &mut g, &[2, 3], now), [1, 2]);
+        runs[1] = None;
+        assert_eq!(g.request_free(&[2, 3, 1]), Some(1), "the first entry freed wins");
+        runs[0] = None;
+        assert_eq!(wanted_for(&runs, &mut g, &[], now + Duration::from_secs(20)), [1, 2]);
+        assert!(wanted_for(&runs, &mut g, &[], now + Duration::from_secs(95)).is_empty());
+        assert!(!g.relay_ready(1));
     }
 
     #[test]
@@ -5460,7 +5490,7 @@ pub mod tests {
         { // before the call woke up
             let mut g = RUN.lock().unwrap();
             let r = g[0].as_mut().unwrap();
-            (r.chosen, r.permission) = (Permission::Plan, Permission::Plan);
+            r.permission = Permission::Plan;
         }
         assert!(late.await.unwrap().unwrap_err().starts_with("Plan mode blocked write_file."));
 
@@ -5481,11 +5511,12 @@ pub mod tests {
         assert!(authorize_in(Page::EXTRA, &mut None, &mut None, "read_file", &json!({}), Instant::now() - Duration::from_secs(100)).await.is_err());
         assert_eq!(on_extra("write_file").await.unwrap().dest.turn, 9);
         assert_eq!(authorize("write_file", &json!({}), Instant::now()).await.unwrap().dest.turn, 7);
-        // Both turns are held to the stricter mode, and get their own back when it ends.
+        // Changing one chat never changes another.
         chat_set_permission(9, Permission::Plan).await.unwrap();
         let enforced = || RUN.lock().unwrap().iter().flatten().map(|r| r.permission).collect::<Vec<_>>();
-        assert_eq!(enforced(), [Permission::Plan, Permission::Plan]);
-        assert!(authorize("write_file", &json!({}), Instant::now()).await.unwrap_err().starts_with("Plan mode blocked"));
+        assert_eq!(enforced(), [Permission::Auto, Permission::Plan]);
+        assert!(on_extra("write_file").await.unwrap_err().starts_with("Plan mode blocked"));
+        assert!(authorize("write_file", &json!({}), Instant::now()).await.is_ok());
         chat_stop(Some(9));
         assert!(!RUN.lock().unwrap()[0].as_ref().unwrap().stop, "a named stop leaves the other turn running");
         assert!(while_idle(|chat, _| chat == "c2", "busy", || panic!("removed active chat")).is_err());

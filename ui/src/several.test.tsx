@@ -49,11 +49,11 @@ describe('two replies at once', () => {
     await emit('chat', { chat: 'c1', turn: 1, done: true });
     await settle();
     expect([s().running, s().turn, s().others]).toEqual(['c4', 40, {}]);
-    // A message here goes beside it at once, in the same mode only.
+    // A message here goes beside it at once, in any mode.
     await type(box(), 'Next one');
     expect([!!button('Send'), !!button('Queue')]).toEqual([true, false]);
     await act(async () => { store.setPerm('auto'); });
-    expect([!!button('Send'), !!button('Queue')]).toEqual([false, true]);
+    expect([!!button('Send'), !!button('Queue')]).toEqual([true, false]);
   });
 
   it('says that the other one waits for an answer, and goes there', async () => {
@@ -131,17 +131,18 @@ describe('a chat in its own copy of the project', () => {
 
 it('a message waits only for what holds it up', async () => {
   const queue = (more: object) => ({ items: [], paused: null, agents: { chat: 'c', permission: 'auto' }, ...more }) as unknown as QueueSnapshot;
-  // Another chat's subagents hold nothing up where several chats may work at once; the chat's own still do.
-  expect([besideAgents(queue({ holds: {} }), 'x', 'auto'), besideAgents(queue({ holds: {} }), 'c', 'plan')]).toEqual([null, 'mode']);
-  expect([waitText(queue({ holds: { x: 'Another chat works in this folder.' } }), 'x'), waitText(queue({ holds: {} }), 'x'), waitText(queue({ holds: { x: 'y.' }, paused: 'z' }), 'x')])
-    .toEqual(['Another chat works in this folder', null, null]);
+  // Another chat's subagents hold nothing up, and the chat's own take a message in any mode beside them.
+  expect([besideAgents(queue({ holds: {} }), 'x', 'auto'), besideAgents(queue({ holds: {} }), 'c', 'plan')]).toEqual([null, 'now']);
+  expect([waitText(queue({ holds: { x: 'Waits for "Fix the login" to finish with auth.rs.' } }), 'x'), waitText(queue({ holds: {} }), 'x'), waitText(queue({ holds: { x: 'y.' }, paused: 'z' }), 'x')])
+    .toEqual(['Waits for "Fix the login" to finish with auth.rs', null, null]);
   const at = (holds: object | null, others = {}) => ({ queue: queue({ holds }), chat: 'x', running: 'c', turnPerm: 'auto' as const, others });
-  expect([waitsForReply(at(null), 'auto'), waitsForReply(at({}), 'auto'), waitsForReply(at({}), 'ask'), waitsForReply(at({}, { d: { turnPerm: 'ask' } }), 'auto')]).toEqual([true, false, true, true]);
+  // Each chat keeps its own mode beside the others.
+  expect([waitsForReply(at(null), 'auto'), waitsForReply(at({}), 'auto'), waitsForReply(at({}), 'ask'), waitsForReply(at({}, { d: { turnPerm: 'ask' } }), 'auto')]).toEqual([true, false, false, false]);
   const { store } = await open('?s=chat&two=held');
   const { queue: q, chat } = store.useApp.getState();
-  expect([q!.holds, chat]).toEqual([{ c1: 'Another chat works in this folder.' }, 'c1']);
+  expect([q!.holds, chat]).toEqual([{ c1: 'Works in its own copy, because "Fix the login" is changing auth.rs.' }, 'c1']);
   await act(async () => { store.useApp.setState({ input: { queue: [{ id: 'w1', text: 'And the tests', kind: 'message' }], steering: [] } as never }); });
-  expect(document.querySelector('[data-held]')!.textContent).toBe('Another chat works in this folder.');
+  expect(document.querySelector('[data-held]')!.textContent).toBe('Works in its own copy, because "Fix the login" is changing auth.rs.');
 });
 
 it('a chat with a copy keeps its place and is marked', () => {

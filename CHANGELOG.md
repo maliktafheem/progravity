@@ -2,6 +2,18 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.4.0
+
+- **Several chats at once.** Write in another chat while one works: each message goes out at once, with no queue. With the stable address (Settings, Connection), up to 16 can work at the same time for each Google account. Beyond the first four, Progravity adds a connection the first time one is needed, which takes about half a minute once. Without the stable address, one chat works at a time, as before.
+- **Chats share the project folder.** Two chats working on different files work side by side. When one would change a file that another chat is changing, it moves into its own copy without asking you, and its changes come back when the other chat is done. Your own edits are never overwritten.
+- **Each chat keeps its own mode.** A chat in Plan and one in Full access run side by side.
+- **Up to 15 subagents**, set in Settings. Your own messages always go first.
+- **Stop in one chat** no longer holds back the messages waiting in your other chats.
+- **A message Google leaves unanswered**, such as the summary after an account switch, is asked again in the conversation Google opened, on a freshly loaded page. Before, it went out again into a new conversation each time, and the chat stayed without an answer until a restart.
+- **A short drop of the connection** no longer marks Gemini's tool calls as failed: Progravity waits for it to come back.
+- **A hook that runs too long** no longer holds up the tool call behind it: Progravity stops waiting for it a few seconds after its time is up.
+- **Updating** refreshes the tools linked to Gemini once, so the first message after the update may take about a minute longer.
+
 ## 1.3.4
 
 - **Your chat stays where it is.** When Gemini does not answer a message or answers with an error, Progravity now tries again in the same Gemini conversation, up to five times over about 18 minutes. The chat shows when the next try comes, and Stop ends the wait. Before, it tried once and moved the chat to a new conversation with a summary.

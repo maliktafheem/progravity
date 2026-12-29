@@ -478,11 +478,8 @@ impl Default for Settings {
     fn default() -> Self { Settings { answer_style: None, hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, awake_after: None, compact_at: Some(900_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true, own_copies: true, look_in_chats: true, suggest_notes: true, ask_anywhere: true, ask_shortcut: crate::ask::DEFAULT.into() } }
 }
 
-/// The most subagents at once: one per extra relay entry (`gemini::PAGES` is the main page and three
-/// more). It was 2 while a third parallel `start_agent` hung in Gemini's consent
-/// card under the page engine; under the hollow engine three started in one step ran at once and
-/// answered right (release build, 2026-12-12), which raised it to 3.
-pub const MAX_SUBAGENTS: u8 = 3;
+/// Workers leave one entry free for the user.
+pub const MAX_SUBAGENTS: u8 = (crate::server::MAX_ENTRIES - 1) as u8;
 
 /// Subagents at once, as saved (1 to `MAX_SUBAGENTS`).
 pub fn subagents() -> usize {
@@ -667,7 +664,6 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     if settings.awake_after.is_some_and(|minutes| minutes > 12 * 60) { return Err("The computer can stay awake for up to 12 hours after a reply.".into()); }
     let previous = self::settings();
     let notebooks_on = settings.notebooks && !previous.notebooks;
-    let more_workers = settings.subagents > previous.subagents;
     let limit_off = previous.go_on_after_limit && !settings.go_on_after_limit;
     {
         let mut current = SETTINGS.lock().unwrap();
@@ -684,10 +680,6 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
     }
     SAVED.notify_waiters();
     crate::awake::refresh(&app);
-    if more_workers && connect::current() == "connected" {
-        let count = subagents();
-        tauri::Manager::state::<crate::server::Shared>(&app).lock().unwrap().prepare_workers(count);
-    }
     if notebooks_on { crate::notebooks::kick(&app); }
     if limit_off { crate::chat::wake::limit_off(); }
     crate::chat::interaction::wake_queue();

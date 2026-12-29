@@ -839,7 +839,7 @@ const handlers: Record<string, (args: never) => unknown> = {
         held_until: params.get('upnext') === 'held' || params.has('limit') ? resets() : null,
         items: items.map((q, i) => ({ ...q, position: i + 1 })),
         // &two: several chats may work at once; &two=held says what holds up the message that waits here.
-        ...(params.has('two') ? { holds: params.get('two') === 'held' ? { c1: 'Another chat works in this folder.' } : {} } : {}),
+        ...(params.has('two') ? { holds: params.get('two') === 'held' ? { c1: 'Works in its own copy, because "Fix the login" is changing auth.rs.' } : {} } : {}),
       };
     },
     chat_queue_join: () => {

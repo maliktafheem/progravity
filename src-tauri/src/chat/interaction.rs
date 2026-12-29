@@ -144,7 +144,7 @@ impl From<&Run> for Config {
             || (field("mode"), field("level")),
             |(mode, level)| (Some(mode.clone()), (!level.is_empty()).then(|| level.clone())),
         );
-        Self { mode, level, permission: Some(run.chosen) }
+        Self { mode, level, permission: Some(run.permission) }
     }
 }
 
@@ -613,7 +613,7 @@ pub(super) fn prepare_card(r: &mut Run, tool: &str, card: &Value) -> Result<Opti
     if r.worker.is_some() {
         return Err(format!("{tool} is available only in the root chat."));
     }
-    if tool == TOOLS[1] && (r.permission != Permission::Plan || r.chosen != Permission::Plan) {
+    if tool == TOOLS[1] && r.permission != Permission::Plan {
         return Err("exit_plan_mode is available only in Plan mode.".into());
     }
     if let Some(gate) = r.gate.as_mut().filter(|g| g.card == *card) {
@@ -765,9 +765,8 @@ pub async fn call(admit: Admit, tool: &str, args: Value) -> Result<Value, String
 }
 
 fn consume(runs: &mut [Option<Run>; PAGES], turn: u64, tool: &str, mut args: Value, arrived: Instant) -> Result<Value, String> {
-    let another_plan = runs.iter().flatten().any(|r| r.turn != turn && r.chosen == Permission::Plan);
     let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
-    if tool == TOOLS[1] && (r.permission != Permission::Plan || r.chosen != Permission::Plan) {
+    if tool == TOOLS[1] && r.permission != Permission::Plan {
         return Err("exit_plan_mode is available only in Plan mode.".into());
     }
     let key = take_key(&mut args)?;
@@ -779,8 +778,6 @@ fn consume(runs: &mut [Option<Run>; PAGES], turn: u64, tool: &str, mut args: Val
     let answer = gate.answer.ok_or("The card has no user decision.")?;
     let refusal = if !Prompt::parse(tool, args).is_ok_and(|p| p.shown_on(&gate.prompt)) {
         Some("The tool arguments differ from the confirmation card. The user decision was not used.")
-    } else if another_plan && answer.permission.is_some() {
-        Some("Another running chat or subagent still requires Plan mode.")
     } else {
         None
     };
@@ -961,7 +958,6 @@ fn resolve(
     if RESTARTING.load(Ordering::Relaxed) {
         return Err("Wait for the account change or restart before answering.".into());
     }
-    let another_plan = runs.iter().flatten().any(|r| !r.snapshot && r.chat != chat && r.chosen == Permission::Plan);
     let mut active = runs.iter_mut().flatten().find(|r| r.chat == chat);
     result["requestId"] = json!(request.id);
     let decision = Decision { result, permission };
@@ -971,12 +967,6 @@ fn resolve(
     if let Some(gate) = gate {
         if gate.answer.is_some() || gate.dismiss {
             return Err("That card already has a decision.".into());
-        }
-        if another_plan && permission.is_some() {
-            return Err(
-                "Another running chat or subagent still requires Plan mode. Wait for it to finish before approving."
-                    .into(),
-            );
         }
         update(chat, |c| {
             c.input.request.as_mut().ok_or("That request is no longer open.")?.staged = Some(decision.clone());
@@ -1364,7 +1354,7 @@ pub(super) fn finish(r: &Run, failed: bool) {
     if r.has_input {
         let result = update(&r.chat, |c| {
             for item in c.input.queue.iter_mut().filter(|q| q.kind == Kind::Media) {
-                item.config.permission = Some(r.chosen);
+                item.config.permission = Some(r.permission);
             }
             c.input.finish(if receipt::unresolved(c).is_some() { Some(receipt::UNCERTAIN) } else { reason });
             Ok(())
@@ -1375,7 +1365,8 @@ pub(super) fn finish(r: &Run, failed: bool) {
             if let Some(app) = app() { store_failed(&app, &e); }
         }
     }
-    if let Some(reason) = reason { pause(reason); }
+    // A delivery Google may still hold pauses every chat, until the user settles it.
+    if reason.is_some() && store::has_uncertain_delivery() { pause(receipt::UNCERTAIN); }
 }
 
 pub(super) fn pause(reason: &str) {
@@ -1519,11 +1510,8 @@ pub fn queue_list(webview: tauri::Webview) -> Result<Value, String> {
 
 pub(super) fn queue_snapshot() -> Value {
     let runs = RUN.lock().unwrap();
-    // Only this chat's subagents work: its message in their mode goes out now, any other waits for them.
     let agents = only_subagents(&*runs).map(|(chat, permission)| json!({ "chat": chat, "permission": permission }));
-    // Several chats may work at once: what holds up the next message of each one.
-    let holds: Option<BTreeMap<String, String>> = extra_enabled().then(|| waiting_beside(&*runs, false).into_iter()
-        .filter_map(|(next, fits)| match fits { apart::Fits::Waits(why) if !why.is_empty() => Some((next.chat, why)), _ => None }).collect());
+    let holds: BTreeMap<_, _> = runs.iter().flatten().filter_map(|r| r.folder.notice.as_ref().map(|line| (&r.chat, line))).collect();
     store::inspect_chats(|chats, pause| {
         let paused = pause_reason(chats, pause);
         let items: Vec<_> = ordered_items(chats).into_iter().enumerate().map(|(i, (c, q))| json!({
@@ -1610,17 +1598,9 @@ struct Dispatch {
     account: String,
     archived: bool,
     item: Queued,
-    /// The copy of the project it works in, because another chat works in its folder (apart.rs).
-    copy: Option<store::ChatWorktree>,
 }
 
 impl Dispatch {
-    /// Whether it may start beside the subagents of `chat`, which work in `mode`: the next message of that
-    /// chat in that mode, or what its own background work has to say.
-    fn goes_beside(&self, (chat, mode): (&str, Permission)) -> bool {
-        self.chat == chat && self.item.config.permission == Some(mode) && (!self.item.waits_for_all() || self.item.wake().is_some())
-    }
-
     /// Its own chat still answers, or it waits for all of that chat's work.
     fn waits_for_own(&self, runs: &[Option<Run>]) -> bool {
         let all = self.item.waits_for_all() && self.item.wake().is_none();
@@ -1673,6 +1653,7 @@ fn queued_bridge_turn_obeys_current_settings() {
     assert!(item.check_bridge_permission((false, true)).is_err());
 }
 
+#[cfg(test)]
 fn select_next(chats: &[store::Row], pause: Option<&str>) -> Option<Dispatch> { waiting(chats, pause).next() }
 
 /// The messages that only wait for running turns, in order.
@@ -1682,25 +1663,20 @@ fn waiting<'a>(chats: &'a [store::Row], pause: Option<&'a str>) -> impl Iterator
     items.into_iter().filter(move |(c, item)| {
         (paused.is_none() && c.input.paused().is_none()) || c.input.ready_answer.as_deref() == Some(&item.id)
     }).map(|(c, item)| Dispatch {
-        chat: c.id.clone(), project: c.project.clone(), archived: c.archived, copy: None,
+        chat: c.id.clone(), project: c.project.clone(), archived: c.archived,
         account: item.account.clone().unwrap_or_else(|| c.account_id.clone()), item: item.clone(),
     })
 }
 
-/// The first of each chat, as several chats work at once (`extra_enabled`), with what holds it up.
-fn waiting_beside(runs: &[Option<Run>], make: bool) -> Vec<(Dispatch, apart::Fits)> {
+/// Only the first message of each chat may go. A busy chat cannot block another.
+fn next_ready(runs: &[Option<Run>]) -> Option<Dispatch> {
     let mut seen = BTreeSet::new();
-    let first: Vec<_> = store::inspect_chats(|chats, pause| waiting(chats, pause).filter(|next| seen.insert(next.chat.clone())).collect());
-    first.into_iter().map(|next| {
-        let fits = if next.waits_for_own(runs) { apart::Fits::Waits(String::new()) }
-            else { apart::fits(runs, &next.chat, &next.project, next.item.config.permission.unwrap_or(Permission::Ask), make && !workspace_mutating(&next.project)) };
-        (next, fits)
-    }).collect()
+    store::inspect_chats(|chats, pause| waiting(chats, pause).find(|next|
+        seen.insert(next.chat.clone()) && !next.waits_for_own(runs) && !workspace_mutating(&next.project)))
 }
 
-/// The queue's next message only waits for running turns (not paused, not held at the usage limit).
-pub(super) fn message_ready() -> bool {
-    !holding() && store::inspect_chats(|chats, pause| select_next(chats, pause).is_some())
+pub(super) fn message_ready(runs: &[Option<Run>]) -> bool {
+    !holding() && next_ready(runs).is_some()
 }
 
 #[cfg(test)]
@@ -1714,39 +1690,26 @@ enum Admission {
     Idle,
     Maintenance(Page),
     /// `main`: unless another chat works there.
-    Ready { next: Box<Dispatch>, main: Option<PageGuard>, extras: Vec<PageGuard> },
+    Ready { next: Box<Dispatch>, main: Option<PageGuard> },
 }
 
 fn admission(runs: &[Option<Run>; PAGES]) -> Admission {
-    let beside = only_subagents(runs);
-    let free = beside.is_some() || extra_enabled() || !runs.iter().any(Option::is_some);
-    if !free || holding() || RESTARTING.load(Ordering::Relaxed) || crate::relay::setup_running() || ready().is_err() {
+    if holding() || RESTARTING.load(Ordering::Relaxed) || crate::relay::setup_running() || ready().is_err() {
         return Admission::Idle;
     }
-    admit_next(runs, beside)
+    admit_next(runs)
 }
 
-/// `beside`: the subagents that work now (`only_subagents`), on pages the next turn does not need.
-fn admit_next(runs: &[Option<Run>; PAGES], beside: Option<(&str, Permission)>) -> Admission {
-    let next = if extra_enabled() && runs.iter().any(Option::is_some) {
-        waiting_beside(runs, true).into_iter().find_map(|(next, fits)| match fits {
-            apart::Fits::Now(copy) if !workspace_mutating(&next.project) => Some(Dispatch { copy, ..next }),
-            _ => None,
-        })
-    } else {
-        store::inspect_chats(select_next).filter(|next| !workspace_mutating(&next.project) && beside.is_none_or(|agents| next.goes_beside(agents)))
-    };
+fn admit_next(runs: &[Option<Run>; PAGES]) -> Admission {
+    let next = next_ready(runs);
     let Some(next) = next else { return Admission::Idle; };
     let main = if runs[Page::MAIN.i()].is_none() {
         let Ok(main) = engine_lock(Page::MAIN).try_lock() else { return Admission::Maintenance(Page::MAIN); };
         Some(main)
     } else { None };
-    let mut extras = Vec::with_capacity(PAGES - 1);
-    for page in Page::all().skip(1).filter(|&page| runs[page.i()].is_none()) {
-        let Ok(guard) = engine_lock(page).try_lock() else { return Admission::Maintenance(page); };
-        extras.push(guard);
-    }
-    Admission::Ready { next: Box::new(next), main, extras }
+    // An extra page linking in the background must not hold up a different,
+    // ready entry. The run lock and relay_ready protect the actual selection.
+    Admission::Ready { next: Box::new(next), main }
 }
 
 pub(super) async fn run_queue(app: AppHandle) {
@@ -1773,13 +1736,13 @@ pub(super) async fn run_queue(app: AppHandle) {
             next_wake = wake::pass(&app);
             let check = admission(&RUN.lock().unwrap());
             let next = match check {
-                Admission::Idle => { apart::tidy(); break }
+                Admission::Idle => break,
                 Admission::Maintenance(page) => {
                     drop(engine_lock(page).lock().await);
                     continue;
                 }
-                Admission::Ready { next, main, extras } => {
-                    drop((main, extras));
+                Admission::Ready { next, main } => {
+                    drop(main);
                     *next
                 }
             };
@@ -1811,10 +1774,10 @@ pub(crate) fn dispatch_head(app: &AppHandle) -> Option<bool> {
 /// Check the head again after file work. Only the same item, still eligible, can claim the page.
 fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attachment>, String>) -> bool {
     let mut runs = RUN.lock().unwrap();
-    let (next, engine, _extras) = match admission(&runs) {
+    let (next, engine) = match admission(&runs) {
         Admission::Idle => return true,
         Admission::Maintenance(_) => return false,
-        Admission::Ready { next, main, extras } => (next, main, extras),
+        Admission::Ready { next, main } => (next, main),
     };
     if (next.item.id.as_str(), &next.item.files, next.archived, &next.project, &next.account)
         != (checked.item.id.as_str(), &checked.item.files, checked.archived, &checked.project, &checked.account) {
@@ -1826,9 +1789,7 @@ fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attach
             return Err(Refused::Fail("Switch back to the Google account that queued this message.".into()));
         }
         let turn = next.next_turn(files).map_err(Refused::Fail)?;
-        apart::enters(app, &next.chat, next.copy.as_ref()).map_err(Refused::Fail)?;
         start_turn_with_mentions(app, turn, Pick::User, &mut runs, Some(&item.id), item.mentions.clone())
-            .inspect_err(|_| apart::stays(app, &next.chat, next.copy.as_ref()))
     });
     match start {
         Ok(mut started) => {
@@ -2153,7 +2114,7 @@ mod tests {
             check_queued_text(text).unwrap();
         }
         let dispatch = Dispatch {
-            chat: "chat".into(), project: "project".into(), account: "account".into(), copy: None, archived: false,
+            chat: "chat".into(), project: "project".into(), account: "account".into(), archived: false,
             item: Queued::new("/Video sunset".into(), Kind::Message, Config { mode: Some("Model".into()), level: None, permission: Some(Permission::Ask) }),
         };
         assert!(matches!(dispatch.next_turn(vec![]), Err(error) if error.contains("confirm media generation")));
@@ -2161,7 +2122,7 @@ mod tests {
 
     #[tokio::test]
     async fn global_queue_keeps_fifo_binding_and_restart_pause() {
-        const IDLE: [Option<Run>; PAGES] = [const { None }; PAGES];
+        static IDLE: [Option<Run>; PAGES] = [const { None }; PAGES];
         let _runs = super::super::tests::RUNS.lock().await;
         let _store = store::TEST_STORE.lock().unwrap();
         let dir = crate::agent_files::tests::Fixture::new();
@@ -2191,22 +2152,21 @@ mod tests {
         assert!(!background_busy(&*RUN.lock().unwrap(), "missing-chat"));
 
         let maintenance = engine_lock(Page::MAIN).try_lock().unwrap();
-        assert!(matches!(admit_next(&IDLE, None), Admission::Maintenance(Page::MAIN)));
+        assert!(matches!(admit_next(&IDLE), Admission::Maintenance(Page::MAIN)));
         drop(maintenance);
-        let Admission::Ready { next, main, extras } = admit_next(&IDLE, None) else { panic!("the first item should take the free engine"); };
+        let Admission::Ready { next, main } = admit_next(&IDLE) else { panic!("the first item should take the free engine"); };
         assert_eq!(next.item.id, first);
         assert_eq!(next.account, "saved-account");
         let turn = next.next_turn(next.check_files().unwrap()).unwrap();
         assert_eq!((turn.chat, turn.project), (Some(chat_b.clone()), b.id.clone()));
         assert_eq!((turn.mode.as_deref(), turn.level.as_deref(), turn.permission), (Some("Model B"), Some("High"), Permission::Plan));
-        drop((main, extras));
+        drop(main);
 
         finish(&Run { stop: true, has_input: false, chat: "different-chat".into(), ..super::super::tests::run(Permission::Ask) }, false);
-        assert!(matches!(admit_next(&IDLE, None), Admission::Idle), "stopping a chat with no queued messages pauses the other chats");
-        store::resume_queue(None).unwrap();
-        assert!(matches!(admit_next(&IDLE, None), Admission::Ready { next, .. } if next.item.id == first));
+        assert!(matches!(admit_next(&IDLE), Admission::Ready { .. }), "stopping one chat leaves the others' messages going");
+        assert!(matches!(admit_next(&IDLE), Admission::Ready { next, .. } if next.item.id == first));
         store::load(path).unwrap();
-        assert!(matches!(admit_next(&IDLE, None), Admission::Idle));
+        assert!(matches!(admit_next(&IDLE), Admission::Idle));
         store::resume_queue(None).unwrap();
         assert_eq!(order()[..2], [first, second_id.clone()]);
         assert!(move_chat(&chat_b, &a.id).is_err());

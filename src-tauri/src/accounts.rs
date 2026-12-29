@@ -156,6 +156,12 @@ pub async fn account_switch(app: AppHandle, webview: Webview, id: String) -> Res
     Ok(snapshot(&app))
 }
 
+/// Switch the active account from the debug bridge (`/experiment account_switch`).
+pub(crate) async fn switch(app: &AppHandle, id: String) -> Result<(), String> {
+    if active_id(app) != id { request(app, Change::Switch(id), None).await?; }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn account_remove(app: AppHandle, webview: Webview, id: String) -> Result<Snapshot, String> {
     crate::attach::main_only(&webview)?;

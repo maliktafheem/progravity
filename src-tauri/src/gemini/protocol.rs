@@ -1096,16 +1096,56 @@ fn unknown_slot_type(first: &[Value], detail: &[Value]) -> Option<&'static str> 
         ("slot_types_candidates", is(detail.get(4), |v| v.as_array().is_some_and(|c| c.iter().all(Value::is_array)))),
         ("slot_types_cand_id", cand.is_none_or(|c| is(c.get(1), |v| v.as_array().and_then(|a| a.first()).is_some_and(Value::is_string)))),
         ("slot_types_cand_images", cand.is_none_or(|c| is(c.get(12), Value::is_array))),
-        ("slot_types_cand_thoughts", cand.is_none_or(|c| is(c.get(37), |v| {
-            v.as_array().and_then(|a| a.first()).and_then(Value::as_array).and_then(|b| b.first()).is_some_and(Value::is_string)
-        }))),
+        // Without thoughts in the frame Gemini sends `[]`, or `[null, <searches>]` (live 2026-12-29, Neon High: 20 frames of
+        // two replies; 229 of 376 replies of the days before had them).
+        ("slot_types_cand_thoughts", cand.is_none_or(|c| is(c.get(37), |v| v.as_array().is_some_and(|a| match a.first() {
+            None | Some(Value::Null) => true,
+            Some(first) => first.as_array().and_then(|b| b.first()).is_some_and(Value::is_string),
+        })))),
         ("slot_types_6", is(detail.get(6), Value::is_array)),
         ("slot_types_title", is(detail.get(10), |v| v.as_array().and_then(|a| a.first()).is_some_and(Value::is_string))),
         ("slot_types_24", is(detail.get(24), Value::is_array)),
         ("slot_types_token", is(detail.get(25), Value::is_string)),
         ("slot_types_model", is(detail.get(42), Value::is_string)),
     ];
-    checks.into_iter().find(|(_, ok)| !ok).map(|(code, _)| code)
+    let code = checks.into_iter().find(|(_, ok)| !ok).map(|(code, _)| code)?;
+    // A new shape here could hide thoughts, so the code says which one, in types only.
+    Some(if code == "slot_types_cand_thoughts" { thoughts_shape(cand.and_then(|c| c.get(37))) } else { code })
+}
+
+/// The shape of a candidate's slot 37 that the thoughts check refused, as a fixed code.
+fn thoughts_shape(slot: Option<&Value>) -> &'static str {
+    let Some(list) = slot.and_then(Value::as_array) else { return "cand_thoughts_not_list" };
+    match list.first() {
+        None => "cand_thoughts_empty",
+        Some(Value::Null) => "cand_thoughts_first_null",
+        Some(Value::Array(first)) => match first.first() {
+            None => "cand_thoughts_first_empty",
+            Some(Value::Null) => "cand_thoughts_inner_null",
+            Some(Value::Array(_)) => "cand_thoughts_inner_list",
+            Some(_) => "cand_thoughts_inner_other",
+        },
+        Some(_) => "cand_thoughts_first_other",
+    }
+}
+
+#[test]
+fn a_refused_thoughts_slot_names_its_shape() {
+    use serde_json::json;
+    for (slot, code) in [(json!(5), "cand_thoughts_not_list"), (json!([]), "cand_thoughts_empty"), (json!([null, [1]]), "cand_thoughts_first_null"),
+                         (json!([[]]), "cand_thoughts_first_empty"), (json!([[null]]), "cand_thoughts_inner_null"),
+                         (json!([[["a"]]]), "cand_thoughts_inner_list"), (json!([[3]]), "cand_thoughts_inner_other"), (json!(["a"]), "cand_thoughts_first_other")] {
+        assert_eq!(thoughts_shape(Some(&slot)), code, "{slot}");
+    }
+    // The shapes of a frame without thoughts are known ones.
+    let detail = |slot: Value| {
+        let mut cand = vec![Value::Null; 38];
+        cand[1] = json!(["Hello"]);
+        cand[37] = slot;
+        vec![Value::Null, json!(["c_abcd", "r_1234"]), Value::Null, Value::Null, json!([cand])]
+    };
+    for slot in [json!([]), json!([null, [[1]]]), json!([["thinking"]])] { assert_eq!(unknown_slot_type(&[], &detail(slot.clone())), None, "{slot}"); }
+    assert_eq!(unknown_slot_type(&[], &detail(json!([[3]]))), Some("cand_thoughts_inner_other"));
 }
 
 fn parse_status_error(status: &Value) -> WebChannelEvent {
@@ -1438,7 +1478,7 @@ mod tests {
         assert!(matches!(events.first(), Some(WebChannelEvent::Ack)));
         assert!(matches!(events.last(), Some(WebChannelEvent::End)));
 
-        let titles = std::array::from_fn::<_, { crate::server::ENTRIES }, _>(crate::server::name);
+        let titles = std::array::from_fn::<_, { crate::server::MAX_ENTRIES }, _>(crate::server::name);
         let sent = Instant::now();
         let cap = Capture::open(Page::MAIN);
         cap.begin(sent, None);
@@ -1670,7 +1710,7 @@ mod tests {
         let mut events = Vec::new();
         parser.feed(stream.as_bytes(), |ev| events.push(ev)).unwrap();
 
-        let titles = std::array::from_fn::<_, { crate::server::ENTRIES }, _>(crate::server::name);
+        let titles = std::array::from_fn::<_, { crate::server::MAX_ENTRIES }, _>(crate::server::name);
         let sent = Instant::now();
         let sid = 9001u64;
         let cap = binding::HollowCapture::open(sid, Some(0));

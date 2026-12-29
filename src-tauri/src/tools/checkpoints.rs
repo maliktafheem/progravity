@@ -258,6 +258,12 @@ pub(super) fn before_change(path: &Path, old: Option<&[u8]>, new: Option<&[u8]>)
     let beside = super::OTHER.try_with(Clone::clone).ok();
     let name = beside.as_ref().map(|b| PathBuf::from(super::other_name(&b.alias, &shown(rel))));
     let (workspace, folder, rel) = match (&beside, &name) { (Some(b), Some(name)) => (&b.project, Some(root.as_path()), name.as_path()), _ => (&root, None, rel) };
+    // A reply which moved mid-edit already has a project checkpoint. Keep it
+    // intact. incoming::bring adds the copy's changes when they reach the project.
+    if folder.is_none() && OWNER.with(|id| store::own_copy(id)).is_some_and(|copy| Path::new(&copy.path) == workspace)
+        && read(&target)?.is_some_and(|record| record.workspace.as_deref() != Some(workspace)) {
+        return Ok(());
+    }
     let data = prepare_bytes(&target, Some(workspace), (folder, rel), old, new)?;
     make_room(
         &dir,

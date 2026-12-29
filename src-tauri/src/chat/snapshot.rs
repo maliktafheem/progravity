@@ -128,7 +128,7 @@ pub(super) fn reserve(
         stop: false,
         page_failed: false, generated: vec![],
         sent: None,
-        chosen: permission,
+        folder: Default::default(),
         permission,
         permission_version: 0,
         blocked: false,

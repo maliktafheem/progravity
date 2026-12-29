@@ -1389,7 +1389,7 @@ fn link_again(app: &AppHandle, title: &str) -> String {
         let entry = g.saved.entry(*i);
         entry.title(*i) == title && entry.relay.as_ref().is_none_or(|r| r.linked.is_some())
     };
-    if let Some(i) = (0..crate::server::ENTRIES).find(linked) {
+    if let Some(i) = (0..g.live.len()).find(linked) {
         append_hollow_log(&format!("link e{} missing_in_gemini", i + 1));
         g.live[i].repair.send_if_modified(|pending| !std::mem::replace(pending, true));
     }
@@ -1955,13 +1955,15 @@ pub async fn freshen_tools(app: &AppHandle, model: (&str, u32, u32)) -> Result<(
     let state = app.state::<crate::server::Shared>();
     let left = state.lock().unwrap().tools_left(TOOLS_ENDING, TOOLS_KEPT);
     if !left.is_zero() { tokio::time::sleep(left).await; }
-    let stale = state.lock().unwrap().stale_tools(TOOLS_KEPT);
+    let mut stale = state.lock().unwrap().stale_tools(TOOLS_KEPT);
     if !stale.is_empty() {
         ensure_bootstrapped(app).await?;
         let titles: Vec<String> = stale.iter().map(|&i| crate::server::title(app, i)).collect();
         let named: Vec<[String; 2]> = connected_apps(app).await?.into_iter()
             .filter(|a| titles.contains(&a.title)).map(|a| [a.connector_id, a.title]).collect();
-        if named.is_empty() { return Ok(()); }
+        // A saved connector can have disappeared from Gemini since the last turn.
+        stale.retain(|&i| named.iter().any(|pair| pair[1] == crate::server::title(app, i)));
+        if stale.is_empty() { return Ok(()); }
         let id = format!("w{}", next_stream_id());
         let asked = Instant::now();
         let (hex, mode, think) = model;
@@ -2004,7 +2006,7 @@ pub(crate) async fn run_stream(
     let state = app.state::<crate::server::Shared>();
     let (titles, before, transport) = {
         let g = state.lock().unwrap();
-        (std::array::from_fn::<_, { crate::server::ENTRIES }, _>(|i| g.saved.entry(i).title(i)), g.traffic(), g.transport_summary(None))
+        ((0..g.live.len()).map(|i| g.saved.entry(i).title(i)).collect::<Vec<_>>(), g.traffic(), g.transport_summary(None))
     };
     let request = format!("mode={} think={} follow={} continuation={} parent={} index={} mentions={} attachments={}",
         req.mode, req.think, req.conversation_id.is_some(), req.continuation_token.is_some(), req.parent_response_id.is_some(),

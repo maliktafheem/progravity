@@ -78,17 +78,28 @@ static SLOTS: Mutex<[Slot; PAGES]> = Mutex::new(
 
 /// Per entry: until when it takes no call, because a turn on it ended unfinished with an
 /// announced call still unaccounted for. Locked after `SLOTS` and `HOLLOW_SLOTS`.
-static OWED: Mutex<[Option<Instant>; server::ENTRIES]> = Mutex::new([None; server::ENTRIES]);
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Debt { until: Instant, mode: crate::chat::Permission }
+static OWED: Mutex<[Option<Debt>; server::MAX_ENTRIES]> = Mutex::new([None; server::MAX_ENTRIES]);
+/// A late call could have come through a different, more permissive entry.
+pub(crate) fn check_mode(mode: crate::chat::Permission) -> Result<(), String> {
+    let now = Instant::now();
+    if OWED.lock().unwrap().iter().flatten().any(|d| d.until > now && d.mode.rank() < mode.rank()) {
+        return Err("A stopped reply may still have a call in flight. Call it again in a few seconds.".into());
+    }
+    Ok(())
+}
+
 /// How long an announced call may still be on its way once Google has stopped the reply that made it.
 const STOPPED_SETTLES: Duration = Duration::from_secs(5);
 /// Per entry: until when the turn now on it can still make a call, once Google has stopped its reply. Locked last.
-static STOPPED: Mutex<[Option<Instant>; server::ENTRIES]> = Mutex::new([None; server::ENTRIES]);
+static STOPPED: Mutex<[Option<Instant>; server::MAX_ENTRIES]> = Mutex::new([None; server::MAX_ENTRIES]);
 /// Google has stopped the reply on `entry` (`hollow::close_stream`): it makes no new call any more. The turn may have
 /// ended here before this word or may still end after it, so what is written down gets shorter, and `settles` knows.
 pub(crate) fn stopped(entry: usize) {
     let until = Instant::now() + STOPPED_SETTLES;
     STOPPED.lock().unwrap()[entry] = Some(until);
-    if let Some(owed) = &mut OWED.lock().unwrap()[entry] { *owed = until.min(*owed); }
+    if let Some(owed) = &mut OWED.lock().unwrap()[entry] { owed.until = until.min(owed.until); }
     if let Some(Ended { rests: Some(rests), .. }) = &mut ENDED.lock().unwrap()[entry] { *rests = until.min(*rests); }
 }
 /// Until when a call of the unfinished turn that ends on `entry` now can still come.
@@ -96,7 +107,7 @@ fn settles(entry: usize, now: Instant) -> Instant { STOPPED.lock().unwrap()[entr
 /// Wait until `entry` takes calls again, so that a message does not go out only to have its calls refused.
 pub(crate) async fn takes_calls(entry: usize) {
     loop {
-        let until = OWED.lock().unwrap()[entry].filter(|&until| until > Instant::now());
+        let until = OWED.lock().unwrap()[entry].map(|d| d.until).filter(|&until| until > Instant::now());
         let Some(until) = until else { return };
         tokio::time::sleep_until(until.into()).await;
     }
@@ -108,20 +119,23 @@ static ANNOUNCED: LazyLock<tokio::sync::Notify> = LazyLock::new(tokio::sync::Not
 /// owed for `OWED_FOR`, and the next scenario on that entry must not inherit it.
 #[cfg(test)]
 pub(crate) fn forget_owed() {
-    *OWED.lock().unwrap() = [None; server::ENTRIES];
-    *STOPPED.lock().unwrap() = [None; server::ENTRIES];
-    *ENDED.lock().unwrap() = [None; server::ENTRIES]; // nor rest because that turn was cut off
+    *OWED.lock().unwrap() = [None; server::MAX_ENTRIES];
+    *STOPPED.lock().unwrap() = [None; server::MAX_ENTRIES];
+    *ENDED.lock().unwrap() = [None; server::MAX_ENTRIES]; // nor rest because that turn was cut off
 }
 
 /// Mark the entries this attempt announced calls through, but whose calls never arrived, as owed.
-fn owe(attempt: &Attempt, now: Instant) {
+fn owe(attempt: &Attempt, now: Instant, mode: crate::chat::Permission) {
     let mut owed = OWED.lock().unwrap();
     for a in attempt.announcements.iter().filter(|a| !a.spent) {
         let until = settles(a.entry, now);
         let slot = &mut owed[a.entry];
-        if slot.is_none_or(|u| u < until) {
-            *slot = Some(until);
+        let mut debt = Debt { until, mode };
+        if let Some(old) = slot.filter(|d| d.until > now) {
+            debt.until = debt.until.max(old.until);
+            if old.mode.rank() < mode.rank() { debt.mode = old.mode; }
         }
+        *slot = Some(debt);
         log::add(format!(
             "binding: {} owed for {} s: a call announced before the turn ended never arrived",
             server::name(a.entry),
@@ -132,7 +146,7 @@ fn owe(attempt: &Attempt, now: Instant) {
 
 /// Per entry: when the last turn on it ended, and until when it rests if Gemini had not finished its reply then.
 /// Locked after `HOLLOW_SLOTS`, and never together with `OWED`.
-static ENDED: Mutex<[Option<Ended>; server::ENTRIES]> = Mutex::new([None; server::ENTRIES]);
+static ENDED: Mutex<[Option<Ended>; server::MAX_ENTRIES]> = Mutex::new([None; server::MAX_ENTRIES]);
 
 #[derive(Clone, Copy, Debug)]
 struct Ended {
@@ -141,7 +155,7 @@ struct Ended {
 }
 
 fn ended(entry: Option<usize>, finished: bool, now: Instant) {
-    if let Some(entry) = entry.filter(|&e| e < server::ENTRIES) {
+    if let Some(entry) = entry.filter(|&e| e < server::MAX_ENTRIES) {
         ENDED.lock().unwrap()[entry] = Some(Ended { at: now, rests: (!finished).then(|| settles(entry, now)) });
     }
 }
@@ -152,7 +166,9 @@ fn ended(entry: Option<usize>, finished: bool, now: Instant) {
 /// entry announced a call just then, that late call would bind to the next turn. An owed entry
 /// waits until its owed time ends.
 fn unsettled(ended: Option<Ended>, owed_until: Option<Instant>, now: Instant) -> Option<Duration> {
-    [ended.and_then(|e| e.rests), owed_until]
+    // Even a confirmed stop only shortens the call gate. A different turn
+    // choosing from the pool skips this entry for the full minute.
+    [ended.and_then(|e| e.rests.map(|_| e.at + OWED_FOR)), owed_until]
         .into_iter()
         .flatten()
         .max()
@@ -162,13 +178,13 @@ fn unsettled(ended: Option<Ended>, owed_until: Option<Instant>, now: Instant) ->
 
 fn rank(
     entries: &[usize],
-    ended: &[Option<Ended>; server::ENTRIES],
-    owed: &[Option<Instant>; server::ENTRIES],
+    ended: &[Option<Ended>; server::MAX_ENTRIES],
+    owed: &[Option<Instant>; server::MAX_ENTRIES],
     now: Instant,
 ) -> Result<Vec<usize>, Duration> {
     let mut settled = Vec::new();
     let mut waits = Vec::new();
-    for &e in entries.iter().filter(|&&e| e < server::ENTRIES) {
+    for &e in entries.iter().filter(|&&e| e < server::MAX_ENTRIES) {
         match unsettled(ended[e], owed[e], now) {
             Some(wait) => waits.push(wait),
             None => settled.push(e),
@@ -187,7 +203,7 @@ fn rank(
 /// an unfinished turn are left out; `Err` holds the shortest wait when every one of them is.
 pub(crate) fn rank_for_new_turn(entries: &[usize], now: Instant) -> Result<Vec<usize>, Duration> {
     let ended = *ENDED.lock().unwrap();
-    let owed = *OWED.lock().unwrap();
+    let owed = OWED.lock().unwrap().map(|d| d.map(|d| d.until));
     rank(entries, &ended, &owed, now)
 }
 
@@ -258,13 +274,15 @@ impl HollowCapture {
 
     /// End the turn's capture. `finished` says Gemini completed the reply: a call it announced
     /// and never sent cannot come any more. Otherwise each such call makes its entry owed.
-    pub fn close(self, finished: bool) {
+    pub fn close(self, finished: bool) { self.close_in(finished, crate::chat::Permission::Plan); }
+
+    pub fn close_in(self, finished: bool, mode: crate::chat::Permission) {
         let mut slots = HOLLOW_SLOTS.lock().unwrap();
         if let Some(slot) = slots.get_mut(&self.stream_id) {
             if slot.generation == self.generation {
                 let now = Instant::now();
                 if let Some(attempt) = slot.attempt.as_ref().filter(|_| !finished) {
-                    owe(attempt, now);
+                    owe(attempt, now, mode);
                 }
                 ended(slot.entry, finished, now);
                 slot.retire();
@@ -627,7 +645,7 @@ async fn lookup(
         let result = {
             let mut page_slots = SLOTS.lock().unwrap();
             let mut hollow = HOLLOW_SLOTS.lock().unwrap();
-            let owed_until = OWED.lock().unwrap()[entry];
+            let owed_until = OWED.lock().unwrap()[entry].map(|d| d.until);
             let mut cands: Vec<Candidate<'_>> = Vec::new();
             for (i, slot) in page_slots.iter_mut().enumerate() {
                 let page = Page::from_entry(i);
@@ -1018,7 +1036,7 @@ mod tests {
         a.begin(start, None);
         a.record(start, start, rec("6666"));
         a.close(false);
-        let owed = OWED.lock().unwrap()[3];
+        let owed = OWED.lock().unwrap()[3].map(|d| d.until);
         assert!(owed.is_some_and(|until| until > Instant::now() + OWED_FOR - Duration::from_secs(5)));
         assert!(rank_for_new_turn(&[3], Instant::now()).is_err(), "no new subagent starts on an owed entry");
         let b = HollowCapture::open(7003, Some(3));
@@ -1042,7 +1060,7 @@ mod tests {
     async fn once_google_has_stopped_a_reply_its_entry_soon_takes_calls_again() {
         let _entries = crate::gemini::sim::SCENARIO.lock().await;
         let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "eeee", reply, entry: Some(1) };
-        let rest = || (OWED.lock().unwrap()[1], ENDED.lock().unwrap()[1].unwrap().rests);
+        let rest = || (OWED.lock().unwrap()[1].map(|d| d.until), ENDED.lock().unwrap()[1].unwrap().rests);
         let soon = |until: Option<Instant>| until.is_some_and(|until| until <= Instant::now() + STOPPED_SETTLES);
         // Google's word comes after the turn ended here, and before.
         for (stream, before) in [(7201, false), (7202, true)] {
@@ -1090,8 +1108,8 @@ mod tests {
     #[test]
     fn a_new_subagent_takes_a_settled_entry_idle_longest_first() {
         let now = Instant::now();
-        let mut ended = [None; server::ENTRIES];
-        let owed = [None; server::ENTRIES];
+        let mut ended = [None; server::MAX_ENTRIES];
+        let owed = [None; server::MAX_ENTRIES];
         ended[1] = Some(Ended { at: now - Duration::from_secs(5), rests: None });
         ended[2] = Some(Ended { at: now - Duration::from_secs(50), rests: None });
         assert_eq!(rank(&[1, 2, 3], &ended, &owed, now), Ok(vec![3, 2, 1]), "never used, then idle longest");
@@ -1105,8 +1123,10 @@ mod tests {
         ended[2] = Some(Ended { at: now - Duration::from_secs(1), rests: Some(now + OWED_FOR - Duration::from_secs(1)) });
         assert_eq!(rank(&[1, 2, 3], &ended, &owed, now), Err(Duration::from_secs(3)), "the shortest wait");
         assert_eq!(rank(&[1, 2, 3], &ended, &owed, now + OWED_FOR), Ok(vec![3, 1, 2]), "all rested: idle longest first");
+        ended[15] = Some(Ended { at: now - Duration::from_secs(10), rests: Some(now - Duration::from_secs(5)) });
+        assert_eq!(rank(&[15, 4], &ended, &owed, now), Ok(vec![4]), "entry 16 rests too");
         assert_eq!(rank(&[], &ended, &owed, now), Err(Duration::ZERO));
-        assert_eq!(rank(&[9], &ended, &owed, now), Err(Duration::ZERO), "an unknown entry is never offered");
+        assert_eq!(rank(&[server::MAX_ENTRIES], &ended, &owed, now), Err(Duration::ZERO), "an unknown entry is never offered");
     }
 
     #[tokio::test]

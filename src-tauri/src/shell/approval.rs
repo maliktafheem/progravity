@@ -223,6 +223,84 @@ pub(crate) fn git_command_args(mut args: &[String]) -> &[String] {
     args
 }
 
+/// Commands whose effects can extend beyond the files of one reply.
+/// This does not grant permission. Auto still checks the original command.
+pub(crate) fn folder_wide(command: &str) -> bool {
+    visible_segments(command).is_none_or(|parts| parts.iter().any(|words| wide(words)))
+}
+
+pub(crate) fn wide_action(preview: &serde_json::Value) -> bool {
+    let action = &preview["definition"];
+    let words: Vec<_> = action["program"].as_str().into_iter().chain(action["args"].as_array()
+        .into_iter().flatten().filter_map(|v| v.as_str())).map(str::to_owned).collect();
+    wide(&words)
+}
+
+fn wide(words: &[String]) -> bool {
+    let Some((head, args)) = words.split_first() else { return true };
+    let name = executable_name(head);
+    let has = |options: &[&str]| args.iter().any(|a| options.iter().any(|o| a.eq_ignore_ascii_case(o)));
+    match name.as_str() {
+        "git" => {
+            let mut args = git_command_args(args);
+            while args.len() >= 2 && args[0] == "-c" { args = git_command_args(&args[2..]); }
+            if let Some((sub, rest)) = args.split_first() {
+                match sub.as_str() {
+                    "branch" if rest.is_empty() || rest.iter().any(|a| matches!(a.as_str(), "--show-current" | "--list" | "-a" | "-r")) => return false,
+                    "remote" if rest.is_empty() || rest[0] == "-v" || rest[0] == "get-url" => return false,
+                    "config" => return git_config_writes(rest),
+                    _ => {}
+                }
+            }
+            !matches!(args.first().map(String::as_str), Some("status" | "diff" | "log" | "show" | "grep" | "blame"
+                | "ls-files" | "ls-tree" | "rev-parse" | "rev-list" | "describe" | "shortlog" | "cat-file" | "help"))
+        }
+        "rm" | "del" | "erase" | "remove-item" | "ri" | "rmdir" | "rd" | "mv" | "move" | "move-item" | "mi"
+        | "rename-item" | "ren" | "rimraf" | "robocopy" => true,
+        "npx" | "pnpx" | "bunx" => wide(args),
+        "npm" | "pnpm" | "yarn" | "bun" | "cargo" | "pip" | "pip3" | "uv" | "poetry" | "pipenv" | "dotnet" => {
+            has(&["install", "i", "ci", "add", "uninstall", "un", "remove", "rm", "update", "upgrade", "sync",
+                "link", "unlink", "prune", "dedupe", "rebuild", "clean", "up"])
+                || args.is_empty() && matches!(name.as_str(), "yarn" | "pnpm")
+                || has(&["fmt", "format", "format:write", "lint:fix"]) && !has(&["--check", "--verify-no-changes"])
+                || has(&["--write", "--fix", "--apply"])
+        }
+        "python" | "python3" | "py" if has(&["-m"]) => args.iter().position(|s| s == "-m").is_none_or(|i| wide(&args[i+1..])),
+        "black" | "isort" | "rustfmt" => !has(&["--check", "--check-only", "--diff"]),
+        "ruff" | "deno" => has(&["--fix", "--fix-only"]) || has(&["format", "fmt"]) && !has(&["--check"]),
+        "prettier" | "biome" | "eslint" | "stylelint" | "gofmt" | "goimports" | "clang-format" | "sed" =>
+            has(&["--write", "--fix", "--apply", "-w", "-i", "--in-place"]),
+        "go" => has(&["get", "install", "fmt", "mod", "clean"]),
+        // Gemini on Windows often wraps a plain command: judge what runs inside. A script file or anything else
+        // the wrapper takes still counts as one that writes.
+        "powershell" | "pwsh" | "cmd" => {
+            let flag = |a: &String| if name == "cmd" { matches!(a.to_ascii_lowercase().as_str(), "/c" | "/k") }
+                else { matches!(a.to_ascii_lowercase().as_str(), "-command" | "-c") };
+            match args.iter().position(flag) {
+                Some(i) if i + 1 < args.len() => folder_wide(&args[i + 1..].join(" ")),
+                _ => true,
+            }
+        }
+        _ => shell_wrapper(&name),
+    }
+}
+
+#[test]
+fn folder_changes_and_checks_have_different_scopes() {
+    for cmd in ["git -C repo switch main", "git -c user.name=T commit -am test", "git status && git restore .",
+        "git clean -fd", "git cherry-pick abc", "npm.cmd --prefix ui ci", "pnpm -C ui add vite", "yarn", "bun remove x",
+        "python -m pip install -r requirements.txt", "cargo add serde", "cargo fmt --all", "npx prettier --write .",
+        "ruff check --fix .", "Remove-Item -Recurse src", "mv src lib", "rm -rf build", "echo $unknown", "git 'status",
+        "powershell -Command \"git checkout main\"", "cmd /c \"npm install\"", "powershell -File build.ps1", "pwsh"] {
+        assert!(folder_wide(cmd), "{cmd}");
+    }
+    for cmd in ["git branch --show-current", "git -C repo status", "git diff | rg test", "npm --prefix ui run build", "cargo test --locked",
+        "cargo fmt --all -- --check", "npx prettier --check .", "pnpm test", "python -m pytest", "Get-Content a.txt",
+        "powershell -NoProfile -Command \"Start-Sleep -Seconds 45\"", "cmd /c npm test", "pwsh -c \"cargo test\""] {
+        assert!(!folder_wide(cmd), "{cmd}");
+    }
+}
+
 fn git_needs_approval(args: &[String]) -> bool {
     let args = git_command_args(args);
     let Some((verb, args)) = args.split_first() else {

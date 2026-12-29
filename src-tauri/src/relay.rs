@@ -13,7 +13,8 @@ mod signin;
 
 pub static CHANGED: std::sync::LazyLock<tokio::sync::watch::Sender<()>> =
     std::sync::LazyLock::new(|| tokio::sync::watch::channel(()).0);
-static SETUP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// A spare upload may overlap a turn. Whole-install changes still exclude every upload.
+static SETUP: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 const WORKER: &str = include_str!("../relay/worker.js");
 const SCRIPT: &str = "progravity";
@@ -35,9 +36,9 @@ impl std::fmt::Debug for Credential {
     }
 }
 
-pub fn setup_running() -> bool { SETUP.try_lock().is_err() }
+pub fn setup_running() -> bool { SETUP.try_read().is_err() }
 
-struct SetupReservation(Option<tokio::sync::MutexGuard<'static, ()>>);
+struct SetupReservation(Option<tokio::sync::RwLockWriteGuard<'static, ()>>);
 
 impl Drop for SetupReservation {
     fn drop(&mut self) {
@@ -216,7 +217,7 @@ fn account(token: &str, account: String) -> Result<Account, SetupError> {
     Ok(Account { id: account, subdomain: sub, scripts })
 }
 
-fn upload(token: &str, a: &Account, i: usize, secret: &str) -> Result<(), SetupError> {
+fn upload(token: &str, a: &Account, i: usize, secret: &str, owner: Option<&str>) -> Result<(), SetupError> {
     let name = script(i);
     let mut metadata = json!({
         "main_module": "worker.js",
@@ -227,6 +228,7 @@ fn upload(token: &str, a: &Account, i: usize, secret: &str) -> Result<(), SetupE
             { "type": "plain_text", "name": "RELAY_VERSION", "text": VERSION.to_string() },
         ],
     });
+    if let Some(tag) = owner { metadata["tags"] = json!([tag]); }
     if needs_migration(&a.scripts, &name)? {
         metadata["migrations"] = json!({ "new_tag": "v1", "new_sqlite_classes": ["Relay"] });
     }
@@ -246,7 +248,7 @@ pub struct Setup {
     account: String,
     subdomain: String,
     version: u32,
-    entries: [Pending; server::ENTRIES],
+    entries: [Pending; server::BASE_ENTRIES],
     published: bool,
     renaming: bool,
     #[serde(default)]
@@ -265,7 +267,7 @@ struct Pending {
 
 impl Setup {
     fn resume(saved: &server::Saved, a: &Account, automatic: bool) -> Result<Self, String> {
-        let owns_legacy = (0..server::ENTRIES).any(|i| {
+        let owns_legacy = (0..server::BASE_ENTRIES).any(|i| {
             let origin = format!("https://{}.{}.workers.dev", legacy_script(i), a.subdomain);
             saved.entry(i).relay.as_ref().is_some_and(|r| r.origin == origin)
         });
@@ -285,7 +287,7 @@ impl Setup {
                 return Err("Use a token for the account where this relay setup started.".into());
             }
         }
-        let renaming = (0..server::ENTRIES).any(|i| saved.entry(i).relay.as_ref().is_some_and(|r| r.is_legacy(i)));
+        let renaming = (0..server::BASE_ENTRIES).any(|i| saved.entry(i).relay.as_ref().is_some_and(|r| r.is_legacy(i)));
         Ok(Self {
             account: a.id.clone(), subdomain: a.subdomain.clone(), version: VERSION, published: false, renaming,
             cleanup_legacy: owns_legacy, automatic,
@@ -305,8 +307,8 @@ const TAKEN: &str = "Another computer, or an earlier installation, already uses 
 /// takes the address from the installation that did.
 fn taken_elsewhere(saved: &server::Saved, a: &Account) -> bool {
     let here = saved.relay_setup.as_ref().is_some_and(|s| s.account == a.id && s.subdomain == a.subdomain)
-        || (0..server::ENTRIES).any(|i| saved.entry(i).relay.as_ref().is_some_and(|r| r.origin == a.origin(i)));
-    !here && (0..server::ENTRIES).any(|i| a.scripts.iter().any(|s| s["id"] == script(i)))
+        || (0..server::BASE_ENTRIES).any(|i| saved.entry(i).relay.as_ref().is_some_and(|r| r.origin == a.origin(i)));
+    !here && (0..server::BASE_ENTRIES).any(|i| a.scripts.iter().any(|s| s["id"] == script(i)))
 }
 
 fn save_setup(state: &server::Shared, setup: &Setup) -> Result<(), String> {
@@ -317,7 +319,7 @@ fn save_setup(state: &server::Shared, setup: &Setup) -> Result<(), String> {
 /// Record the secret before each upload and the result before the next remote step.
 fn stage<E: From<String>>(setup: &mut Setup, mut apply: impl FnMut(usize, Step, &str) -> Result<(), E>,
          mut save: impl FnMut(&Setup) -> Result<(), String>) -> Result<(), E> {
-    for i in 0..server::ENTRIES {
+    for i in 0..server::BASE_ENTRIES {
         if !setup.entries[i].uploaded {
             apply(i, Step::Upload, &setup.entries[i].secret)?;
             setup.entries[i].uploaded = true;
@@ -338,11 +340,15 @@ enum Step { Upload, Enable }
 fn publish(app: &AppHandle, state: &server::Shared, a: &Account, setup: &mut Setup) -> Result<(), String> {
     if setup.published { return Ok(()); }
     let mut g = state.lock().unwrap();
-    let moved: [bool; server::ENTRIES] = std::array::from_fn(|i|
+    let moved: [bool; server::BASE_ENTRIES] = std::array::from_fn(|i|
         g.saved.entry(i).relay.as_ref().is_none_or(|r| r.origin != a.origin(i)));
+    let count = g.live.len();
     setup.published = true;
     g.update_saved(|saved| {
         if moved[0] && setup.renaming { saved.remove_legacy_cards = true; }
+        if moved[0] {
+            for i in server::BASE_ENTRIES..count { *saved.entry_mut(i) = server::Entry::new(); }
+        }
         for (i, moved) in moved.into_iter().enumerate() {
             let entry = saved.entry_mut(i);
             // A new relay secret does not touch Gemini's grant, so an unchanged address keeps
@@ -357,7 +363,7 @@ fn publish(app: &AppHandle, state: &server::Shared, a: &Account, setup: &mut Set
         }
         saved.relay_setup = Some(setup.clone());
     })?;
-    for i in 0..server::ENTRIES { g.reset_relay(i); }
+    for i in 0..count { g.reset_relay(i); }
     if !setup.automatic {
         crate::connect::status(app, "connecting to the stable address");
         CHANGED.send_replace(());
@@ -368,7 +374,7 @@ fn publish(app: &AppHandle, state: &server::Shared, a: &Account, setup: &mut Set
 fn remove_old<E: From<String>>(a: &Account, setup: &mut Setup, mut delete: impl FnMut(&str) -> Result<(), E>,
               mut save: impl FnMut(&Setup) -> Result<(), String>) -> Result<(), E> {
     if !setup.cleanup_legacy { return Ok(()); }
-    for i in 0..server::ENTRIES {
+    for i in 0..server::BASE_ENTRIES {
         if setup.entries[i].removed { continue; }
         let name = legacy_script(i);
         if a.scripts.iter().any(|s| s["id"] == name) { delete(&a.path(&name))?; }
@@ -378,10 +384,86 @@ fn remove_old<E: From<String>>(a: &Account, setup: &mut Setup, mut delete: impl 
     Ok(())
 }
 
+fn apply_step(token: &str, a: &Account, i: usize, step: Step, secret: &str, owner: Option<&str>) -> Result<(), SetupError> {
+    match step {
+        Step::Upload => upload(token, a, i, secret, owner),
+        Step::Enable => cf(token, "POST", &format!("{}/subdomain", a.path(&script(i))), "application/json",
+                               br#"{"enabled":true,"previews_enabled":false}"#).map(|_| ()),
+    }
+}
+
+/// A name and a migration tag do not establish ownership. Tag only new Workers, tied
+/// to the install's stable relay secret so even a 1.3.4 re-save can recover them.
+fn extra_owner(saved: &server::Saved, a: &Account, i: usize) -> Result<Option<String>, SetupError> {
+    if !(1..server::MAX_ENTRIES).contains(&i) || saved.relay_setup.is_some()
+        || (0..server::BASE_ENTRIES).any(|j| saved.entry(j).relay.as_ref().is_none_or(|r| r.origin != a.origin(j))) {
+        return Err("The saved account does not match the installed Workers.".into());
+    }
+    // Original Workers predate tags. A secondary that reported an old VERSION
+    // after authenticating can be updated alone without disconnecting its parent.
+    if i < server::BASE_ENTRIES { return Ok(None); }
+    let base = saved.entry(0).relay.as_ref().unwrap();
+    let marker = server::sha256_b64(&Zeroizing::new(format!("progravity-worker-{i}:{}", base.secret)));
+    let owner = format!("progravity:{}", &marker[..22]);
+    if a.scripts.iter().any(|s| s["id"] == script(i) && !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == &owner))) {
+        return Err(format!("The Worker {} already exists and does not belong to this installation.", script(i)).into());
+    }
+    Ok(Some(owner))
+}
+
+fn deploy_extra(state: &server::Shared, a: &Account, i: usize,
+                mut apply: impl FnMut(Step, &str, Option<&str>) -> Result<(), SetupError>) -> Result<Conf, SetupError> {
+    let (owner, mut conf) = {
+        let g = state.lock().unwrap();
+        let owner = extra_owner(&g.saved, a, i)?;
+        let conf = g.saved.entry(i).relay.clone().unwrap_or_else(|| Conf {
+            origin: a.origin(i), secret: server::random_token(), title: server::name(i),
+            linked: None, tools: None, set_up_at: None, set_up_version: None,
+        });
+        if conf.origin != a.origin(i) { return Err("The installed Worker has a different address.".into()); }
+        (owner, conf)
+    };
+    // Repeating both steps after an interruption is safe. No other entry is republished.
+    apply(Step::Upload, &conf.secret, owner.as_deref())?;
+    apply(Step::Enable, &conf.secret, owner.as_deref())?;
+    conf.set_up_at = Some(crate::store::now());
+    conf.set_up_version = Some(VERSION);
+    state.lock().unwrap().update_saved(|saved| saved.entry_mut(i).relay = Some(conf.clone()))?;
+    Ok(conf)
+}
+
+pub async fn provision(app: &AppHandle, i: usize) -> Result<Conf, crate::startup::Reason> {
+    use crate::startup::Reason;
+    let guard = SETUP.read().await;
+    let state = app.state::<server::Shared>().inner().clone();
+    let credential = {
+        let g = state.lock().unwrap();
+        if g.live[i].wanted.is_none() { return Err(Reason::ConnectionStopped); }
+        credential_for_update(&g.saved)?
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        let token = credential.token.as_str();
+        let result = account(token, credential.account.clone()).and_then(|a| {
+            deploy_extra(&state, &a, i, |step, secret, tag| apply_step(token, &a, i, step, secret, tag))
+        });
+        if let Err(error) = &result {
+            log::add(format!("relay: could not prepare {}: {error}", script(i)));
+            if confirmed_refusal(&credential, error, |path| cf(token, "GET", path, "application/json", b"")) {
+                state.lock().unwrap().forget_relay_credential().map_err(|e| Reason::saved_state(&e))?;
+                return Err(Reason::RelayTokenRefused);
+            }
+        }
+        result.map_err(|_| Reason::RelayUpdateFailed)
+    }).await.map_err(|_| Reason::RelayUpdateFailed)?;
+    let _ = app.emit("relay-info", current(app));
+    result
+}
+
 fn deploy(app: &AppHandle, state: &server::Shared, token: &str, a: &Account, automatic: bool) -> Result<(), SetupError> {
     let mut setup = {
         let g = state.lock().unwrap();
-        if automatic && (0..server::ENTRIES).any(|i| {
+        if automatic && (0..server::BASE_ENTRIES).any(|i| {
             g.saved.entry(i).relay.as_ref().is_none_or(|r| r.origin != a.origin(i))
         }) {
             return Err("The saved Cloudflare account no longer matches the installed Workers.".into());
@@ -393,11 +475,7 @@ fn deploy(app: &AppHandle, state: &server::Shared, token: &str, a: &Account, aut
     }
     save_setup(state, &setup)?;
     stage(&mut setup, |i, step, secret| {
-        let result = match step {
-            Step::Upload => upload(token, a, i, secret),
-            Step::Enable => cf(token, "POST", &format!("{}/subdomain", a.path(&script(i))), "application/json",
-                               br#"{"enabled":true,"previews_enabled":false}"#).map(|_| ()),
-        };
+        let result = apply_step(token, a, i, step, secret, None);
         result.map_err(|cause| SetupError::Worker {
             operation: format!("Could not {step:?} {}", script(i)), cause: Box::new(cause),
         })
@@ -465,7 +543,7 @@ pub fn relay_sign_in_cancel(webview: Webview) -> Result<(), String> {
 
 /// `keep`: a token the user pasted, which later updates of the relay use.
 async fn set_up(app: AppHandle, token: Zeroizing<String>, keep: bool) -> Result<(), String> {
-    let guard = SetupReservation(Some(SETUP.try_lock().map_err(|_| "Relay setup is already running.")?));
+    let guard = SetupReservation(Some(SETUP.try_write().map_err(|_| "Relay setup is already running.")?));
     crate::chat::check_relay_idle()?;
     let state = app.state::<server::Shared>().inner().clone();
     let handle = app.clone();
@@ -496,7 +574,7 @@ async fn set_up(app: AppHandle, token: Zeroizing<String>, keep: bool) -> Result<
 #[tauri::command]
 pub fn relay_forget_token(app: AppHandle, webview: Webview) -> Result<(), String> {
     crate::attach::main_only(&webview)?;
-    let _guard = SetupReservation(Some(SETUP.try_lock().map_err(|_| "Relay setup is already running.")?));
+    let _guard = SetupReservation(Some(SETUP.try_write().map_err(|_| "Relay setup is already running.")?));
     app.state::<server::Shared>().lock().unwrap().forget_relay_credential()?;
     let _ = app.emit("relay-info", current(&app));
     Ok(())
@@ -513,7 +591,7 @@ fn credential_for_update(saved: &server::Saved) -> Result<Credential, crate::sta
 
 pub async fn update_outdated(app: &AppHandle, changed: &tokio::sync::watch::Receiver<()>) -> Result<(), crate::startup::Reason> {
     use crate::startup::{self, Reason};
-    let guard = SetupReservation(Some(SETUP.try_lock().map_err(|_| Reason::RelayUpdateFailed)?));
+    let guard = SetupReservation(Some(SETUP.try_write().map_err(|_| Reason::RelayUpdateFailed)?));
     if changed.has_changed().unwrap_or(false) { return Ok(()); }
     let state = app.state::<server::Shared>().inner().clone();
     let credential = credential_for_update(&state.lock().unwrap().saved)?;
@@ -553,7 +631,7 @@ pub fn current(app: &AppHandle) -> Info {
     let g = state.lock().unwrap();
     let relay = g.saved.entry(0).relay.as_ref().map(|r| r.origin.clone());
     let renaming = g.saved.relay_setup.as_ref().is_some_and(|s| s.renaming)
-        || (0..server::ENTRIES).any(|i| g.saved.entry(i).relay.as_ref().is_some_and(|r| r.is_legacy(i)));
+        || (0..server::BASE_ENTRIES).any(|i| g.saved.entry(i).relay.as_ref().is_some_and(|r| r.is_legacy(i)));
     let outdated = g.live.iter().filter_map(|l| l.relay_version).any(|version| version != VERSION);
     let relay_notice = if renaming { Some("rename") } else if outdated { Some("update") } else { None };
     Info { relay, relay_notice, token_kept: g.saved.relay_credential.is_some(), sign_in: signin::available() }
@@ -611,17 +689,18 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
     // which TCP alone can take minutes to notice.
     let mut beat = tokio::time::interval(Duration::from_secs(15));
     let mut heard = Instant::now();
-    loop {
+    // Why it ended, as a fixed word: the relay's close code, a lost connection, a send that failed.
+    let why = loop {
         tokio::select! {
             biased;
-            _ = up.closed() => break,
-            _ = &mut writer => break,
+            _ = up.closed() => break "app",
+            _ = &mut writer => break "send_failed",
             _ = tokio::time::sleep_until((heard + Duration::from_secs(35)).into()) => {
                 append_hollow_log(&format!("relay e{} heartbeat_timeout", i + 1));
-                break;
+                break "heartbeat_timeout";
             }
             m = rx.recv() => {
-                let Some(m) = m else { break };
+                let Some(m) = m else { break ws.ended() };
                 heard = Instant::now();
                 if m == "pong" { continue; }
                 let Ok(request) = serde_json::from_str::<Request>(&m) else { continue };
@@ -634,7 +713,7 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
                             let send = send.clone();
                             tokio::spawn(async move { let _ = send.send(msg).await; });
                         }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break "send_failed",
                     }
                     continue;
                 };
@@ -649,14 +728,16 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
             _ = beat.tick() => {
                 match send.try_send("ping".into()) {
                     Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break "send_failed",
                 }
             }
         }
-    }
-    // Invalidate readiness before waiting for WinHTTP's pending I/O to unwind.
-    let _ = up.send_replace(Err("the connection to the relay dropped".into()));
-    append_hollow_log(&format!("relay e{} drop", i + 1));
+    };
+    // Invalidate readiness before waiting for WinHTTP's pending I/O to unwind. A drop is no failure yet: Cloudflare
+    // closed one of four links about every 45 minutes (52 times in 2026-12-24 to 28), and it was back in about
+    // 3 seconds. Until then the tools say they connect; a reconnect that fails gives its own reason (`keep`).
+    let _ = up.send_replace(Err(CONNECTING.into()));
+    append_hollow_log(&format!("relay e{} drop why={why}", i + 1));
     drop(rx);
     let close = ws.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -794,6 +875,55 @@ mod tests {
         assert_eq!(needs_migration(&[json!({ "id": SCRIPT, "migration_tag": "v1" })], &script(1)), Ok(true), "entry 2's Worker is its own");
         assert!(needs_migration(&[json!({ "id": SCRIPT })], SCRIPT).is_err());
         assert_eq!(std::array::from_fn::<_, 4, _>(script), ["progravity", "progravity-2", "progravity-3", "progravity-4"]);
+    }
+
+    #[test]
+    fn demand_grows_one_worker_at_a_time_and_never_takes_an_unowned_name() {
+        let dir = crate::test_dir::test_dir();
+        let path = dir.path().join("connection.json");
+        let state = server::load(path.clone()).unwrap();
+        let mut a = Account { id: "a".repeat(32), subdomain: "example".into(), scripts: vec![] };
+        {
+            let mut g = state.lock().unwrap();
+            for i in 0..4 {
+                g.saved.entry_mut(i).relay = Some(Conf {
+                    origin: a.origin(i), secret: format!("test-{i}"), linked: None, tools: None,
+                    title: server::name(i), set_up_at: None, set_up_version: None,
+                });
+            }
+            assert_eq!(g.capacity(), (0, 4));
+            assert_eq!(g.request_free(&[4]), None, "no credential");
+            g.saved.relay_credential = Some(Credential { account: a.id.clone(), token: Zeroizing::new("test".into()) });
+            assert_eq!(g.capacity(), (0, 16));
+            assert_eq!(g.request_free(&[2, 4]), Some(2));
+            assert_eq!(g.live.len(), 4);
+            assert_eq!(g.request_free(&[4, 5]), Some(4));
+            assert_eq!(g.live.len(), 5);
+            assert_eq!(g.request_free(&[4, 5]), Some(4));
+        }
+        assert_eq!((script(4), script(15)), ("progravity-5".into(), "progravity-16".into()));
+        let mut tag = String::new();
+        assert!(deploy_extra(&state, &a, 4, |step, _, owner| {
+            tag = owner.unwrap().to_string();
+            if step == Step::Enable { return Err("interrupted".into()); }
+            Ok(())
+        }).is_err());
+        assert!(state.lock().unwrap().saved.entry(4).relay.is_none());
+        a.scripts.push(json!({"id":script(4),"migration_tag":"v1"}));
+        assert!(deploy_extra(&state, &a, 4, |_, _, _| panic!("unexpected upload")).is_err());
+        a.scripts[0]["tags"] = json!([tag]);
+        let mut steps = vec![];
+        assert!(deploy_extra(&state, &a, 4, |step, _, _| { steps.push(step); Ok(()) }).is_ok());
+        assert_eq!(steps, [Step::Upload, Step::Enable]);
+        let reloaded = server::load(path).unwrap();
+        let mut g = reloaded.lock().unwrap();
+        assert_eq!(g.saved.entry(4).relay.as_ref().unwrap().set_up_version, Some(VERSION));
+        assert_eq!(g.saved.entry(0).relay.as_ref().unwrap().secret, "test-0");
+        g.save_link(4, Some(format!("{}/mcp", a.origin(4)))).unwrap();
+        assert_eq!(g.request_free(&[1, 4, 5]), Some(4), "reopen a linked socket before a new link");
+        for i in 5..16 { assert_eq!(g.request_free(&[i]), Some(i)); }
+        assert_eq!(g.request_free(&[16]), None);
+        assert_eq!(g.live.len(), 16);
     }
 
     #[test]
@@ -1150,7 +1280,7 @@ mod fake_relay {
 
         let dropped = Instant::now();
         first.drop_connection();
-        assert_eq!(until(&mut up, Result::is_err).await, Err("the connection to the relay dropped".into()));
+        assert_eq!(until(&mut up, Result::is_err).await, Err(CONNECTING.into()), "a drop reconnects before it counts as a failure");
         let mut second = fake.next_conn().await;
         let waited = dropped.elapsed();
         assert!(waited >= Duration::from_millis(900), "the existing backoff (1 s) before reconnecting, not {waited:?}");
