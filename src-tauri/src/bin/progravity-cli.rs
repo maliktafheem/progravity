@@ -346,7 +346,7 @@ async fn run() -> Result<(), Error> {
             if options.json { return output(&json!({"event":event,"data":data})); }
             match event {
                 "text" | "done" => {
-                    print!("{}", terminal_safe(&printed.next(data["text"].as_str().unwrap_or_default(), event == "done")));
+                    print!("{}", terminal_safe(&printed.next(data["text"].as_str().unwrap_or_default(), event == "done" || data["whole"] == true)));
                     let _ = io::stdout().flush();
                 }
                 "tool" => eprintln!("[tool] {}", terminal_safe(data["name"].as_str().unwrap_or_default())),
@@ -397,7 +397,16 @@ impl Text {
     fn next(&mut self, text: &str, last: bool) -> String {
         let sure = if last { text } else {
             let open = text.strip_suffix("\n```").filter(|t| t.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1);
-            open.unwrap_or(text).trim_end_matches(|c: char| c.is_whitespace() || "*_`~)]|$".contains(c))
+            // The line Gemini still writes can change when it ends (its marks move, bars become a table), and what went
+            // out stays: only whole lines do.
+            let body = open.unwrap_or(text);
+            let sure = body[..body.rfind('\n').unwrap_or(0)].trim_end_matches(|c: char| c.is_whitespace() || "*_`~)]|$".contains(c));
+            // A table comes as text with bars until Gemini ends it, and then as plain cells: it shows once whole.
+            match sure.rfind("\n\n") {
+                Some(at) if sure[at + 2..].starts_with('|') => &sure[..at],
+                None if sure.starts_with('|') => "",
+                _ => sure,
+            }
         };
         let new = if let Some(new) = sure.strip_prefix(self.shown.as_str()) { new.to_owned() }
             // Gemini rewrote what was shown, and that stays shown. In the end the text from the changed paragraph on follows.
@@ -431,14 +440,19 @@ fn terminal_output_keeps_text_and_removes_control_characters() {
 #[test]
 fn a_growing_reply_is_shown_once() {
     let all = |texts: &[&str]| { let mut t = Text::default(); let last = texts.len() - 1; texts.iter().enumerate().map(|(i, x)| t.next(x, i == last)).collect::<Vec<_>>() };
-    assert_eq!(all(&["Hello", "Hello from", "Hello from **here**", "Hello from **here and there**."]), ["Hello", " from", " **here", " and there**."]);
+    assert_eq!(all(&["Hello", "Hello from **here**\nand", "Hello from **here**\nand there.\n\nMore", "Hello from **here**\nand there.\n\nMore."]), ["", "Hello from **here", "**\nand there.", "\n\nMore."]);
+    // A line that Gemini still writes changes its marks when it ends (seen in T3 Code): it is not sent twice.
+    assert_eq!(all(&["- **One (`a`, `b", "- **One (`a`,** **`b`):** done"]).concat(), "- **One (`a`,** **`b`):** done");
     // A code block is closed in every state of it.
     let code = all(&["Look:\n\n```rust\nfn a\n```", "Look:\n\n```rust\nfn a() {}\nfn b\n```", "Look:\n\n```rust\nfn a() {}\nfn b() {}\n```\n\nDone", "Look:\n\n```rust\nfn a() {}\nfn b() {}\n```\n\nDone."]);
     assert_eq!(code.concat(), "Look:\n\n```rust\nfn a() {}\nfn b() {}\n```\n\nDone.");
     assert_eq!(all(&["| A | B |", "| A | B |\n| 1 |", "| A | B |\n| 1 | 2 |"]).concat(), "| A | B |\n| 1 | 2 |");
     // Rewritten text is not taken back.
-    assert_eq!(all(&["One.\n\nTwo is wrong", "One.\n\nTwo was", "One.\n\nTwo was right."]), ["One.\n\nTwo is wrong", "", "\n\nTwo was right."]);
-    assert_eq!(all(&["The end", "The end"]), ["The end", ""]);
+    assert_eq!(all(&["One **x**\n\nTwo", "One x\n\nTwo."]), ["One **x", "\n\nOne x\n\nTwo."]);
+    assert_eq!(all(&["The end", "The end"]), ["", "The end"]);
+    // What a table was while Gemini wrote it never shows above the table.
+    let table = all(&["Results:\n\n| A | **B", "Results:\n\n| A | **B** |\n| 1 | 2", "Results:\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nDone", "Results:\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nDone."]);
+    assert_eq!(table, ["Results:", "", "", "\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nDone."]);
     let mut next = Text::after();
-    assert_eq!((next.next("Part", false), next.next("Part two", true)), ("\n\nPart".into(), " two".into()));
+    assert_eq!((next.next("Part\none", false), next.next("Part\none two", true)), ("\n\nPart".into(), "\none two".into()));
 }

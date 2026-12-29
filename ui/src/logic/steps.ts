@@ -567,7 +567,14 @@ function askFields(ask: Ask, name?: string): AskView {
     v.preview = lines(null, '> ', take('cmd') as string);
     if (a.workdir || folder) v.workdir = inFolder(folder, a.workdir ? String(take('workdir')) : '');
     v.notes.push(...watchNotes(take, a));
-    if (a.background === true && !a.watch) { take('background'); v.notes.push('Runs on after the reply, for 60 minutes at most. Its end can start the next reply.'); }
+    if (a.background === true && !a.watch) {
+      take('background');
+      // As shell.rs total_limit: half as long again as Gemini expects, from an hour to a day.
+      const expected = typeof a.expected_runtime_ms === 'number' ? a.expected_runtime_ms : 0;
+      const minutes = Math.min(24 * 60, Math.max(60, Math.round(expected * 1.5 / 60_000)));
+      const most = minutes <= 60 ? '60 minutes' : `${+(minutes / 60).toFixed(1)} hours`;
+      v.notes.push(`Runs on after the reply, for ${most} at most. Its end can start the next reply.`);
+    }
   } else if (tool === 'mcp_call' && typeof a.server === 'string' && typeof a.tool === 'string') {
     v.path = `${take('server')}/${take('tool')}`;
     if (a.arguments && typeof a.arguments === 'object') {

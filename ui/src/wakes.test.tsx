@@ -116,6 +116,11 @@ it('an approval says that the command runs on after the reply', () => {
   expect(view.rest).toEqual([]);
 });
 
+it('a long background command shows the time Gemini asked for', () => {
+  const view = askView({ id: 1, kind: 'call', tool: 'exec_command', args: { cmd: 'python train.py', background: true, expected_runtime_ms: 3 * 3_600_000 } });
+  expect(view.notes).toEqual(['Runs on after the reply, for 4.5 hours at most. Its end can start the next reply.']);
+});
+
 describe('a watch', () => {
   it('says what it waits for until when, and can be ended without the command', async () => {
     const { core } = await open('?s=chat&watch');

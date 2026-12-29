@@ -2093,18 +2093,16 @@ test('LICENSE is the plain MIT text GitHub detects, and the installer shows it w
   assert.equal(conf.bundle.licenseFile, 'assets/installer-license.txt');
 });
 
-test('winget-manifest generates valid version, installer and locale manifests and rejects bad inputs', () => {
-  const hash = 'a'.repeat(64);
-  const files = buildWingetManifests('1.4.0', hash);
-  assert.deepEqual(Object.keys(files).sort(), [
-    `${PACKAGE_ID}.installer.yaml`,
-    `${PACKAGE_ID}.locale.en-US.yaml`,
-    `${PACKAGE_ID}.yaml`,
-  ]);
-  assert.match(files[`${PACKAGE_ID}.installer.yaml`], /Progravity_1\.4\.0_x64-setup\.exe/);
-  assert.match(files[`${PACKAGE_ID}.installer.yaml`], new RegExp(`InstallerSha256: ${'A'.repeat(64)}`));
-  assert.throws(() => buildWingetManifests('bad', hash), /Invalid version/);
-  assert.throws(() => buildWingetManifests('1.4.0', 'short'), /64-character SHA-256/);
+test('winget-manifest makes a new version from the newest validated manifests, changing only what must change', () => {
+  const files = {
+    [`${PACKAGE_ID}.yaml`]: 'PackageVersion: 1.4.0\nManifestVersion: 1.28.0\n',
+    [`${PACKAGE_ID}.installer.yaml`]: 'PackageVersion: 1.4.0\nReleaseDate: 2026-12-29\n  InstallerUrl: https://x/v1.4.0/Progravity_1.4.0_x64-setup.exe\n  InstallerSha256: ' + 'B'.repeat(64) + '\nManifestVersion: 1.28.0\n',
+  };
+  const out = buildWingetManifests(files, '1.4.0', '1.5.0', 'a'.repeat(64), '2026-12-30');
+  assert.equal(out[`${PACKAGE_ID}.yaml`], 'PackageVersion: 1.5.0\nManifestVersion: 1.28.0\n', 'the manifest schema version stays');
+  assert.equal(out[`${PACKAGE_ID}.installer.yaml`], 'PackageVersion: 1.5.0\nReleaseDate: 2026-12-30\n  InstallerUrl: https://x/v1.5.0/Progravity_1.5.0_x64-setup.exe\n  InstallerSha256: ' + 'A'.repeat(64) + '\nManifestVersion: 1.28.0\n');
+  assert.throws(() => buildWingetManifests(files, '1.4.0', 'bad', 'a'.repeat(64), '2026-12-30'), /Invalid version/);
+  assert.throws(() => buildWingetManifests(files, '1.4.0', '1.5.0', 'short', '2026-12-30'), /64-character SHA-256/);
 });
 
 test('hollow steps and local bridge RPC contracts match across Rust, JS and CLI', () => {

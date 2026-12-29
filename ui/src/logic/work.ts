@@ -557,7 +557,7 @@ const STOPPED_BY: Record<string, string> = {
   turn: "It stopped when Gemini's reply was stopped.",
   timeout: "It reached the project action's time limit.",
   turn_end_limit: "It stopped by itself 10 minutes after Gemini's reply ended.",
-  total_limit: 'It stopped by itself after running for 60 minutes.',
+  total_limit: 'It stopped by itself at its time limit.',
 };
 
 /** Why a command stopped, or when it will stop by itself; null when there is nothing to say. */

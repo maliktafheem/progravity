@@ -83,6 +83,8 @@ const PROMPT_DELAY: Duration = Duration::from_millis(1_500);
 const SILENCE: Duration = Duration::from_secs(30);
 const TURN_END_LIMIT: Duration = Duration::from_secs(600);
 const TOTAL_LIMIT: Duration = Duration::from_secs(3_600);
+/// The longest a background command may run when Gemini expects it to take long, such as training on a GPU.
+const LONGEST: Duration = Duration::from_secs(24 * 3_600);
 /// Long enough to catch a background command that fails at once.
 const BACKGROUND_WAIT_MS: u64 = if cfg!(test) { 200 } else { 1_000 };
 const COMMAND_GUIDANCE: &str = "Check the newest output to decide whether to wait (empty write_stdin), send input, or stop (kill: true) without starting a second copy.";
@@ -184,7 +186,7 @@ impl StopReason {
             Self::Turn => "The command was stopped because its turn ended early.",
             Self::Timeout => "The project action reached its configured timeout.",
             Self::TurnEndLimit => "The command reached its 10-minute limit after the turn ended.",
-            Self::TotalLimit => "The command reached its 60-minute total limit.",
+            Self::TotalLimit => "The command reached its total time limit.",
         }
     }
 }
@@ -214,6 +216,12 @@ impl Expiry {
     fn after_turn(current: Option<Self>, end: Self) -> Option<Self> {
         current.map(|deadline| if end.at < deadline.at { end } else { deadline })
     }
+}
+
+/// A background command may run half as long again as Gemini expects, at least an hour and at most [`LONGEST`].
+fn total_limit(options: &RuntimeOptions) -> Duration {
+    let expected = options.expected_runtime_ms.filter(|_| options.background).unwrap_or_default();
+    Duration::from_millis(expected.saturating_mul(3) / 2).clamp(TOTAL_LIMIT, LONGEST)
 }
 
 #[derive(Default)]
@@ -1015,7 +1023,7 @@ fn start(
     let started_at = crate::store::now();
     let expires = match &action {
         Some(action) => action.timeout_ms.map(|ms| Expiry::new(started, started_at, Duration::from_millis(ms), StopReason::Timeout)),
-        None if !options.keep_running => Some(Expiry::new(started, started_at, TOTAL_LIMIT, StopReason::TotalLimit)),
+        None if !options.keep_running => Some(Expiry::new(started, started_at, total_limit(&options), StopReason::TotalLimit)),
         None => None,
     };
     let folder = if action.is_some() {
@@ -1762,6 +1770,16 @@ mod output_tests {
         let picked = Expiry::after_turn(Some(total), late_end).unwrap();
         assert_eq!((picked.wall_ms, picked.reason), (3_601_000, StopReason::TotalLimit));
         assert!(Expiry::after_turn(None, early_end).is_none());
+    }
+
+    #[test]
+    fn a_long_background_command_gets_the_time_gemini_expects() {
+        let limit = |ms: Option<u64>, background| total_limit(&RuntimeOptions { expected_runtime_ms: ms, background, ..Default::default() });
+        assert_eq!(limit(None, true), TOTAL_LIMIT);
+        assert_eq!(limit(Some(600_000), true), TOTAL_LIMIT);
+        assert_eq!(limit(Some(3 * 3_600_000), true), Duration::from_secs(4 * 3_600 + 1_800));
+        assert_eq!(limit(Some(3 * 3_600_000), false), TOTAL_LIMIT);
+        assert_eq!(limit(Some(u64::MAX), true), LONGEST);
     }
 
     #[test]

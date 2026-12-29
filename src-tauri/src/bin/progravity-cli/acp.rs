@@ -118,6 +118,8 @@ impl App {
     }
 }
 
+const SKILLS_NOTE: &str = "_Gemini also used a skill from your Google account for this reply. You can turn skills off in Gemini under Customize, Skills._";
+
 fn update(session: &str, update: Value) -> Result<(), Error> {
     output(&json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":update}}))
 }
@@ -364,7 +366,7 @@ impl Turn {
             }
             "text" => {
                 self.last = data["text"].as_str().unwrap_or_default().into();
-                say(&key, self.text.next(&self.last, false))?;
+                say(&key, self.text.next(&self.last, data["whole"] == true))?;
             }
             "tool" => self.tool(data)?,
             "approval" => match data["ask"]["id"].as_u64() {
@@ -377,6 +379,8 @@ impl Turn {
             "agent" => self.agent(data)?,
             "done" => {
                 say(&key, self.text.next(data["text"].as_str().unwrap_or_default(), true))?;
+                // As under the reply in Progravity: an account skill can change how Gemini works.
+                if data["skills"] == true { say(&key, format!("\n\n{SKILLS_NOTE}"))?; }
                 if let Some(title) = data["title"].as_str() { update(&key, json!({"sessionUpdate":"session_info_update","title":title}))?; }
                 if data["context"].is_object() { update(&key, json!({"sessionUpdate":"usage_update","used":data["context"]["used"],"size":data["context"]["size"]}))?; }
             }

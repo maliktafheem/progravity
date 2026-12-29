@@ -2,6 +2,16 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.5.1
+
+- **Long commands go on by themselves in T3 Code and other apps.** When Gemini leaves a command running, such as a training run, the other app now waits for it to end, and its end starts Gemini's next reply there, as in Progravity. Before, the app stopped waiting after ten minutes and the chat went silent until you wrote again.
+- **Runs longer than an hour.** Gemini can say how long a background command will take, and it may then run half as long again, up to 24 hours. Before, every background command was stopped after an hour, which could end a script before it shut down a cloud GPU. The approval shows the limit. Stop, deleting the chat and quitting Progravity still end it.
+- **Replies look right in T3 Code and other apps.** A table no longer shows a half-written row above it, a list no longer comes twice, and a reply that starts a long command no longer stops mid-sentence until the command ends.
+- **Gemini's account skills.** When a reply used a skill from your Google account, other apps now show the note Progravity shows under it.
+- **Commands in Windows PowerShell 5.1:** Gemini now passes code with quotes to programs such as Python in a way that keeps the quotes.
+- **A connection that Cloudflare refuses for a while** is tried again by itself at the usual pace, as before 1.5.0, instead of waiting for Try again.
+- **Updating** refreshes the tools linked to Gemini once, so the first message after the update may take about a minute longer.
+
 ## 1.5.0
 
 - **Use Progravity in T3 Code, Zed, JetBrains IDEs and other apps.** Pick it there as your agent. You get Gemini's models and thinking levels, the modes, file changes with their differences, approvals, Gemini's questions and plans, pictures, Stop, and earlier chats. **Settings › Connection › Other apps on this computer** shows what to paste in each app.

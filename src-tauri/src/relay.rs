@@ -859,14 +859,7 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
                 let _ = up.send_replace(Err(why.clone()));
                 if why != last_err {
                     log::add(format!("relay e{entry}: cannot connect: {code}"));
-                    last_err = why.clone();
-                }
-                if why == SETUP_AGAIN {
-                    // Persistent 403 outside publishing needs user action or manual retry; don't hammer every 30s forever.
-                    tokio::select! {
-                        _ = up.closed() => return,
-                        Ok(()) = retry.changed() => { pause = 1; continue; }
-                    }
+                    last_err = why;
                 }
             }
         }
@@ -1331,7 +1324,7 @@ mod fake_relay {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_403_while_cloudflare_publishes_retries_every_second() {
+    async fn a_403_while_cloudflare_publishes_retries_every_four_seconds() {
         let mut fake = Fake::start(vec![Plan::Refuse(403), Plan::Refuse(403)], Plan::Serve(VERSION)).await;
         let conf = Conf { set_up_at: Some(crate::store::now()), set_up_version: Some(VERSION), ..fake.conf() };
         let (mut up, task) = keep_with(conf, routes());
@@ -1340,7 +1333,9 @@ mod fake_relay {
         let _ = until(&mut up, Result::is_ok).await;
         let attempts = fake.attempts.lock().unwrap().clone();
         assert_eq!(attempts.len(), 3);
-        assert!(attempts[2] - attempts[0] < Duration::from_millis(3500), "every second, not the growing backoff");
+        // Well under the Worker's 20 failed sign-ins a minute, and not the growing backoff (4 then 8 s).
+        let gaps = [attempts[1] - attempts[0], attempts[2] - attempts[1]];
+        assert!(gaps.iter().all(|gap| (Duration::from_millis(3500)..Duration::from_millis(6000)).contains(gap)), "attempts {gaps:?} apart");
         stop(up, task).await;
     }
 

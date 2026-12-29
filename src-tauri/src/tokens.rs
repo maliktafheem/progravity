@@ -497,12 +497,24 @@ pub fn estimate_legacy(c: &mut crate::store::Chat) {
     }
 }
 
-/// Precomputed token count of `tools::advertised()` so opening a chat never unpacks the 31 MB BPE
-/// table just to read a constant. Verified by `tool_list_constant_matches_exact_bpe`.
-const TOOL_LIST_TOKENS: u64 = 9076;
+/// Precomputed token count of the Windows `tools::advertised()` so opening a chat never unpacks the
+/// 31 MB BPE table just to read a constant. Verified by `tool_list_constant_matches_exact_bpe`.
+#[cfg(windows)]
+const TOOL_LIST_TOKENS: u64 = 9144;
 
 /// The tool list Gemini gets once per conversation.
-fn tool_list() -> u64 { TOOL_LIST_TOKENS }
+fn tool_list() -> u64 {
+    #[cfg(windows)]
+    return TOOL_LIST_TOKENS;
+    // ponytail: other systems offer another list (no screenshot tool, another shell): counted once per
+    // start until a port ships and pins its own number.
+    #[cfg(not(windows))]
+    {
+        static COUNT: std::sync::LazyLock<u64> =
+            std::sync::LazyLock::new(|| text(&serde_json::json!({ "tools": crate::tools::advertised() }).to_string()));
+        *COUNT
+    }
+}
 
 /// The upper estimate of a chat's Gemini conversation. Reads the tokenizer; call off the async
 /// runtime and off the main thread.

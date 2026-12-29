@@ -736,8 +736,6 @@ struct Turn<'a> {
 }
 
 /// So long an app's request stays open for a command that Gemini left running. Its end reaches the chat later as well.
-const BACKGROUND: Duration = Duration::from_secs(10 * 60);
-
 impl Turn<'_> {
     async fn event(&self, writer: &mut Writer, event: &str, mut data: Value) -> Result<(), Error> {
         data["chat"] = json!(self.chat);
@@ -746,8 +744,9 @@ impl Turn<'_> {
     }
 
     async fn follow(&mut self, stream: &mut Stream, writer: &mut Writer, queued: &str) -> Result<Value, Error> {
-        // The reply that ended while its task did not, since when, and how often nothing more was in sight.
-        let mut ended: Option<(Value, tokio::time::Instant, u8)> = None;
+        // The reply that ended while its task did not, and how often nothing more was in sight. A command that still
+        // runs keeps the request open until it ends: its own time limit bounds the wait, and a server does not count.
+        let mut ended: Option<(Value, u8)> = None;
         let mut beat = tokio::time::interval(if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(1) });
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut said = tokio::time::Instant::now();
@@ -763,8 +762,8 @@ impl Turn<'_> {
                         self.opened = open_window(self.app, &waits, self.opened);
                         send_event(writer, self.id, "beat", json!({"waits":scrub_value(&waits, self.root, 200)})).await?;
                     }
-                    let Some((result, since, quiet)) = &mut ended else { continue };
-                    *quiet = if self.goes_on(since.elapsed() < BACKGROUND) { 0 } else { *quiet + 1 };
+                    let Some((result, quiet)) = &mut ended else { continue };
+                    *quiet = if self.goes_on() { 0 } else { *quiet + 1 };
                     if *quiet < 3 { continue; }
                     let result = std::mem::take(result);
                     return self.done(writer, result).await;
@@ -828,8 +827,13 @@ impl Turn<'_> {
                         return Err(self.failed(writer, error).await?);
                     }
                     if saved.is_none() { return Err(Error::new("internal", "The reply could not be loaded.")); }
-                    let result = json!({"chat":self.chat, "turn":turn, "reply":self.reply, "text":self.text});
-                    if follows || self.stays && self.goes_on(true) { ended = Some((result, tokio::time::Instant::now(), 0)); }
+                    let skills = saved.as_ref().is_some_and(|m| m.skills);
+                    let result = json!({"chat":self.chat, "turn":turn, "reply":self.reply, "text":self.text, "skills":skills});
+                    if follows || self.stays && self.goes_on() {
+                        // The task goes on, but this reply is whole: the app shows all of it now, not when the task ends.
+                        self.event(writer, "text", json!({"text":self.text, "whole":true})).await?;
+                        ended = Some((result, 0));
+                    }
                     else { return self.done(writer, result).await; }
                 }
                 _ => {}
@@ -837,11 +841,11 @@ impl Turn<'_> {
         }
     }
 
-    /// More of this task comes: the user is asked, or news of it starts the next reply. `patient`: also when Gemini
+    /// More of this task comes: the user is asked, or news of it starts the next reply, also when Gemini
     /// only left a command running.
-    fn goes_on(&self, patient: bool) -> bool {
+    fn goes_on(&self) -> bool {
         chat::late::unfinished(self.chat) || store::chat(self.chat).is_some_and(|c| c.input.waits() || c.input.answered())
-            || chat::wake::follows(self.chat, patient) || chat::at_work(self.chat)
+            || chat::wake::follows(self.chat, true) || chat::at_work(self.chat)
     }
 
     async fn done(&self, writer: &mut Writer, mut result: Value) -> Result<Value, Error> {
