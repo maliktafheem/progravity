@@ -19,11 +19,12 @@ export function isPrivate(path) {
   return PRIVATE.some(p => path === p || path.startsWith(`${p}/`));
 }
 
-/** An owner's dated decision or quoted words, and a decision record's number: notes for the private repository. */
+/** An owner's dated decision or quoted words, a decision record's number, or the private repo name. */
 const REMARKS = [
   /\bowner(?:'s)?\b[^.;()]{0,40}\b20\d\d-\d\d-\d\d\b/i,
   /\bowner(?:'s)?\b[^.;()"“]{0,30}\b(?:ask(?:s|ed)|sa(?:ys|id)|wants?|wrote|words|rule|decision)\b[^.;()"“]{0,20}["“]/i,
   /\bADR[ -]?\d{4}\b/,
+  /\bprogravity-dev\b/i,
 ];
 
 /** Sample text whose tokens Google counted: rewording it would make the counts wrong. */

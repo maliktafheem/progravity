@@ -292,8 +292,9 @@ function cachePut(cache: Map<string, HlToken[]>, limit: number, key: string, val
   cache.set(key, value);
 }
 
-/** Syntax-highlights a multi-line code block. Returns null when the language is unknown or the block is huge. */
-export function highlightCode(code: string, lang?: string | null): HlToken[] | null {
+/** Syntax-highlights a multi-line code block. Returns null when the language is unknown or the block is huge.
+ *  Pass `cache = false` for live streaming blocks so partial prefixes do not evict completed blocks. */
+export function highlightCode(code: string, lang?: string | null, cache = true): HlToken[] | null {
   if (!code || code.length > MAX_BLOCK_CHARS) return null;
   const fam = normalizeLang(lang);
   if (!fam) return null;
@@ -301,7 +302,7 @@ export function highlightCode(code: string, lang?: string | null): HlToken[] | n
   const hit = BLOCK_CACHE.get(key);
   if (hit) return hit;
   const tokens = tokenizeGeneral(code, fam);
-  cachePut(BLOCK_CACHE, MAX_BLOCK_CACHE, key, tokens);
+  if (cache) cachePut(BLOCK_CACHE, MAX_BLOCK_CACHE, key, tokens);
   return tokens;
 }
 

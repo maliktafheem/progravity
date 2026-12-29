@@ -14,7 +14,7 @@ use std::{
 /// Longer formulas stay as their LaTeX source: nobody reads a 16 KB equation, and it bounds the work.
 const MAX_TEX: usize = 16 * 1024;
 const MAX_DEPTH: usize = 40;
-const STACK: usize = 128 << 20;
+const STACK: usize = 4 << 20;
 const CACHE_CAP: usize = 256;
 
 type MathCacheMap = HashMap<(String, bool), Option<Value>>;
@@ -63,18 +63,32 @@ pub fn tex(latex: &str, block: bool) -> Option<Value> {
     if let Some(cached) = MATH_CACHE.lock().unwrap().get(&key).cloned() {
         return cached;
     }
-    // math-core descends recursively before the tokenizer sees its output. Bound both group
-    // nesting ({…}, \left…\right, \begin…\end, \sqrt[…]) and chains of commands that take the next
-    // one as their argument (\sqrt\sqrt x); a long formula with many commands side by side (an
-    // aligned block) is fine.
+    // math-core descends recursively before the tokenizer sees its output. Bound group
+    // nesting ({…}, \left…\right, \begin…\end, \sqrt[…]), style switches that nest until the
+    // end of a group (\displaystyle, \rm, \bf, …), and unbraced command/script chains
+    // (\sqrt\sqrt x, \frac1\frac1 x, x^y_z^w…); a long aligned block with balanced groups is fine.
     let (mut depth, mut chain, mut roots) = (0usize, 0usize, 0usize);
+    let (mut style_stack, mut style_here, mut unbraced_two_arg, mut script_chain) = (Vec::<usize>::new(), 0usize, 0usize, 0usize);
     let mut chars = latex.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
+            '{' => {
+                depth += 1;
+                style_stack.push(style_here);
+                style_here = 0;
+                script_chain = 0;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                style_here = style_stack.pop().unwrap_or(0);
+                script_chain = 0;
+            }
             // Only a root's own index: an interval such as [0, 1) never closes its bracket.
             ']' if roots > 0 => { roots -= 1; depth = depth.saturating_sub(1); }
+            '^' | '_' => {
+                script_chain += 1;
+                if script_chain > 24 { return None; }
+            }
             '\\' => {
                 // The command's name: letters, or one other character (\\, \{, \,).
                 let mut name = String::new();
@@ -82,16 +96,49 @@ pub fn tex(latex: &str, block: bool) -> Option<Value> {
                 if name.is_empty() { chars.next(); }
                 while chars.next_if(|c| c.is_whitespace()).is_some() {}
                 match name.as_str() {
-                    "left" | "begin" => depth += 1,
-                    "right" | "end" => depth = depth.saturating_sub(1),
+                    "left" | "begin" => {
+                        depth += 1;
+                        style_stack.push(style_here);
+                        style_here = 0;
+                        unbraced_two_arg = 0;
+                        script_chain = 0;
+                    }
+                    "right" | "end" => {
+                        depth = depth.saturating_sub(1);
+                        style_here = style_stack.pop().unwrap_or(0);
+                        unbraced_two_arg = 0;
+                        script_chain = 0;
+                    }
                     "sqrt" if chars.next_if_eq(&'[').is_some() => { depth += 1; roots += 1; }
-                    _ => {}
+                    "displaystyle" | "textstyle" | "scriptstyle" | "scriptscriptstyle"
+                    | "rm" | "bf" | "it" | "tt" | "sf" | "sc" | "cal" | "frak" | "Bbb" | "oldstyle" | "sl" => {
+                        style_here += 1;
+                    }
+                    "frac" | "dfrac" | "tfrac" | "cfrac" | "binom" | "dbinom" | "tbinom"
+                    | "overset" | "underset" | "stackrel" => {
+                        if chars.peek() != Some(&'{') {
+                            unbraced_two_arg += 1;
+                        } else {
+                            unbraced_two_arg = 0;
+                        }
+                    }
+                    _ => {
+                        if name.is_empty() {
+                            unbraced_two_arg = 0;
+                            script_chain = 0;
+                        }
+                    }
                 }
                 chain = if chars.peek() == Some(&'\\') { chain + 1 } else { 0 };
             }
+            '&' | ',' | '+' | '=' | ';' => {
+                unbraced_two_arg = 0;
+                script_chain = 0;
+            }
             _ => {}
         }
-        if depth > 24 || chain > 24 { return None; }
+        let total_styles: usize = style_here + style_stack.iter().sum::<usize>();
+        if depth > 24 || chain > 24 || total_styles > 24 || unbraced_two_arg > 24 { return None; }
     }
     let display = if block { MathDisplay::Block } else { MathDisplay::Inline };
     let result = if latex.len() < 256 {
@@ -99,7 +146,7 @@ pub fn tex(latex: &str, block: bool) -> Option<Value> {
             .and_then(|c| c.convert_with_local_state(latex, display).ok())
             .and_then(|res| tree(&res.mathml))
     } else {
-        // Reuse a single 128 MiB-stack worker thread instead of spawning an OS thread per formula.
+        // Reuse a single 4 MiB-stack worker thread instead of spawning an OS thread per formula.
         let worker = deep_worker()?;
         let (rtx, rrx) = mpsc::sync_channel(1);
         let sent = worker.lock().unwrap().send((latex.to_owned(), block, rtx)).is_ok();

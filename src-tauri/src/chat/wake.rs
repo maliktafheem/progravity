@@ -267,6 +267,7 @@ struct View {
     archived: bool,
     /// The user's turn: their message waits, a card asks them, or an unclear delivery does.
     theirs: bool,
+    paused: bool,
     failed: bool,
     stopped: bool,
     account: String,
@@ -279,6 +280,7 @@ impl View {
         Self {
             id: c.id.clone(), archived: c.archived,
             theirs: c.input.has_other_work() || c.input.waits() || c.unresolved.is_some(),
+            paused: c.input.paused().is_some(),
             failed: c.broke == Some(store::Broke::Failed), stopped: c.broke == Some(store::Broke::Stopped),
             account: c.account_id.clone(), permission: c.permission,
             waiting: c.input.waiting_wake().map(|(news, config)| (news.to_vec(), config.clone())),
@@ -318,7 +320,7 @@ pub(super) fn goes_on(app: &AppHandle, chat: &str) -> bool {
     if !crate::api::settings().wake_chats && !due.limit { return false; }
     let active = crate::accounts::active_id(app);
     let (paused, view) = store::inspect_chats(|chats, pause|
-        (interaction::pause_reason(chats, pause).is_some(), chats.iter().find(|c| c.id == chat).map(View::of)));
+        (interaction::chat_paused(chats, pause, chat).is_some(), chats.iter().find(|c| c.id == chat).map(View::of)));
     view.is_some_and(|v| !v.theirs && !v.stopped && !v.archived
         && with(chat, |w| !w.stopped && { w.plan = only_task(due); held(w, &v, cut_short(due), paused, &active).is_none() }))
 }
@@ -332,10 +334,10 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
     let on = crate::api::settings().wake_chats;
     let active = crate::accounts::active_id(app);
     let shown: BTreeSet<String> = CHATS.lock().unwrap().iter().filter(|(_, w)| w.pending || w.held.is_some()).map(|(id, _)| id.clone()).collect();
-    let (paused, views) = store::inspect_chats(|chats, pause| {
+    let (global_paused, views) = store::inspect_chats(|chats, pause| {
         let views: Vec<_> = chats.iter().filter(|c| news.contains_key(&c.id) || work.contains(&c.id) || shown.contains(&c.id)
             || c.input.waiting_wake().is_some()).map(View::of).collect();
-        (interaction::pause_reason(chats, pause).is_some(), views)
+        (interaction::global_pause(chats, pause).is_some(), views)
     });
     let mut look_again: Option<tokio::time::Instant> = None;
     let mut look_at = |at| look_again = Some(look_again.map_or(at, |before| before.min(at)));
@@ -343,11 +345,13 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
     for v in views {
         let own = news.get(&v.id);
         let idle = !runs.iter().flatten().any(|r| r.chat == v.id);
+        let paused = global_paused || v.paused;
         let (due, before, after, soon) = with(&v.id, |w| {
             let limit = own.is_some_and(|due| due.limit);
             w.plan = own.is_some_and(only_task);
             let cut = own.is_some_and(cut_short);
-            let quiet = !(on || limit) || w.stopped || v.stopped || v.archived;
+            // Nobody would see it start: its news goes along with the user's next message there.
+            let quiet = !(on || limit) || w.stopped || v.stopped || v.archived || crate::connected::unseen(&v.id);
             let own = own.filter(|_| !quiet);
             let held = own.filter(|_| idle && !v.theirs).and_then(|_| held(w, &v, cut, paused, &active));
             let pending = !quiet && (own.is_some() || work.contains(&v.id));
@@ -386,6 +390,16 @@ pub(super) fn pass(app: &AppHandle) -> Option<tokio::time::Instant> {
     look_again
 }
 
+/// The chat goes on by itself after its last reply, because it has news that nothing holds. `patient`: or work still
+/// runs whose end is news.
+pub(crate) fn follows(chat: &str, patient: bool) -> bool {
+    let news = crate::shell::news();
+    let limit = news.get(chat).is_some_and(|due| due.limit);
+    let works = news.contains_key(chat) || patient && crate::shell::background_chats().contains(chat);
+    let (stopped, held) = CHATS.lock().unwrap().get(chat).map_or((false, None), |w| (w.stopped, w.held));
+    works && !limit && !stopped && held.is_none() && crate::api::settings().wake_chats && !store::chat_is_archived(chat)
+}
+
 /// A chat's background work for the window: whether a wake can still come, so that a goal's next step waits for
 /// it, and what holds one. Asked for right after a reply, before the queue has looked.
 pub(crate) fn state(chat: &str) -> Value {
@@ -393,7 +407,7 @@ pub(crate) fn state(chat: &str) -> Value {
     let limit = news.get(chat).is_some_and(|due| due.limit);
     let plan = news.get(chat).is_some_and(goes_on_with_task);
     let works = news.contains_key(chat) || crate::shell::background_chats().contains(chat);
-    let quiet = !(crate::api::settings().wake_chats || limit) || store::chat_is_archived(chat);
+    let quiet = !(crate::api::settings().wake_chats || limit) || store::chat_is_archived(chat) || crate::connected::unseen(chat);
     let (stopped, held) = CHATS.lock().unwrap().get(chat).map_or((false, None), |w| (w.stopped, w.held));
     let pending = works && !quiet && !stopped;
     json!({ "chat": chat, "pending": pending, "held": held, "row": IN_A_ROW, "limit": pending && limit, "plan": plan })

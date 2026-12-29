@@ -13,13 +13,17 @@ pub struct Place {
 #[tauri::command]
 pub async fn browse_places(webview: Webview) -> Result<Vec<Place>, String> {
     crate::attach::main_only(&webview)?;
-    let mut places = system_places();
-    places.extend(crate::store::projects().into_iter().map(|project| Place {
-        name: project.name,
-        path: project.path,
-        kind: "project",
-    }));
-    Ok(places)
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut places = system_places();
+        places.extend(crate::store::projects().into_iter().filter(|project| !project.plain).map(|project| Place {
+            name: project.name,
+            path: project.path,
+            kind: "project",
+        }));
+        places
+    })
+    .await
+    .map_err(|_| "Could not read places.".into())
 }
 
 #[cfg(not(windows))]
@@ -198,7 +202,10 @@ fn list(path: &Path, files: bool) -> std::io::Result<Listing> {
 #[tauri::command]
 pub async fn browse_list(webview: Webview, path: String, files: bool) -> Result<Listing, String> {
     crate::attach::main_only(&webview)?;
-    list(Path::new(&path), files).map_err(|_| "This folder could not be opened.".into())
+    tauri::async_runtime::spawn_blocking(move || list(Path::new(&path), files))
+        .await
+        .map_err(|_| "This folder could not be opened.".to_string())?
+        .map_err(|_| "This folder could not be opened.".into())
 }
 
 /// The folder name the user typed in the picker's New folder field, trimmed, if Windows allows it.
@@ -252,7 +259,9 @@ fn create_dir(parent: &Path, name: &str) -> Result<String, String> {
 #[tauri::command]
 pub async fn browse_create_dir(webview: Webview, parent: String, name: String) -> Result<String, String> {
     crate::attach::main_only(&webview)?;
-    create_dir(Path::new(&parent), &name)
+    tauri::async_runtime::spawn_blocking(move || create_dir(Path::new(&parent), &name))
+        .await
+        .map_err(|_| "The folder could not be created.".to_string())?
 }
 
 #[cfg(test)]

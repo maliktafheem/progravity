@@ -219,7 +219,7 @@ impl Bpe {
         // Compact 24-byte Sym (u32 indices fit MAX_BPE_BYTES = 256 KiB easily) cuts working set >2x.
         struct Sym { id: u32, prev: u32, next: u32, start: u32, end: u32, alive: bool }
         const NONE: u32 = u32::MAX;
-        let mut syms: Vec<Sym> = Vec::with_capacity(norm.len());
+        let mut syms: Vec<Sym> = Vec::with_capacity(norm.chars().count());
         for (i, c) in norm.char_indices() {
             let end = i + c.len_utf8();
             let mut push = |id: u32| {
@@ -497,11 +497,12 @@ pub fn estimate_legacy(c: &mut crate::store::Chat) {
     }
 }
 
+/// Precomputed token count of `tools::advertised()` so opening a chat never unpacks the 31 MB BPE
+/// table just to read a constant. Verified by `tool_list_constant_matches_exact_bpe`.
+const TOOL_LIST_TOKENS: u64 = 9076;
+
 /// The tool list Gemini gets once per conversation.
-fn tool_list() -> u64 {
-    static LIST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIST.get_or_init(|| text(&serde_json::json!({ "tools": crate::tools::advertised() }).to_string()))
-}
+fn tool_list() -> u64 { TOOL_LIST_TOKENS }
 
 /// The upper estimate of a chat's Gemini conversation. Reads the tokenizer; call off the async
 /// runtime and off the main thread.
@@ -516,6 +517,12 @@ mod tests {
     use super::*;
 
     fn exact(s: &str) -> u64 { bpe().unwrap().count(s).iter().sum() }
+
+    #[test]
+    fn tool_list_constant_matches_exact_bpe() {
+        let computed = text(&serde_json::json!({ "tools": crate::tools::advertised() }).to_string());
+        assert_eq!(tool_list(), computed, "update TOOL_LIST_TOKENS to {computed}");
+    }
 
     #[test]
     fn counts_exactly_like_gemma_4_on_measured_texts() {

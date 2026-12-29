@@ -3,7 +3,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AppWindow, MessageSquarePlus, Power } from 'lucide-react';
 import { bridge, type WaitingChat } from './tauri';
-import { Mark, StatusMark } from './ui';
+import { Mark, StatusMark } from './primitives';
 
 const act = (action: 'open' | 'quit' | 'close' | 'ask') => { bridge.invoke('tray_action', { action }).catch(() => {}); };
 

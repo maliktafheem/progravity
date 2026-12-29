@@ -42,9 +42,6 @@ impl Status {
 struct State {
     status: Status,
     candidate: Option<Update>,
-    /// The candidate's installer, downloaded and verified while the app got busy: Restart to update
-    /// then does not download it again.
-    downloaded: Option<Vec<u8>>,
 }
 
 impl State {
@@ -58,9 +55,7 @@ impl State {
     /// Takes in what a check found, and returns why it failed.
     fn settled(&mut self, found: Result<Option<Update>, &'static str>) -> Option<&'static str> {
         let earlier = self.candidate.take();
-        let known = earlier.as_ref().map(|update| update.version.clone());
         let (candidate, error) = settle(found, earlier);
-        if candidate.as_ref().map(|update| &update.version) != known.as_ref() { self.downloaded = None; }
         self.candidate = candidate;
         error
     }
@@ -228,15 +223,12 @@ async fn download(update: &mut Update, mut progress: impl FnMut(u8)) -> Result<V
 }
 
 async fn download_and_install(app: &AppHandle, updater: &Updater, mut update: Update) -> Result<(), &'static str> {
-    let kept = updater.0.lock().unwrap().downloaded.take();
-    let bytes = match kept {
-        Some(bytes) => bytes,
-        None => download(&mut update, |percent| updater.0.lock().unwrap().publish(app, Status::Downloading { percent })).await?,
-    };
+    let bytes = download(&mut update, |percent| updater.0.lock().unwrap().publish(app, Status::Downloading { percent })).await?;
     let _reserved = match reserve_app() {
         Ok(reserved) => reserved,
         Err(busy) => {
-            updater.0.lock().unwrap().downloaded = Some(bytes);
+            // Drop the ~22 MB installer buffer instead of pinning it in RAM indefinitely while busy.
+            drop(bytes);
             return Err(busy);
         }
     };

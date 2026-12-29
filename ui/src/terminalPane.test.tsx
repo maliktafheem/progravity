@@ -23,6 +23,11 @@ it('draws once per frame, and only the lines that changed', async () => {
   try {
     for (const n of [1, 2, 3]) await put(`step ${n}\r\n`);
     expect(screen().textContent).not.toContain('step');
+    // Continuous chunks coalesce onto one pending frame without cancelling/starving it.
+    expect(frames.length).toBe(1);
+    frames.splice(0).forEach(f => f(16));
+    await settle();
+    expect(screen().textContent).toContain('step 1step 2step 3');
   } finally { window.requestAnimationFrame = real; }
   await put('step 4\r\n');
   await settle();

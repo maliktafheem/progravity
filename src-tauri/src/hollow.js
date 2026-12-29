@@ -613,15 +613,19 @@ const runStep = async (step, a) => {
       const frame = entry.frameBuf.slice(nl + 1, nl + 1 + len);
       entry.frameBuf = entry.frameBuf.slice(nl + 1 + len);
       // Parse BEFORE queuing for Rust so WebChannel handshake ["c", "<SID>", ...] frames never cross IPC
-      // and pure keepalive ["noop"] frames don't churn IPC. Malformed JSON still forwards so Rust reports it.
+      // and pure keepalive ["noop"] frames don't churn IPC. Never forward unparsed/malformed frames across IPC.
       let batch;
       try { batch = JSON.parse(frame); } catch {
-        entry.chunks.push(`${len}\n${frame}`);
-        continue;
+        entry.error = 'bad_frame';
+        entry.frameBuf = '';
+        wakeEntry(entry);
+        break;
       }
       if (!Array.isArray(batch)) {
-        entry.chunks.push(`${len}\n${frame}`);
-        continue;
+        entry.error = 'bad_frame';
+        entry.frameBuf = '';
+        wakeEntry(entry);
+        break;
       }
       const forwarded = [];
       let filtered = false;
@@ -987,12 +991,22 @@ const runStep = async (step, a) => {
   // any shape but that and [_, _, [chats]] is null, never read as empty: deleting cascades to the chats.
   const notebookChats = body => Array.isArray(body) && body.length === 0 ? [] : Array.isArray(body?.[2]) ? body[2] : null;
 
+  const sweepVideoDownloads = () => {
+    const downloads = state.videoDownloads;
+    if (!downloads || downloads.size === 0) return;
+    const now = Date.now();
+    for (const [k, d] of downloads) {
+      if (now - d.createdAt > 5 * 60 * 1000) downloads.delete(k);
+    }
+  };
+
   switch (step) {
     case 'ping':
       for (const [id, entry] of [...streams]) {
         entry.unread ||= Date.now();
         if (Date.now() - entry.unread > STREAM_LEFT_MS) dropStream(id);
       }
+      sweepVideoDownloads();
       return {
         ok: true,
         origin: location.origin,
@@ -1071,13 +1085,14 @@ const runStep = async (step, a) => {
       // prompt in a second message. An uncommitted one asks Gemini nothing.
       const opts = Object.assign({}, a, { id: String(a.id), attachments: [] });
       const salt = hexNonce();
-      const bgRes = await getBotguardToken('', salt, '', '');
+      const turnUuid = crypto.randomUUID().toUpperCase();
+      const bgRes = await getBotguardToken('', salt, '', turnUuid);
       if (!bgRes.ok) return { ok: false, stage: `botguard_unavailable:${bgRes.stage}`, status: 0 };
       const opened = await openStreamInternal(opts);
       if (!opened.ok) return opened;
       const { entry } = opened;
       try {
-        const res = await postUplink(entry, 0, buildOfs0Payload(opts, '', bgRes.token, salt), entry.controller.signal);
+        const res = await postUplink(entry, 0, buildOfs0Payload(opts, '', bgRes.token, salt, turnUuid), entry.controller.signal);
         // The core closes it once our server has seen the readings.
         const until = Date.now() + Number(a.holdMs || 0);
         while (res.status === 200 && !entry.done && !entry.closed && Date.now() < until) await sleep(50);
@@ -1564,10 +1579,15 @@ const runStep = async (step, a) => {
         return { ok: true, state: 'ready', bytes, base64: bytesToB64(buf), shape };
       }
       const downloads = (state.videoDownloads ||= new Map());
-      const now = Date.now();
-      for (const [k, d] of downloads) if (now - d.createdAt > 5 * 60 * 1000) downloads.delete(k);
+      sweepVideoDownloads();
+      // Keep at most 2 buffered downloads in V8 to bound peak memory even if fetches abort.
+      while (downloads.size >= 2) {
+        const oldest = downloads.keys().next().value;
+        if (oldest === undefined) break;
+        downloads.delete(oldest);
+      }
       const downloadId = `vd_${hexNonce()}`;
-      downloads.set(downloadId, { parts, partOff: 0, remaining: bytes, createdAt: now });
+      downloads.set(downloadId, { parts, partOff: 0, remaining: bytes, createdAt: Date.now() });
       return { ok: true, state: 'chunked', downloadId, bytes, shape };
     }
 

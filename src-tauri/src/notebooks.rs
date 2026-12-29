@@ -215,9 +215,16 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
         saved = reconcile(&path, &account)?;
     }
     for url in saved.delete.get(&account).cloned().unwrap_or_default() {
-        let _account = crate::accounts::PROFILE_OPERATION.read().await;
-        if crate::accounts::active_id(app) != account { return Ok(()); }
-        if let Err(e) = hollow::delete_conversation(app, &url).await {
+        if !url.starts_with("/app/") {
+            let _ = update(&path, |s| { s.delete.get_mut(&account).map(|set| set.remove(&url)); });
+            continue;
+        }
+        let deleted = {
+            let _account = crate::accounts::PROFILE_OPERATION.read().await;
+            if crate::accounts::active_id(app) != account { return Ok(()); }
+            hollow::delete_conversation(app, &url).await
+        };
+        if let Err(e) = deleted {
             hold(&account, Pause::All);
             return Err(format!("a deleted chat's Gemini conversation stays for now ({e})"));
         }
@@ -236,14 +243,22 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
         saved = reconcile(&path, &account)?;
     }
     for id in saved.drop.get(&account).cloned().unwrap_or_default() {
-        let _account = crate::accounts::PROFILE_OPERATION.read().await;
-        if crate::accounts::active_id(app) != account { return Ok(()); }
-        match hollow::delete_notebook(app, &id).await {
+        let outcome = {
+            let _account = crate::accounts::PROFILE_OPERATION.read().await;
+            if crate::accounts::active_id(app) != account { return Ok(()); }
+            hollow::delete_notebook(app, &id).await
+        };
+        match outcome {
             Ok(true) => {}
             // A moved chat can still be here with sync off, or until its next sync.
             Ok(false) => continue,
             Err(e) => {
-                if exists(app, &account, &id).await? {
+                let still_there = {
+                    let _account = crate::accounts::PROFILE_OPERATION.read().await;
+                    if crate::accounts::active_id(app) != account { return Ok(()); }
+                    exists(app, &account, &id).await?
+                };
+                if still_there {
                     hold(&account, Pause::Notebooks);
                     return Err(format!("a removed project's notebook stays for now ({e})"));
                 }
@@ -257,50 +272,53 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
     let work: Vec<_> = store::notebook_work(&account, |p| saved.notebooks.get(&account).and_then(|m| m.get(p)).cloned())
         .into_iter().filter(|w| !failed(&w.urls[0]) && w.urls.iter().any(|u| !gone.contains(u))).collect();
     for w in work {
-        // No account switch while one chat moves (accounts.rs takes this lock for writing).
-        let _account = crate::accounts::PROFILE_OPERATION.read().await;
         if !api::settings().notebooks || crate::accounts::active_id(app) != account { return Ok(()); }
         let Some(project) = store::project(&w.project) else { continue };
         if store::chat_project(&w.chat).as_deref() != Some(&w.project) { continue; }
         let mut urls = w.urls.iter().filter(|u| !gone.contains(*u));
         let Some(current) = urls.next() else { continue };
-        let mapped = load(&path)?.notebooks.get(&account).and_then(|m| m.get(&w.project)).cloned();
-        let mut notebook = match mapped {
-            Some(id) => id,
-            None => ensure(app, &account, &project, &path).await?,
-        };
         let started = Instant::now();
-        let mut moved = hollow::move_to_notebook(app, current, &notebook).await;
-        if let Err(error) = &moved {
-            // A notebook deleted on Gemini's page is made again, once. The failed move still filed the
-            // chat under the deleted id, out of sight on Gemini's page, so it must move again now.
-            if exists(app, &account, &notebook).await? {
-                crate::log::add(format!("notebooks: a chat did not move ({error})"));
-                FAILED.lock().unwrap().get_or_insert_default().insert(w.urls[0].clone());
-                continue;
+        let (notebook, placed) = {
+            // Hold PROFILE_OPERATION.read() only around each RPC batch, never across sleeps.
+            let _account = crate::accounts::PROFILE_OPERATION.read().await;
+            if !api::settings().notebooks || crate::accounts::active_id(app) != account { return Ok(()); }
+            let mapped = load(&path)?.notebooks.get(&account).and_then(|m| m.get(&w.project)).cloned();
+            let mut notebook = match mapped {
+                Some(id) => id,
+                None => ensure(app, &account, &project, &path).await?,
+            };
+            let mut moved = hollow::move_to_notebook(app, current, &notebook).await;
+            if let Err(error) = &moved {
+                if exists(app, &account, &notebook).await? {
+                    crate::log::add(format!("notebooks: a chat did not move ({error})"));
+                    FAILED.lock().unwrap().get_or_insert_default().insert(w.urls[0].clone());
+                    continue;
+                }
+                update(&path, |s| { s.notebooks.get_mut(&account).map(|m| m.remove(&w.project)); })?;
+                notebook = ensure(app, &account, &project, &path).await?;
+                moved = hollow::move_to_notebook(app, current, &notebook).await;
             }
-            update(&path, |s| { s.notebooks.get_mut(&account).map(|m| m.remove(&w.project)); })?;
-            notebook = ensure(app, &account, &project, &path).await?;
-            moved = hollow::move_to_notebook(app, current, &notebook).await;
-        }
-        let placed = matches!(moved, Ok(true));
-        match moved {
-            Ok(true) => {}
-            Ok(false) => {
-                update(&path, |s| { s.gone.entry(account.clone()).or_default().insert(current.clone()); })?;
+            let placed = matches!(moved, Ok(true));
+            match moved {
+                Ok(true) => {}
+                Ok(false) => {
+                    update(&path, |s| { s.gone.entry(account.clone()).or_default().insert(current.clone()); })?;
+                }
+                Err(error) => {
+                    crate::log::add(format!("notebooks: a chat did not move ({error})"));
+                    FAILED.lock().unwrap().get_or_insert_default().insert(w.urls[0].clone());
+                    continue;
+                }
             }
-            Err(error) => {
-                crate::log::add(format!("notebooks: a chat did not move ({error})"));
-                FAILED.lock().unwrap().get_or_insert_default().insert(w.urls[0].clone());
-                continue;
-            }
-        }
-        // Earlier conversations (before a context handoff) as far as Gemini has them: some may be in
-        // another account the chat continued from.
+            (notebook, placed)
+        };
+        // Earlier conversations (before a context handoff) as far as Gemini has them: release the lock across GAP sleeps.
         let mut complete = true;
         for url in urls {
-            if !api::settings().notebooks { return Ok(()); }
+            if !api::settings().notebooks || crate::accounts::active_id(app) != account { return Ok(()); }
             tokio::time::sleep(GAP).await;
+            let _account = crate::accounts::PROFILE_OPERATION.read().await;
+            if !api::settings().notebooks || crate::accounts::active_id(app) != account { return Ok(()); }
             // Ok(false): deleted on Gemini's page, nothing to move.
             if let Err(error) = hollow::move_to_notebook(app, url, &notebook).await {
                 complete = false;

@@ -2,6 +2,21 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.5.0
+
+- **Use Progravity in T3 Code, Zed, JetBrains IDEs and other apps.** Pick it there as your agent. You get Gemini's models and thinking levels, the modes, file changes with their differences, approvals, Gemini's questions and plans, pictures, Stop, and earlier chats. **Settings › Connection › Other apps on this computer** shows what to paste in each app.
+- **You stay in the other app.** Approvals, questions, plans, new folders and usage limits show there. Progravity starts by itself in the tray when an app needs it.
+- **The other app's mode decides what Gemini may do without asking.** In T3 Code's Full access, Gemini changes files and runs commands without asking you. What you deny under Permissions, and what Progravity always blocks, stays blocked. **Approve commands in Progravity** in Settings keeps commands waiting in Progravity.
+- **Folders.** The first time you use a folder, the other app asks whether Gemini may work there. Git worktrees of a project open without a question.
+- **A late yes counts.** When you approve after Gemini stopped waiting, the change is made and the same task goes on in the other app.
+- **Fixed:** through `progravity-cli acp`, replies came out twice or in pieces, and an app that offers its own tools could not start a chat. `progravity-cli exec` printed only the first words of a formatted reply.
+- **`progravity-cli.exe` comes with the installer**, next to Progravity, so the other apps above can start it without a separate download.
+- **Zed and JetBrains IDEs** follow the same protocol as T3 Code, but have not been tried on Windows yet.
+- **Less memory while you are not looking at Gemini.** Its hidden page closes after half a minute without use and opens again when needed.
+- **Commands in Auto ask first more often where they could reach secrets or write files**: a bare wildcard such as `cat *`, a download into a file such as `curl -o`, or a program run for each file such as `rg --pre`.
+- **Report a problem** now includes a short note of the last crash (the version and the place in the code, never paths or your text) and the latest connection events.
+- **Fixes:** a draft could be overwritten when the tray menu or an approval window opened; the terminal panel could freeze or take the focus; with several chats at once, changes waiting for another chat now come back reliably, and copies are no longer made while a reply is stopping; removing Progravity with its data also removes the folders of its earlier name.
+
 ## 1.4.0
 
 - **Several chats at once.** Write in another chat while one works: each message goes out at once, with no queue. With the stable address (Settings, Connection), up to 16 can work at the same time for each Google account. Beyond the first four, Progravity adds a connection the first time one is needed, which takes about half a minute once. Without the stable address, one chat works at a time, as before.

@@ -162,7 +162,7 @@ pub fn stale_check_results(root: &Path, projects: &[String]) -> Vec<PathBuf> {
 /// Measure only the sweepable subdirectories (skips EBWebView, worktrees, harness, history/chats, bin).
 fn sweepable_bytes(root: &Path) -> u64 {
     let dirs = [
-        root.join("previews"),
+        root.join("looks"),
         root.join("history").join("looks"),
         root.join("checkpoints"),
         root.join("removed"),

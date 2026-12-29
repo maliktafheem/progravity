@@ -203,7 +203,8 @@ const ChatRow = memo(function ChatRow({ c, now, withProject, main, inside }: { c
   // Pinned and archived chats sit outside their project, so they name it.
   const project = useApp(s => withProject ? s.projects.find(p => p.id === c.project)?.name : undefined);
   const { active, isRunning, status, says, picked } = useApp(useShallow(s => {
-    const mark = chatMark(c, { waiting: waitingChats([c], s.running, s.live, s.asks, s.others), running: s.running, others: s.others, queue: s.queue, open: s.chat, now: 0 });
+    const liveHere = s.running === c.id ? s.live : null;
+    const mark = chatMark(c, { waiting: waitingChats([c], s.running, liveHere, s.asks, s.others), running: s.running, others: s.others, queue: s.queue, open: s.chat, now: 0 });
     return { active: s.chat === c.id, isRunning: worksIn(s, c.id), status: mark?.status, says: mark?.says ?? '', picked: s.picked.includes(c.id) };
   }));
   const [mode, setMode] = useState<'' | 'confirm' | 'rename'>('');
@@ -460,6 +461,45 @@ function WaitingForYou() {
 }
 const Count = ({ n }: { n: number }) => <span className="min-w-5 shrink-0 rounded-full bg-you px-1.5 text-center text-xs leading-[18px] font-semibold text-white tabular-nums">{n}</span>;
 
+/** Compact switcher for chats actively running in parallel so multi-chat users can jump straight to any live run. */
+function WorkingChats() {
+  const chats = useApp(useShallow(s => {
+    const ids = new Set<string>();
+    if (s.running) ids.add(s.running);
+    for (const id of Object.keys(s.others)) ids.add(id);
+    if (ids.size === 0 || (ids.size === 1 && s.chat && ids.has(s.chat))) return [] as ChatSummary[];
+    return [...ids].map(id => s.chats.find(c => c.id === id)).filter((c): c is ChatSummary => !!c);
+  }));
+  const projects = useApp(s => s.projects);
+  if (!chats.length) return null;
+  const row = <><StatusMark status="work" size={14} /><span className="min-w-0 flex-1 truncate">Working</span></>;
+  const badge = <span className="min-w-5 shrink-0 rounded-full bg-fill px-1.5 text-center text-xs leading-[18px] font-semibold text-text-2 tabular-nums">{chats.length}</span>;
+  if (chats.length === 1) {
+    return (
+      <Tip label={`Open ${chats[0].title || 'Untitled chat'}`} side="right">
+        <button type="button" data-working-nav onClick={() => void jumpToChat(chats[0])} className={NAV}>{row}{badge}</button>
+      </Tip>
+    );
+  }
+  return (
+    <Menu.Root>
+      <Menu.Trigger data-working-nav className={NAV}>{row}{badge}</Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Positioner side="right" align="start" sideOffset={6} className="z-50 outline-none">
+          <Menu.Popup aria-label="Working chats" className="pop max-h-[min(420px,var(--available-height))] w-[300px] overflow-y-auto py-1.5">
+            {chats.map(c => (
+              <Menu.Item key={c.id} className="menu-item" onClick={() => void jumpToChat(c)}>
+                <StatusMark status="work" className="mt-px" />
+                <span className="min-w-0"><span className="block truncate">{c.title || 'Untitled chat'}</span><span className="block truncate text-xs text-muted">{projects.find(p => p.id === c.project && !p.plain)?.name ?? 'Without a project'}</span></span>
+              </Menu.Item>
+            ))}
+          </Menu.Popup>
+        </Menu.Positioner>
+      </Menu.Portal>
+    </Menu.Root>
+  );
+}
+
 // One empty list for "not read yet": a new [] in a selector would change on every read and loop forever.
 const NO_CHATS: ChatSummary[] = [];
 
@@ -489,6 +529,7 @@ export function Sidebar() {
         <button type="button" onClick={() => void newChat()} className={cx(NAV, fresh && 'bg-nav text-text')}><SquarePen size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">New chat</span><span className="text-xs text-muted">Ctrl N</span></button>
         <button type="button" aria-haspopup="dialog" onClick={() => setPalette(true)} className={NAV}><Search size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">Search</span><span className="text-xs text-muted">Ctrl K</span></button>
         <WaitingForYou />
+        <WorkingChats />
         <button type="button" onClick={() => openSettings('schedules')} className={NAV}><Clock size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">Schedules</span></button>
       </div>
       <PickedBar />

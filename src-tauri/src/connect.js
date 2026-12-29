@@ -179,10 +179,13 @@ async (step, a) => {
     }
     case 'agree': { // runs inside Google's account-linking frame
       // The page re-renders while it loads, so keep scrolling until the button sits fully on
-      // screen at the same spot for over a second.
+      // screen at the same spot for over a second. Fall back to the primary submit/confirm
+      // button when the account-linking iframe is localized outside English.
       let last = '', same = 0;
+      const agreeBtn = () => btn(document, 'Agree and continue')
+        || [...document.querySelectorAll('button[type="submit"], button[data-idom-class]')].reverse().find(b => live(b));
       const b = await until('Agree and continue', () => {
-        const b = btn(document, 'Agree and continue');
+        const b = agreeBtn();
         if (!b) return null;
         document.scrollingElement.scrollTop = document.scrollingElement.scrollHeight;
         const r = b.getBoundingClientRect(), key = `${r.x},${r.y}`;

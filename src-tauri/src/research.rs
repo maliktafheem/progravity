@@ -396,6 +396,7 @@ pub async fn research_cancel(app: AppHandle, webview: Webview, chat: String, rep
     })?;
     let job = Job::from_record(&chat, &reply, &ev["research"]);
     emit(&app, &job, ev);
+    CANCEL_WAKE.notify_waiters();
     log::add("research: cancelled by the user".into());
     if !job.conversation.is_empty() { forget(&app, &job); }
     Ok(())
@@ -443,13 +444,28 @@ pub fn mark_noted(chat: &mut store::Chat, ids: &[String]) {
     }
 }
 
+static CANCEL_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Read the research chat every two minutes until the report is in, then save it and tell the user.
 async fn watch(app: &AppHandle, mut job: Job, said: String) {
     if job.started_at == 0 { job.started_at = store::now(); }
     set(app, &job, "running", |ev| ev["summary"] = json!("Researching")).await;
     let mut shown = String::new();
     loop {
-        tokio::time::sleep(EVERY).await;
+        let cancel_wake = CANCEL_WAKE.notified();
+        tokio::pin!(cancel_wake);
+        cancel_wake.as_mut().enable();
+        if !step_saved(&job) || cancelled(&job) {
+            if !cancelled(&job) {
+                log::add("research: its reply is gone, so the research was dropped".into());
+                forget(app, &job);
+            }
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(EVERY) => {}
+            _ = cancel_wake => {}
+        }
         if !step_saved(&job) || cancelled(&job) {
             // The chat or reply is gone (deleted, undone or rewound) or the user cancelled, and with it
             // what the report was for. Cancel deleted Gemini's chat already.
@@ -460,7 +476,6 @@ async fn watch(app: &AppHandle, mut job: Job, said: String) {
             return;
         }
         let elapsed = Duration::from_millis(store::now().saturating_sub(job.started_at));
-        let _profile = crate::accounts::PROFILE_OPERATION.read().await;
         if crate::accounts::active_id(app) != job.account {
             if elapsed > LIMIT {
                 return fail(app, &job, "The research was started on another Google account. Its report is in that account's Gemini chats.", false).await;
@@ -468,7 +483,6 @@ async fn watch(app: &AppHandle, mut job: Job, said: String) {
             continue;
         }
         let read = hollow::fetch_research(app, &job.conversation, &job.research_reply).await;
-        drop(_profile);
         if cancelled(&job) { return; }
         match read {
             Ok(hollow::ResearchState::Ready { markdown, sources }) => return finish(app, &job, &markdown, &sources).await,

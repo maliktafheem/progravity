@@ -77,21 +77,31 @@ mod spelling {
         core::{HSTRING, PWSTR},
         Win32::{
             Globalization::{GetUserDefaultLocaleName, ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory},
-            System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
+            System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED},
         },
     };
 
-    fn checker() -> Result<ISpellChecker, String> {
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize(); }
+            }
+        }
+    }
+
+    fn checker() -> Result<(ComGuard, ISpellChecker), String> {
         unsafe {
-            // A blocking-pool thread: join the multithreaded apartment (harmless if already in it).
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // A blocking-pool thread: balance CoInitializeEx with CoUninitialize unless already in another apartment.
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let guard = ComGuard(hr.is_ok());
             let factory: ISpellCheckerFactory = CoCreateInstance(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| e.message())?;
             let mut buf = [0u16; 85];
             let n = GetUserDefaultLocaleName(&mut buf);
             let user = HSTRING::from_wide(&buf[..(n.max(1) - 1) as usize]);
             for lang in [user, HSTRING::from("en-US")] {
                 if factory.IsSupported(&lang).is_ok_and(|b| b.as_bool()) {
-                    return factory.CreateSpellChecker(&lang).map_err(|e| e.message());
+                    return factory.CreateSpellChecker(&lang).map(|c| (guard, c)).map_err(|e| e.message());
                 }
             }
             Err("No spell checker for this language.".into())
@@ -99,7 +109,7 @@ mod spelling {
     }
 
     pub fn suggest(word: &str) -> Result<Vec<String>, String> {
-        let c = checker()?;
+        let (_com, c) = checker()?;
         let word = HSTRING::from(word);
         unsafe {
             let mut error = None;
@@ -116,7 +126,8 @@ mod spelling {
     }
 
     pub fn add(word: &str) -> Result<(), String> {
-        unsafe { checker()?.Add(&HSTRING::from(word)).map_err(|e| e.message()) }
+        let (_com, c) = checker()?;
+        unsafe { c.Add(&HSTRING::from(word)).map_err(|e| e.message()) }
     }
 }
 

@@ -32,9 +32,13 @@ Var DeleteProgravityData
       ${If} $APPDATA != ""
         Push "$APPDATA\${BUNDLEID}"
         Call un.RemoveProgravityData
+        Push "$APPDATA\com.geminionsteroids.app"
+        Call un.RemoveProgravityData
       ${EndIf}
       ${If} $LOCALAPPDATA != ""
         Push "$LOCALAPPDATA\${BUNDLEID}"
+        Call un.RemoveProgravityData
+        Push "$LOCALAPPDATA\com.geminionsteroids.app"
         Call un.RemoveProgravityData
       ${EndIf}
     ${EndIf}
@@ -55,6 +59,14 @@ Function un.RemoveProgravityData
   ${If} $2 == 0
     SetFileAttributes "$0" NORMAL
     Delete "$0"
+    ${If} ${FileExists} "$0"
+      Sleep 150
+      Delete "$0"
+    ${EndIf}
+    ${If} ${FileExists} "$0"
+      Sleep 300
+      Delete "$0"
+    ${EndIf}
     Goto done
   ${EndIf}
   IntOp $2 $1 & 0x400
@@ -75,6 +87,14 @@ Function un.RemoveProgravityData
     ${EndIf}
   ${EndIf}
   System::Call 'kernel32::RemoveDirectoryW(w r0) i .r1'
+  ${If} $1 == 0
+    Sleep 150
+    System::Call 'kernel32::RemoveDirectoryW(w r0) i .r1'
+  ${EndIf}
+  ${If} $1 == 0
+    Sleep 300
+    System::Call 'kernel32::RemoveDirectoryW(w r0) i .r1'
+  ${EndIf}
 done:
   Pop $3
   Pop $2

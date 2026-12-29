@@ -2,7 +2,7 @@
 // run waits for all of them; otherwise the rest
 // then shows in the composer). A step that needs the user takes the whole window with one action.
 import { useShallow } from 'zustand/react/shallow';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import { bridge, type StartupState, type StartupStep, type StartupStepId } from './tauri';
 import { cancelHeld, helpConnection, openSettings, showGemini, showNotice, useApp } from './store';
@@ -142,9 +142,16 @@ export function Launch() {
   const startup = useApp(s => s.startup);
   const firstRun = useApp(s => s.firstRun);
   const relinking = useApp(s => s.relinking && !s.firstRun);
+  const [stalled, setStalled] = useState(false);
   const steps = startup?.steps ?? [];
-  if (startup?.fatal) return <Fatal f={startup.fatal} />;
   const need = steps.find(s => s.status === 'needs_user');
+  const waitingSteps = !startup?.fatal && !need?.action;
+  useEffect(() => {
+    if (!waitingSteps) { setStalled(false); return; }
+    const id = setTimeout(() => setStalled(true), 15_000);
+    return () => clearTimeout(id);
+  }, [waitingSteps]);
+  if (startup?.fatal) return <Fatal f={startup.fatal} />;
   if (need?.action) {
     const n = NEED[need.action];
     return (
@@ -155,8 +162,9 @@ export function Launch() {
       </Start>
     );
   }
+  const hasFailed = steps.some(s => s.status === 'failed');
   return (
-    <Start step={firstRun && 2} waits={false} aria-busy={!steps.some(s => s.status === 'failed')}>
+    <Start step={firstRun && 2} waits={false} aria-busy={!hasFailed}>
       <StartTitle text={(firstRun || relinking) && `${firstRun ? 'The first time takes a minute or two.' : 'This takes about a minute, once.'} Progravity opens by itself once everything works.`}>
         {firstRun ? 'Getting Gemini ready' : relinking ? 'Linking Gemini at the stable address' : 'Starting Progravity'}
       </StartTitle>
@@ -176,6 +184,16 @@ export function Launch() {
           </li>
         ))}
       </ol>
+      {(hasFailed || stalled) && (
+        <details className="group mt-6 text-sm">
+          <summary className="flex w-fit cursor-default list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
+            <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" aria-hidden="true" />
+            Taking too long? Report a problem
+          </summary>
+          <p className="mt-2 mb-3 max-w-[80ch] text-sm leading-relaxed text-muted">{REPORT_NOTE}</p>
+          <ReportProblem />
+        </details>
+      )}
     </Start>
   );
 }

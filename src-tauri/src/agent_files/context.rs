@@ -798,7 +798,7 @@ pub(crate) fn harness_message(root: &Path, project: &store::Project) -> Result<(
     Ok((message, ctx.included))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn agent_files_status(webview: Webview, project: Option<String>) -> Result<Status, String> {
     attach::main_only(&webview)?;
     let project = project.as_deref().map(super::project).transpose()?;
@@ -848,10 +848,12 @@ fn path_context(
     result: &mut Value,
     home: Option<&Source>,
 ) {
-    let Some(chat) = store::chat(owner) else {
+    let Some((project_id, seen)) = store::glance(owner, |c| {
+        (c.project.clone(), c.agent_context.iter().cloned().collect::<HashSet<_>>())
+    }) else {
         return;
     };
-    let enabled = store::project(&chat.project).is_some_and(|project| project.instructions_enabled);
+    let enabled = store::project(&project_id).is_some_and(|project| project.instructions_enabled);
     let normalize =
         |path: &str| PathBuf::from(path.trim_start_matches(['/', '\\']).replace('\\', "/"));
     let mut paths = Vec::new();
@@ -887,7 +889,6 @@ fn path_context(
     }
     let mut updates = BTreeMap::new();
     let mut budget = LIMIT;
-    let seen: HashSet<_> = chat.agent_context.into_iter().collect();
     let mut add = |key: String, header: String, body: &str| {
         if body.is_empty()
             || seen.contains(&key)

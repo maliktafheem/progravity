@@ -119,7 +119,7 @@ fn replace(path: &Path, id: &str, name: &str, bytes: &[u8]) -> Result<Stamp, Str
         io.remove(path);
         failed(e)
     })?;
-    io.insert(path.into(), known);
+    json_io_put(&mut io, path.into(), known);
     Ok(stamp)
 }
 
@@ -169,7 +169,7 @@ pub(super) fn look(history: &Path, id: &str) -> Result<Option<ReadFile>, Trouble
             let known = file.metadata().and_then(|m| Ok((Stamp::of(&m)?, Known::new(content_hash(&bytes), &file)?)));
             let (stamp, known) = known.map_err(|e| Trouble::Held(unreadable("Its file", e)))?;
             drop(file);
-            JSON_IO.lock().unwrap().insert(path, known);
+            json_io_put(&mut JSON_IO.lock().unwrap(), path, known);
             Ok(Some((chat, stamp, bytes)))
         }
         _ => Ok(None),

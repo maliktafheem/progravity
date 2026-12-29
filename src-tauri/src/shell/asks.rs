@@ -43,7 +43,12 @@ pub(super) fn also_asks(words: &[String]) -> bool {
     let Some((head, args)) = words.split_first() else { return false };
     let name = executable_name(head);
     touches_secret(&name, head, args) || reaches_out(&name, args) || changes_system(&name, args)
-        || overwrites(&name, args) || runs_inline_code(&name, args)
+        || overwrites(&name, args) || runs_inline_code(&name, args) || runs_preprocessor(&name, args)
+}
+
+/// External preprocessors that execute an arbitrary program per file (`rg --pre cmd`).
+fn runs_preprocessor(name: &str, args: &[String]) -> bool {
+    name == "rg" && args.iter().any(|arg| arg == "--pre" || arg.starts_with("--pre="))
 }
 
 /// Whether one command names a file that always asks, whatever else the command does.
@@ -59,15 +64,20 @@ fn touches_secret(name: &str, head: &str, args: &[String]) -> bool {
     if matches!(name, "cd" | "chdir" | "sl" | "set-location" | "pushd" | "push-location")
         && args.iter().any(|arg| name_parts(arg).last().is_some_and(|part| part == ".agents")) { return true; }
     let prose = matches!(name, "echo" | "write-output" | "write-host" | "printf");
+    // Directory-listing commands may use bare `*` / `*.*` without reading secret file contents.
+    let listing = matches!(name, "get-childitem" | "gci" | "dir" | "ls");
     // These take names of scripts, tests and packages, where `credentials` is a plain word.
     let plain_names = matches!(name, "npm" | "pnpm" | "yarn" | "bun" | "cargo" | "go" | "dotnet" | "pytest"
         | "jest" | "vitest" | "make" | "just" | "mkdir" | "md");
     let pattern = pattern_argument(name, args);
-    protected_word(head, false, false) || args.iter().enumerate().any(|(i, arg)| {
+    protected_word(head, false, false, false) || args.iter().enumerate().any(|(i, arg)| {
         // `--exclude-dir=.git` and `-g '!*.key'` keep a command away from the name.
-        let apart = ["--exclude", "--ignore", "!"].iter().any(|start| arg.starts_with(start));
+        // Never exempt `--ignore-file` (which reads a file as ignore rules).
+        let apart = arg.starts_with("--exclude")
+            || (arg.starts_with("--ignore") && !arg.starts_with("--ignore-file"))
+            || arg.starts_with('!');
         let text = pattern == Some(i) || (prose && arg.contains(' ')) || (name == "git" && git_text(args, i));
-        !apart && !text && protected_word(arg, name == "git", plain_names)
+        !apart && !text && protected_word(arg, name == "git", plain_names, listing)
     })
 }
 
@@ -76,11 +86,18 @@ fn touches_secret(name: &str, head: &str, args: &[String]) -> bool {
 fn pattern_argument(name: &str, args: &[String]) -> Option<usize> {
     // Options whose value stands in the next word, so the pattern comes later.
     let takes_value: &[&str] = match name {
-        "rg" => &["-A", "-B", "-C", "-m", "-t", "-T", "-g", "-f", "--file", "--type", "--glob", "--iglob"],
+        "rg" => &["-A", "-B", "-C", "-m", "-t", "-T", "-g", "-f", "--file", "--type", "--glob", "--iglob", "--ignore-file", "--pre", "--pre-glob"],
         "grep" | "egrep" | "fgrep" => &["-A", "-B", "-C", "-m", "-f", "--file"],
         "awk" | "gawk" => &["-F", "-v", "-f", "--file"],
-        "findstr" | "sed" | "jq" | "yq" | "select-string" | "sls" => &[],
+        "sed" => &["-f", "--file"],
+        "jq" | "yq" => &["-f", "--from-file", "--argfile", "--rawfile", "--slurpfile"],
+        "findstr" | "select-string" | "sls" => &[],
         _ => return None,
+    };
+    // jq options that consume TWO arguments (`--rawfile name path`) before the filter expression.
+    let takes_two: &[&str] = match name {
+        "jq" | "yq" => &["--arg", "--argjson", "--rawfile", "--slurpfile", "--argfile"],
+        _ => &[],
     };
     let powershell = matches!(name, "select-string" | "sls");
     let named = args.iter().position(|arg| if powershell {
@@ -91,16 +108,27 @@ fn pattern_argument(name: &str, args: &[String]) -> Option<usize> {
     let at = match named {
         Some(option) => option + 1,
         None => {
-            let mut value = false;
+            let mut skip_left: usize = 0;
             args.iter().position(|arg| {
+                if skip_left > 0 {
+                    skip_left -= 1;
+                    return false;
+                }
                 let option = arg.starts_with('-') || (name == "findstr" && arg.starts_with('/'));
-                let skip = option || value;
-                // Any PowerShell parameter may take the next word; after a switch this only asks more.
-                value = option && (powershell || takes_value.contains(&arg.as_str()));
-                !skip
+                if option {
+                    if takes_two.contains(&arg.as_str()) { skip_left = 2; }
+                    else if powershell || takes_value.contains(&arg.as_str()) { skip_left = 1; }
+                    return false;
+                }
+                true
             })?
         }
     };
+    // When the pattern itself comes from a file (`sed -f .env`, `jq -f .env`), the first positional arg is a target file, not a pattern.
+    if matches!(name, "sed" | "jq" | "yq" | "awk" | "gawk") && args.iter().any(|a| matches!(a.as_str(), "-f" | "--file" | "--from-file")
+        || a.starts_with("--file=") || a.starts_with("--from-file=")) {
+        return None;
+    }
     let text = args.get(at)?;
     let path = text.contains('/') || text.contains(":\\") || text.starts_with('~') || text.starts_with("..") || text.starts_with(".\\");
     (!path).then_some(at)
@@ -112,14 +140,18 @@ fn git_text(args: &[String], i: usize) -> bool {
         || (i > 0 && matches!(args[i - 1].as_str(), "-m" | "-am" | "--message" | "--grep" | "-S" | "-G"))
 }
 
-fn protected_word(word: &str, git: bool, plain_names: bool) -> bool {
+fn protected_word(word: &str, git: bool, plain_names: bool, listing: bool) -> bool {
     let path: Vec<String> = name_parts(word).collect();
+    let last = path.len().saturating_sub(1);
     // `a.md,.env`, `-Path:.env`, `--file=.env`, `HEAD:.env` and curl's `@.env` name the file too.
-    ignore_rules(&path) || path.iter().flat_map(|part| part.split([',', ':', '='])).any(|part| {
-        let part = part.trim_start_matches('@').trim_end_matches(['.', ' ']);
-        if part.is_empty() || matches!(part, ".env.example" | ".env.sample" | ".env.template") { return false; }
-        if part == "credentials" && plain_names && path.len() == 1 { return false; }
-        crate::tools::blocked(part) || (!git && short_name(part)) || wildcard_reaches(part)
+    ignore_rules(&path) || path.iter().enumerate().any(|(idx, segment)| {
+        let is_leaf = idx == last;
+        segment.split([',', ':', '=']).any(|part| {
+            let part = part.trim_start_matches('@').trim_end_matches(['.', ' ']);
+            if part.is_empty() || matches!(part, ".env.example" | ".env.sample" | ".env.template") { return false; }
+            if part == "credentials" && plain_names && path.len() == 1 { return false; }
+            crate::tools::blocked(part) || (!git && short_name(part)) || wildcard_reaches(part, listing || !is_leaf)
+        })
     })
 }
 
@@ -134,16 +166,16 @@ fn short_name(part: &str) -> bool {
 
 fn wildcard(part: &str) -> bool { part.contains(['*', '?', '[']) }
 
-/// Whether a wildcard can match a protected name. Everyday patterns (`*`, `*.rs`, `*.json`) ask
-/// nothing; `tools::blocked` already refuses `.env*` and `*.pem` as they stand.
-fn wildcard_reaches(part: &str) -> bool {
+/// Whether a wildcard can match a protected name. On Windows, PowerShell globs (`*`, `*.*`, `????`)
+/// match dotfiles like `.env`, so bare all-wildcard leaf globs are only exempt for directory listings.
+fn wildcard_reaches(part: &str, allow_bare_star: bool) -> bool {
     const NAMES: &[&str] = &[".env", ".env.local", ".git", ".ssh", ".aws", ".kube", ".docker", ".npmrc", ".pypirc", ".netrc",
         "_netrc", ".git-credentials", ".progravity", "credentials", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"];
     // Ordinary endings: only a pattern that spells the start of the name means one of these.
     const JSON: &[&str] = &["credentials.json", "hooks.json", "mcp.json"];
     const ENDINGS: &[&str] = &["pem", "key", "pfx", "p12", "ppk", "jks", "keystore"];
     if !wildcard(part) { return false; }
-    if part.chars().all(|c| matches!(c, '*' | '?' | '.')) { return part.starts_with('.'); }
+    if part.chars().all(|c| matches!(c, '*' | '?' | '.')) { return part.starts_with('.') || !allow_bare_star; }
     let spelled = |text: &str| !text.starts_with(['*', '?', '[']);
     NAMES.iter().any(|name| wildcard_matches(part, name))
         || (spelled(part) && JSON.iter().any(|name| wildcard_matches(part, name)))
@@ -289,8 +321,52 @@ fn changes_a_site(args: &[String]) -> bool {
         // `localhost:80@example.com` is example.com.
         !host.contains('@') && (host.starts_with("[::1]") || matches!(host.split(':').next(), Some("localhost" | "127.0.0.1")))
     };
-    changes && (!args.iter().any(|arg| here(arg))
-        || args.iter().any(|arg| !arg.starts_with(['-', '@', '{', '[']) && arg.contains('.') && !here(arg)))
+    if !changes { return false; }
+    // Collect actual target URLs (skip option values like `-H localhost`, `-d '...'`, `-X POST`).
+    let mut targets: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    let mut take_url_next = false;
+    for arg in args {
+        if take_url_next {
+            targets.push(arg);
+            take_url_next = false;
+            continue;
+        }
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let lower = arg.to_ascii_lowercase();
+        if let Some(u) = lower.strip_prefix("--url=").or_else(|| lower.strip_prefix("-uri:")) {
+            let offset = arg.len() - u.len();
+            targets.push(&arg[offset..]);
+            continue;
+        }
+        if matches!(lower.as_str(), "--url" | "-uri") {
+            take_url_next = true;
+            continue;
+        }
+        if arg.starts_with('-') {
+            let consumes_value = matches!(
+                lower.as_str(),
+                "-h" | "--header" | "-x" | "--request" | "-method" | "-d" | "--data" | "--data-raw"
+                    | "--data-binary" | "--data-urlencode" | "--data-ascii" | "-f" | "--form" | "--form-string"
+                    | "--json" | "-t" | "--upload-file" | "-u" | "--user" | "-a" | "--user-agent"
+                    | "-b" | "--cookie" | "-c" | "--cookie-jar" | "-e" | "--referer" | "-m" | "--max-time"
+                    | "--connect-timeout" | "-body" | "-infile" | "-headers" | "-contenttype"
+                    | "-credential" | "--post-data" | "--post-file" | "--body-data" | "--body-file"
+                    | "--method" | "-o" | "--output" | "--config" | "-outfile"
+            ) && !arg.contains(['=', ':']);
+            skip_next = consumes_value;
+            continue;
+        }
+        // Skip bare HTTP method names passed positionally (e.g. `http DELETE example.com/a`).
+        if METHODS.iter().any(|m| lower == *m) || matches!(lower.as_str(), "get" | "head" | "options") {
+            continue;
+        }
+        targets.push(arg);
+    }
+    targets.is_empty() || targets.iter().any(|t| !here(t))
 }
 
 /// The commands that `find -exec` and `fd -x` run on what they find, and `rm` for `find -delete`.
@@ -358,6 +434,11 @@ fn overwrites(name: &str, args: &[String]) -> bool {
         "tee-object" | "tee" => !args.is_empty() && !switch("-append", 2) && !switch("-variable", 2),
         "copy-item" | "cpi" | "copy" | "cp" => switch("-force", 2) || args.iter().any(|a| outside_or_ads(a)),
         "add-content" | "ac" => args.iter().any(|a| outside_or_ads(a)),
+        "curl" => args.iter().any(|a| matches!(a.as_str(), "-o" | "-O" | "-K" | "--output" | "--remote-name" | "--remote-name-all" | "--config")
+            || a.starts_with("--output=") || a.starts_with("--config=")
+            || (a.starts_with('-') && !a.starts_with("--") && a.chars().skip(1).any(|c| matches!(c, 'o' | 'O' | 'K')))),
+        "wget" => args.iter().any(|a| matches!(a.as_str(), "-O" | "--output-document") || a.starts_with("-O") || a.starts_with("--output-document=")),
+        "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => switch("-outfile", 4),
         "sed" => args.iter().any(|a| a == "-i" || a.starts_with("-i") && !a.starts_with("--") || a == "--in-place" || a.starts_with("--in-place=")),
         "expand-archive" | "compress-archive" | "rename-item" | "rni" | "ren" => switch("-force", 2),
         // For a folder, -Force only makes sure that it is there; a file it empties.
@@ -441,6 +522,12 @@ mod tests {
             // A search still asks for the file it reads.
             "rg key ~/.ssh", "rg '' .npmrc", "Select-String -Path server.pem -Pattern BEGIN", "Select-String -Lit server.pem x",
             "grep -e a server.key", "jq .a ~/.docker/config.json", "sed -n 1p credentials", "rg -g '*.pem' BEGIN",
+            // Bare wildcards on non-listing commands, filter-file/preprocessor flags, and curl/wget output/host bypasses.
+            "Get-Content *", "cat *.*", "Copy-Item * out/", "type ????",
+            "sed -f .env a.txt", "jq -f .env a.json", "jq --rawfile k .env '{}'",
+            "rg --ignore-file=.env foo", "rg --ignore-file .env foo", "rg --pre evil.exe foo",
+            "curl -X POST -H localhost http://[::ffff:169.254.169.254]/", "curl -X POST -H localhost http://intranet/api", "curl -k -X POST https://example.com/a",
+            "curl -o a.txt https://example.com", "wget -O a.txt https://example.com", "Invoke-WebRequest -OutFile a.txt https://example.com",
         ].into_iter().filter(|command| !command_needs_approval(command)).collect();
         assert!(free.is_empty(), "{free:#?}");
     }
@@ -508,7 +595,7 @@ mod tests {
     fn everyday_reads_builds_and_checks_stay_free() {
         let asked: Vec<_> = [
             "curl https://example.com/delete", "curl -s https://example.com/a.json", "curl -X DELETE http://localhost:3000/items/1",
-            "irm http://127.0.0.1:3000/a -Method Put", "curl -X POST http://localhost:3000/a -d '{\"a\":1.5}'", "Expand-Archive a.zip out",
+            "curl -k -X POST https://localhost:3000/a", "irm http://127.0.0.1:3000/a -Method Put", "curl -X POST http://localhost:3000/a -d '{\"a\":1.5}'", "Expand-Archive a.zip out",
             "Rename-Item a b", "find . -name '*.ts' -exec grep -l TODO '{}' +",
             "npm run build", "npm run dev", "npm --prefix ui test", "npm --silent test publish", "npm audit", "npm outdated", "npm pack", "npm view x",
             "npm run lint -- deploy", "pnpm dev", "pnpm --filter web build", "yarn", "yarn build", "bun test", "bun run dev", "deno test",

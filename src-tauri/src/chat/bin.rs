@@ -240,8 +240,12 @@ fn sweep_at(root: &Path, now: u64) {
     if !due.is_empty() { crate::log::add(format!("bin: {} removed after 30 days", if due.len() == 1 { "1 chat".into() } else { format!("{} chats", due.len()) })); }
 }
 
+/// Serializes bin restore and purge operations so overlapping restores cannot race on subagent jobs.
+static BIN_OP: Mutex<()> = Mutex::new(());
+
 /// Remove one chat from the bin for good, with everything it left on disk.
 fn purge(root: &Path, id: &str) -> Result<(), String> {
+    let _op = BIN_OP.lock().unwrap();
     let mut bin = BIN.lock().unwrap();
     let Some(at) = bin.entries.iter().position(|e| e.id == id) else { return Ok(()) };
     store::while_held(|| fs::rename(file(root, id), leaving(root, id)))
@@ -299,6 +303,7 @@ pub(crate) fn restore(ids: &[String]) -> Result<Back, String> {
 }
 
 fn restore_one(root: &Path, id: &str) -> Result<(store::ChatSummary, Option<String>), String> {
+    let _op = BIN_OP.lock().unwrap();
     let gone = || "That chat is no longer in the bin.".to_owned();
     let entry = BIN.lock().unwrap().entries.iter().find(|e| e.id == id).cloned().ok_or_else(gone)?;
     let mut content = read(root, id).map_err(|e| {

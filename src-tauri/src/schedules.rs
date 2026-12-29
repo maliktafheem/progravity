@@ -353,7 +353,7 @@ fn run(app: &AppHandle, id: &str, automatic: bool) -> Result<Schedule, String> {
         files: vec![], media: vec![], mode: None, level: None, permission: schedule.permission, worker: None, confirmed_media: None, resend: None };
     let title = format!("[Schedule] {}", schedule.name);
     let mut admitted = false;
-    let submitted = chat::enqueue_background(app, turn, Some(&title), schedule.last_chat.as_deref(),
+    let submitted = chat::enqueue_background(app, turn, Some(&title), None, schedule.last_chat.as_deref(),
         chat::interaction::BackgroundOrigin::Schedule(id.to_owned()), |queued| {
         admitted = true;
         let chat = queued["chat"].as_str().ok_or("The scheduled message did not enter the queue.")?;

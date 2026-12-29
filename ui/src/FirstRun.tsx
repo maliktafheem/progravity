@@ -2,8 +2,8 @@
 // tunnel. Before Gemini's sign-in, so Gemini's custom app is linked once, at the address it keeps
 // from then on. Nothing reaches Gemini or a tunnel until this choice is made (api.rs).
 import { useShallow } from 'zustand/react/shallow';
-import { useState } from 'react';
-import { RelaySteps } from './Settings';
+import { useEffect, useState } from 'react';
+import { RelaySteps } from './RelaySteps';
 import { markConnectionChosen, useApp } from './store';
 import { Start, StartTitle } from './Start';
 import { Button, StatusMark } from './ui';
@@ -11,6 +11,7 @@ import { Button, StatusMark } from './ui';
 export function ConnectionStep() {
   const { busy, status } = useApp(useShallow(s => ({ busy: s.relayBusy, status: s.relayStatus })));
   const [error, setError] = useState('');
+  useEffect(() => { window.scrollTo?.(0, 0); }, []);
   const skip = async () => {
     setError('');
     const fail = await markConnectionChosen();

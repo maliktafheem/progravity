@@ -1,7 +1,7 @@
 // Integrated ConPTY project terminal pane (Tier 1 #4), toggled with Ctrl+`.
 import { memo, useEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { AtSign, GitBranch, Maximize2, Minimize2, RotateCw, SquareTerminal, Trash2, X } from 'lucide-react';
+import { AtSign, ChevronDown, GitBranch, Maximize2, Minimize2, RotateCw, SquareTerminal, Trash2, X } from 'lucide-react';
 import { commandRunning, encodeTerminalKey, mentionOutput, terminalReaderWithCursor, type TermSpan, type TermTone } from './terminal';
 import { toComposer } from './Input';
 import { findChat, PLAIN } from './logic';
@@ -28,13 +28,28 @@ const BG_CLASS: Record<TermTone, string> = {
   text: 'bg-text/15',
 };
 
-/** `value`, at most once per frame: output can come faster than it can be drawn. Another `of` shows at once. */
+/** `value`, at most once per frame without starving during continuous output. Another `of` shows at once. */
 function usePerFrame(value: string, of: unknown): string {
   const [shown, setShown] = useState({ value, of });
+  const latest = useRef({ value, of });
+  const frame = useRef<number | null>(null);
+  latest.current = { value, of };
+
   useEffect(() => {
-    const frame = requestAnimationFrame(() => setShown({ value, of }));
-    return () => cancelAnimationFrame(frame);
+    if (frame.current != null) return;
+    frame.current = requestAnimationFrame(() => {
+      frame.current = null;
+      setShown(latest.current);
+    });
   }, [value, of]);
+
+  useEffect(() => () => {
+    if (frame.current != null) {
+      cancelAnimationFrame(frame.current);
+      frame.current = null;
+    }
+  }, []);
+
   return shown.of === of ? shown.value : value;
 }
 
@@ -103,9 +118,11 @@ export function TerminalPane() {
   // Closing a shell whose output does not end at a bare prompt asks first: a command may still run.
   const [asking, setAsking] = useState(false);
   const [focused, setFocused] = useState(false);
+  const [termRows, setTermRows] = useState(16);
   const viewRef = useRef<HTMLDivElement>(null);
   const probeRef = useRef<HTMLSpanElement>(null);
   const followRef = useRef(true);
+  const wasOpen = useRef(false);
   const lastSize = useRef<{ cols: number; rows: number }>({ cols: 100, rows: 16 });
 
   const measure = () => {
@@ -120,12 +137,16 @@ export function TerminalPane() {
   };
 
   // Open (or re-attach to) this project's or worktree's ConPTY session when the pane opens or workspace changes.
+  // Focus the terminal only when transitioning closed -> open so switching projects/worktrees does not steal focus.
   useEffect(() => {
+    const justOpened = open && !wasOpen.current;
+    wasOpen.current = open;
     if (!open || !project || noFolder) return;
     const { cols, rows } = measure();
     lastSize.current = { cols, rows };
+    setTermRows(rows);
     void openTerminal(project, cols, rows, false, worktreeChat);
-    requestAnimationFrame(() => viewRef.current?.focus());
+    if (justOpened) requestAnimationFrame(() => viewRef.current?.focus());
   }, [open, project, worktreeChat, noFolder]);
 
   const workspaceMatched = !!session && !session.error && (session.chat ?? null) === (worktreeChat ?? null);
@@ -141,6 +162,7 @@ export function TerminalPane() {
         const next = measure();
         if (next.cols !== lastSize.current.cols || next.rows !== lastSize.current.rows) {
           lastSize.current = next;
+          setTermRows(next.rows);
           void resizeTerminal(project, session.id, next.cols, next.rows);
         }
       }, 100);
@@ -151,7 +173,7 @@ export function TerminalPane() {
 
   const [read] = useState(terminalReaderWithCursor);
   const output = usePerFrame(workspaceMatched ? session.buffer : '', workspaceMatched && session.id);
-  const { lines, cursor } = useMemo(() => read(output, lastSize.current.rows), [read, output]);
+  const { lines, cursor } = useMemo(() => read(output, termRows), [read, output, termRows]);
   const mention = () => {
     const text = mentionOutput(session?.buffer ?? '');
     if (text) toComposer(text); else showNotice('The terminal has no output to mention yet.');
@@ -165,6 +187,8 @@ export function TerminalPane() {
   if (!open || !project) return null;
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'F6' && !e.ctrlKey && !e.altKey && !e.metaKey) return; // let F6/Shift+F6 move between regions (WCAG 2.1.2)
     if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === '`') return; // let global toggle handle Ctrl+`
     if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'v') return; // let onPaste handle Ctrl+V
     if (!workspaceMatched || !session?.running) return;
@@ -190,6 +214,7 @@ export function TerminalPane() {
   const restart = () => {
     const { cols, rows } = measure();
     lastSize.current = { cols, rows };
+    setTermRows(rows);
     void openTerminal(project, cols, rows, true, worktreeChat);
     requestAnimationFrame(() => viewRef.current?.focus());
   };
@@ -205,6 +230,7 @@ export function TerminalPane() {
 
   return (
     <section
+      data-region="terminal"
       aria-label={`Terminal for ${projectName || 'project'}`}
       className={cx('flex shrink-0 flex-col border-t border-line bg-code', tall ? 'h-[60%]' : 'h-[240px]')}
     >
@@ -247,9 +273,14 @@ export function TerminalPane() {
             {tall ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}
           </IconButton>
           {workspaceMatched && session.running && (
-            <IconButton label="Stop the shell and close the terminal" className="size-7" onClick={() => void askClose()}>
-              <X size={15} aria-hidden="true" />
-            </IconButton>
+            <>
+              <IconButton label="Hide the terminal (Ctrl+`)" className="size-7" onClick={toggleTerminal}>
+                <ChevronDown size={15} aria-hidden="true" />
+              </IconButton>
+              <IconButton label="Stop the shell and close the terminal" className="size-7" onClick={() => void askClose()}>
+                <X size={15} aria-hidden="true" />
+              </IconButton>
+            </>
           )}
           {(!workspaceMatched || !session.running) && (
             <IconButton label="Hide the terminal (Ctrl+`)" className="size-7" onClick={toggleTerminal}>

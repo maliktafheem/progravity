@@ -896,8 +896,14 @@ pub fn progress(job: &str, ev: &Value) {
     let Some(j) = g.list.iter_mut().find(|j| j.id == job) else { return };
     j.steps += 1;
     let name: String = ev["name"].as_str().unwrap_or("").chars().take(80).collect();
-    let files = (ev["name"] == "edit_file" && ev["args"]["files"].is_array()).then(|| crate::tools::changes::names(&ev["args"]));
-    let what = files.as_deref().or_else(|| ["path", "cmd"].iter().find_map(|k| ev["args"][*k].as_str())).map(|s| {
+    let files = (matches!(ev["name"].as_str(), Some("edit_file" | "edit_many_files")) && ev["args"]["files"].is_array()).then(|| crate::tools::changes::names(&ev["args"]));
+    let moved = (ev["name"] == "move_file").then(|| {
+        match (ev["args"]["from"].as_str(), ev["args"]["to"].as_str()) {
+            (Some(from), Some(to)) => Some(format!("{from} -> {to}")),
+            _ => None,
+        }
+    }).flatten();
+    let what = files.as_deref().or(moved.as_deref()).or_else(|| ["path", "cmd"].iter().find_map(|k| ev["args"][*k].as_str())).map(|s| {
         let s: String = s.chars().take(60).collect();
         format!(" {s}")
     }).unwrap_or_default();
@@ -1208,14 +1214,26 @@ fn cut(s: String) -> String {
 }
 
 /// Gemini's reply blocks (chat.js `blocks`) as Markdown text.
-pub fn blocks_text(blocks: &Value) -> String {
+pub fn blocks_text(blocks: &Value) -> String { write_blocks(blocks, false) }
+
+/// The same with bold and italic words and tables that other apps draw as tables, for a person to read there.
+pub fn blocks_markdown(blocks: &Value) -> String { write_blocks(blocks, true) }
+
+fn write_blocks(blocks: &Value, styled: bool) -> String {
     let piece = |s: &Value| {
         let t = s["s"].as_str().unwrap_or("");
         if s.get("m").is_some() { format!("${t}$") }
         else if s.get("br").is_some() { "  \n".into() }
-        else if s.get("code").is_some() { format!("`{t}`") }
-        else if s.get("del").is_some() { format!("~~{t}~~") }
-        else { t.to_string() }
+        else {
+            let mut text = if s.get("code").is_some() { format!("`{t}`") } else { t.to_string() };
+            // The marks hug the words: "** now**" is not bold, " **now**" is.
+            for (key, mark, shown) in [("b", "**", styled), ("i", "*", styled), ("del", "~~", true)] {
+                let core = text.trim();
+                if !shown || s.get(key).is_none() || core.is_empty() { continue; }
+                text = text.replacen(core, &format!("{mark}{core}{mark}"), 1);
+            }
+            text
+        }
     };
     // A link runs over every piece that has its address, code and formulas too; an address that is
     // its own text stands alone (the UI's `inlineMarkdown` writes the same).
@@ -1226,6 +1244,8 @@ pub fn blocks_text(blocks: &Value) -> String {
             _ => text,
         }
     }).collect::<String>();
+    // Bold pieces side by side read as one.
+    let spans = |c: &Value| if styled { spans(c).replace("****", "") } else { spans(c) };
     let mut out = vec![];
     for b in blocks.as_array().into_iter().flatten() {
         out.push(match b["t"].as_str().unwrap_or("") {
@@ -1233,7 +1253,7 @@ pub fn blocks_text(blocks: &Value) -> String {
             "h" => format!("{} {}", "#".repeat(b["l"].as_u64().unwrap_or(2).clamp(1, 6) as usize), spans(&b["c"])),
             "code" => format!("```{}\n{}\n```", b["lang"].as_str().unwrap_or(""), b["s"].as_str().unwrap_or("")),
             "math" => format!("$$\n{}\n$$", b["s"].as_str().unwrap_or("")),
-            "quote" => if b["blocks"].is_array() { blocks_text(&b["blocks"]).lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n") } else { format!("> {}", spans(&b["c"])) },
+            "quote" => if b["blocks"].is_array() { write_blocks(&b["blocks"], styled).lines().map(|l| format!("> {l}")).collect::<Vec<_>>().join("\n") } else { format!("> {}", spans(&b["c"])) },
             "hr" => "---".into(),
             // A question with its answers to choose from. Suggestions alone say nothing about the task.
             "next" => match b["message"].as_str().filter(|m| !m.is_empty()) {
@@ -1246,13 +1266,15 @@ pub fn blocks_text(blocks: &Value) -> String {
                 let mut line = format!("{mark}{}", spans(item));
                 if b["subs"][i].is_array() {
                     let pad = " ".repeat(mark.len());
-                    for l in blocks_text(&b["subs"][i]).lines().filter(|l| !l.is_empty()) { line += &format!("\n{pad}{l}"); }
+                    for l in write_blocks(&b["subs"][i], styled).lines().filter(|l| !l.is_empty()) { line += &format!("\n{pad}{l}"); }
                 }
                 line
             }).collect::<Vec<_>>().join("\n"),
-            "table" => b["rows"].as_array().into_iter().flatten()
-                .map(|r| format!("| {} |", r.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" | ")))
-                .collect::<Vec<_>>().join("\n"),
+            "table" => b["rows"].as_array().into_iter().flatten().enumerate().map(|(i, r)| {
+                let cells: Vec<_> = r.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                // The line that makes the first row a head, without which it is no table elsewhere.
+                format!("| {} |{}", cells.join(" | "), if styled && i == 0 { format!("\n|{}", " --- |".repeat(cells.len())) } else { String::new() })
+            }).collect::<Vec<_>>().join("\n"),
             _ => continue,
         });
     }
@@ -1657,6 +1679,10 @@ mod tests {
             { "s": "the ", "href": "https://x.test/b" }, { "s": "x^2", "m": ["math", {}], "href": "https://x.test/b" }, { "s": " page", "href": "https://x.test/b" },
             { "s": " and " }, { "s": "http://localhost:5173", "href": "http://localhost:5173" }, { "s": "." }] }]);
         assert_eq!(blocks_text(&links), "See [`fetch()`](https://x.test/a), [the $x^2$ page](https://x.test/b) and http://localhost:5173.");
+        let marked = json!([{ "t": "p", "c": [{ "s": "Run " }, { "s": "npm ", "b": 1 }, { "s": "test", "b": 1, "code": 1 }, { "s": " now", "i": 1 }] }]);
+        assert_eq!(blocks_markdown(&marked), "Run **npm** **`test`** *now*");
+        assert_eq!(blocks_text(&marked), "Run npm `test` now");
+        assert_eq!(blocks_markdown(&json!([{ "t": "table", "rows": [["A", "B"], ["1", "2"]] }])), "| A | B |\n| --- | --- |\n| 1 | 2 |");
         let long = "x".repeat(MAX_RESULT + 5);
         assert!(cut(long).ends_with("5 more characters are in the subagent's chat.]"));
     }
@@ -1738,7 +1764,7 @@ mod tests {
     #[test]
     fn concurrent_starts_restart_and_stop() {
         let _serial = JOB_TEST.lock().unwrap();
-        let mut info = chat::RunInfo { chat: "test-parent".into(), project_id: "p".into(), permission: Permission::Auto, config: Default::default(),
+        let mut info = chat::RunInfo { chat: "test-parent".into(), project_id: "p".into(), project: std::path::PathBuf::new(), permission: Permission::Auto, config: Default::default(),
             choice: Some(json!({ "mode": "4 Neon" })), stop: false, worker: None };
         let args = json!({ "brief": "review", "key": "task" });
         let handle = std::thread::scope(|scope| {
@@ -1787,7 +1813,7 @@ mod tests {
         assert_eq!(wait_deadline(now + Duration::from_secs(20), deadline, 50_000), deadline - Duration::from_secs(2));
         let _serial = JOB_TEST.lock().unwrap();
         JOBS.lock().unwrap().list = vec![job("ended", "mine", Status::Done), job("other", "foreign", Status::Running)];
-        let info = chat::RunInfo { chat: "ended".into(), project_id: "p".into(), permission: Permission::Plan, config: Default::default(),
+        let info = chat::RunInfo { chat: "ended".into(), project_id: "p".into(), project: std::path::PathBuf::new(), permission: Permission::Plan, config: Default::default(),
             choice: None, worker: None, stop: true };
         tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
             assert!(wait(&info, u64::MAX, deadline, &json!({"handles":["foreign"]})).await.unwrap_err().contains("No subagent"));

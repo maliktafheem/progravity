@@ -27,7 +27,7 @@ const NO_NOTES: DiffComment[] = [];
 /** A whole file as lines of the same shape: each stands in the file as it is. */
 const fileLines = (text: string): DiffLine[] => text.replace(/\n$/, '').split('\n').map((line, i) => ({ kind: null, text: line.replace(/\r$/, ''), prev: i + 1, next: i + 1 }));
 const lineNumber = (l: DiffLine) => l.next ?? l.prev;
-const focusDiffLine = (i: number) => requestAnimationFrame(() => document.getElementById(`cl-${i}`)?.focus());
+const focusDiffLine = (uid: string, i: number) => requestAnimationFrame(() => document.getElementById(`${uid}-cl-${i}`)?.focus());
 
 interface HunkAction {
   label: string;
@@ -113,6 +113,7 @@ export const CommentableDiff = memo(function CommentableDiff({ path, text, hunkA
   /** `text` is the file itself, every line of which can take a comment; `line` is marked and in view. */
   file?: boolean; line?: number;
 }) {
+  const uid = useId();
   const lines = useMemo(() => (file ? fileLines(text) : diffLines(text)), [text, file]);
   const hasHunkAction = !!hunkAction;
   const hunkPatches = useMemo(
@@ -129,27 +130,36 @@ export const CommentableDiff = memo(function CommentableDiff({ path, text, hunkA
     return m;
   }, [mine]);
   const [open, setOpen] = useState<number | null>(null);
+  const DIFF_CHUNK = 500;
+  const [shownLines, setShownLines] = useState(() => Math.max(DIFF_CHUNK, (line ?? 0) + 200));
+  useEffect(() => {
+    setShownLines(prev => {
+      const need = Math.max(DIFF_CHUNK, (line ?? 0) + 200);
+      return lines.length <= DIFF_CHUNK ? lines.length : Math.max(need, prev > lines.length ? need : DIFF_CHUNK);
+    });
+  }, [path, file, line, lines.length]);
+  const visibleLines = lines.length > shownLines ? lines.slice(0, shownLines) : lines;
   // Roving focus: only one line's "+" is in the Tab order (the last one focused, else the first).
   // Kept in the DOM, not in state, so moving between thousands of lines re-renders nothing.
   const box = useRef<HTMLDivElement>(null);
   const active = useRef(-1);
   const rove = (i: number) => {
-    const to = document.getElementById(`cl-${i}`);
+    const to = document.getElementById(`${uid}-cl-${i}`);
     if (!to) return;
     box.current?.querySelectorAll<HTMLElement>('button[data-line][tabindex="0"]').forEach(b => { b.tabIndex = -1; });
     to.tabIndex = 0;
     active.current = i;
   };
   useLayoutEffect(() => {
-    if (!document.getElementById(`cl-${active.current}`)) rove(lines.findIndex(l => lineNumber(l) != null));
+    if (!document.getElementById(`${uid}-cl-${active.current}`)) rove(lines.findIndex(l => lineNumber(l) != null));
     else rove(active.current);
-  }, [lines]);
-  const close = useCallback((i: number) => { setOpen(null); focusDiffLine(i); }, []);
+  }, [lines, uid]);
+  const close = useCallback((i: number) => { setOpen(null); focusDiffLine(uid, i); }, [uid]);
   useLayoutEffect(() => {
     if (!line) return;
     rove(line - 1);
-    document.getElementById(`ct-${line - 1}`)?.scrollIntoView({ block: 'center' });
-  }, [line, lines]);
+    document.getElementById(`${uid}-ct-${line - 1}`)?.scrollIntoView({ block: 'center' });
+  }, [line, lines, uid]);
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const from = Number((e.target as HTMLElement).dataset.line ?? NaN);
     if (Number.isNaN(from)) return; // the comment form keeps its own keys
@@ -181,25 +191,33 @@ export const CommentableDiff = memo(function CommentableDiff({ path, text, hunkA
     else if (e.key === 'End') to = lines.findLastIndex(l => lineNumber(l) != null);
     else return;
     e.preventDefault();
-    if (to >= 0) document.getElementById(`cl-${to}`)?.focus();
+    if (to >= 0) document.getElementById(`${uid}-cl-${to}`)?.focus();
   };
   return (
-    <div ref={box} className={cx('mono-block max-h-none rounded-none! border-x-0! py-1.5', file && 'border-0! bg-transparent!', wrap && 'wrap')} role="group" aria-label={file ? path : `Diff of ${path}`} aria-describedby="diff-keys"
+    <div ref={box} className={cx('mono-block max-h-none rounded-none! border-x-0! py-1.5', file && 'border-0! bg-transparent!', wrap && 'wrap')} role="group" aria-label={file ? path : `Diff of ${path}`} aria-describedby={`${uid}-keys`}
       onKeyDown={onKeyDown} onFocus={e => { const i = Number((e.target as HTMLElement).dataset.line ?? NaN); if (!Number.isNaN(i)) rove(i); }}>
-      <span id="diff-keys" className="sr-only">Up, Down, j and k move between lines; n and p move between hunks; Enter adds a comment.</span>
-      {lines.map((l, i) => {
+      <span id={`${uid}-keys`} className="sr-only">Up, Down, j and k move between lines; n and p move between hunks; Enter adds a comment.</span>
+      {visibleLines.map((l, i) => {
         const n = lineNumber(l);
         const hunkPatch = l.hunk != null ? hunkPatches.get(l.hunk) : undefined;
         // Git's own lines about the file say nothing that its row does not.
         if (n == null && l.hunk == null && !/^\\ /.test(l.text)) return null;
         return (
-          <DiffRow key={i} l={l} i={i} path={path} wrap={wrap} editing={open === i} marked={i + 1 === line} file={file}
+          <DiffRow key={i} uid={uid} l={l} i={i} path={path} wrap={wrap} editing={open === i} marked={i + 1 === line} file={file}
             inlineRange={inlineRanges.get(i)}
             notes={n == null ? NO_NOTES : byLine.get(`${l.next == null ? '-' : '+'}${n}`) ?? NO_NOTES}
             hunkAction={hunkPatch ? hunkAction : undefined} hunkPatch={hunkPatch}
             onOpen={setOpen} onClose={close} />
         );
       })}
+      {lines.length > visibleLines.length && (
+        <div className="sticky left-0 flex items-center gap-2 border-t border-line px-3 py-2 font-sans">
+          <Button className="h-7" onClick={() => setShownLines(n => n + DIFF_CHUNK)}>
+            Show {Math.min(DIFF_CHUNK, lines.length - visibleLines.length)} more lines ({lines.length - visibleLines.length} left)
+          </Button>
+          <Button variant="ghost" className="h-7" onClick={() => setShownLines(lines.length)}>Show all</Button>
+        </div>
+      )}
     </div>
   );
 });
@@ -212,8 +230,8 @@ function hunkText(text: string): string {
 
 /** One diff line, its comments and (when open) the form for a new one. Memoised: a long diff only
  *  re-renders the lines that change. */
-const DiffRow = memo(function DiffRow({ l, i, path, wrap, editing, marked, file, inlineRange, notes, hunkAction, hunkPatch, onOpen, onClose }: {
-  l: DiffLine; i: number; path: string; wrap: boolean; editing: boolean; marked: boolean; file?: boolean; inlineRange?: [number, number]; notes: DiffComment[];
+const DiffRow = memo(function DiffRow({ uid, l, i, path, wrap, editing, marked, file, inlineRange, notes, hunkAction, hunkPatch, onOpen, onClose }: {
+  uid: string; l: DiffLine; i: number; path: string; wrap: boolean; editing: boolean; marked: boolean; file?: boolean; inlineRange?: [number, number]; notes: DiffComment[];
   hunkAction?: HunkAction; hunkPatch?: string;
   onOpen: (i: number) => void; onClose: (i: number) => void;
 }) {
@@ -228,13 +246,13 @@ const DiffRow = memo(function DiffRow({ l, i, path, wrap, editing, marked, file,
         <span className="w-11 shrink-0 pr-1.5 text-right text-muted tabular-nums select-none">{n ?? ''}</span>
         {n != null ? (
           // A "+" drawn as text, not an icon: thousands of lines must stay cheap to render.
-          <button id={`cl-${i}`} data-line={i} type="button" tabIndex={-1} aria-label={`Comment on ${name}`} aria-describedby={`ct-${i}`}
+          <button id={`${uid}-cl-${i}`} data-line={i} type="button" tabIndex={-1} aria-label={`Comment on ${name}`} aria-describedby={`${uid}-ct-${i}`}
             onClick={() => onOpen(i)}
             className="mx-0.5 flex size-[18px] shrink-0 items-center justify-center self-center rounded bg-you pb-px font-sans text-sm leading-none font-semibold text-white opacity-0 select-none group-hover/line:opacity-100 focus-visible:opacity-100">
             +
           </button>
         ) : <span className="mx-0.5 w-[18px] shrink-0" />}
-        <span id={`ct-${i}`} className={cx('pr-3', l.hunk != null && 'font-sans text-xs', wrap ? 'min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre')}>
+        <span id={`${uid}-ct-${i}`} className={cx('pr-3', l.hunk != null && 'font-sans text-xs', wrap ? 'min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]' : 'whitespace-pre')}>
           {l.hunk != null ? hunkText(l.text)
             : isChanged ? <><span className="sign">{l.text[0]}</span><HighlightedCode code={code} path={path} inlineRange={inlineRange} inlineClass={inlineClass} /></>
             : (!file && l.text.startsWith(' ')) ? <> <HighlightedCode code={code} path={path} /></>
@@ -249,7 +267,7 @@ const DiffRow = memo(function DiffRow({ l, i, path, wrap, editing, marked, file,
         <div key={c.id} className="sticky left-14 my-1.5 mr-3 ml-14 flex max-w-[560px] items-start gap-2 rounded-lg border border-line-2 bg-surface py-1 pr-1 pl-3 font-sans text-sm whitespace-normal text-text">
           <MessageSquareText size={13} className="mt-1.5 shrink-0 text-muted" />
           <span className="min-w-0 flex-1 py-1 break-words">{c.text}</span>
-          <IconButton label="Remove this comment" className="size-7" onClick={() => { removeComment(c.id); focusDiffLine(i); }}><X size={13} /></IconButton>
+          <IconButton label="Remove this comment" className="size-7" onClick={() => { removeComment(c.id); focusDiffLine(uid, i); }}><X size={13} /></IconButton>
         </div>
       ))}
       {editing && n != null && <CommentForm name={name} onClose={() => onClose(i)}

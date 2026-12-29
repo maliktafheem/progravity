@@ -13,7 +13,7 @@ import { Blocks } from './Thread';
 function usePicture(path: string, page?: number, when = true) {
   const [url, setUrl] = useState<string | null | undefined>(undefined);
   useEffect(() => {
-    if (!when) return;
+    if (!when) { setUrl(undefined); return; }
     let live = true, made = '';
     readPicture(path, page).then(blob => { if (live) setUrl(made = URL.createObjectURL(blob)); }).catch(() => { if (live) setUrl(null); });
     return () => { live = false; if (made) URL.revokeObjectURL(made); };
@@ -28,16 +28,17 @@ function Picture({ path }: { path: string }) {
   return <div className="p-4"><img src={url} alt={fileName(path)} className="mx-auto block max-w-full rounded-md border border-line bg-white" /></div>;
 }
 
-/** One page of a PDF, read when it comes near the part on screen. */
+/** One page of a PDF, read when it comes near the part on screen and released once scrolled far away. */
 function Page({ path, page, of }: { path: string; page: number; of: number }) {
   const box = useRef<HTMLDivElement>(null);
   const [near, setNear] = useState(page < 2);
   useEffect(() => {
-    if (near || !box.current) return;
-    const seen = new IntersectionObserver(all => { if (all.some(e => e.isIntersecting)) setNear(true); }, { rootMargin: '800px' });
-    seen.observe(box.current);
+    const el = box.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const seen = new IntersectionObserver(all => { setNear(all.some(e => e.isIntersecting)); }, { rootMargin: '1200px' });
+    seen.observe(el);
     return () => seen.disconnect();
-  }, [near]);
+  }, []);
   const url = usePicture(path, page, near);
   const label = `Page ${page + 1} of ${of}`;
   return (

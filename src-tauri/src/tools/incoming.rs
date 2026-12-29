@@ -33,25 +33,22 @@ pub(crate) async fn bring(chat: &str, reply: &str, project: &str, home: Option<&
             Came::Clash(clash) => {
                 let files = clash.files.clone();
                 // Settled once the other chat is done with them, not while it still changes them.
-                if home.is_none() {
-                    if let Some(why) = crate::chat::apart::claimed(chat, &folder, &files) { return Ok(Brought::Held(why)); }
-                }
+                let owner = home.unwrap_or(chat);
+                if let Some(why) = crate::chat::apart::claimed(owner, &folder, &files) { return Ok(Brought::Held(why)); }
                 store::set_copy(chat, Some(ChatWorktree { base: clash.into_copy(&root).await?, clashed: files.clone(), ..copy.clone() }))?;
                 crate::log::add(format!("copies: changes clash with the project in {} files", files.len()));
                 return Ok(Brought::Clash(files));
             }
             Came::Files { changes, left } => {
                 let files: Vec<String> = changes.iter().map(|c| c.path.clone()).collect();
-                // A chat's changes never land in a file another chat's reply is still changing.
-                if home.is_none() {
-                    if let Some(why) = crate::chat::apart::claimed(chat, &folder, &files) { return Ok(Brought::Held(why)); }
-                }
+                // A chat's or subagent's changes never land in a file another chat's reply is still changing.
+                let owner = home.unwrap_or(chat);
+                if let Some(why) = crate::chat::apart::claimed(owner, &folder, &files) { return Ok(Brought::Held(why)); }
                 if !changes.is_empty() {
                     let (_, own) = store::workspace(project, home)?;
                     let _git = crate::git::wait_for_mutation().await;
-                    checkpoints::forget_workspace(chat, Path::new(&copy.path));
                     crate::checks::invalidate_workspace(project, own.as_deref())?;
-                    match write(chat, reply, folder.clone(), changes).await {
+                    match write(chat, reply, folder.clone(), Some(Path::new(&copy.path)), changes).await {
                         Ok(()) => {}
                         Err(Failed::Moved) if tries < 3 => { tries += 1; continue; }
                         Err(Failed::Moved) => return Err("The project's files changed again and again while the app wrote.".into()),
@@ -75,7 +72,7 @@ enum Failed {
 impl From<String> for Failed { fn from(e: String) -> Self { Self::Not(e) } }
 
 /// One change with its file held open, so that nobody writes it meanwhile (Windows).
-struct Held { change: Change, file: PathBuf, open: Option<std::fs::File> }
+struct Held { change: Change, file: PathBuf, open: Option<std::fs::File>, rename_to: Option<PathBuf> }
 
 fn read_all(file: &mut std::fs::File) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -105,11 +102,21 @@ fn hold(root: &Path, ignores: &crate::agent_files::ProjectIgnores, change: Chang
         Err(e) => return Err(format!("{}: {e}", change.path).into()),
     };
     if open.as_mut().map(read_all).transpose()? != change.old { return Err(Failed::Moved); }
-    Ok(Held { change, file, open })
+    Ok(Held { change, file, open, rename_to: None })
 }
 
 impl Held {
     fn write(&mut self) -> Result<(), String> {
+        if let Some(target) = &self.rename_to {
+            if let (Some(new), Some(open)) = (&self.change.new, self.open.take()) {
+                if self.change.old.as_deref() != Some(new.as_slice()) {
+                    commit_edit(&self.file, &open, new)?;
+                }
+                drop(open);
+            }
+            std::fs::rename(&self.file, target).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
         match (&self.change.new, self.open.take()) {
             (Some(new), Some(open)) => commit_edit(&self.file, &open, new),
             (Some(new), None) => commit_new(&self.file, new),
@@ -120,7 +127,19 @@ impl Held {
 
     /// Back to what it was, unless somebody else changed the file since.
     fn take_back(&self) -> Result<(), String> {
-        let now = match std::fs::File::options().read(true).open(&self.file) {
+        if let Some(target) = &self.rename_to {
+            let _ = std::fs::rename(target, &self.file);
+        }
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
+            if self.change.old.is_none() { options.access_mode(FILE_GENERIC_READ.0 | DELETE.0).share_mode(1); }
+            else { options.share_mode(SHARE_EDIT); }
+        }
+        let now = match open_verified(&self.file, &options) {
             Ok(mut open) => Some((read_all(&mut open)?, open)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.to_string()),
@@ -131,21 +150,61 @@ impl Held {
         match (&self.change.old, now) {
             (Some(old), Some((_, open))) => commit_edit(&self.file, &open, old),
             (Some(old), None) => commit_new(&self.file, old),
-            (None, now) => { drop(now); std::fs::remove_file(&self.file).map_err(|e| e.to_string()) }
+            (None, Some((_, open))) => checkpoints::delete_verified(&self.file, open),
+            (None, None) => Ok(()),
         }
     }
 }
 
 /// Write `changes` into `root`. The records for Undo are those of `reply` in `chat`.
-async fn write(chat: &str, reply: &str, root: PathBuf, changes: Vec<Change>) -> Result<(), Failed> {
+async fn write(chat: &str, reply: &str, root: PathBuf, forget_copy: Option<&Path>, changes: Vec<Change>) -> Result<(), Failed> {
     let _files = FILES.lock().await;
     check_workspace_root(&root)?;
-    OWNER.scope(chat.into(), REPLY.scope(reply.into(), ROOT.scope(root.clone(), async move { all(&root, changes) }))).await
+    let forget = forget_copy.map(|p| (chat.to_owned(), p.to_path_buf()));
+    OWNER.scope(chat.into(), REPLY.scope(reply.into(), ROOT.scope(root.clone(), async move { all(&root, forget.as_ref(), changes) }))).await
 }
 
-fn all(root: &Path, changes: Vec<Change>) -> Result<(), Failed> {
+fn all(root: &Path, forget_copy: Option<&(String, PathBuf)>, mut changes: Vec<Change>) -> Result<(), Failed> {
     let ignores = crate::agent_files::ProjectIgnores::new(root);
+    // On case-insensitive Windows NTFS, git `--no-renames` splits a case-only rename (`foo.txt` -> `Foo.txt`)
+    // into a delete + create pair that collide on open; collapse each pair into an atomic case-rename.
+    let mut case_renames: Vec<(Change, String)> = Vec::new();
+    #[cfg(windows)]
+    {
+        let mut i = 0;
+        while i < changes.len() {
+            if changes[i].old.is_some() && changes[i].new.is_none() {
+                if let Some(j) = changes.iter().position(|c| {
+                    c.old.is_none() && c.new.is_some()
+                        && c.path.eq_ignore_ascii_case(&changes[i].path)
+                        && c.path != changes[i].path
+                }) {
+                    let (del, add) = if i < j {
+                        let add = changes.remove(j);
+                        let del = changes.remove(i);
+                        (del, add)
+                    } else {
+                        let del = changes.remove(i);
+                        let add = changes.remove(j);
+                        i -= 1;
+                        (del, add)
+                    };
+                    let new_path = add.path;
+                    case_renames.push((Change { path: del.path, old: del.old, new: add.new }, new_path));
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
     let mut held = changes.into_iter().map(|c| hold(root, &ignores, c)).collect::<Result<Vec<_>, _>>()?;
+    for (change, new_rel) in case_renames {
+        if !may_write(&new_rel) { return Err(format!("{new_rel} is a file that only the user changes.").into()); }
+        let target = root.join(new_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let mut h = hold(root, &ignores, change)?;
+        h.rename_to = Some(target);
+        held.push(h);
+    }
     let mut made: Vec<PathBuf> = Vec::new();
     let result = (|| {
         for h in held.iter_mut().filter(|h| h.open.is_none() && h.change.new.is_some()) {
@@ -153,8 +212,16 @@ fn all(root: &Path, changes: Vec<Change>) -> Result<(), Failed> {
             make_parents(root, h.file.parent().ok_or("File has no parent.".to_owned())?)?;
             h.file = resolve_at(root, Path::new(&h.change.path), true)?;
         }
+        if let Some((chat, copy_path)) = forget_copy {
+            checkpoints::forget_workspace(chat, copy_path);
+        }
         for h in &held {
-            checkpoints::before_change(&h.file, h.change.old.as_deref(), h.change.new.as_deref())?;
+            if let Some(target) = &h.rename_to {
+                checkpoints::before_change(&h.file, h.change.old.as_deref(), None)?;
+                checkpoints::before_change(target, None, h.change.new.as_deref())?;
+            } else {
+                checkpoints::before_change(&h.file, h.change.old.as_deref(), h.change.new.as_deref())?;
+            }
         }
         invalidate_checks()?;
         for i in 0..held.len() {
@@ -195,7 +262,7 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let put = |path: &str, text: &str| { std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap(); std::fs::write(root.join(path), text).unwrap(); };
         let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap_or_else(|_| "(none)".into());
-        let run = |changes| OWNER.sync_scope("incoming".into(), || ROOT.sync_scope(root.clone(), || all(&root, changes)));
+        let run = |changes| OWNER.sync_scope("incoming".into(), || ROOT.sync_scope(root.clone(), || all(&root, None, changes)));
         put("a.txt", "a"); put("old/b.txt", "b"); put("c.bin", "\0\u{1}");
         run(vec![change("a.txt", Some("a"), Some("A")), change("old/b.txt", Some("b"), None), change("new/d.txt", None, Some("d")), change("c.bin", Some("\0\u{1}"), Some("\0"))]).unwrap();
         assert_eq!((read("a.txt"), read("new/d.txt"), read("c.bin"), root.join("old").exists()), ("A".into(), "d".into(), "\0".into(), false));

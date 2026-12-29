@@ -39,7 +39,11 @@ pub fn init(app: &AppHandle, data: &Path) {
     let _ = (app, data);
 }
 
+/// Another app started Progravity because it needs it (`progravity-cli acp`): in the tray, without its window.
+pub const BACKGROUND: &str = "--background";
+
 pub fn second_launch(app: &AppHandle, args: &[String]) {
+    if args.iter().skip(1).any(|arg| arg == BACKGROUND) { return; }
     let app = app.clone();
     let chat = args
         .iter()
@@ -281,7 +285,8 @@ pub fn show_finished(app: &AppHandle, chat: &str, answer: impl FnOnce() -> Vec<S
 pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) { show_with(app, chat, event, None); }
 
 fn show_with(app: &AppHandle, chat: &str, event: Event<'_>, start: Option<String>) {
-    if crate::store::chat_harness(chat).is_some() { return; }
+    // The app the user works in tells them about its chats.
+    if crate::store::chat_harness(chat).is_some() || crate::connected::tells_itself(chat) { return; }
     #[cfg(test)]
     {
         SHOWN.lock().unwrap().push((chat.into(), body(event)));
@@ -313,6 +318,9 @@ fn show_with(app: &AppHandle, chat: &str, event: Event<'_>, start: Option<String
         };
         let handle = app.clone();
         let chat = chat.to_owned();
+        // Read chat title and notification settings off the UI main thread so it never blocks on DATA.
+        let notify_settings = crate::api::settings().notifications;
+        let title = message.and_then(|_| crate::store::title_alone(&chat));
         let _ = app.run_on_main_thread(move || {
             let Some(window) = handle.get_webview_window("main") else {
                 return;
@@ -333,13 +341,10 @@ fn show_with(app: &AppHandle, chat: &str, event: Event<'_>, start: Option<String
                     let _ = window.request_user_attention(Some(attention));
                 }
             }
-            let Some(message) = message else { return; };
-            if !should_show(event_kind, crate::api::settings().notifications, foreground, viewed_chat(&chat)) {
+            let (Some(message), Some(title)) = (message, title) else { return; };
+            if !should_show(event_kind, notify_settings, foreground, viewed_chat(&chat)) {
                 return;
             }
-            let Some(title) = crate::store::title_alone(&chat) else {
-                return;
-            };
             if valid_id(&chat) {
                 let id = handle.config().identifier.clone();
                 let launch = format!("{CHAT_URI}{chat}");

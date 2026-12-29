@@ -169,9 +169,11 @@ pub fn chat_move(app: AppHandle, webview: Webview, id: String, project: String) 
 /// How full the chat's Gemini conversation is: `{tokens, window, estimated}` (tokens.rs).
 #[tauri::command]
 pub async fn chat_context(id: String) -> Result<Value, String> {
-    if store::chat_harness(&id).is_some() { return Err("That chat no longer exists.".into()); }
-    let (tokens, estimated) = store::context_share(&id).ok_or("That chat no longer exists.")?;
-    tauri::async_runtime::spawn_blocking(move || crate::tokens::chat(tokens, estimated)).await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        if store::chat_harness(&id).is_some() { return Err("That chat no longer exists.".into()); }
+        let (tokens, estimated) = store::context_share(&id).ok_or("That chat no longer exists.")?;
+        Ok(crate::tokens::chat(tokens, estimated))
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Delete a chat: in Gemini at once (notebooks.rs), here into the bin for 30 days (chat/bin.rs).
@@ -396,6 +398,9 @@ pub struct Settings {
     pub local_bridge_enabled: bool,
     #[serde(default)]
     pub local_bridge_allow_full_access: bool,
+    /// Commands of a chat in another app are approved in this window all the same (connected.rs).
+    #[serde(default)]
+    pub local_bridge_ask_here: bool,
     #[serde(default = "harness_window_default")]
     pub harness_window: u8,
     #[serde(default = "harness_weekly_default")]
@@ -475,7 +480,7 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { answer_style: None, hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, awake_after: None, compact_at: Some(900_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true, own_copies: true, look_in_chats: true, suggest_notes: true, ask_anywhere: true, ask_shortcut: crate::ask::DEFAULT.into() } }
+    fn default() -> Self { Settings { answer_style: None, hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, awake_after: None, compact_at: Some(900_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, local_bridge_ask_here: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true, own_copies: true, look_in_chats: true, suggest_notes: true, ask_anywhere: true, ask_shortcut: crate::ask::DEFAULT.into() } }
 }
 
 /// Workers leave one entry free for the user.
@@ -551,17 +556,6 @@ pub(crate) fn global_permission_rules() -> Vec<crate::permissions::PermissionRul
 #[cfg(windows)]
 pub(crate) fn bridge_settings() -> (bool, bool) {
     SETTINGS.lock().unwrap().as_ref().map_or((false, false), |s| (s.local_bridge_enabled, s.local_bridge_allow_full_access))
-}
-
-#[cfg(windows)]
-pub(crate) fn save_bridge_settings(enabled: bool, allow_full_access: bool) -> Result<(), String> {
-    let mut current = SETTINGS.lock().unwrap();
-    let mut next = current.clone().ok_or("Settings have not loaded.")?;
-    next.local_bridge_enabled = enabled;
-    next.local_bridge_allow_full_access = allow_full_access;
-    store::save_critical(&settings_path()?, &next, |_| true)?;
-    *current = Some(next);
-    Ok(())
 }
 
 pub(crate) fn update_settings(change: impl FnOnce(&mut Settings)) -> Result<(), String> {
@@ -647,7 +641,7 @@ pub fn settings_get() -> Value {
     json!({ "settings": settings(), "gpuNow": crate::gemini::gpu_on(), "subagentsAvailable": crate::agents::enabled() })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String> {
     if !(1..=MAX_SUBAGENTS).contains(&settings.subagents) { return Err(format!("Subagents at once must be 1 to {MAX_SUBAGENTS}.")); }
     if !(1..=100).contains(&settings.harness_window) || !(1..=100).contains(&settings.harness_weekly) {
@@ -671,6 +665,7 @@ pub fn settings_set(app: AppHandle, mut settings: Settings) -> Result<(), String
         settings.permission_rules = current.as_ref().map(|saved| saved.permission_rules.clone()).unwrap_or_default();
         (settings.local_bridge_enabled, settings.local_bridge_allow_full_access) = current.as_ref()
             .map_or((false, false), |saved| (saved.local_bridge_enabled, saved.local_bridge_allow_full_access));
+        settings.local_bridge_ask_here = current.as_ref().is_some_and(|saved| saved.local_bridge_ask_here);
         // Only their own commands change the shortcut, which has to be free first (ask.rs), and the style.
         if let Some(saved) = current.as_ref() {
             (settings.ask_anywhere, settings.ask_shortcut, settings.answer_style) = (saved.ask_anywhere, saved.ask_shortcut.clone(), saved.answer_style.clone());

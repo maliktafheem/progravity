@@ -458,14 +458,14 @@ fn save(path: &Path, text: &str, limit: usize, opened: Option<&str>, now: Option
     Ok(config_digest(text))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn instructions_get_global(webview: Webview) -> Result<Editable, String> {
     attach::main_only(&webview)?;
     let home = Source::global()?;
     Ok(Editable::new(home.target(Path::new(GLOBAL))?, home.read(Path::new(GLOBAL), LIMIT, false)?))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn instructions_set_global(webview: Webview, text: String, version: Option<String>) -> Result<String, String> {
     attach::main_only(&webview)?;
     let _guard = WRITES.lock().unwrap();
@@ -495,14 +495,14 @@ pub fn agent_files_set_project_enabled(
     store::set_project_instructions(&project, enabled)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn instructions_get_local(webview: Webview, project: String) -> Result<Editable, String> {
     attach::main_only(&webview)?;
     let (_, root) = self::project(&project)?;
     Ok(Editable::new(tools::resolve_at(&root, Path::new(LOCAL), true)?, read_at(&root, Path::new(LOCAL), LIMIT, false)?))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn instructions_set_local(
     webview: Webview,
     project: String,
@@ -625,8 +625,14 @@ impl InstructionFiles<'_> {
             let name = path.strip_prefix(self.root).map_err(|_| "Import leaves the data folder.")?
                 .components().next().ok_or("Choose an instruction file.")?
                 .as_os_str().to_string_lossy().to_ascii_lowercase();
-            if matches!(name.as_str(), "ebwebview" | "startup-ui" | "attachments" | "check-results" | "checkpoints" | "recall" | "bin" | "history" | "history.moving")
-                || ["connection", "chats", "settings", "agents", "project-actions", "hooks", "mcp", "schedules"].iter().any(|stem| {
+            if matches!(
+                name.as_str(),
+                "ebwebview" | "startup-ui" | "attachments" | "check-results" | "checkpoints"
+                    | "recall" | "bin" | "history" | "history.moving" | "chats" | "removed"
+                    | "looks" | "worktrees" | "harness" | "update-cache" | "projects"
+                    | "hollow.log" | "last-crash.txt" | "bridge.token"
+            ) || name.ends_with(".log") || name.ends_with(".token") || name.ends_with(".key")
+                || ["connection", "chats", "settings", "agents", "project-actions", "hooks", "mcp", "schedules", "notebooks"].iter().any(|stem| {
                     name.strip_prefix(stem).is_some_and(|suffix| {
                         suffix == ".tmp" || suffix == ".json" || suffix.starts_with(".json.")
                     })

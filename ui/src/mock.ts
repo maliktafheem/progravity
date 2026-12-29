@@ -369,6 +369,9 @@ function findMessages(query: string): FoundMessages | Promise<never> {
 }
 
 let stopSignIn = () => {};
+/** ?connected: Settings, Connection with other apps on. */
+const otherApps = { enabled: params.has('connected'), allow_full_access: false, ask_here: false, running: params.has('connected'), pipe_name: '\\\\.\\pipe\\progravity-bridge-mock',
+  connected_clients: params.has('connected') ? 1 : 0, program: 'C:\\Users\\sam\\AppData\\Local\\Progravity\\progravity-cli.exe' };
 
 export async function mockBridge(): Promise<Bridge> {
   const state: AppState = {
@@ -1028,8 +1031,8 @@ const handlers: Record<string, (args: never) => unknown> = {
     schedule_delete: () => null,
     schedule_toggle: () => ({ id: 'sched', project: 'p1', name: 'Check', prompt: 'Run tests', permission: 'plan', cadence: { type: 'interval', minutes: 60 }, enabled: false, last_run_at: null, next_run_at: null, last_chat: null, last_status: null, history: [] }),
     schedule_run_now: () => ({ id: 'sched', project: 'p1', name: 'Check', prompt: 'Run tests', permission: 'plan', cadence: { type: 'interval', minutes: 60 }, enabled: true, last_run_at: Date.now(), next_run_at: Date.now() + 3_600_000, last_chat: 'c1', last_status: 'queued', history: [] }),
-    local_bridge_status: () => ({ enabled: false, allow_full_access: false, running: false, pipe_name: '\\\\.\\pipe\\progravity-bridge-mock', connected_clients: 0 }),
-    local_bridge_set: ({ enabled, allowFullAccess }: { enabled: boolean; allowFullAccess?: boolean }) => ({ enabled, allow_full_access: !!allowFullAccess, running: enabled, pipe_name: '\\\\.\\pipe\\progravity-bridge-mock', connected_clients: 0 }),
+    local_bridge_status: () => ({ ...otherApps }),
+    local_bridge_set: ({ enabled, allowFullAccess, askHere }: { enabled: boolean; allowFullAccess?: boolean; askHere?: boolean }) => Object.assign(otherApps, { enabled, running: enabled }, allowFullAccess == null ? {} : { allow_full_access: allowFullAccess }, askHere == null ? {} : { ask_here: askHere }) && { ...otherApps },
     git_review_bundle: ({ scope }: { scope: 'uncommitted' | 'base' }) => ({
       scope,
       branch: 'feat/export-json',

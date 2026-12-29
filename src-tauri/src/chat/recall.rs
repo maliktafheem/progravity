@@ -177,9 +177,8 @@ fn checked_parent(chat: &Path, create: bool) -> io::Result<PathBuf> {
         .join(chat.file_name().expect("chat id")))
 }
 
-fn open(path: &Path) -> io::Result<fs::File> {
-    let checked = checked_parent(path.parent().expect("recall chat directory"), false)?
-        .join(path.file_name().expect("recall file name"));
+fn open_in_checked(dir: &Path, name: &str) -> io::Result<fs::File> {
+    let checked = dir.join(name);
     let mut opts = fs::File::options();
     opts.read(true);
     #[cfg(windows)]
@@ -194,6 +193,48 @@ fn open(path: &Path) -> io::Result<fs::File> {
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     crate::tools::open_verified(&checked, &opts)
+}
+
+fn open(path: &Path) -> io::Result<fs::File> {
+    let dir = checked_parent(path.parent().expect("recall chat directory"), false)?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| io::Error::other("Invalid recall file name."))?;
+    open_in_checked(&dir, name)
+}
+
+/// Verified recall directories for one chat, checked once so bulk reads (search) avoid repeated
+/// canonicalize/metadata syscalls on every numbered message file.
+pub(super) struct ChatArchive {
+    dirs: Vec<PathBuf>,
+}
+
+impl ChatArchive {
+    pub(super) fn archived(&self, index: u64) -> Option<Message> {
+        let name = format!("{index}.json");
+        for dir in &self.dirs {
+            if let Ok(file) = open_in_checked(dir, &name) {
+                if let Ok(msg) = serde_json::from_reader(io::BufReader::new(file)) {
+                    return Some(msg);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(super) fn open_archive(root: &Path, chat: &str) -> Option<ChatArchive> {
+    let primary = folder(root, chat)?;
+    let mut dirs = Vec::with_capacity(2);
+    if let Ok(dir) = checked_parent(&primary, false) {
+        dirs.push(dir);
+    } else if let Ok(rel) = primary.strip_prefix(store::beside(root)) {
+        let older = root.join(rel);
+        if older != primary {
+            if let Ok(dir) = checked_parent(&older, false) {
+                dirs.push(dir);
+            }
+        }
+    }
+    Some(ChatArchive { dirs })
 }
 
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -224,7 +265,7 @@ pub(crate) fn plain(msg: &Message) -> Message {
     msg.instructions.clear();
     for event in &mut msg.tools {
         match event["name"].as_str() {
-            Some("edit_file" | "write_file") => {
+            Some("edit_file" | "edit_many_files" | "write_file") => {
                 event["args"] = crate::tools::changes::without_text(&event["args"])
             }
             Some("write_stdin") => {
@@ -428,7 +469,7 @@ fn items(root: &Path, chat: &Chat, index: u64, msg: &Message) -> Vec<Item> {
                 });
                 ("command", label, text)
             }
-            "write_file" | "edit_file" => {
+            "write_file" | "edit_file" | "edit_many_files" | "delete_file" | "move_file" => {
                 // Only hunk locations and changed lines from the trace's diff.
                 let changes = |diff: &str| {
                     diff.lines().skip(2).filter(|line| line.starts_with(['+', '-', '@'])).collect::<Vec<_>>().join("\n")
@@ -436,7 +477,12 @@ fn items(root: &Path, chat: &Chat, index: u64, msg: &Message) -> Vec<Item> {
                 let several = event["files"].as_array().map(|_| {
                     crate::tools::changes::edited(event).iter().map(|f| format!("{}\n{}", f.path, changes(f.detail))).collect::<Vec<_>>().join("\n")
                 });
-                ("edit", crate::tools::changes::names(args), several.unwrap_or_else(|| changes(detail)))
+                let label = if name == "move_file" {
+                    format!("{} -> {}", arg("from"), arg("to"))
+                } else {
+                    crate::tools::changes::names(args)
+                };
+                ("edit", label, several.unwrap_or_else(|| changes(detail)))
             }
             "update_plan" | "exit_plan_mode" => {
                 ("plan", name.into(), format!("{}\n{detail}", args["plan"]))

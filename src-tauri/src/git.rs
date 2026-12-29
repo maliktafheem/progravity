@@ -1442,7 +1442,9 @@ async fn push_locked(root: &Path, approved: Option<&prs::Local>) -> Result<Push,
     let refspec = format!("{branch}:{destination}");
     args.extend(["--", remote, &refspec]);
     let mut command = git_command(root, false);
-    command.args(["-c", &format!("remote.{remote}.mirror=false")]);
+    command.env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", format!("remote.{remote}.mirror"))
+        .env("GIT_CONFIG_VALUE_0", "false");
     let output = execute(command, &args, OUTPUT_LIMIT, None)
         .await?
         .check("push")?;

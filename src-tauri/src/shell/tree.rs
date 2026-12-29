@@ -34,7 +34,10 @@ impl Tree {
             let assigned = unsafe { AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(process)) };
             // Windows refuses a program that has already ended, and that one needs no job.
             if let Err(error) = assigned {
-                if child.try_wait()?.is_none() { return Err(error.into()); }
+                if child.try_wait()?.is_none() {
+                    let _ = child.start_kill();
+                    return Err(error.into());
+                }
             }
         }
         Ok((child, Self { job, finished: false }))

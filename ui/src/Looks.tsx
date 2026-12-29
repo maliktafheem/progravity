@@ -25,18 +25,26 @@ const urls = new Map<string, Promise<string | null>>();
 const videos = new Set<string>();
 const tracks = new Set<string>();
 const users = new Map<string, number>();
+const revokeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const KEEP_MS = 60_000;
-function hold(image: string) { users.set(image, (users.get(image) ?? 0) + 1); }
+function hold(image: string) {
+  const pending = revokeTimers.get(image);
+  if (pending !== undefined) { clearTimeout(pending); revokeTimers.delete(image); }
+  users.set(image, (users.get(image) ?? 0) + 1);
+}
 function release(image: string) {
   const left = (users.get(image) ?? 1) - 1;
   if (left > 0) { users.set(image, left); return; }
   users.delete(image);
-  setTimeout(() => {
+  const pending = revokeTimers.get(image);
+  if (pending !== undefined) clearTimeout(pending);
+  revokeTimers.set(image, setTimeout(() => {
+    revokeTimers.delete(image);
     if (users.has(image)) return;
     const url = urls.get(image);
     urls.delete(image); videos.delete(image); tracks.delete(image);
     void url?.then(u => { if (u) URL.revokeObjectURL(u); });
-  }, KEEP_MS);
+  }, KEEP_MS));
 }
 function load(image: string) {
   let url = urls.get(image);
@@ -94,7 +102,7 @@ export function LookStrip({ images, what }: { images: string[]; what: string }) 
       <div className="flex gap-2 overflow-x-auto pt-0.5 pb-2 pl-[26px]" aria-label={`What Gemini looked at: ${what}`}>
         {images.map((img, i) => <Thumb key={img} image={img} label={label(i)} onOpen={() => setOpen(i)} />)}
       </div>
-      <Viewer images={images} at={open} onAt={setOpen} label={label} />
+      {open !== null && <Viewer images={images} at={open} onAt={setOpen} label={label} />}
     </>
   );
 }
@@ -136,7 +144,7 @@ export function GeneratedImage({ id, alt = 'Generated image' }: { id: string; al
             : <span className="block h-48 w-64 bg-fill" />}
         </button>
       </div>
-      <Viewer images={[id]} at={open} onAt={setOpen} label={() => alt} />
+      {open !== null && <Viewer images={[id]} at={open} onAt={setOpen} label={() => alt} />}
     </>
   );
 }

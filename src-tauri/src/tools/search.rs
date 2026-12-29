@@ -287,11 +287,31 @@ fn read_handle(file: File) -> Result<(String, Option<SystemTime>), String> {
     let meta = file.metadata().map_err(|e| e.to_string())?;
     check_text_size(&meta)?;
     let timestamp = meta.modified().ok();
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    (&file)
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+    // Sniff the first 8 KiB for NUL bytes so large binary files are rejected immediately
+    // without allocating and reading up to MAX_FILE bytes.
+    let len = meta.len() as usize;
+    let mut head = [0u8; 8192];
+    let mut read_head = 0usize;
+    while read_head < head.len() {
+        let n = (&file).read(&mut head[read_head..]).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        read_head += n;
+    }
+    let utf16_bom = head[..read_head].starts_with(&[0xFF, 0xFE]) || head[..read_head].starts_with(&[0xFE, 0xFF]);
+    if !utf16_bom && head[..read_head].contains(&0) {
+        return Err(BINARY.into());
+    }
+    let mut bytes = Vec::with_capacity(len.max(read_head));
+    bytes.extend_from_slice(&head[..read_head]);
+    if read_head == head.len() {
+        let remaining = (MAX_FILE + 1).saturating_sub(read_head as u64);
+        (&file)
+            .take(remaining)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+    }
     let timestamp =
         timestamp.filter(|t| file.metadata().and_then(|m| m.modified()).ok() == Some(*t));
     Ok((decode_text(bytes)?, timestamp))

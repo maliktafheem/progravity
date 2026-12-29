@@ -32,8 +32,11 @@ const MAX_EARLIER: usize = 50_000;
 const MAX_RECORDS: usize = 200;
 /// Settings that say how the app behaves. Those that allow something (permission rules, the local bridge,
 /// switching accounts) and those about this computer's setup stay out, in both directions.
-const SETTINGS: [&str; 9] = ["subagents", "notifications", "keepAwake", "compactAt", "compactSnapshot",
-    "updateCheck", "closeToTray", "notebooks", "wakeChats"];
+const SETTINGS: [&str; 15] = [
+    "subagents", "notifications", "keepAwake", "awakeAfter", "compactAt", "compactSnapshot",
+    "updateCheck", "closeToTray", "notebooks", "wakeChats", "goOnAfterLimit", "ownCopies",
+    "lookInChats", "suggestNotes", "answerStyle",
+];
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -1122,5 +1125,36 @@ mod tests {
         });
         // Measured against the import itself, so a slow or busy computer changes nothing.
         assert!(longest < whole / 2, "{longest:?} of {whole:?}");
+    }
+
+    #[test]
+    fn every_setting_is_classified_as_portable_or_excluded() {
+        const EXCLUDED: [&str; 15] = [
+            "hardwareAcceleration", "autoSwitchAccount", "trayNoteShown", "privacyAccepted",
+            "connectionChosen", "permissionRules", "localBridgeEnabled", "localBridgeAllowFullAccess", "localBridgeAskHere",
+            "harnessWindow", "harnessWeekly", "harnessModel", "harnessLevel",
+            "askAnywhere", "askShortcut",
+        ];
+        let sample = crate::api::Settings {
+            awake_after: Some(15),
+            answer_style: Some("concise".into()),
+            permission_rules: vec![crate::permissions::PermissionRule {
+                id: "r1".into(),
+                kind: crate::permissions::RuleKind::Command,
+                pattern: "echo".into(),
+                effect: crate::permissions::RuleEffect::Allow,
+            }],
+            ..Default::default()
+        };
+        let obj = json!(sample);
+        let keys: HashSet<&str> = obj.as_object().unwrap().keys().map(String::as_str).collect();
+        let portable: HashSet<&str> = SETTINGS.into_iter().collect();
+        let excluded: HashSet<&str> = EXCLUDED.into_iter().collect();
+        assert!(portable.is_disjoint(&excluded), "a setting cannot be both portable and excluded");
+        let missing: Vec<_> = keys.iter().copied().filter(|k| !portable.contains(k) && !excluded.contains(k)).collect();
+        assert!(missing.is_empty(), "classify new Settings fields in portable.rs: {missing:?}");
+        for k in portable.union(&excluded) {
+            assert!(keys.contains(k), "stale setting name in portable.rs: {k}");
+        }
     }
 }

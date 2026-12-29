@@ -334,11 +334,12 @@ fn browser_cache_trim_stays_inside_the_profile() {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum IdleAction { Suspend, Close }
+enum IdleAction { Close }
 
-fn idle_action(page: Page, current: u64, deadline: u64, shown: bool) -> Option<IdleAction> {
+fn idle_action(_page: Page, current: u64, deadline: u64, shown: bool) -> Option<IdleAction> {
     if current != deadline || shown { return None; }
-    Some(if page.is_main() { IdleAction::Suspend } else { IdleAction::Close })
+    // All real Gemini pages are on-demand only; closing an idle hidden page reclaims ~180 MB of Chromium RAM.
+    Some(IdleAction::Close)
 }
 
 /// The caller holds the page's window lock through the destruction event.
@@ -366,16 +367,22 @@ pub(crate) async fn destroy_window(w: &tauri::WebviewWindow) -> Result<(), Strin
     Ok(())
 }
 
+/// Close one real Gemini page while the caller holds its engine guard.
+pub async fn close_real_page(app: &AppHandle, page: Page) -> Result<(), String> {
+    let state = page.window_state();
+    let _window = state.lock.lock().await;
+    crate::chat::cancel_sleep_on(page);
+    destroy_page(app, page).await?;
+    state.shown.store(false, Ordering::SeqCst);
+    state.dropped.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
 /// The caller holds every engine guard while changing accounts.
 /// Close all real Gemini pages (`Page::MAIN..EXTRA`) while leaving the hollow host intact.
 pub async fn close_real_pages(app: &AppHandle) -> Result<(), String> {
     for page in Page::all() {
-        let state = page.window_state();
-        let _window = state.lock.lock().await;
-        crate::chat::cancel_sleep_on(page);
-        destroy_page(app, page).await?;
-        state.shown.store(false, Ordering::SeqCst);
-        state.dropped.store(false, Ordering::SeqCst);
+        close_real_page(app, page).await?;
     }
     Ok(())
 }
@@ -393,55 +400,18 @@ pub async fn close_pages(app: &AppHandle) -> Result<(), String> {
 /// (measured 2026-12-01: 62 MB fresh, 106 MB after 3 turns; it reached 1 GB in long sessions),
 /// so above `reload_above_mb` the main page is reloaded first. Chats live on Google's side, so a
 /// reload loses nothing. A visibility change can proceed while the engine waits for the composer.
-pub async fn sleep_on(app: &AppHandle, page: Page, reload_above_mb: u64, idle: &mut tokio::sync::watch::Receiver<u64>, deadline: u64) -> Result<bool, String> {
+pub async fn sleep_on(app: &AppHandle, page: Page, _reload_above_mb: u64, idle: &mut tokio::sync::watch::Receiver<u64>, deadline: u64) -> Result<bool, String> {
     let state = page.window_state();
     if page.failed() { return Ok(false); }
-    if !page.is_main() {
-        let _lock = state.lock.lock().await;
-        if idle_action(page, *idle.borrow(), deadline, shown_on(page)) != Some(IdleAction::Close) { return Ok(false); }
-        return destroy_page(app, page).await;
-    }
-
-    let eligible = |current| idle_action(page, current, deadline, shown()) == Some(IdleAction::Suspend)
-        && app.get_webview_window(page.label()).is_some();
-    if !eligible(*idle.borrow()) { return Ok(false); }
-    let heap = tokio::select! {
-        _ = idle.wait_for(|current| *current != deadline) => return Ok(false),
-        result = tokio::time::timeout(Duration::from_secs(3), heap_mb(app)) => result,
-    };
-    let mut lock = state.lock.lock().await;
-    if !eligible(*idle.borrow()) { return Ok(false); }
-    match heap {
-        Ok(Ok(mb)) if mb > reload_above_mb => {
-            crate::log::add(format!("engine: reloading Gemini ({mb} MB of script memory)"));
-            match tokio::time::timeout(Duration::from_secs(2), cdp_once(app, page.label(), "Page.reload".into(), "{}".into())).await {
-                Ok(Err(e)) => crate::log::add(format!("engine: reload: {e}")),
-                result => {
-                    if result.is_err() { crate::log::add("engine: reload did not answer in time".into()); }
-                    drop(lock);
-                    tokio::select! {
-                        _ = idle.wait_for(|current| *current != deadline) => return Ok(false),
-                        result = wait_for_composer(app, page) => if let Err(e) = result { crate::log::add(format!("engine: reload: {e}")); },
-                    }
-                    lock = state.lock.lock().await;
-                    if !eligible(*idle.borrow()) { return Ok(false); }
-                }
-            }
-        }
-        Ok(Ok(_)) => {}
-        Ok(Err(e)) => crate::log::add(format!("engine: heap: {e}")),
-        Err(_) => crate::log::add("engine: heap check did not answer in time".into()),
-    }
-    let result = set_page_state(app, PageState::Suspended).await;
-    drop(lock);
-    result.map(|_| true)
+    let _lock = state.lock.lock().await;
+    if idle_action(page, *idle.borrow(), deadline, shown_on(page)) != Some(IdleAction::Close) { return Ok(false); }
+    destroy_page(app, page).await
 }
 
 #[test]
-fn idle_closes_only_the_hidden_extra_page_at_its_current_deadline() {
-    assert_eq!(idle_action(Page::MAIN, 2, 2, false), Some(IdleAction::Suspend));
-    for page in Page::all().skip(1) { assert_eq!(idle_action(page, 2, 2, false), Some(IdleAction::Close)); }
+fn idle_closes_hidden_pages_at_their_current_deadline() {
     for page in Page::all() {
+        assert_eq!(idle_action(page, 2, 2, false), Some(IdleAction::Close));
         assert_eq!(idle_action(page, 2, 1, false), None);
         assert_eq!(idle_action(page, 2, 2, true), None);
     }
@@ -581,28 +551,6 @@ pub async fn restore_images_on(app: &AppHandle, page: Page) -> Result<(), String
     Ok(())
 }
 
-/// Script memory the page still holds after a garbage collection, in MB.
-pub async fn heap_mb(app: &AppHandle) -> Result<u64, String> {
-    heap_mb_on(app, Page::MAIN).await
-}
-
-pub async fn heap_mb_on(app: &AppHandle, page: Page) -> Result<u64, String> {
-    cdp_on(app, page, "HeapProfiler.collectGarbage".into(), serde_json::json!({})).await?;
-    let v = cdp_on(app, page, "Runtime.getHeapUsage".into(), serde_json::json!({})).await?;
-    v["usedSize"].as_f64().map(|b| b as u64 >> 20).ok_or_else(|| format!("no heap size in {v}"))
-}
-
-async fn wait_for_composer(app: &AppHandle, page: Page) -> Result<(), String> {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            // Errors are expected while the old page goes away.
-            let ready = eval_on(app, page, "document.readyState === 'complete' && !!document.querySelector('rich-textarea')".into(), None).await;
-            if ready.is_ok_and(|v| v == serde_json::Value::Bool(true)) { break; }
-        }
-    }).await.map_err(|_| "Gemini did not load within 30 seconds".into())
-}
-
 /// Drop image downloads while nobody looks at the engine: replies are read as text, and decoded
 /// images held about 40 MB (measured 2026-12-01). On screen, images load as usual.
 #[cfg(windows)]
@@ -636,11 +584,6 @@ pub async fn gemini_set_visible(app: AppHandle, visible: bool) -> Result<(), Str
     let _account = crate::accounts::WINDOW_CHANGE.try_lock().map_err(|_| "The Google account is changing.")?;
     app.get_webview_window(Page::MAIN.label()).ok_or("Gemini is not open")?;
     open(&app, visible).await
-}
-
-/// Whether the user is looking at the engine window (sign-in, robot check).
-pub fn shown() -> bool {
-    shown_on(Page::MAIN)
 }
 
 pub fn shown_on(page: Page) -> bool {
@@ -744,14 +687,14 @@ pub async fn eval_script(app: &AppHandle, page: Page, expression: String, contex
         "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true,
     });
     if let Some(id) = context { params["contextId"] = id.into(); }
-    let v = cdp_request(app, page.label(), "Runtime.evaluate".into(), params, retry).await?;
+    let mut v = cdp_request(app, page.label(), "Runtime.evaluate".into(), params, retry).await?;
     if let Some(ex) = v.get("exceptionDetails") {
         // "Error: <message>\n    at <anonymous>:144:23": the user sees only the message.
         let text = ex.pointer("/exception/description").or(ex.get("text")).and_then(|d| d.as_str()).unwrap_or("script error");
         let line = text.lines().next().unwrap_or(text);
         return Err(line.strip_prefix("Error: ").unwrap_or(line).to_string());
     }
-    Ok(v.pointer("/result/value").cloned().unwrap_or(serde_json::Value::Null))
+    Ok(v.pointer_mut("/result/value").map(serde_json::Value::take).unwrap_or(serde_json::Value::Null))
 }
 
 /// Script context inside the first child frame whose URL contains `url_part` (works for Google's

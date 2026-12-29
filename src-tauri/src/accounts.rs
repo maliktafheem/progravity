@@ -157,6 +157,7 @@ pub async fn account_switch(app: AppHandle, webview: Webview, id: String) -> Res
 }
 
 /// Switch the active account from the debug bridge (`/experiment account_switch`).
+#[cfg(debug_assertions)]
 pub(crate) async fn switch(app: &AppHandle, id: String) -> Result<(), String> {
     if active_id(app) != id { request(app, Change::Switch(id), None).await?; }
     Ok(())
@@ -305,11 +306,16 @@ pub fn pending_limit_turn() -> Option<u64> {
 #[tauri::command]
 pub fn account_limit_reply(webview: Webview, turn: u64, accept: bool) -> Result<(), String> {
     crate::attach::main_only(&webview)?;
+    answer_limit(webview.app_handle(), turn, accept)
+}
+
+/// Also for the app the chat is in, which shows the offer there.
+pub(crate) fn answer_limit(app: &AppHandle, turn: u64, accept: bool) -> Result<(), String> {
     let mut decision = DECISION.lock().unwrap();
     if decision.as_ref().is_none_or(|d| d.turn != turn) { return Err("That account switch offer has ended.".into()); }
     let choice = decision.take().unwrap().choice;
     drop(decision);
-    chat::attention_changed(webview.app_handle());
+    chat::attention_changed(app);
     choice.send(accept).map_err(|_| "That account switch offer has ended.".into())
 }
 
@@ -370,9 +376,14 @@ pub async fn continue_at_limit(app: &AppHandle, chat: &str, turn: u64, model: Op
                 _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
             }
             if startup::ready(app) {
-                let reset = offer.reset.split_once(' ').map_or(offer.reset.as_str(), |(_, text)| text);
+                let reset = offer.reset.trim();
+                let reset = reset.strip_prefix("Resets ").or_else(|| reset.strip_prefix("resets ")).unwrap_or(reset);
+                let tail = if reset.is_empty() { "is at its usage limit".to_owned() } else { format!("resets {reset}") };
                 return Ok::<_, String>(Some(format!("Continued on {}. The limit on {} {}.",
-                    offer.to_label, offer.from_label, reset)));
+                    offer.to_label, offer.from_label, tail)));
+            }
+            if let Some(detail) = startup::blocked(app) {
+                return Err(format!("The selected Google account could not start: {detail}"));
             }
         }
     }).await.map_err(|_| "The selected Google account was not ready within 120 seconds. Check Settings, Connection.".to_string())?

@@ -243,7 +243,7 @@ impl Scope {
                 if key.len() > 64 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { continue; }
                 let string = value.as_str().filter(|text| text.len() <= 4 * 1024);
                 let filtered = match key.as_str() {
-                    "path" | "cwd" | "dir" => string.filter(|text| tools::check_rel(Path::new(text), false).is_ok())
+                    "path" | "cwd" | "dir" | "workdir" | "from" | "to" => string.filter(|text| tools::check_rel(Path::new(text), false).is_ok())
                         .map(|text| json!(scrub(text))),
                     "cmd" | "name" | "server" | "tool" => string.map(|text| json!(scrub(text))),
                     "url" => string.and_then(|text| url::Url::parse(text).ok()).map(|url| json!(url.origin().ascii_serialization())),
@@ -418,10 +418,14 @@ pub(crate) async fn post(scope: &Scope, tool: &str, args: &Value, deadline: Inst
     let mut said = Vec::new();
     for (tool, args) in tools::changes::as_single_calls(tool, args) {
         let Ok(result) = execute(&config, scope, Moment::of_tool(Event::PostToolUse, tool, Some(&args), None), deadline).await else { continue };
-        if result.ran && matches!(tool, "write_file" | "edit_file") {
+        if result.ran && matches!(tool, "write_file" | "edit_file" | "edit_many_files" | "delete_file" | "move_file") {
             let beside = tools::other_root(&scope.project, tool, &args).ok().flatten();
-            let path = args["path"].as_str().and_then(|path| tools::resolve_at(beside.as_deref().unwrap_or(&scope.root), Path::new(path), true).ok());
-            if let Some(path) = path { tools::forget_file_version(&path); }
+            let base = beside.as_deref().unwrap_or(&scope.root);
+            for key in ["path", "from", "to"] {
+                if let Some(path) = args[key].as_str().and_then(|p| tools::resolve_at(base, Path::new(p), true).ok()) {
+                    tools::forget_file_version(&path);
+                }
+            }
             if let Ok((_, workspace)) = store::workspace(&scope.project, Some(&scope.chat)) {
                 if crate::checks::invalidate_workspace(&scope.project, workspace.as_deref()).is_err() {
                     crate::log::add("hooks: could not invalidate saved check results".into());

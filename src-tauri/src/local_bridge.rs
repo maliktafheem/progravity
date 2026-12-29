@@ -1,5 +1,5 @@
 //! Owner-only desktop bridge. All requests use the registered chat and queue APIs.
-use crate::{api, attach, bridge_proto::{self as wire, Error, Frame, Request}, bridge_windows as win, chat, store};
+use crate::{api, attach, connected, bridge_proto::{self as wire, Error, Frame, Request}, bridge_windows as win, chat, store};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -8,10 +8,13 @@ use std::{io, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicUsize, Or
 use tauri::{AppHandle, Emitter, Listener, Webview};
 use tokio::{io::{AsyncWrite, BufReader}, net::windows::named_pipe::NamedPipeServer, sync::{mpsc, Semaphore}, task::{JoinHandle, JoinSet}, time::timeout};
 
-const CLIENT_LIMIT: usize = 8;
+/// One message holds one connection until its reply is done, and other apps queue several.
+const CLIENT_LIMIT: usize = 32;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const TURN_TIMEOUT: Duration = Duration::from_secs(60 * 20);
+/// How often a program that waits for a person hears that the app is still there. It also shows when the program is gone.
+const BEAT: Duration = if cfg!(test) { Duration::from_millis(200) } else { Duration::from_secs(5) };
 const UNAVAILABLE: &str = "The local bridge is disabled.";
 
 struct Server {
@@ -27,6 +30,10 @@ static CONFIGURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub struct LocalBridgeStatus {
     enabled: bool,
     allow_full_access: bool,
+    /// Commands of another app's chats are approved in this window all the same.
+    ask_here: bool,
+    /// The program that other apps start, when it is there.
+    program: Option<String>,
     running: bool,
     pipe_name: String,
     connected_clients: usize,
@@ -37,7 +44,9 @@ fn status() -> Result<LocalBridgeStatus, String> {
     let (enabled, allow_full_access) = api::bridge_settings();
     let server = SERVER.lock().unwrap();
     let active = server.as_ref().filter(|server| !server.task.is_finished());
-    Ok(LocalBridgeStatus { enabled, allow_full_access, running: active.is_some(), pipe_name,
+    let program = std::env::current_exe().ok().map(|exe| exe.with_file_name("progravity-cli.exe"))
+        .filter(|path| path.is_file()).map(|path| crate::browse::display_path(&path));
+    Ok(LocalBridgeStatus { enabled, allow_full_access, ask_here: api::settings().local_bridge_ask_here, program, running: active.is_some(), pipe_name,
         connected_clients: active.map_or(0, |server| server.clients.load(Ordering::Relaxed)) })
 }
 
@@ -48,16 +57,19 @@ pub fn local_bridge_status(webview: Webview) -> Result<LocalBridgeStatus, String
 }
 
 #[tauri::command]
-pub async fn local_bridge_set(app: AppHandle, webview: Webview, enabled: bool, allow_full_access: Option<bool>) -> Result<LocalBridgeStatus, String> {
+pub async fn local_bridge_set(app: AppHandle, webview: Webview, enabled: bool, allow_full_access: Option<bool>, ask_here: Option<bool>) -> Result<LocalBridgeStatus, String> {
     attach::main_only(&webview)?;
     let _configure = CONFIGURE.lock().await;
-    let (_, allowed) = api::bridge_settings();
-    let allowed = allow_full_access.unwrap_or(allowed);
+    let save = || api::update_settings(|s| {
+        s.local_bridge_enabled = enabled;
+        if let Some(allowed) = allow_full_access { s.local_bridge_allow_full_access = allowed; }
+        if let Some(here) = ask_here { s.local_bridge_ask_here = here; }
+    });
     if enabled && !status()?.running {
         stop().await;
-        start(app.clone(), || api::save_bridge_settings(enabled, allowed))?;
+        start(app.clone(), save)?;
     } else {
-        api::save_bridge_settings(enabled, allowed)?;
+        save()?;
     }
     let withdrawn = chat::interaction::withdraw_bridge_turns(api::bridge_settings());
     if !enabled {
@@ -169,13 +181,36 @@ where
     count.fetch_add(1, Ordering::Relaxed);
     let _connected = Connected(count);
     send(&mut writer, &Frame::Result { id: request.id, result: json!({"authenticated": true}) }).await?;
+    let mut uploads = received::Uploads::default();
     while let Some(line) = timeout(TURN_TIMEOUT, wire::read(&mut reader)).await?? {
         let request: Request = wire::parse(&line)?;
         if !valid_request_id(&request.id) || request.method.len() > 64 {
             send(&mut writer, &Frame::Error { id: String::new(), error: invalid("Invalid request id or method.") }).await?;
             continue;
         }
-        writer = dispatch(request, writer).await?;
+        if request.method == "file_add" {
+            let frame = match uploads.add(&request.params) {
+                Ok(result) => Frame::Result { id: request.id, result },
+                Err(error) => Frame::Error { id: request.id, error },
+            };
+            send(&mut writer, &frame).await?;
+            continue;
+        }
+        let sending = request.method == "chat_send";
+        if sending && !uploads.owns(&request.params) {
+            send(&mut writer, &Frame::Error { id: request.id, error: invalid("Attach files on this connection first.") }).await?;
+            continue;
+        }
+        if request.method == "chat_send" && request.params["app"].is_string() {
+            // Control requests use a second connection. A closed pipe cancels this request,
+            // even before a folder, sign-in or queue acknowledgement reaches the client.
+            tokio::select! {
+                biased;
+                _ = tokio::io::AsyncBufReadExt::fill_buf(&mut reader) => return Ok(()),
+                result = dispatch(request, writer) => writer = result?,
+            }
+        } else { writer = dispatch(request, writer).await?; }
+        if sending { uploads = received::Uploads::default(); }
     }
     Ok(())
 }
@@ -206,20 +241,25 @@ fn field<'a>(params: &'a Value, key: &str) -> Result<&'a str, Error> {
 fn registered<'a>(projects: &'a [store::Project], requested: &str) -> Result<&'a store::Project, Error> {
     let direct = projects.iter().find(|project| project.id == requested);
     let project = direct.or_else(|| {
-        let path = Path::new(requested);
-        use std::path::{Component, Prefix};
-        let local_drive = matches!(path.components().next(), Some(Component::Prefix(prefix))
-            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
-        if !local_drive || !path.is_absolute()
-            || path.components().any(|part| part == std::path::Component::ParentDir)
-            || crate::files::check_folder_links(path).is_err()
-        { return None; }
-        let canonical = path.canonicalize().ok()?;
-        crate::tools::check_project_root(&canonical).ok()?;
-        let identity = crate::browse::display_path(&canonical);
+        let identity = plain_folder(requested)?;
         projects.iter().find(|project| project.path == identity)
     });
     project.ok_or_else(|| Error::new("unknown_project", "Choose a registered Progravity project."))
+}
+
+/// A folder on this computer named by its own path, as the store keeps it: no way through a link, a network share or `..`.
+pub(crate) fn plain_folder(requested: &str) -> Option<String> {
+    let path = Path::new(requested);
+    use std::path::{Component, Prefix};
+    let local_drive = matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    if !local_drive || !path.is_absolute()
+        || path.components().any(|part| part == std::path::Component::ParentDir)
+        || crate::files::check_folder_links(path).is_err()
+    { return None; }
+    let canonical = path.canonicalize().ok()?;
+    crate::tools::check_project_root(&canonical).ok()?;
+    Some(crate::browse::display_path(&canonical))
 }
 
 fn chat_details(id: &str) -> Result<store::Chat, Error> {
@@ -240,6 +280,16 @@ fn scrub(text: &str, root: &Path, limit: usize) -> String {
     }).collect()
 }
 
+/// The texts inside a call's arguments or a question, each hidden on its own so that the shape stays.
+fn scrub_value(value: &Value, root: &Path, limit: usize) -> Value {
+    match value {
+        Value::String(text) => json!(scrub(text, root, limit)),
+        Value::Array(items) => items.iter().take(200).map(|item| scrub_value(item, root, limit)).collect(),
+        Value::Object(fields) => fields.iter().map(|(key, item)| (key.clone(), scrub_value(item, root, limit))).collect::<serde_json::Map<_, _>>().into(),
+        other => other.clone(),
+    }
+}
+
 fn safe_title(title: &str) -> String { scrub(title, Path::new(""), 640) }
 
 fn summary(chat: &Value) -> Value {
@@ -253,17 +303,28 @@ fn bridge_models() -> Value {
         let label = mode["label"].as_str().or_else(|| mode["mode"].as_str())?;
         let levels: Vec<_> = mode["levels"].as_array().into_iter().flatten().take(16)
             .filter_map(|level| level.as_str().or_else(|| level["label"].as_str()).map(safe_title)).collect();
-        Some(json!({"label": safe_title(label), "levels": levels}))
+        // What Gemini has chosen now, for a program that shows a choice before the first message.
+        let level = mode["levels"].as_array().into_iter().flatten().find(|level| level["on"] == true).and_then(|level| level["label"].as_str()).map(safe_title);
+        Some(json!({"label": safe_title(label), "levels": levels, "on": mode["on"] == true, "level": level}))
     }).collect::<Vec<_>>();
-    json!({"modes": modes})
+    json!({"modes": modes, "full_access": api::bridge_settings().1})
 }
 
 fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, Error> {
     match method {
         "status" => Ok(json!({"connection": crate::connect::current(), "account": app.map(|app| safe_title(&crate::accounts::active_label(app))),
             "models": bridge_models()})),
-        "models_list" => Ok(bridge_models()),
-        "projects_list" => Ok(json!(store::projects().iter().take(500).map(|p| json!({"id": p.id, "name": safe_title(&p.name)})).collect::<Vec<_>>())),
+        "models_list" => {
+            let mut menu = bridge_models();
+            menu["waits_for_user"] = json!(app.and_then(crate::startup::trouble).is_some_and(|(_, user)| user));
+            Ok(menu)
+        }
+        // The folders only for a program that shows chats by folder, not for another model that lists projects.
+        "projects_list" => Ok(json!(store::projects().iter().take(500).map(|p| {
+            let mut project = json!({"id": p.id, "name": safe_title(&p.name)});
+            if params["paths"] == true { project["path"] = json!(p.path); }
+            project
+        }).collect::<Vec<_>>())),
         "project_resolve" => Ok(json!({"id": registered(&store::projects(), field(&params, "project")?)?.id})),
         "chats_list" => {
             let projects = store::projects();
@@ -272,19 +333,25 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
         }
         "chat_get" => {
             let chat = chat_details(field(&params, "chat")?)?;
+            if let Some(cwd) = params.get("cwd") {
+                if registered(&store::projects(), cwd.as_str().unwrap_or_default())?.id != chat.project || chat.worktree.is_some() {
+                    return Err(invalid("Open this session in its own project folder."));
+                }
+            }
             let project = store::workspace_project(&chat.project, Some(&chat.id)).map_err(|_| Error::new("unknown_project", "The chat's project is unavailable."))?;
             let root = Path::new(&project.path);
-            let messages = chat.messages.iter().rev().take(40).map(|message| {
-                let reply = crate::tokens::reply_text(&message.blocks);
+            // Older ones page by page: `before` is the first message a program has.
+            let end = params["before"].as_str().and_then(|id| chat.messages.iter().position(|m| m.id == id)).unwrap_or(chat.messages.len());
+            let messages = chat.messages[..end].iter().rev().take(40).map(|message| {
+                let reply = crate::agents::blocks_markdown(&message.blocks);
                 let text = if message.role == "gemini" { &reply } else { &message.text };
                 json!({"id": message.id, "role": message.role, "time": message.time, "text": scrub(text, root, 8192)})
             }).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>();
-            Ok(json!({"chat": summary(&chat.summary()), "messages": messages}))
+            Ok(json!({"chat": summary(&chat.summary()), "messages": messages, "more": end > 40, "mode": chat.permission, "choice": chat.turn_choice, "context": context(&chat)}))
         }
         "chat_stop" => {
             let chat = chat_details(field(&params, "chat")?)?;
-            let turn = params["turn"].as_u64();
-            chat::stop_bridge_turn(&chat.id, turn, params["queued"].as_str()).map_err(|_| busy("That turn is no longer active."))?;
+            chat::stop_bridge_turn(&chat.id, field(&params, "task")?).map_err(|_| busy("That turn is no longer active."))?;
             Ok(json!({}))
         }
         "chat_approve" => {
@@ -293,15 +360,145 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
             let p: Approval = parameters(params)?;
             let chat = chat_details(&p.chat)?;
             let app = app.ok_or_else(|| Error::new("disabled", UNAVAILABLE))?;
+            let ask = chat::open_asks(&chat.id).into_iter().find(|open| open["ask"]["id"] == p.id)
+                .ok_or_else(|| Error::new("gone", "That question is no longer open."))?;
+            // A no is always welcome.
+            if p.allow {
+                let root = crate::files::workspace_root(&chat.project, Some(&chat.id)).map_err(|_| invalid("The project folder changed."))?;
+                let args = &ask["ask"]["args"];
+                if !connected::may_answer(&chat.id, ask["ask"]["tool"].as_str().unwrap_or_default()) || scrub_value(args, &root, 64 * 1024) != *args {
+                    return Err(Error::new("ask_here", "Approve this in Progravity."));
+                }
+            }
             chat::approve_from(app, Some(&chat.id), p.id, p.allow, p.reason.as_deref(), false).map_err(|_| invalid("That approval or reason is invalid."))?;
             Ok(json!({}))
+        }
+        "chat_answer" => {
+            #[derive(Deserialize)]
+            struct Answers { chat: String, request: String, answers: Vec<chat::interaction::Answer> }
+            let p: Answers = parameters(params)?;
+            chat::interaction::answer_question(&chat_details(&p.chat)?.id, &p.request, p.answers).map_err(|e| Error::new("gone", e))?;
+            Ok(json!({}))
+        }
+        "chat_dismiss" => {
+            chat::interaction::dismiss_request(&chat_details(field(&params, "chat")?)?.id, field(&params, "request")?).map_err(|e| Error::new("gone", e))?;
+            Ok(json!({}))
+        }
+        "chat_step" => {
+            chat::interaction::settle_step(&chat_details(field(&params, "chat")?)?.id, field(&params, "request")?, params["done"] == true).map_err(|e| Error::new("gone", e))?;
+            Ok(json!({}))
+        }
+        // Without `keep` none of them starts.
+        "chat_agents" => {
+            let keep: Option<Vec<usize>> = parameters(params["keep"].clone())?;
+            crate::agents::proposal::decide(&chat_details(field(&params, "chat")?)?.id, field(&params, "request")?, keep.as_deref()).map_err(|e| Error::new("gone", e))?;
+            Ok(json!({}))
+        }
+        "account_limit" => {
+            let app = app.ok_or_else(|| Error::new("disabled", UNAVAILABLE))?;
+            crate::accounts::answer_limit(app, params["turn"].as_u64().unwrap_or_default(), params["accept"] == true).map_err(|e| Error::new("gone", e))?;
+            Ok(json!({}))
+        }
+        "folder_answer" => {
+            if connected::answer_folder(field(&params, "id")?, params["allow"] == true) { Ok(json!({})) }
+            else { Err(Error::new("gone", "Nobody waits for that folder any more.")) }
         }
         _ => Err(invalid("Unknown local bridge method.")),
     }
 }
 
+/// How full the chat's conversation is, as the app counts it, and where it goes on from a summary.
+fn context(chat: &store::Chat) -> Value {
+    let size = api::settings().compact_at.map_or(crate::tokens::WINDOW, u64::from);
+    json!({"used": crate::tokens::conversation(chat.context_share().0), "size": size})
+}
+
+/// Files that arrive in pieces, because a frame holds 1 MiB.
+mod received {
+    use super::{Error, Value, attach, invalid, json};
+    use base64::Engine;
+    use std::{sync::Mutex, time::{Duration, Instant}};
+
+    const MOST: usize = 20 * 1024 * 1024;
+    struct Part { id: u64, name: String, bytes: Vec<u8>, at: Instant }
+
+    /// Only this pipe can finish or claim its uploads. A failed prompt or disconnect releases them.
+    #[derive(Default)]
+    pub struct Uploads { partial: Vec<u64>, ready: Vec<String> }
+    impl Uploads {
+        pub fn owns(&self, params: &Value) -> bool {
+            params["files"].as_array().into_iter().flatten().all(|v| self.ready.iter().any(|id| v == id))
+        }
+
+        pub fn add(&mut self, params: &Value) -> Result<Value, Error> {
+            if !crate::api::bridge_settings().0 { return Err(Error::new("disabled", super::UNAVAILABLE)); }
+            let file = params["file"].as_u64();
+            if file.is_some_and(|id| !self.partial.contains(&id)) { return Err(invalid("That file belongs to another connection.")); }
+            let result = add(super::field(params, "name")?, file, params["data"].as_str().unwrap_or_default(), params["last"] == true)?;
+            if let Some(id) = result["file"].as_u64().filter(|_| file.is_none()) { self.partial.push(id); }
+            if let Some(id) = result["attachment"].as_str() { self.ready.push(id.into()); }
+            Ok(result)
+        }
+    }
+    impl Drop for Uploads {
+        fn drop(&mut self) {
+            PARTS.lock().unwrap().1.retain(|p| !self.partial.contains(&p.id));
+            for id in &self.ready { attach::drop_received(id); }
+        }
+    }
+    static PARTS: Mutex<(u64, Vec<Part>)> = Mutex::new((0, Vec::new()));
+
+    /// The next piece in base64. The first one opens the file, the last one gives the id for the message.
+    pub fn add(name: &str, file: Option<u64>, data: &str, last: bool) -> Result<Value, Error> {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|_| invalid("The file's data is not base64."))?;
+        let mut parts = PARTS.lock().unwrap();
+        let (next, open) = &mut *parts;
+        open.retain(|p| p.at.elapsed() < Duration::from_secs(60));
+        let at = match file {
+            Some(id) => open.iter().position(|p| p.id == id).ok_or_else(|| invalid("That file is no longer being sent."))?,
+            None if open.len() >= 8 => return Err(Error::new("busy", "Too many files are being sent at once.")),
+            None => {
+                *next += 1;
+                open.push(Part { id: *next, name: name.chars().take(200).collect(), bytes: vec![], at: Instant::now() });
+                open.len() - 1
+            }
+        };
+        if open[at].bytes.len() + bytes.len() > MOST { open.remove(at); return Err(invalid("A file may have up to 20 MB.")); }
+        open[at].bytes.extend(bytes);
+        open[at].at = Instant::now();
+        if !last { return Ok(json!({"file": open[at].id})); }
+        let part = open.remove(at);
+        drop(parts);
+        attach::received(&part.name, &part.bytes).map(|id| json!({"attachment": id})).map_err(|e| invalid(&e))
+    }
+
+    #[test]
+    fn a_file_in_pieces_is_bounded_and_belongs_together() {
+        let first = add("a.png", None, "aGVs", false).unwrap()["file"].as_u64();
+        assert!(add("a.png", first, "no base64!", false).is_err());
+        assert!(add("a.png", Some(u64::MAX), "bG8=", true).is_err());
+        let parts = PARTS.lock().unwrap();
+        assert_eq!(parts.1.iter().find(|p| Some(p.id) == first).unwrap().bytes, b"hel");
+    }
+}
+
 #[derive(Deserialize)]
-struct TurnInput { project: String, chat: Option<String>, prompt: String, mode: Option<chat::Permission>, model: Option<String>, level: Option<String> }
+struct TurnInput {
+    project: String, chat: Option<String>, prompt: String, mode: Option<chat::Permission>, model: Option<String>, level: Option<String>,
+    /// The app a person works in, when the program speaks for one (`progravity-cli acp`). Its request stays open
+    /// until the task is over: through questions that wait for the user, and replies that go on by themselves.
+    #[serde(default)]
+    app: Option<String>,
+    /// The id that a new chat gets, because the app already calls it by that.
+    #[serde(default)]
+    new_chat: Option<String>,
+    /// From `file_add`.
+    #[serde(default)]
+    files: Vec<String>,
+    /// Tools that the app offers, as MCP servers.
+    #[serde(default)]
+    tools: std::collections::BTreeMap<String, Value>,
+}
 
 fn permission(requested: Option<chat::Permission>, allow_full_access: bool) -> Result<chat::Permission, Error> {
     let requested = requested.unwrap_or(chat::Permission::Plan);
@@ -317,6 +514,13 @@ async fn handle(app: AppHandle, request: Request, mut writer: Writer) -> io::Res
         Err(Error::new("disabled", UNAVAILABLE))
     } else if request.method == "chat_send" {
         stream_request(&app, &request.id, request.params, full_access, &mut writer).await
+    } else if matches!(request.method.as_str(), "chat_approve" | "chat_answer" | "chat_dismiss" | "chat_mode" | "chat_step" | "chat_agents" | "chat_plan" | "account_limit" | "chat_stop")
+        && !owns_task(&request.method, &request.params) {
+        Err(Error::new("gone", "That request no longer owns this chat."))
+    } else if request.method == "chat_mode" {
+        change_mode(request.params, full_access).await
+    } else if request.method == "chat_plan" {
+        decide_plan(request.params, full_access).await
     } else {
         call(Some(&app), &request.method, request.params)
     };
@@ -328,7 +532,42 @@ async fn handle(app: AppHandle, request: Request, mut writer: Writer) -> io::Res
     Ok(writer)
 }
 
-const EVENTS: [&str; 6] = ["chat-started", "chat", "chat-tool", "chat-approval", "chat-input", "chat-withdrawn"];
+/// Replies travel over a second pipe. Only the original stream received this queue id.
+fn owns_task(method: &str, params: &Value) -> bool {
+    let Some(chat) = params["chat"].as_str() else { return false };
+    let Some(task) = params["task"].as_str() else { return false };
+    if !connected::owns(chat, task) { return false; }
+    let turn = connected::turn(chat);
+    match method {
+        "chat_stop" => true,
+        "account_limit" => turn.is_some() && turn == params["turn"].as_u64(),
+        "chat_mode" => connected::has(chat),
+        _ => turn.is_some() && (method == "chat_approve" || connected::has(chat)),
+    }
+}
+
+fn permission_allowed(mode: chat::Permission) -> Result<(), Error> {
+    let (enabled, full) = api::bridge_settings();
+    if !enabled { return Err(Error::new("disabled", UNAVAILABLE)); }
+    permission(Some(mode), full).map(|_| ())
+}
+
+async fn change_mode(params: Value, full_access: bool) -> Result<Value, Error> {
+    let mode = permission(Some(parameters(params["mode"].clone())?), full_access)?;
+    chat::bridge_mode(field(&params, "chat")?, field(&params, "task")?, mode).await.map_err(|e| invalid(&e))?;
+    Ok(json!({}))
+}
+
+async fn decide_plan(params: Value, full_access: bool) -> Result<Value, Error> {
+    #[derive(Deserialize)]
+    struct Plan { chat: String, request: String, mode: Option<chat::Permission>, feedback: Option<String> }
+    let p: Plan = parameters(params)?;
+    let mode = p.mode.map(|mode| permission(Some(mode), full_access)).transpose()?;
+    chat::interaction::decide_plan(&chat_details(&p.chat)?.id, &p.request, mode, p.feedback, None).await.map_err(|e| Error::new("gone", e))?;
+    Ok(json!({}))
+}
+
+const EVENTS: [&str; 9] = ["chat-started", "chat", "chat-tool", "chat-approval", "chat-input", "chat-withdrawn", "chat-tool-updated", "agent", "account-limit"];
 
 struct Stream {
     app: AppHandle,
@@ -339,7 +578,7 @@ struct Stream {
 
 impl Stream {
     fn new(app: &AppHandle, chat: &str) -> Self {
-        let (sender, events) = mpsc::channel(32);
+        let (sender, events) = mpsc::channel(256);
         let lost = Arc::new(tokio::sync::Notify::new());
         let listener_ids = EVENTS.into_iter().map(|name| {
             let sender = sender.clone();
@@ -348,14 +587,15 @@ impl Stream {
             app.listen_any(name, move |event| {
                 if event.payload().len() > wire::MAX_FRAME {
                     #[derive(Deserialize)]
-                    struct Target<'a> { chat: &'a str }
-                    if serde_json::from_str::<Target>(event.payload()).is_ok_and(|t| t.chat == chat) {
+                    struct Target<'a> { #[serde(borrow)] chat: Option<&'a str> }
+                    if serde_json::from_str::<Target>(event.payload()).is_ok_and(|t| t.chat == Some(chat.as_str())) {
                         lost.notify_one();
                     }
                     return;
                 }
                 if let Ok(payload) = serde_json::from_str::<Value>(event.payload()) {
-                    if payload["chat"].as_str() == Some(&chat) && sender.try_send((name, payload)).is_err() {
+                    let of = if name == "agent" { &payload["parent"] } else { &payload["chat"] };
+                    if of.as_str() == Some(&chat) && sender.try_send((name, payload)).is_err() {
                         lost.notify_one();
                     }
                 }
@@ -371,112 +611,352 @@ impl Drop for Stream {
     }
 }
 
-async fn stream_request(app: &AppHandle, id: &str, params: Value, full_access: bool, writer: &mut Writer) -> Result<Value, Error> {
-    let input: TurnInput = parameters(params)?;
-    let permission = permission(input.mode, full_access)?;
-    let projects = store::projects();
-    let project = registered(&projects, &input.project)?;
-    if input.prompt.trim().is_empty() { return Err(invalid("Provide a non-empty prompt.")); }
-    chat::interaction::check_queued_text(&input.prompt).map_err(|_| invalid("Media prompts require confirmation in the desktop composer."))?;
-    let root = crate::files::workspace_root(&project.id, input.chat.as_deref())
-        .map_err(|_| invalid("Choose an available project and chat."))?;
-    let turn = chat::NewTurn { chat: input.chat, project: project.id.clone(), text: input.prompt, files: vec![], media: vec![],
-        mode: input.model, level: input.level, permission, worker: None, confirmed_media: None, resend: None };
-    let (state, mut stream) = chat::enqueue_background(app, turn, None, None, chat::interaction::BackgroundOrigin::Bridge, |state| {
-        let chat = state["chat"].as_str().ok_or("The queued chat is unavailable.")?;
-        Ok((state.clone(), Stream::new(app, chat)))
-    })
-        .map_err(|message| Error::new("busy", scrub(&message, &root, 512)))?;
-    let chat = state["chat"].as_str().ok_or_else(|| invalid("The queued chat is unavailable."))?;
-    let queued = state["queued"].as_str().ok_or_else(|| invalid("The queued item is unavailable."))?;
-    send_event(writer, id, "queued", state.clone()).await?;
-    match timeout(TURN_TIMEOUT, stream_turn(&mut stream, writer, id, chat, queued, &root)).await {
-        Ok(result) => result,
-        Err(_) => Err(busy("The turn did not finish before the local bridge deadline.")),
-    }
-}
-
 async fn send_event(writer: &mut Writer, id: &str, event: &str, data: Value) -> Result<(), Error> {
     send(writer, &Frame::Event { id: id.into(), event: event.into(), data }).await
         .map_err(|_| Error::new("internal", "Could not send the local bridge event."))
 }
 
-async fn stream_turn(stream: &mut Stream, writer: &mut Writer, id: &str, chat: &str, queued: &str, root: &Path) -> Result<Value, Error> {
-    let mut active = None;
-    let mut reply = String::new();
-    let mut last_text = String::new();
+/// Asks the user in their app whether it may work in a new folder. The question goes away with the app.
+async fn folder(path: &str, id: &str, writer: &mut Writer) -> Result<store::Project, Error> {
+    let mut ask = connected::FolderAsk::new();
+    send_event(writer, id, "folder", json!({"id": ask.id, "path": path})).await?;
+    let mut beat = tokio::time::interval(BEAT);
     loop {
-        let (event, payload) = tokio::select! {
+        tokio::select! {
             biased;
-            _ = stream.lost.notified() => return Err(Error::new("internal", "Chat events were lost. The turn may still be running. Check the chat before retrying.")),
-            event = stream.events.recv() => event.ok_or_else(|| busy("The chat stream closed."))?,
-        };
-        if payload["chat"].as_str() != Some(chat) { continue; }
-        let turn = payload["turn"].as_u64();
-        if event == "chat-started" && payload["id"].as_str() == Some(queued) {
-            active = turn;
-            reply = payload["reply"].as_str().unwrap_or_default().to_owned();
-            send_event(writer, id, "started", json!({"chat":chat, "turn":turn, "reply":reply,
-                "mode":payload["permission"], "model":payload["mode"], "level":payload["level"]})).await?;
-            continue;
-        }
-        if event == "chat-withdrawn" {
-            if active.is_none() && payload["id"].as_str() == Some(queued) {
-                return Err(busy("The queued turn was removed before it started."));
+            allowed = &mut ask.answer => {
+                if allowed != Ok(true) { return Err(Error::new("folder", "You did not allow this folder, so Gemini did not start.")); }
+                if plain_folder(path).as_deref() != Some(path) { return Err(invalid("The folder changed while you were asked.")); }
+                return connected::add_folder(path).map_err(|e| Error::new("folder", e));
             }
-            continue;
+            _ = beat.tick() => send_event(writer, id, "beat", Value::Null).await?,
         }
-        if event == "chat-input" {
-            let input = &payload["input"];
-            if active.is_none() && input["paused"].as_str().is_some() {
-                return Err(busy("The chat queue paused before the turn started."));
+    }
+}
+
+/// Waits until Gemini can take a message: Progravity may have started just now for this app. Only the user can sign
+/// in or finish the setup, and only in this window, so it opens for that and the message goes on afterwards.
+async fn gemini(app: &AppHandle, model: bool, id: &str, writer: &mut Writer) -> Result<(), Error> {
+    let mut opened = false;
+    // The queue waits for the connection. Without a model nothing goes into it.
+    while crate::connect::current() != "connected" || !model && chat::models()["modes"].as_array().is_none_or(Vec::is_empty) || crate::startup::trouble(app).is_some_and(|(_, user)| user) {
+        let waits = chat::interaction::waits_for(app, "");
+        opened = open_window(app, &waits, opened);
+        send_event(writer, id, "beat", json!({"waits":waits})).await?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    Ok(())
+}
+
+/// Shows Progravity once for what only the user can do there.
+fn open_window(app: &AppHandle, waits: &Value, opened: bool) -> bool {
+    if opened || waits["user"] != true { return opened; }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || crate::show_main(&handle));
+    true
+}
+
+async fn stream_request(app: &AppHandle, id: &str, params: Value, full_access: bool, writer: &mut Writer) -> Result<Value, Error> {
+    let input: TurnInput = parameters(params)?;
+    let permission = permission(input.mode, full_access)?;
+    if input.prompt.trim().is_empty() && input.files.is_empty() { return Err(invalid("Provide a non-empty prompt.")); }
+    chat::interaction::check_queued_text(&input.prompt).map_err(|_| invalid("Gemini makes pictures, videos, music and deep research only from Progravity's own window."))?;
+    let name = input.app.as_deref().map(connected::app_name);
+    let known = registered(&store::projects(), &input.project).cloned();
+    if input.chat.is_some() && known.is_err() { return Err(invalid("Open this session in its own project folder.")); }
+    let project = match (known, &name) {
+        (Err(error), Some(_)) if error.code == "unknown_project" => match connected::known_folder(&input.project) {
+            Err(Some(why)) => return Err(Error::new("folder", why)),
+            Ok(project) => project,
+            Err(None) => {
+                let path = plain_folder(&input.project).ok_or_else(|| invalid("Open this folder by its own local path."))?;
+                folder(&path, id, writer).await?
             }
-            if active.is_some() {
-                let request = &input["request"];
-                if let Some(kind @ ("question" | "plan")) = request["kind"].as_str() {
-                    let preview = scrub(&request.to_string(), root, 8192);
-                    send_event(writer, id, kind, json!({"chat":chat, "turn":active, "preview": preview})).await?;
+        },
+        (known, _) => known?,
+    };
+    if let Some(chat) = &input.chat {
+        let c = chat_details(chat)?;
+        if c.project != project.id || c.archived || c.harness_run.is_some() || name.is_some() && c.worktree.is_some() {
+            return Err(invalid("Choose an open chat in its own project folder."));
+        }
+    }
+    let root = crate::files::workspace_root(&project.id, input.chat.as_deref())
+        .map_err(|_| invalid("Choose an available project and chat."))?;
+    if name.is_some() {
+        gemini(app, input.model.is_some(), id, writer).await?;
+        chat::clear_way(app, input.chat.as_deref()).map_err(|e| busy(&e))?;
+    }
+    permission_allowed(permission)?;
+    let turn = chat::NewTurn { chat: input.chat, project: project.id.clone(), text: input.prompt, files: input.files, media: vec![],
+        mode: input.model, level: input.level, permission, worker: None, confirmed_media: None, resend: None };
+    let (mut state, mut stream, mut showing) = chat::enqueue_background(app, turn, None, input.new_chat.as_deref(), None, chat::interaction::BackgroundOrigin::Bridge, |state| {
+        let chat = state["chat"].as_str().ok_or("The queued chat is unavailable.")?;
+        let queued = state["queued"].as_str().ok_or("The queued item is unavailable.")?;
+        if let Some(name) = &name { connected::sent_from(chat, name); } else { connected::sent_here(chat); }
+        Ok((state.clone(), Stream::new(app, chat), connected::Showing::chat(chat, queued, input.tools)))
+    })
+        .map_err(|message| Error::new("busy", scrub(&message, &root, 512)))?;
+    showing.cancel_on_drop = name.is_some();
+    let chat = state["chat"].as_str().ok_or_else(|| invalid("The queued chat is unavailable."))?.to_owned();
+    let queued = state["queued"].as_str().ok_or_else(|| invalid("The queued item is unavailable."))?.to_owned();
+    if name.is_some() { state["root"] = json!(crate::browse::display_path(&root)); }
+    send_event(writer, id, "queued", state).await?;
+    let mut turn = Turn { id, chat: &chat, root: &root, stays: name.is_some(), app, opened: false,
+        active: None, reply: String::new(), text: String::new(), asks: Default::default(), request: None };
+    // A person who is asked something may be away for longer than any deadline.
+    if name.is_some() {
+        let result = turn.follow(&mut stream, writer, &queued).await;
+        showing.cancel_on_drop = result.as_ref().is_err_and(|e| e.code == "internal");
+        return result;
+    }
+    match timeout(TURN_TIMEOUT, turn.follow(&mut stream, writer, &queued)).await {
+        Ok(result) => result,
+        Err(_) => Err(busy("The turn did not finish before the local bridge deadline.")),
+    }
+}
+
+/// One request of a program, from its message to the end of the reply. For another app (`stays`), to the end of the
+/// task: a question that waits for the user and a reply that follows by itself belong to it.
+struct Turn<'a> {
+    id: &'a str,
+    chat: &'a str,
+    root: &'a Path,
+    stays: bool,
+    app: &'a AppHandle,
+    /// Progravity's window was shown for something that only the user can do there.
+    opened: bool,
+    active: Option<u64>,
+    reply: String,
+    text: String,
+    /// The approvals that are open, by the place each has in the app (a turn, or a step that waits longer).
+    asks: std::collections::BTreeMap<u64, u64>,
+    /// The question or plan that is open.
+    request: Option<String>,
+}
+
+/// So long an app's request stays open for a command that Gemini left running. Its end reaches the chat later as well.
+const BACKGROUND: Duration = Duration::from_secs(10 * 60);
+
+impl Turn<'_> {
+    async fn event(&self, writer: &mut Writer, event: &str, mut data: Value) -> Result<(), Error> {
+        data["chat"] = json!(self.chat);
+        data["turn"] = json!(self.active);
+        send_event(writer, self.id, event, data).await
+    }
+
+    async fn follow(&mut self, stream: &mut Stream, writer: &mut Writer, queued: &str) -> Result<Value, Error> {
+        // The reply that ended while its task did not, since when, and how often nothing more was in sight.
+        let mut ended: Option<(Value, tokio::time::Instant, u8)> = None;
+        let mut beat = tokio::time::interval(if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(1) });
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut said = tokio::time::Instant::now();
+        loop {
+            let (event, payload) = tokio::select! {
+                biased;
+                _ = stream.lost.notified() => return Err(Error::new("internal", "Chat events were lost. The turn may still be running. Check the chat before retrying.")),
+                event = stream.events.recv() => event.ok_or_else(|| busy("The chat stream closed."))?,
+                _ = beat.tick(), if self.stays => {
+                    if said.elapsed() >= BEAT {
+                        said = tokio::time::Instant::now();
+                        let waits = if self.active.is_none() { chat::interaction::waits_for(self.app, self.chat) } else { Value::Null };
+                        self.opened = open_window(self.app, &waits, self.opened);
+                        send_event(writer, self.id, "beat", json!({"waits":scrub_value(&waits, self.root, 200)})).await?;
+                    }
+                    let Some((result, since, quiet)) = &mut ended else { continue };
+                    *quiet = if self.goes_on(since.elapsed() < BACKGROUND) { 0 } else { *quiet + 1 };
+                    if *quiet < 3 { continue; }
+                    let result = std::mem::take(result);
+                    return self.done(writer, result).await;
                 }
-            }
-            continue;
-        }
-        if active.is_none() || turn != active { continue; }
-        match event {
-            "chat" => {
-                let done = payload["done"].as_bool().unwrap_or(false);
-                let saved = done.then(|| store::chat(chat).and_then(|c| c.messages.into_iter().find(|m| m.id == reply))).flatten();
-                let blocks = saved.as_ref().map_or(&payload["blocks"], |message| &message.blocks);
-                let text = scrub(&crate::tokens::reply_text(blocks), root, 128 * 1024);
-                if !text.is_empty() && last_text != text {
-                    last_text = text;
-                    send_event(writer, id, "text", json!({"chat":chat, "turn":turn, "text":last_text})).await?;
+            };
+            let turn = payload["turn"].as_u64();
+            match event {
+                "chat-started" => {
+                    let ours = payload["id"].as_str() == Some(queued);
+                    if !ours {
+                        let Some((result, ..)) = ended.take() else { continue };
+                        // The user wrote in Progravity: that is a task of its own.
+                        if payload["wake"] != true && payload["answer"] != true { return self.done(writer, result).await; }
+                    }
+                    self.active = turn;
+                    self.reply = payload["reply"].as_str().unwrap_or_default().to_owned();
+                    self.text.clear();
+                    self.event(writer, "started", json!({"reply":self.reply, "wake":!ours,
+                        "mode":payload["permission"], "model":payload["mode"], "level":payload["level"]})).await?;
                 }
-                if done {
-                    if let Some(error) = saved.as_ref().and_then(|m| m.error.as_deref()) {
-                        let message = scrub(error, root, 1024);
-                        send_event(writer, id, "error", json!({"chat":chat, "turn":turn, "message":message})).await?;
-                        return Err(Error::new("internal", message));
+                "chat-withdrawn" if self.active.is_none() && payload["id"].as_str() == Some(queued) => {
+                    return Err(busy("The queued turn was removed before it started."));
+                }
+                "chat-input" => {
+                    let input = &payload["input"];
+                    if self.active.is_none() && input["paused"].as_str().is_some() {
+                        // Left there, it would go out later with nobody waiting for it.
+                        if self.stays { let _ = chat::stop_bridge_turn(self.chat, queued); }
+                        return Err(busy("Progravity's queue is paused. Press Continue there, then send this again."));
+                    }
+                    // A step for the user has a place of its own there.
+                    if self.active.is_some() { self.request(writer, if input["request"].is_null() { &input["step_request"] } else { &input["request"] }).await?; }
+                }
+                "chat-approval" if self.active.is_some() && (payload["detached"] == true || turn == self.active) => {
+                    self.approval(writer, turn.unwrap_or_default(), &payload["ask"]).await?;
+                }
+                "agent" if self.stays && self.active.is_some() => {
+                    let agent = &payload["agent"];
+                    self.event(writer, "agent", json!({"handle":agent["handle"], "name":scrub_value(&agent["name"], self.root, 200), "status":agent["status"],
+                        "task":scrub_value(&agent["task"], self.root, 400), "steps":agent["steps"]})).await?;
+                }
+                "account-limit" if self.stays && self.active.is_some() && payload["automatic"] != true => {
+                    self.event(writer, "account", json!({"from":safe_title(payload["fromLabel"].as_str().unwrap_or_default()), "to":safe_title(payload["toLabel"].as_str().unwrap_or_default()), "reset":payload["reset"]})).await?;
+                }
+                // A step that waited for the user has run, or was refused.
+                "chat-tool-updated" if self.active.is_some() => self.tool(writer, &payload["tool"]).await?,
+                "chat-tool" if self.active.is_some() && turn == self.active => self.tool(writer, &payload["tool"]).await?,
+                "chat" if self.active.is_some() && turn == self.active => {
+                    let done = payload["done"].as_bool().unwrap_or(false);
+                    let saved = done.then(|| store::chat(self.chat).and_then(|c| c.messages.into_iter().find(|m| m.id == self.reply))).flatten();
+                    let blocks = saved.as_ref().map_or(&payload["blocks"], |message| &message.blocks);
+                    // Without the line end: a program compares it with what it has, and it moves as the text grows.
+                    let text = scrub(&crate::agents::blocks_markdown(blocks), self.root, 128 * 1024).trim_end().to_owned();
+                    if !text.is_empty() && self.text != text {
+                        self.text = text;
+                        self.event(writer, "text", json!({"text":self.text})).await?;
+                    }
+                    if !done { continue; }
+                    let follows = self.stays && payload["goes_on"] == true;
+                    if let Some(error) = saved.as_ref().and_then(|m| m.error.as_deref()).filter(|_| !follows) {
+                        return Err(self.failed(writer, error).await?);
                     }
                     if saved.is_none() { return Err(Error::new("internal", "The reply could not be loaded.")); }
-                    let result = json!({"chat":chat, "turn":turn, "reply":reply, "text":last_text});
-                    send_event(writer, id, "done", result.clone()).await?;
-                    return Ok(result);
+                    let result = json!({"chat":self.chat, "turn":turn, "reply":self.reply, "text":self.text});
+                    if follows || self.stays && self.goes_on(true) { ended = Some((result, tokio::time::Instant::now(), 0)); }
+                    else { return self.done(writer, result).await; }
                 }
+                _ => {}
             }
-            "chat-tool" => {
-                let tool = &payload["tool"];
-                send_event(writer, id, "tool", json!({"chat":chat, "turn":turn,
-                    "name":safe_title(tool["name"].as_str().unwrap_or("tool")), "ok":tool["ok"].as_bool()})).await?;
-            }
-            "chat-approval" => {
-                let ask = &payload["ask"];
-                let ask = ask["id"].as_u64().map(|ask_id| json!({"id":ask_id,
-                    "tool":safe_title(ask["tool"].as_str().unwrap_or("tool")),
-                    "args_preview":scrub(&ask["args"].to_string(), root, 4096), "left_ms":ask["left_ms"].as_u64()}));
-                send_event(writer, id, "approval", json!({"chat":chat, "turn":turn, "ask":ask})).await?;
-            }
-            _ => {}
         }
+    }
+
+    /// More of this task comes: the user is asked, or news of it starts the next reply. `patient`: also when Gemini
+    /// only left a command running.
+    fn goes_on(&self, patient: bool) -> bool {
+        chat::late::unfinished(self.chat) || store::chat(self.chat).is_some_and(|c| c.input.waits() || c.input.answered())
+            || chat::wake::follows(self.chat, patient) || chat::at_work(self.chat)
+    }
+
+    async fn done(&self, writer: &mut Writer, mut result: Value) -> Result<Value, Error> {
+        if let Some(chat) = store::chat(self.chat).filter(|_| self.stays) {
+            result["title"] = json!(safe_title(&chat.title));
+            result["context"] = context(&chat);
+        }
+        self.event(writer, "done", result.clone()).await?;
+        Ok(result)
+    }
+
+    async fn failed(&self, writer: &mut Writer, error: &str) -> Result<Error, Error> {
+        let mut resets = None;
+        let (code, message) = if let Some(limit) = error.strip_prefix(chat::USAGE_LIMIT) {
+            // The app reads the time of the reset right after the reply.
+            for _ in 0..50 {
+                resets = chat::interaction::held_until();
+                if !self.stays || resets.is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            ("usage_limit", format!("Gemini usage limit: {limit}"))
+        } else if error == chat::STOPPED { ("stopped", error.to_owned()) }
+        else if self.stays && error == chat::receipt::UNCERTAIN {
+            ("internal", "The connection broke while this was sent, so Gemini may already have it. Look at what changed, then write again to go on.".to_owned())
+        } else { ("internal", error.to_owned()) };
+        let message = scrub(&message, self.root, 1024);
+        self.event(writer, "error", json!({"code":code, "message":message, "resets_at":resets})).await?;
+        Ok(Error::new(code, message))
+    }
+
+    async fn request(&mut self, writer: &mut Writer, request: &Value) -> Result<(), Error> {
+        let open = request["id"].as_str().filter(|_| request["staged"].is_null());
+        if self.request.as_deref() == open { return Ok(()); }
+        if let Some(gone) = self.request.take() { self.event(writer, "closed", json!({"request":gone})).await?; }
+        self.request = open.map(str::to_owned);
+        let Some(kind @ ("question" | "plan" | "step" | "agents")) = request["kind"].as_str().filter(|_| open.is_some()) else { return Ok(()) };
+        let shown = scrub_value(request, self.root, 32 * 1024);
+        self.event(writer, kind, json!({"preview":scrub(&request.to_string(), self.root, 8192), "request":shown["id"],
+            "questions":shown["questions"], "plan":shown["plan"], "step":shown["step"], "agents":shown["agents"]})).await
+    }
+
+    async fn approval(&mut self, writer: &mut Writer, place: u64, ask: &Value) -> Result<(), Error> {
+        let id = ask["id"].as_u64();
+        let before = self.asks.remove(&place);
+        let known = id.is_some_and(|id| before == Some(id) || self.asks.values().any(|open| *open == id));
+        if let Some(id) = id { self.asks.insert(place, id); }
+        if let Some(gone) = before.filter(|gone| !self.asks.values().any(|open| open == gone)) {
+            self.event(writer, "approval", json!({"ask":null, "id":gone})).await?;
+        }
+        let Some(id) = id.filter(|_| !known) else { return Ok(()) };
+        let tool = ask["tool"].as_str().unwrap_or("tool");
+        let diff = if self.stays && ask["worker"].is_null() {
+            crate::tools::changes::preview(self.root, tool, &ask["args"]).into_iter()
+                .map(|mut d| {
+                    for key in ["oldText", "newText"] { d[key] = scrub_value(&d[key], self.root, 256 * 1024); }
+                    d
+                }).collect::<Vec<_>>()
+        } else { vec![] };
+        let arguments = scrub_value(&ask["args"], self.root, 64 * 1024);
+        let hidden = arguments != ask["args"];
+        let ask = json!({"id":id, "diff":diff, "tool":safe_title(tool), "args_preview":scrub(&ask["args"].to_string(), self.root, 4096),
+            "args":arguments, "left_ms":ask["left_ms"].as_u64(), "worker":ask["worker"],
+            "here":hidden || !connected::may_answer(self.chat, tool)});
+        self.event(writer, "approval", json!({"ask":ask, "id":id})).await
+    }
+
+    async fn tool(&self, writer: &mut Writer, tool: &Value) -> Result<(), Error> {
+        let part = |value: &Value| scrub_value(value, self.root, 64 * 1024);
+        self.event(writer, "tool", json!({"name":safe_title(tool["name"].as_str().unwrap_or("tool")), "ok":tool["ok"].as_bool(),
+            "args":part(&tool["args"]), "summary":part(&tool["summary"]), "detail":part(&tool["detail"]), "files":part(&tool["files"]), "waits":tool["waits"].is_string()})).await
+    }
+}
+
+/// Tests only: a program that is connected, with the whole bridge behind it.
+#[cfg(test)]
+pub(crate) struct TestClient { pipe: BufReader<tokio::net::windows::named_pipe::NamedPipeClient>, next: u64 }
+
+#[cfg(test)]
+impl TestClient {
+    pub async fn new(app: &AppHandle) -> Self {
+        let (token, sid) = ("42".repeat(32), win::current_sid().unwrap());
+        let name = format!("{}-test-{}", win::pipe_name(&sid), store::new_id());
+        let pipe = win::create_pipe(&name, &sid, true).unwrap();
+        let (app, hash) = (app.clone(), Sha256::digest(&token).into());
+        tokio::spawn(async move {
+            pipe.connect().await.unwrap();
+            let _ = serve(pipe, hash, |request, writer| handle(app.clone(), request, writer), Default::default()).await;
+        });
+        let mut client = Self { pipe: BufReader::new(win::connect_pipe(&name, &sid).unwrap()), next: 0 };
+        client.call("auth", json!({"token": token})).await.unwrap();
+        client
+    }
+
+    pub async fn send(&mut self, method: &str, params: Value) {
+        self.next += 1;
+        wire::write(self.pipe.get_mut(), &Request { id: self.next.to_string(), method: method.into(), params }).await.unwrap();
+    }
+
+    /// The next event that says something, or how the request ended (`result`, or `failed` with its code and message).
+    pub async fn next(&mut self) -> (String, Value) {
+        let due = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let line = tokio::time::timeout_at(due, wire::read(&mut self.pipe)).await.expect("nothing more came").unwrap().expect("the bridge hung up");
+            match wire::parse::<Frame>(&line).unwrap() {
+                Frame::Event { event, data, .. } if event == "beat" && data["waits"].is_null() => {}
+                Frame::Event { event, data, .. } => return (event, data),
+                Frame::Result { result, .. } => return ("result".into(), result),
+                Frame::Error { error, .. } => return ("failed".into(), json!(error)),
+            }
+        }
+    }
+
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        self.send(method, params).await;
+        match self.next().await { (kind, value) if kind == "result" => Ok(value), (_, error) => Err(error) }
     }
 }
 
@@ -490,7 +970,7 @@ mod tests {
         use tauri::Emitter;
         let app = crate::gemini::sim::app();
         let stream = Stream::new(&app, "slow");
-        for _ in 0..33 { app.emit("chat", json!({"chat":"slow"})).unwrap(); }
+        for _ in 0..257 { app.emit("chat", json!({"chat":"slow"})).unwrap(); }
         timeout(Duration::from_secs(1), stream.lost.notified()).await.unwrap();
     }
 
@@ -500,10 +980,25 @@ mod tests {
         let _store = store::TEST_STORE.lock().unwrap();
         let fixture = crate::test_dir::test_dir();
         store::load(fixture.path().join("chats.json")).unwrap();
+        assert!(!win::background_enabled(fixture.path()));
+        for enabled in [true, false] {
+            std::fs::write(fixture.path().join("settings.json"), json!({"localBridgeEnabled":enabled}).to_string()).unwrap();
+            assert_eq!(win::background_enabled(fixture.path()), enabled);
+        }
         let root = fixture.path().join("example");
         std::fs::create_dir(&root).unwrap();
         let project = store::add_project(crate::browse::display_path(&root.canonicalize().unwrap()));
         let canonical = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        let preview = |args: Value| crate::tools::changes::preview(&canonical, "edit_file", &args);
+        let shown = preview(json!({"files":[{"path":"a.txt","edits":[{"old_string":"one\ntwo","new_string":"three"}]},{"path":"new.txt","content":"hi"}]}));
+        assert_eq!((shown[0]["oldText"].as_str(), shown[0]["newText"].as_str()), (Some("one\ntwo\n"), Some("three\n")));
+        assert_eq!((&shown[1]["oldText"], shown[1]["newText"].as_str()), (&Value::Null, Some("hi")));
+        assert!(preview(json!({"path":"a.txt","old_string":"gone","new_string":"x"})).is_empty());
+        std::fs::write(root.join(".env"), "one").unwrap();
+        for path in [".env", "../settings.json", canonical.join("a.txt").to_str().unwrap()] {
+            assert!(preview(json!({"path":path,"old_string":"one","new_string":"x"})).is_empty());
+        }
         let projects = store::projects();
         assert_eq!(registered(&projects, canonical.to_str().unwrap()).unwrap().id, project.id);
         assert!(registered(&projects, root.join("..").join("example").to_str().unwrap()).is_err());
@@ -511,6 +1006,8 @@ mod tests {
         assert!(crate::shell::capture_process(std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"]).arg(&link).arg(&root)).unwrap().status.success());
         assert!(registered(&projects, link.to_str().unwrap()).is_err());
+        assert!(connected::known_folder(link.to_str().unwrap()).is_err());
+        assert!(connected::add_folder(link.to_str().unwrap()).is_err());
         std::fs::remove_dir(&link).unwrap();
         let token = "42".repeat(32);
         let hash = Sha256::digest(&token).into();

@@ -624,7 +624,7 @@ fn state(whole: &Value) -> &'static str {
 
 async fn describe(root: &Path, local: &Local, into: &str, found: &Value) -> Result<Pr, String> {
     let number = found["number"].as_u64().ok_or("GitHub's answer could not be read.")?;
-    let sha = text(&found["head"]["sha"]);
+    let sha = super::object_id(&text(&found["head"]["sha"]))?.to_owned();
     let repo = Repo::of(&format!("https://{HOST}/{into}")).ok_or("GitHub's answer could not be read.")?;
     // The list does not say whether it can be merged, nor that it was.
     let whole = get(&format!("repos/{into}/pulls/{number}")).await?;
@@ -778,7 +778,7 @@ pub async fn pr_collect(app: tauri::AppHandle, webview: tauri::Webview, project:
 async fn failures(repo: &Repo, number: u64) -> Result<String, String> {
     let full = repo.full();
     let pr = get(&format!("repos/{full}/pulls/{number}")).await?;
-    let sha = text(&pr["head"]["sha"]);
+    let sha = super::object_id(&text(&pr["head"]["sha"]))?.to_owned();
     let checks = checks_of(&full, &sha).await?;
     logs::report(&full, &sha, &checks).await.ok_or_else(|| "No check fails now. Read the pull request again.".into())
 }

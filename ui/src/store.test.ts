@@ -1476,12 +1476,12 @@ it('handles permission rules, /rewind, inline ! shell commands, hooks, MCP refre
   expect(useApp.getState().hookRuns.c[0]?.command_label).toBe('h5');
 
   // Local Agent Bridge updates both via IPC and live event.
-  const enableBridge = store.setLocalBridge(true, false);
+  const enableBridge = store.setLocalBridge({ enabled: true, allowFullAccess: false });
   expect(args.get('local_bridge_set')).toEqual({ enabled: true, allowFullAccess: false });
-  pending.local_bridge_set.resolve({ enabled: true, allow_full_access: false, running: true, pipe_name: '\\\\.\\pipe\\test', connected_clients: 0 });
+  pending.local_bridge_set.resolve({ enabled: true, allow_full_access: false, running: true, pipe_name: '\\\\.\\pipe\\test', connected_clients: 0, ask_here: false, program: null });
   expect(await enableBridge).toBeNull();
   expect(useApp.getState().bridgeStatus?.running).toBe(true);
-  listeners.get('local-bridge-changed')!({ payload: { enabled: true, allow_full_access: false, running: true, pipe_name: '\\\\.\\pipe\\test', connected_clients: 2 } });
+  listeners.get('local-bridge-changed')!({ payload: { enabled: true, allow_full_access: false, running: true, pipe_name: '\\\\.\\pipe\\test', connected_clients: 2, ask_here: false, program: null } });
   expect(useApp.getState().bridgeStatus?.connected_clients).toBe(2);
 });
 

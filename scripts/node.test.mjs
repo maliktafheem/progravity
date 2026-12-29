@@ -14,7 +14,8 @@ import {
   readConfig, releases, report, runChecks, updaterChecks, verifySignature,
 } from './updater-check.mjs';
 import { backupKey, checkKey } from './updater-key.mjs';
-import { contract, differences } from './contract.mjs';
+import { bridgeMethodDifferences, contract, differences, extraContracts, hollowStepDifferences } from './contract.mjs';
+import { buildWingetManifests, PACKAGE_ID } from './winget-manifest.mjs';
 import { checkBuilt, checkSnapshotFiles, recordBuild } from './release-source.mjs';
 
 test('release preflight accepts CRLF and paths with spaces, and refuses unsafe inputs', async t => {
@@ -1136,6 +1137,29 @@ test('hollow strips WebChannel ["c", "<SID>"] handshake frames before crossing I
   assert.ok(drained.data.includes('noop') && drained.data.includes('close'));
 });
 
+test('hollow rejects malformed WebChannel frames without forwarding raw bytes across IPC', async () => {
+  const streams = new Map();
+  const badBody = '["c","LEAKED_SID_TRUNCATED';
+  const payload = `${badBody.length}\n${badBody}`;
+  const window = { __pgHollow: { streams, ...signedIn }, ...robotCheck };
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window,
+    document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    setTimeout: soon,
+    fetch: async (url, opts) => {
+      if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+      if (opts.method === 'POST') return { status: 200 };
+      return new Response(payload);
+    },
+  });
+  assert.ok((await step('start_turn', { id: 'bad-frame-test', prompt: 'test', batchOfs01: true })).ok);
+  await new Promise(resolve => setImmediate(resolve));
+  const drained = window.__pgHollow.drain('bad-frame-test');
+  assert.equal(drained.error, 'bad_frame');
+  assert.ok(!drained.data.includes('LEAKED_SID_TRUNCATED'), 'raw malformed frame must never cross IPC');
+});
+
 test('hollow reads a long reply to its end, through busy answers and more than 40 polls', async () => {
   const frame = items => { const body = JSON.stringify(items); return `${body.length}\n${body}`; };
   const state = { streams: new Map(), ...signedIn };
@@ -1959,10 +1983,13 @@ test('the README\'s build commands exist, and the installer one needs no updater
   assert.ok(named.includes('build:local') && named[0] === 'build:fast');
   // The updater key is only needed to sign updater files. Run through this system's shell as npm
   // does, so the quoting is checked on Windows too.
-  assert.match(scripts['build:local'], /^tauri /);
+  // The installer bundles progravity-cli.exe, so it is built first; the fast build has no part in that.
+  const cli = 'node scripts/build-cli.mjs && ';
+  for (const name of ['build', 'build:local']) assert.ok(scripts[name].startsWith(`${cli}tauri `), name);
+  assert.ok(!scripts['build:fast'].includes('build-cli'));
   const { execSync } = await import('node:child_process');
   const echo = `"${process.execPath}" -p "JSON.stringify(process.argv.slice(1))" --`;
-  const args = JSON.parse(execSync(scripts['build:local'].replace('tauri', echo), { encoding: 'utf8' }));
+  const args = JSON.parse(execSync(scripts['build:local'].slice(cli.length).replace('tauri', echo), { encoding: 'utf8' }));
   assert.deepEqual([args[0], args[1], JSON.parse(args[2])], ['build', '--config', { bundle: { createUpdaterArtifacts: false } }]);
 
   // The team's own tools, the default Cargo features, stay out of every build that is given out.
@@ -2064,4 +2091,40 @@ test('LICENSE is the plain MIT text GitHub detects, and the installer shows it w
   assert.match(installer, /Before you use Progravity/);
   const conf = JSON.parse(readFileSync(join(root, 'src-tauri/tauri.conf.json'), 'utf8'));
   assert.equal(conf.bundle.licenseFile, 'assets/installer-license.txt');
+});
+
+test('winget-manifest generates valid version, installer and locale manifests and rejects bad inputs', () => {
+  const hash = 'a'.repeat(64);
+  const files = buildWingetManifests('1.4.0', hash);
+  assert.deepEqual(Object.keys(files).sort(), [
+    `${PACKAGE_ID}.installer.yaml`,
+    `${PACKAGE_ID}.locale.en-US.yaml`,
+    `${PACKAGE_ID}.yaml`,
+  ]);
+  assert.match(files[`${PACKAGE_ID}.installer.yaml`], /Progravity_1\.4\.0_x64-setup\.exe/);
+  assert.match(files[`${PACKAGE_ID}.installer.yaml`], new RegExp(`InstallerSha256: ${'A'.repeat(64)}`));
+  assert.throws(() => buildWingetManifests('bad', hash), /Invalid version/);
+  assert.throws(() => buildWingetManifests('1.4.0', 'short'), /64-character SHA-256/);
+});
+
+test('hollow steps and local bridge RPC contracts match across Rust, JS and CLI', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  assert.deepEqual(extraContracts(root), []);
+  assert.deepEqual(
+    hollowStepDifferences('run_step(app, "missing_step", json!({}))', "switch (step) { case 'ping': break; }"),
+    ['hollow step "missing_step" is called by hollow.rs, but hollow.js has no case for it'],
+  );
+  assert.deepEqual(
+    bridgeMethodDifferences(['bridge.call("unknown_rpc", json!({}))'], 'match req.method.as_str() { "status" => {} }'),
+    ['bridge method "unknown_rpc" is called by progravity-cli, but local_bridge.rs does not handle it'],
+  );
+});
+
+test('publish-public rejects the private repository name in published files', async () => {
+  const { privateRemarks } = await import('./publish-public.mjs');
+  const privateRepo = ['progravity', 'dev'].join('-');
+  assert.deepEqual(
+    privateRemarks(['README.md'], () => `See https://github.com/example/${privateRepo} for notes.\n`),
+    ['README.md:1'],
+  );
 });

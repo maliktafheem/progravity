@@ -89,8 +89,14 @@ static CONNECTORS_CACHE: std::sync::LazyLock<CachedList<ConnectedApp>> =
 pub fn clear_caches() {
     *MODELS_CACHE.lock().unwrap() = None;
     *CONNECTORS_CACHE.lock().unwrap() = None;
+    STOPPED.lock().unwrap().clear();
     HOLLOW_BOOTSTRAPPED.store(false, Ordering::Release);
 }
+
+/// Active in-flight `run_stream` calls; prevents `sleep_if_idle`/`suspend_if_idle` from closing mid-turn.
+static ACTIVE_STREAMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Serializes concurrent `bootstrap_from` calls so parallel turns do not duplicate cold `/app` fetches.
+static BOOTSTRAP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 
 pub fn next_stream_id() -> u64 {
@@ -142,20 +148,23 @@ fn abort_reply(app: &AppHandle, stream_id: &str) {
         let _ = tokio::time::timeout(ABORT_WITHIN, async {
             loop {
                 tries += 1;
-                let answer = match ensure_bootstrapped(&app).await {
-                    Ok(()) => run_step(&app, "abort_reply", args.clone()).await,
-                    Err(e) => Err(e),
-                };
+                let answer = run_step_with_refresh(&app, "abort_reply", args.clone()).await;
                 match answer {
                     Ok(v) => {
                         said = format!("ok={} status={} error={}", v["ok"], v["status"], v["error"]);
-                        // Only a connection or a server that failed is worth asking again.
                         if v["ok"] == true {
-                            STOPPED.lock().unwrap().push(w.conversation.clone());
+                            let mut stopped = STOPPED.lock().unwrap();
+                            if !stopped.contains(&w.conversation) {
+                                if stopped.len() >= 64 { stopped.remove(0); }
+                                stopped.push(w.conversation.clone());
+                            }
                             if let Some(entry) = w.entry { crate::binding::stopped(entry); }
+                            return;
                         }
+                        let status = v["status"].as_u64();
                         let refused = v["stage"].as_str().is_some_and(|s| s.starts_with("bad_"));
-                        if refused || matches!(v["status"].as_u64(), Some(1..500)) { return; }
+                        let transient = matches!(status, Some(0 | 408 | 429)) || status.is_some_and(|s| s >= 500);
+                        if refused || !transient { return; }
                     }
                     Err(_) => said = "err=step".into(),
                 }
@@ -666,19 +675,23 @@ pub async fn suspend_if_idle(app: &AppHandle, suspend_secs: u64) -> Result<bool,
         return Ok(false);
     }
     let idle_ms = suspend_secs.saturating_mul(1000);
-    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 {
+    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0 {
         return Ok(false);
     }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
-    if let Ok(ping) = run_step(app, "ping", json!({})).await {
-        if ping.get("streams").and_then(Value::as_u64).unwrap_or(0) > 0 {
-            return Ok(false);
-        }
+    let Ok(ping) = run_step(app, "ping", json!({})).await else {
+        return Ok(false);
+    };
+    if ping.get("streams").and_then(Value::as_u64) != Some(0) {
+        return Ok(false);
     }
     let _guard = OPEN_LOCK.lock().await;
-    if HOLLOW_SUSPENDED.load(Ordering::SeqCst) || ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 {
+    if HOLLOW_SUSPENDED.load(Ordering::SeqCst)
+        || ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0
+        || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0
+    {
         return Ok(false);
     }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
@@ -889,7 +902,12 @@ fn sign_in_state_from_boot(boot: &Value) -> SignInState {
 
 /// Check sign-in and Gemini first-use setup readiness in a single `bootstrap` round-trip.
 pub async fn sign_in_state(app: &AppHandle) -> Result<SignInState, String> {
-    Ok(sign_in_state_from_boot(&bootstrap(app).await?))
+    let boot = bootstrap(app).await?;
+    let status = boot.get("status").and_then(Value::as_u64).unwrap_or(200);
+    if status >= 500 || status == 429 || status == 0 {
+        return Err(step_failed("bootstrap", &boot, "Could not reach Gemini."));
+    }
+    Ok(sign_in_state_from_boot(&boot))
 }
 
 /// Whether Gemini can serve this signed-in account now: `Ok(false)` while its first-use steps
@@ -933,7 +951,7 @@ pub async fn sleep_if_idle(app: &AppHandle, idle_secs: u64) -> Result<bool, Stri
         return Ok(false);
     }
     let idle_ms = idle_secs.saturating_mul(1000);
-    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 {
+    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0 {
         return Ok(false);
     }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
@@ -947,9 +965,9 @@ pub async fn sleep_if_idle(app: &AppHandle, idle_secs: u64) -> Result<bool, Stri
             return Ok(false);
         }
     }
-    // Re-check activity & in-flight steps inside OPEN_LOCK so a concurrent step cannot hit a closed window.
+    // Re-check activity & in-flight steps/streams inside OPEN_LOCK so a concurrent turn cannot hit a closed window.
     let _guard = OPEN_LOCK.lock().await;
-    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 {
+    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0 {
         return Ok(false);
     }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
@@ -1036,7 +1054,7 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
             | "delete_notebook" | "move_to_notebook" | "finish_turn"
     );
     let mut cached = using_cached_run;
-    let v = loop {
+    let mut v = loop {
         let crash_wait = HOLLOW_CRASH_NOTIFY.notified();
         tokio::pin!(crash_wait);
         crash_wait.as_mut().enable();
@@ -1080,7 +1098,7 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
         append_hollow_log(&format!("step {} threw {}", threw.step, threw.kind));
         return Err(threw.to_string());
     }
-    let mut value = v.pointer("/result/value").cloned().unwrap_or(Value::Null);
+    let mut value = v.pointer_mut("/result/value").map(Value::take).unwrap_or(Value::Null);
     integral_numbers(&mut value);
     Ok(value)
 }
@@ -1248,6 +1266,7 @@ async fn run_step_with_refresh(app: &AppHandle, step: &str, args: Value) -> Resu
 /// `fresh`: Google refused the tokens in use, so they are read from a new `/app`, never from the
 /// document they came from.
 async fn bootstrap_from(app: &AppHandle, fresh: bool) -> Result<Value, String> {
+    let _boot_lock = BOOTSTRAP_LOCK.lock().await;
     if fresh {
         HOLLOW_BOOTSTRAPPED.store(false, Ordering::Release);
     }
@@ -1909,7 +1928,7 @@ pub(crate) enum SavedReply {
 pub(crate) async fn saved_reply(
     app: &AppHandle, cid: &str, rid: Option<&str>, original: Option<&str>, partial: &str,
 ) -> SavedReply {
-    let read = run_step(app, "saved_answer", json!({
+    let read = run_step_with_refresh(app, "saved_answer", json!({
         "conversationId": cid, "replyId": rid, "turnPrompt": original,
     }));
     let answer = tokio::time::timeout(Duration::from_secs(8), read).await.ok().and_then(Result::ok);
@@ -1919,7 +1938,15 @@ pub(crate) async fn saved_reply(
     let Some(a) = answer.as_ref() else { return SavedReply::Missing };
     match state {
         "answered" => match a["text"].as_str() {
-            Some(text) if !text.trim().is_empty() && text.starts_with(partial.trim_end()) => SavedReply::Answer(text.into()),
+            Some(text) if !text.trim().is_empty() => {
+                let clean = super::blocks::strip_citation_markers(text);
+                let partial_clean = super::blocks::strip_citation_markers(partial);
+                if clean.starts_with(partial_clean.trim_end()) || text.starts_with(partial.trim_end()) {
+                    SavedReply::Answer(clean)
+                } else {
+                    SavedReply::Unsupported
+                }
+            }
             _ => SavedReply::Unsupported,
         },
         "unfinished" => SavedReply::Unfinished(a["chars"].as_u64().unwrap_or(0)),
@@ -1967,21 +1994,26 @@ pub async fn freshen_tools(app: &AppHandle, model: (&str, u32, u32)) -> Result<(
         let id = format!("w{}", next_stream_id());
         let asked = Instant::now();
         let (hex, mode, think) = model;
-        let ask = run_step(app, "warm_tools", json!({ "id": id, "modelHexId": hex, "mode": mode, "think": think,
+        let ask = run_step_with_refresh(app, "warm_tools", json!({ "id": id, "modelHexId": hex, "mode": mode, "think": think,
             "toolMentions": named, "holdMs": TOOLS_READ_WITHIN.as_millis() as u64 }));
         let read = async {
             while state.lock().unwrap().stale_tools(asked.elapsed()).iter().any(|i| stale.contains(i)) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         };
-        let said = tokio::select! {
+        let (said, warm_ok) = tokio::select! {
             biased;
-            () = read => "read".to_owned(),
-            res = ask => res.map_or_else(|_| "no_answer".into(), |v| format!("unread status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-"))),
+            () = read => ("read".to_owned(), true),
+            res = ask => match res {
+                Ok(v) if v["ok"] == true => (format!("unread status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-")), true),
+                Ok(v) => (format!("failed status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-")), false),
+                Err(_) => ("no_answer".into(), false),
+            },
         };
         close_stream(app, &id).await;
-        // Google still has the ones it did not read, for how long nobody knows. Asking again would only cost time.
-        if said != "read" {
+        // Only mark unread entries as still-fresh when Google actually accepted warm_tools (status 200);
+        // never stamp failed warmups (4xx/5xx/botguard/network error) as fresh for 5 minutes.
+        if warm_ok && said != "read" {
             let mut state = state.lock().unwrap();
             let kept = state.stale_tools(asked.elapsed());
             for i in stale.iter().copied().filter(|i| kept.contains(i)) { state.tools_read(i, TOOLS_SETTLE); }
@@ -2001,6 +2033,12 @@ pub(crate) async fn run_stream(
     mut on_progress: impl FnMut(&HollowProgress),
     activity: impl Fn() -> Option<TurnActivity>,
 ) -> Result<HollowTurnResult, String> {
+    struct ActiveStream;
+    impl Drop for ActiveStream {
+        fn drop(&mut self) { ACTIVE_STREAMS.fetch_sub(1, Ordering::SeqCst); }
+    }
+    ACTIVE_STREAMS.fetch_add(1, Ordering::SeqCst);
+    let _active_stream = ActiveStream;
     ensure_bootstrapped(app).await?;
     let entry = req.tool_mentions.first().and_then(|pair| crate::server::entry_titled(app, &pair[1]));
     let state = app.state::<crate::server::Shared>();

@@ -1,11 +1,12 @@
 // The message box that a shortcut opens over any program (ask.rs), in a small window of its own that goes when it is
 // closed. What is written here starts a new chat, as the message box of the app would. Nothing else of the app loads.
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Tooltip } from '@base-ui/react/tooltip';
 import { ArrowUp, Check, ChevronDown, Folder, MessageSquareText } from 'lucide-react';
 import { bridge } from './tauri';
 import { enterSends, isNewChatPerm, PERM_ICON, PERMS, permTone, PLAIN, type ModeChoice, type NewChatPerm } from './logic';
-import { prefs } from './store';
-import { Button, cx, IconButton, Mark, Tip } from './ui';
+import { prefs } from './theme';
+import { Button, cx, IconButton, Mark, Tip } from './primitives';
 
 const DRAFT = 'progravity.askDraft', PROJECT = 'progravity.askProject';
 
@@ -24,6 +25,8 @@ export function Ask() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [sent, setSent] = useState<{ chat: string; waits: boolean; tells: boolean } | null>(null);
+  const [holdClose, setHoldClose] = useState(false);
+  const lastHeight = useRef(0);
   const mode = perm(), ModeIcon = PERM_ICON[mode];
   const all = [{ id: PLAIN, name: 'No project' }, ...projects];
   const here = all.find(p => p.id === project) ?? all[0];
@@ -32,20 +35,23 @@ export function Ask() {
   useEffect(() => { bridge.invoke('ask_state').then(s => setProjects(s.projects), e => setError(String(e))); }, []);
   useEffect(() => { box.current?.focus(); box.current?.setSelectionRange(text.length, text.length); /* once */ }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { prefs.set(DRAFT, text); }, [text]);
-  // The box grows with its text up to ten lines, and the window with the box.
+  // The box grows with its text up to ten lines, and the window with the box (only when height changes).
   useLayoutEffect(() => {
     const el = box.current;
     if (el) { el.style.height = 'auto'; el.style.height = `${Math.min(el.scrollHeight, 220)}px`; }
     const h = root.current?.offsetHeight;
-    if (h) bridge.invoke('ask_resize', { height: h }).catch(() => {});
+    if (h && h !== lastHeight.current) {
+      lastHeight.current = h;
+      bridge.invoke('ask_resize', { height: h }).catch(() => {});
+    }
   });
   useEffect(() => { if (choosing) (list.current?.querySelector<HTMLElement>('[aria-selected="true"]') ?? list.current?.querySelector('button'))?.focus(); }, [choosing]);
-  // Sent: the box has done its work.
+  // Sent: the box has done its work; pause auto-close while hovered or focused.
   useEffect(() => {
-    if (!sent) return;
+    if (!sent || holdClose) return;
     const t = setTimeout(close, 3500);
     return () => clearTimeout(t);
-  }, [sent]);
+  }, [sent, holdClose]);
 
   const send = async (open: boolean) => {
     if (!text.trim() || busy) return;
@@ -62,7 +68,12 @@ export function Ask() {
   const pick = (id: string) => { setProject(id); setChoosing(false); box.current?.focus(); };
 
   return (
+    <Tooltip.Provider delay={400}>
     <div ref={root} role="dialog" aria-label="Ask Gemini" className="bg-pop outline-none"
+      onMouseEnter={() => { if (sent) setHoldClose(true); }}
+      onMouseLeave={() => setHoldClose(false)}
+      onFocus={() => { if (sent) setHoldClose(true); }}
+      onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setHoldClose(false); }}
       onKeyDown={e => {
         if (e.key !== 'Escape' || e.nativeEvent.isComposing) return;
         e.preventDefault();
@@ -120,5 +131,6 @@ export function Ask() {
         </>
       )}
     </div>
+    </Tooltip.Provider>
   );
 }

@@ -36,14 +36,51 @@ pub(super) fn asked(args: &Value) -> Result<Vec<(String, Change)>, String> {
     }).collect()
 }
 
+/// Only the project host may open an edit target. Use the real replacement rules and cap the
+/// whole preview so even a batch fits beside the arguments in a bridge frame.
+#[cfg(windows)]
+pub(crate) fn preview(root: &Path, tool: &str, args: &Value) -> Vec<Value> {
+    use std::io::Read;
+    if args.get("context_folder").is_some() || crate::files::check_folder_links(root).is_err() { return vec![]; }
+    let changes = match tool {
+        "write_file" => match (args["path"].as_str(), args["content"].as_str()) {
+            (Some(path), Some(text)) => vec![(path.to_owned(), Change::New(text.into()))],
+            _ => return vec![],
+        },
+        "edit_file" | "edit_many_files" => match asked(args) { Ok(files) => files, Err(_) => return vec![] },
+        _ => return vec![],
+    };
+    let ignores = crate::agent_files::ProjectIgnores::new(root);
+    let mut left = 256 * 1024usize;
+    changes.into_iter().filter_map(|(path, change)| {
+        if !may_write(&path) { return None; }
+        let file = resolve_at(root, Path::new(&path), true).ok()?;
+        ignores.check(&file, false).ok()?;
+        let old = if file.try_exists().ok()? {
+            let mut text = String::new();
+            open_verified(&file, std::fs::File::options().read(true)).ok()?.take(left as u64 + 1).read_to_string(&mut text).ok()?;
+            if text.len() > left { return None; }
+            Some(text)
+        } else { None };
+        let new = match change {
+            Change::New(content) => content,
+            Change::Edits(edits) => edits.iter().try_fold(old.clone()?, |text, e| edit::replace(&text, e).ok().map(|(next, _)| next))?,
+        };
+        let diff = json!({"type":"diff", "path":crate::browse::display_path(&file),
+            "oldText":old.map(|s| s.replace("\r\n", "\n")), "newText":new.replace("\r\n", "\n")});
+        left = left.checked_sub(diff.to_string().len())?;
+        Some(diff)
+    }).collect()
+}
+
 /// An edit call for several files as the calls for one file that would do the same: rules and hooks name those.
 /// Any other call is itself.
 pub(crate) fn as_single_calls<'a>(tool: &'a str, args: &Value) -> Vec<(&'a str, Value)> {
-    match args["files"].as_array().filter(|_| tool == "edit_file") {
+    match args["files"].as_array().filter(|_| matches!(tool, "edit_file" | "edit_many_files")) {
         Some(files) => files.iter().map(|f| {
             let mut one = f.clone();
             if let Some(folder) = args.get("context_folder").filter(|_| one.is_object()) { one["context_folder"] = folder.clone(); }
-            (if f.get("content").is_some() { "write_file" } else { tool }, one)
+            (if f.get("content").is_some() { "write_file" } else { "edit_file" }, one)
         }).collect(),
         None => vec![(tool, args.clone())],
     }
@@ -78,13 +115,23 @@ pub(crate) fn names(args: &Value) -> String {
 /// One file of a saved step.
 pub(crate) struct Edited<'a> { pub path: std::borrow::Cow<'a, str>, pub summary: &'a str, pub detail: &'a str }
 
-/// The files that a saved `edit_file` or `write_file` step changed. None of a step that did not run, or of another tool.
+/// The files that a saved file-changing step changed. None of a step that did not run, or of another tool.
 pub(crate) fn edited(step: &Value) -> Vec<Edited<'_>> {
-    if step["ok"] != true || !matches!(step["name"].as_str(), Some("edit_file" | "write_file")) { return vec![]; }
+    if step["ok"] != true
+        || !matches!(step["name"].as_str(), Some("edit_file" | "edit_many_files" | "write_file" | "delete_file" | "move_file"))
+    {
+        return vec![];
+    }
     fn text<'a>(of: &'a Value, key: &str) -> &'a str { of[key].as_str().unwrap_or("") }
     let alias = step["args"]["context_folder"].as_str().filter(|alias| !alias.is_empty());
     let one = |path, of| Edited { path: alias.map_or(std::borrow::Cow::Borrowed(path), |alias| other_name(alias, path).into()),
         summary: text(of, "summary"), detail: text(of, "detail") };
+    if step["name"] == "move_file" {
+        return ["to", "from"].into_iter()
+            .filter_map(|k| step["args"][k].as_str().filter(|s| !s.is_empty()))
+            .map(|p| one(p, step))
+            .collect();
+    }
     match step["files"].as_array() {
         Some(files) => files.iter().map(|f| one(text(f, "path"), f)).collect(),
         None => step["args"]["path"].as_str().map(|path| one(path, step)).into_iter().collect(),
@@ -168,10 +215,19 @@ impl Plan {
     /// Back to what it was, unless somebody else changed the file since.
     fn take_back(&self) -> Result<(), String> {
         use std::io::Read;
-        let (mut now, _) = match open_plain_file(&self.file, SHARE_EDIT) {
+        let mut options = std::fs::File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ};
+            if self.old.is_none() { options.access_mode(FILE_GENERIC_READ.0 | DELETE.0).share_mode(1); }
+            else { options.share_mode(SHARE_EDIT); }
+        }
+        let mut now = match open_verified(&self.file, &options) {
             Ok(open) => open,
-            Err(_) if self.old.is_none() && !self.file.exists() => return Ok(()),
-            Err(e) => return Err(e),
+            Err(e) if self.old.is_none() && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.to_string()),
         };
         let mut text = Vec::new();
         now.by_ref().take(MAX_EDIT_BYTES as u64 * 2).read_to_end(&mut text).map_err(|e| e.to_string())?;
@@ -179,7 +235,7 @@ impl Plan {
         if text != self.new.as_bytes() { return Err("The file changed since.".into()); }
         match self.text() {
             Some(old) => commit_edit(&self.file, &now, old),
-            None => { drop(now); std::fs::remove_file(&self.file).map_err(|e| e.to_string()) }
+            None => checkpoints::delete_verified(&self.file, now),
         }
     }
 

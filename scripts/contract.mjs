@@ -165,3 +165,48 @@ export function contract(root) {
     page: read(ui, name => /\.tsx?$/.test(name) && !/\.test\.|^mock|^tauri\.ts$/.test(name)).join('\n'),
   };
 }
+
+/** Checks that every hollow engine step called from Rust has a matching case in hollow.js. */
+export function hollowStepDifferences(hollowRs, hollowJs) {
+  const called = new Set([...uncommented(hollowRs).matchAll(/run_step(?:_with_refresh)?\(\s*[^,]+,\s*"([a-z_]+)"/g)].map(m => m[1]));
+  const handled = new Set([...uncommented(hollowJs).matchAll(/case\s+['"]([a-z_]+)['"]\s*:/g)].map(m => m[1]));
+  const problems = [];
+  for (const step of [...called].sort()) {
+    if (!handled.has(step)) problems.push(`hollow step "${step}" is called by hollow.rs, but hollow.js has no case for it`);
+  }
+  return problems;
+}
+
+/** Checks that every local bridge RPC method invoked by the CLI is handled by local_bridge.rs. */
+export function bridgeMethodDifferences(cliSources, bridgeRs) {
+  const called = new Set();
+  for (const src of cliSources) {
+    for (const m of uncommented(src).matchAll(/(?:\.(?:call|send)|bridge_call)\(\s*"([a-z_]+)"/g)) called.add(m[1]);
+  }
+  const server = uncommented(bridgeRs);
+  const handled = new Set([
+    ...[...server.matchAll(/"([a-z_]+)"\s*=>/g)].map(m => m[1]),
+    ...[...server.matchAll(/request\.method\s*[!=]=\s*"([a-z_]+)"/g)].map(m => m[1]),
+  ]);
+  const problems = [];
+  for (const method of [...called].sort()) {
+    if (!handled.has(method)) problems.push(`bridge method "${method}" is called by progravity-cli, but local_bridge.rs does not handle it`);
+  }
+  return problems;
+}
+
+/** Hollow-engine and local-bridge contracts for this repository. */
+export function extraContracts(root) {
+  const src = join(root, 'src-tauri', 'src');
+  const cliSources = [
+    readFileSync(join(src, 'bin', 'progravity-cli.rs'), 'utf8'),
+    ...read(join(src, 'bin', 'progravity-cli'), name => name.endsWith('.rs')),
+  ];
+  return [
+    ...hollowStepDifferences(
+      readFileSync(join(src, 'gemini', 'hollow.rs'), 'utf8'),
+      readFileSync(join(src, 'hollow.js'), 'utf8'),
+    ),
+    ...bridgeMethodDifferences(cliSources, readFileSync(join(src, 'local_bridge.rs'), 'utf8')),
+  ];
+}

@@ -1,32 +1,36 @@
 // The conversation: the user's messages, Gemini's steps and answers, and its requests for approval.
 // Everything from Gemini is rendered as text, never as HTML.
 import { flushSync } from 'react-dom';
-import { createContext, createElement, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
-  ArchiveRestore, ArrowRightLeft, Check, ChevronRight, Clock, Copy, FilePen, FilePlus, FileText, Folder, FolderTree, Image as ImageIcon, Keyboard, ListTodo,
+  ArchiveRestore, ArrowRightLeft, ChevronRight, FilePen, FilePlus, FileText, FolderTree, Image as ImageIcon, Keyboard, ListTodo,
   SquareTerminal, Trash2, Wrench, BookOpen, FolderSearch, TextSearch, Files, Globe, MessageCircleQuestion, ListChecks, Bot, GitPullRequest, Hourglass,
-  OctagonX, Braces, CircleAlert, CircleSlash, History, Users, Puzzle, BookmarkPlus, ScreenShare, Pencil, Play, RotateCcw, WrapText, ChevronUp, ChevronDown, Search, X, MessageSquareText, Square, CornerDownRight, Info, TriangleAlert, type LucideIcon, Film, Music, Telescope, UserCheck
+  OctagonX, Braces, History, Users, Puzzle, BookmarkPlus, ScreenShare, Pencil, Play, RotateCcw, Square, CornerDownRight, Info, Film, Music, Telescope, UserCheck
 } from 'lucide-react';
 import { LimitCard } from './Accounts';
-import type { BangBlock, CheckSummary, Detached, TurnReceipt, Block, Handoff, WebSource, HookRunEvent, Inline, InputRequest, StepRequest, MathNode, Message, Token, ToolEvent } from './tauri';
+import type { BangBlock, Detached, TurnReceipt, Block, Handoff, HookRunEvent, InputRequest, StepRequest, Message, ToolEvent } from './tauri';
 import { RequestCard, ResearchCard, StepCard } from './Input';
 import { DeliveryCard, UNCERTAIN } from './Recover';
 import { Lined, Receipt } from './Receipt';
-import { highlightCode } from './highlight';
 import { WakeLine } from './Wakes';
-import { GeneratedImage, LookStrip } from './Looks';
+import { LookStrip } from './Looks';
 import { Earlier } from './Earlier';
 import { ReplyThreads } from './Threads';
 import { FindingCards } from './Findings';
 import { besideText } from './beside';
 import { extractFindings } from './review';
-import { agentsLeft, answerText, apartText, asProgress, goingOn, wentOn, askView, showUnseen, moment, ruleCoverage, ruleLabel, blocksMarkdown, mdLink, changedFiles, checkView, clock, deniedStep, stepLines, elapsed, filePath, fileSize, findChat, findQuery, firstUse, foldHolds, foldText, plainPlaces, plainText, PERMS, PLAIN, QUIET_AFTER, receiptLines, scriptCode, scriptResult, scriptView, type ScriptRun, replyFiles, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, perFile, tokenCount, workBrief, workTitle, withSuggestion, afterLimit, resetTime, STOPPED_BY_USER, stoppedStep, failureText, nextAction, stepSummary, typedText, typeErrors, mathStyle, noticedText, offeredNote, type Line, type NextAction } from './logic';
-import { answerNote, approve, cancelAfterLimit, CONTINUE, openFile, openLink, openRewindDialog, organizeChat, pauseAgents, send, setDraft, showNotice, stopAgents, toggleBangEntry, toggleWrap, useApp, writeWhy, type Live, type ShownAsk, boxPerm } from './store';
+import { agentsLeft, answerText, apartText, asProgress, goingOn, wentOn, moment, blocksMarkdown, mdLink, changedFiles, clock, deniedStep, stepLines, elapsed, fileSize, findChat, findQuery, foldHolds, foldText, PERMS, QUIET_AFTER, receiptLines, scriptCode, scriptResult, scriptView, type ScriptRun, replyFiles, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, perFile, tokenCount, workBrief, workTitle, afterLimit, resetTime, STOPPED_BY_USER, stoppedStep, failureText, nextAction, stepSummary, typedText, typeErrors, noticedText, offeredNote, type NextAction } from './logic';
+import { answerNote, cancelAfterLimit, CONTINUE, openLink, openRewindDialog, organizeChat, pauseAgents, send, setDraft, showNotice, stopAgents, toggleBangEntry, useApp, type Live, type ShownAsk, boxPerm } from './store';
+import { Button, IconButton, Link, Safe, StatusMark, Tip, Trouble, cx } from './ui';
+import { Blocks, CheckIcon, CiteSources, CopyAction, Lines, NO_SOURCES, PlanList, Searched, Sources, StreamingBlock, Suggests, WrapToggle } from './thread/Markdown';
+import { AskCard, Fact } from './thread/AskCard';
+import { FindBar, findRanges } from './thread/FindBar';
+
+export { Blocks, CheckIcon, Fact, Lines, PlanList, WrapToggle, findRanges };
 
 /** Stop the open chat's running turn (send() stops it, as the composer's Stop button does). */
 const stopTurn = () => { const s = useApp.getState(); if (s.running && s.running === s.chat) void send(); };
-import { Button, IconButton, Link, Safe, StatusMark, Tip, Trouble, cx, DiffText } from './ui';
 
 const TOOL_ICONS: Record<string, typeof FileText> = {
   list_context_folders: FolderTree, list_files: FolderTree, read_file: FileText, view_media: ImageIcon, edit_file: FilePen, edit_many_files: FilePen, write_file: FilePlus, delete_file: Trash2, move_file: ArrowRightLeft,
@@ -37,148 +41,6 @@ const TOOL_ICONS: Record<string, typeof FileText> = {
   mcp_list_tools: Wrench, mcp_call: Wrench, run_action: SquareTerminal, run_script: Braces, list_actions: SquareTerminal, recall: History, step_for_you: UserCheck,
   generate_image: ImageIcon, save_image: ImageIcon, generate_video: Film, generate_music: Music, deep_research: Telescope,
 };
-
-function Inlines({ parts }: { parts?: Inline[] }) {
-  return (parts ?? []).map((p, i) => {
-    if (p.cite) return <span key={i}>{p.cite.map(n => <Cite key={n} n={n} />)}</span>;
-    if (p.m) return <Tip key={i} label={p.s}><span className="math-inline"><MathView node={p.m} /></span></Tip>;
-    if (p.br) return <br key={i} />;
-    const file = p.code && !p.href ? filePath(p.s) : null;
-    let node: ReactNode = p.code ? <code>{p.s}</code> : p.s;
-    if (file) node = <Tip label={`Open ${file}`}><button type="button" className="file-link" onClick={() => void openFile(file)}>{node}</button></Tip>;
-    if (p.b) node = <strong>{node}</strong>;
-    if (p.i) node = <em>{node}</em>;
-    if (p.del) node = <del>{node}</del>;
-    if (p.href) node = <Link href={p.href}>{node}</Link>;
-    return <span key={i}>{node}</span>;
-  });
-}
-
-// MathML from Gemini's page, rebuilt from an allowlist of elements and attributes (chat.js sends data, never markup).
-const MATH_TAGS = new Set(['math', 'mrow', 'mi', 'mn', 'mo', 'ms', 'mtext', 'mspace', 'msub', 'msup', 'msubsup', 'mfrac', 'msqrt', 'mroot',
-  'mover', 'munder', 'munderover', 'mtable', 'mtr', 'mtd', 'mstyle', 'mpadded', 'mphantom', 'menclose']);
-const MATH_ATTRS = new Set(['mathvariant', 'displaystyle', 'stretchy', 'fence', 'separator', 'lspace', 'rspace', 'width', 'height', 'depth', 'accent',
-  'accentunder', 'columnalign', 'rowalign', 'columnspacing', 'rowspacing', 'linethickness', 'scriptlevel', 'form', 'largeop', 'movablelimits',
-  'symmetric', 'minsize', 'maxsize', 'notation', 'display']);
-function MathView({ node }: { node: MathNode | string }): ReactNode {
-  if (typeof node === 'string') return node;
-  const [tag, attrs, ...kids] = node;
-  if (!MATH_TAGS.has(tag)) return null;
-  const safe: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(attrs ?? {})) if (MATH_ATTRS.has(k) && typeof v === 'string') safe[k] = v;
-  if (typeof attrs?.style === 'string') safe.style = mathStyle(attrs.style);
-  return createElement(tag, safe, ...kids.map((k, i) => <MathView key={i} node={k} />));
-}
-
-/** highlight.js token kinds, folded into the few colours the app uses. */
-const TOKEN: Record<string, string> = {
-  keyword: 'tk-key', 'selector-tag': 'tk-key', tag: 'tk-key', meta: 'tk-key',
-  string: 'tk-str', regexp: 'tk-str', symbol: 'tk-str', char: 'tk-str', link: 'tk-str', 'template-tag': 'tk-str',
-  number: 'tk-num', literal: 'tk-num', bullet: 'tk-num',
-  comment: 'tk-com', quote: 'tk-com', doctag: 'tk-com',
-  title: 'tk-fn', section: 'tk-fn', name: 'tk-fn', 'selector-id': 'tk-fn', 'selector-class': 'tk-fn',
-  built_in: 'tk-fn', type: 'tk-fn', class: 'tk-fn', attr: 'tk-fn', attribute: 'tk-fn', property: 'tk-fn',
-};
-
-/** The app-wide Wrap switch for long lines, as a small toggle in a code, diff, file or output header. */
-/** The web pages an answer cites from Gemini's own Google Search (protocol.rs `web_sources`), as
- *  Gemini's site shows them under an answer. Each opens in the browser; two pages of one site differ by title. */
-/** The reply's cited pages, for the citation marks in its text (numbered from 1). */
-const CiteSources = createContext<WebSource[]>([]);
-
-/** What a cited page says, in a tooltip: the site, the page, and the words that back the answer. */
-function SourceTip({ s }: { s: WebSource }) {
-  return (
-    <span className="block">
-      <span className="block font-semibold">{s.site}</span>
-      {s.title !== s.site && <span className="block">{s.title}</span>}
-      {s.quote && <span className="mt-1 block opacity-80">“{s.quote}”</span>}
-    </span>
-  );
-}
-
-/** A page opens in the browser, never in the app. */
-function SourceLink({ s, className, label, children }: { s: WebSource; className: string; label?: string; children: ReactNode }) {
-  return (
-    <Tip label={<SourceTip s={s} />}>
-      <a href={s.url} aria-label={label} className={className} onClick={e => { e.preventDefault(); openLink(s.url); }} onAuxClick={e => e.preventDefault()}>{children}</a>
-    </Tip>
-  );
-}
-
-/** A citation mark after a claim, as Claude marks its search citations: the page's number in Sources. */
-function Cite({ n }: { n: number }) {
-  const s = useContext(CiteSources)[n - 1];
-  return s ? <SourceLink s={s} className="cite" label={`Source ${n}: ${s.site}, ${s.title}`}>{n}</SourceLink> : null;
-}
-
-function Sources({ sources, className }: { sources: WebSource[]; className?: string }) {
-  return (
-    <div className={cx('flex items-start gap-2', className)}>
-      <span className="inline-flex h-7 shrink-0 items-center gap-1.5 text-xs text-muted"><Globe size={13} aria-hidden="true" />Sources</span>
-      <ol aria-label="Sources" className="flex min-w-0 flex-wrap gap-1.5">
-        {sources.map((s, i) => (
-          <li key={s.url} className="min-w-0">
-            <SourceLink s={s} className="inline-flex h-7 max-w-[300px] min-w-0 items-center gap-1.5 rounded-lg pr-2.5 pl-1.5 text-xs text-text-2 ring-1 ring-line hover:bg-fill hover:text-text">
-              <span className="cite !ml-0 shrink-0" aria-hidden="true">{i + 1}</span>
-              <span className="shrink-0 font-medium">{s.site}</span>
-              {s.title !== s.site && <span className="min-w-0 truncate text-muted">{s.title}</span>}
-            </SourceLink>
-          </li>
-        ))}
-      </ol>
-    </div>
-  );
-}
-
-/** Gemini searched Google before it answered, as Codex shows its searches: how often, and the
- *  pages it found, cited or not. Gemini does not send the words it searched for. */
-function Searched({ m }: { m: Message }) {
-  const n = m.searches ?? 0;
-  const pages = m.searched ?? [];
-  if (!n) return null;
-  return (
-    <details data-searched className="group -mx-2 mb-1">
-      <summary className="flex h-7 cursor-pointer list-none items-center gap-2.5 rounded-lg px-2 text-sm hover:bg-fill [&::-webkit-details-marker]:hidden">
-        <span className="flex w-4 shrink-0 justify-center"><Search size={14} className="text-muted" aria-hidden="true" /></span>
-        <span className="shrink-0 font-medium">{n === 1 ? 'Searched the web' : `Searched the web ${n} times`}</span>
-        <span className="ml-auto shrink-0 pl-3 text-xs text-muted tabular-nums">{pages.length} {pages.length === 1 ? 'page' : 'pages'}</span>
-        <ChevronRight size={14} className="shrink-0 text-muted transition-transform group-open:rotate-90" aria-hidden="true" />
-      </summary>
-      <ul aria-label="Pages found" className="mt-1 mb-2 flex flex-col pl-[34px]">
-        {pages.map(p => (
-          <li key={p.url} className="min-w-0">
-            <SourceLink s={p} className="-mx-1.5 flex h-6 min-w-0 items-center gap-2 rounded-md px-1.5 text-xs hover:bg-fill">
-              <span className="shrink-0 font-medium text-text-2">{p.site}</span>
-              {p.title !== p.site && <span className="min-w-0 truncate text-muted">{p.title}</span>}
-            </SourceLink>
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
-}
-
-export function WrapToggle({ className }: { className?: string }) {
-  const wrap = useApp(s => s.wrap);
-  return (
-    <IconButton label="Wrap long lines" aria-pressed={wrap} onClick={toggleWrap}
-      className={cx('size-6', wrap && 'text-text', className)}><WrapText size={13} /></IconButton>
-  );
-}
-
-export function CheckIcon({ c, size = 14 }: { c: CheckSummary; size?: number }) {
-  const { tone } = checkView(c);
-  const Icon = tone === 'ok' ? Check : tone === 'bad' ? CircleAlert : tone === 'stale' ? History : CircleSlash;
-  return <Icon size={size} className={tone === 'ok' ? 'text-ok' : tone === 'bad' ? 'text-bad' : 'text-muted'} aria-hidden="true" />;
-}
-
-/** Copy, with a short check mark as confirmation. Accepts a lazy getter so markdown formatting runs only on click. */
-function CopyAction({ text, label }: { text: string | (() => string); label: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = () => navigator.clipboard.writeText(typeof text === 'function' ? text() : text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
-  return <IconButton label={copied ? 'Copied' : label} onClick={() => void copy()}>{copied ? <Check size={14} /> : <Copy size={14} />}</IconButton>;
-}
 
 /** A sent message back in the composer to change and send again (Gemini cannot edit a sent message).
  *  A draft already there is kept: the message goes after it. */
@@ -194,6 +56,8 @@ function editAsNew(text: string) {
  *  there would otherwise go along with it). */
 export function sendOrDraft(text: string) {
   const s = useApp.getState();
+  // Never accidentally Stop a newly started turn if the user clicked Continue / Try again during a race.
+  if (s.running && s.running === s.chat) return;
   if (s.draft.trim() || s.attachments.length) return editAsNew(text);
   setDraft(text);
   void send();
@@ -214,108 +78,6 @@ export const continueReply = () => sendOrDraft(CONTINUE);
 // Shown on hover, and while one of them has keyboard focus.
 const HOVER_ACTIONS = 'flex gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100';
 
-function CodeBlock({ lang, s, tok }: { lang?: string; s: string; tok?: Token[] }) {
-  const wrap = useApp(st => st.wrap);
-  const [copied, setCopied] = useState(false);
-  const hl = useMemo(() => (tok ? null : highlightCode(s, lang)), [tok, s, lang]);
-  const copy = () => navigator.clipboard.writeText(s).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
-  return (
-    <div className="overflow-hidden rounded-xl border border-line bg-code">
-      <div className="flex h-8 items-center justify-between border-b border-line bg-fill/60 pr-1.5 pl-3 text-xs text-muted">
-        <span className="font-mono text-xs">{lang || 'code'}</span>
-        <span className="flex items-center gap-0.5">
-        <WrapToggle />
-        <button type="button" onClick={copy} className="inline-flex h-6 items-center gap-1 rounded-md px-2 transition-colors hover:bg-raised hover:text-text">
-          {copied ? <Check size={12.5} className="text-ok" /> : <Copy size={12.5} />}
-          {copied ? 'Copied' : 'Copy'}
-        </button>
-        </span>
-      </div>
-      <pre className={cx('overflow-x-auto px-3.5 py-3 font-mono text-[12.5px] leading-[1.6]', wrap && 'whitespace-pre-wrap [overflow-wrap:anywhere]')}>
-        <code>{tok ? tok.map((t, i) => (t.k && TOKEN[t.k] ? <span key={i} className={TOKEN[t.k]}>{t.s}</span> : t.s))
-          : hl ? hl.map((t, i) => (t.c ? <span key={i} className={t.c}>{t.s}</span> : t.s))
-          : s}</code>
-      </pre>
-    </div>
-  );
-}
-
-// Memoised: a piece of a streamed reply brings the same blocks again but for the last (logic.ts `share`).
-export const Blocks = memo(function Blocks({ blocks, bare }: { blocks: Block[]; bare?: boolean }) {
-  return <div className={bare ? undefined : 'prose'}>{blocks.map((b, i) => <OneBlock key={i} b={b} />)}</div>;
-});
-
-const OneBlock = memo(function OneBlock({ b }: { b: Block }): ReactNode {
-  switch (b.t) {
-    case 'p': return <p><Inlines parts={b.c} /></p>;
-    case 'quote': return <blockquote>{b.blocks ? <Blocks blocks={b.blocks} bare /> : <Inlines parts={b.c} />}</blockquote>;
-    case 'h': {
-      const H = (['h1', 'h2', 'h3', 'h4'] as const)[Math.min(4, Math.max(1, b.l)) - 1];
-      return <H><Inlines parts={b.c} /></H>;
-    }
-    case 'ul': case 'ol': {
-      const L = b.t;
-      // A task list's boxes (☐ ☑ from the parser) are its markers: no bullet beside them.
-      const tasks = b.t === 'ul' && b.items.every(it => /^[☐☑] /.test(it[0]?.s ?? ''));
-      return <L className={tasks ? 'tasks' : undefined} start={b.t === 'ol' && b.start ? b.start : undefined}>{b.items.map((it, j) => <li key={j}><Inlines parts={it} />{b.subs?.[j] && <Blocks blocks={b.subs[j]!} bare />}</li>)}</L>;
-    }
-    case 'hr': return <hr />;
-    case 'table': {
-      const cell = (r: string[], j: number) => r.map((c, k) => {
-        const v = b.cells?.[j]?.[k] ? <Inlines parts={b.cells[j][k]} /> : c;
-        const style = b.align?.[k] ? { textAlign: b.align[k]! } : undefined;
-        return j ? <td key={k} style={style}>{v}</td> : <th key={k} scope="col" style={style}>{v}</th>;
-      });
-      const [head, ...body] = b.rows ?? [];
-      // The wrapper scrolls a wide table sideways; the table itself never squeezes a word apart.
-      return (
-        <div className="table-wrap" tabIndex={0} role="region" aria-label="Table">
-          <table>
-            {head && <thead><tr>{cell(head, 0)}</tr></thead>}
-            <tbody>{body.map((r, j) => <tr key={j}>{cell(r, j + 1)}</tr>)}</tbody>
-          </table>
-        </div>
-      );
-    }
-    case 'code': return <CodeBlock lang={b.lang} s={b.s} tok={b.tok} />;
-    case 'math': return <Tip label={b.s}><div className="math-block"><MathView node={b.m} /></div></Tip>;
-    case 'img': return <GeneratedImage id={b.id} alt={b.alt} />;
-    case 'next': return <Suggested message={b.message} items={b.items} />;
-    default: return null;
-  }
-});
-
-/** Whether the reply is the chat's last one and nothing runs: only then its suggestions are of use. */
-const Suggests = createContext(false);
-
-/** Next messages that Gemini suggests. A click puts one in the message box, where the user reads it before it goes out. */
-function Suggested({ message, items }: Omit<Extract<Block, { t: 'next' }>, 't'>) {
-  if (!useContext(Suggests)) return null;
-  const choose = (query: string) => {
-    const { draft } = useApp.getState();
-    if (/^[!/]/.test(query.trimStart()) || /^[!/]/.test(draft.trimStart())) {
-      showNotice('Clear the command before choosing a suggested message.');
-      return;
-    }
-    setDraft(withSuggestion(draft, query, items.map(i => i.query)));
-    const box = document.getElementById('prompt') as HTMLTextAreaElement | null;
-    box?.focus();
-    requestAnimationFrame(() => box?.setSelectionRange(box.value.length, box.value.length));
-  };
-  return (
-    <div data-suggested role="group" aria-label={message || 'Suggested next messages'} className="mt-4 text-sm">
-      {message && <p className="mb-2! text-text-2">{message}</p>}
-      <div className="flex flex-wrap gap-2">
-        {items.map(({ label, query }) => (
-          <Tip key={query} label={query === label ? 'Put it in the message box' : query}>
-            <button type="button" onClick={() => choose(query)} className="btn btn-secondary h-auto! min-h-8 max-w-full py-1.5 text-left whitespace-normal!">{label}</button>
-          </Tip>
-        ))}
-      </div>
-    </div>
-  );
-}
-
 /** A note Gemini offers for later chats. Only Keep saves it. */
 function OfferedNote({ m }: { m: Message }) {
   const [busy, setBusy] = useState(false);
@@ -334,25 +96,6 @@ function OfferedNote({ m }: { m: Message }) {
         <Button variant="ghost" className="btn-sm" disabled={busy} onClick={() => void answer(false)}>No</Button>
       </div>
     </section>
-  );
-}
-
-/** Lines of a diff, command or call; long lines follow the app-wide Wrap choice. */
-export function Lines({ lines, className, wrap: forceWrap }: { lines: Line[]; className?: string; wrap?: boolean }) {
-  const wrap = useApp(s => s.wrap) || forceWrap;
-  return <pre className={cx('mono-block', wrap && 'wrap', className)}>{lines.map((l, i) => <span key={i} className={l.kind ?? undefined}><DiffText l={l} /></span>)}</pre>;
-}
-
-export function PlanList({ plan, live }: { plan: NonNullable<ToolEvent['args']>['plan']; live?: boolean }) {
-  return (
-    <ol className="flex flex-col gap-2 text-sm">
-      {(plan ?? []).map((p, i) => (
-        <li key={i} className={cx('flex items-start gap-2.5', p.status === 'completed' && 'text-muted', p.status === 'in_progress' && 'font-semibold')}>
-          <StatusMark status={p.status === 'completed' ? 'ok' : p.status === 'in_progress' && live ? 'work' : 'todo'} size={14} className="mt-0.5" />
-          <span className="min-w-0">{p.step}</span>
-        </li>
-      ))}
-    </ol>
   );
 }
 
@@ -695,246 +438,6 @@ function Quiet({ quiet, onStop }: { quiet: number; onStop: () => void }) {
   );
 }
 
-function Countdown({ due, stays }: { due?: number; stays?: boolean }) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    if (!due) return;
-    const id = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [due]);
-  if (!due) return <>Gemini waits less than a minute for this answer.</>;
-  const s = Math.max(0, Math.ceil((due - now) / 1000));
-  if (stays) return <span className="tabular-nums">{s ? `Gemini waits ${s} s for this. Later answers count too.` : 'Gemini goes on without this. Your answer still counts.'}</span>;
-  return <span className={cx('tabular-nums', s > 0 && s <= 15 && 'font-medium text-text')}>{s ? `Answer within ${s} s, or it does not run.` : 'Nobody answered in time, so it did not run.'}</span>;
-}
-
-/** A long text on the approval card: a box that scrolls until it is opened whole, and that always says how
- *  many lines are still below. `onBelow` hears that number, 0 once its end has been on screen. */
-function Clipped({ open, onOpen, onBelow, children }: { open: boolean; onOpen: () => void; onBelow: (n: number) => void; children: ReactNode }) {
-  const box = useRef<HTMLDivElement>(null);
-  const [below, setBelow] = useState(0);
-  const ended = useRef(false);
-  const measure = () => {
-    const el = box.current;
-    if (!el) return;
-    const end = el.getBoundingClientRect().bottom;
-    const n = open || el.scrollHeight - el.clientHeight - el.scrollTop <= 2 ? 0
-      : Math.max(1, [...el.querySelectorAll('.mono-block > span, li')].filter(l => l.getBoundingClientRect().bottom > end + 2).length);
-    if (!n) ended.current = true;
-    setBelow(n);
-    onBelow(ended.current ? 0 : n);
-  };
-  const latest = useRef(measure);
-  latest.current = measure;
-  useLayoutEffect(() => { measure(); }, [open, children]);
-  // A narrower window or panel, or larger text, wraps the lines anew.
-  useEffect(() => { const o = new ResizeObserver(() => latest.current()); o.observe(box.current!); return () => o.disconnect(); }, []);
-  return (
-    <div className="overflow-hidden rounded-[10px] border border-line bg-code">
-      <div ref={box} data-clip onScroll={measure} className={cx('[&>.mono-block]:!rounded-none [&>.mono-block]:!border-0', !open && 'max-h-65 overflow-y-auto')}>{children}</div>
-      {below > 0 && (
-        <button type="button" onClick={onOpen} className="flex w-full items-center gap-1.5 border-t border-line bg-fill px-3 py-1.5 text-left text-xs font-medium text-text-2 hover:text-text">
-          <ChevronDown size={13} aria-hidden="true" />Show {below} more {below === 1 ? 'line' : 'lines'}
-        </button>
-      )}
-    </div>
-  );
-}
-
-/** One thing to know before the answer, with a small sign of what it is about. */
-export function Fact({ icon: Icon, children, className, ...p }: { icon: LucideIcon; children: ReactNode; className?: string } & Record<`data-${string}`, unknown>) {
-  return <li {...p} className={cx('flex items-start gap-2.5', className)}><Icon size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" /><span className="min-w-0 break-words">{children}</span></li>;
-}
-
-/** Gemini's request to use a tool, asked here because Gemini's own page is hidden. */
-function AskCard({ ask }: { ask: ShownAsk }) {
-  // The same call keeps its arguments' identity while a reason is typed.
-  const name = useApp(s => (ask.worker ? s.agents.find(a => a.handle === ask.worker)?.name : undefined));
-  const v = useMemo(() => askView(ask, name), [ask.id, ask.args, name]); // eslint-disable-line react-hooks/exhaustive-deps
-  const plain = useApp(s => s.project === PLAIN);
-  const [answered, setAnswered] = useState(false);
-  const cardRef = useRef<HTMLElement>(null);
-  // The core did not take the answer (a rule that could not be saved): the call still waits for one.
-  const [failed, setFailed] = useState('');
-  // The answered buttons turn disabled: focus held in the card goes back to the composer, not to nowhere.
-  const answer = async (allow: boolean, remember?: boolean) => {
-    if (cardRef.current?.contains(document.activeElement)) document.getElementById('prompt')?.focus();
-    setAnswered(true); setFailed('');
-    const error = await approve(ask.id, allow, undefined, remember);
-    if (error) { setAnswered(false); setFailed(error); }
-  };
-  // "Deny and tell Gemini why": a one-line reason goes back to Gemini with the denial.
-  const why = ask.why ?? null;
-  const setWhy = (next: string | null) => writeWhy(ask.id, next);
-  // The field takes focus when it is opened here, not when the card comes back with it open.
-  const whyOpened = useRef(false);
-  const [whyError, setWhyError] = useState('');
-  const whyRef = useRef<HTMLInputElement>(null);
-  const whyOpener = useRef<HTMLButtonElement>(null);
-  // The thread follows only its own renders: the opened form (or its error line) is brought into view.
-  const whyForm = useRef<HTMLFormElement>(null);
-  const whyOpen = why != null;
-  useLayoutEffect(() => { if (whyOpened.current) whyForm.current?.scrollIntoView({ block: 'nearest' }); }, [whyOpen, whyError]);
-  // Closing the field puts focus back on the button that opened it.
-  const closeWhy = () => { setWhy(null); setWhyError(''); requestAnimationFrame(() => whyOpener.current?.focus()); };
-  const denyWithReason = async () => {
-    const reason = why?.trim();
-    if (!reason) return;
-    // Read before the buttons turn disabled: a disabled button drops focus.
-    const held = cardRef.current?.contains(document.activeElement);
-    setAnswered(true);
-    const error = await approve(ask.id, false, reason);
-    if (!error) { if (held) document.getElementById('prompt')?.focus(); return; }
-    setAnswered(false); setWhyError(error);
-    if (held) whyRef.current?.focus();
-  };
-  // The core can settle the call while the card has focus (it expired, or Stop): focus goes to the
-  // composer, not to nowhere, so what the user types next is not lost.
-  useLayoutEffect(() => {
-    const card = cardRef.current;
-    return () => { if (card?.contains(document.activeElement)) document.getElementById('prompt')?.focus(); };
-  }, []);
-  // Ctrl+Enter allows and Esc denies, also from an empty composer, and focus stays where it is: a bare
-  // Enter never approves, so a reflex second Enter after sending cannot run a command. Only the first
-  // open approval answers, and only while it is in view; a key press on one out of view brings it in.
-  // It also allows only what has been on screen: a long text opens whole first, and the card's own top and
-  // end come into view, one press at a time. (A click on Allow is the user's own choice, beside the count.)
-  const [whole, setWhole] = useState(false);
-  const below = useRef({ preview: 0, rest: 0 });
-  const seen = useRef({ top: false, end: false });
-  const look = () => {
-    const th = document.getElementById('thread')?.getBoundingClientRect(), c = cardRef.current?.getBoundingClientRect();
-    if (!th || !c) return;
-    if (c.top >= th.top - 1 && c.top <= th.bottom) seen.current.top = true;
-    if (c.bottom <= th.bottom + 1 && c.bottom >= th.top) seen.current.end = true;
-  };
-  useEffect(() => {
-    // After the thread's own scroll to a card that just arrived.
-    const frame = requestAnimationFrame(look);
-    document.addEventListener('scroll', look, { capture: true, passive: true });
-    return () => { cancelAnimationFrame(frame); document.removeEventListener('scroll', look, { capture: true }); };
-  }, []);
-  const showWhole = () => {
-    flushSync(() => setWhole(true));
-    seen.current.end = false;
-    // The thread is told, or it would still think it is at its end and follow it.
-    document.getElementById('thread')?.dispatchEvent(new Event('scroll'));
-  };
-  const [again, setAgain] = useState(false);
-  /** Brings what was not on screen yet into view; false when everything has been. */
-  const showUnread = () => {
-    look();
-    const { top, end } = seen.current, clipped = !whole && below.current.preview + below.current.rest > 0;
-    if (top && end && !clipped) return false;
-    flushSync(() => setAgain(true));
-    if (top && clipped) showWhole();
-    cardRef.current?.scrollIntoView({ block: top ? 'end' : 'start' });
-    look();
-    return true;
-  };
-  // Guessed for the first drawing, so the key hints on the buttons do not make the card taller after the
-  // thread has scrolled to its end. Re-checks whenever this card answers or another approval arrives/leaves.
-  const askCount = useApp(s => (s.chat && s.asks[s.chat]?.length) || 0);
-  const [first, setFirst] = useState(() => !document.querySelector('[data-approval]:not([data-answered])'));
-  useLayoutEffect(() => { setFirst(!answered && document.querySelector('[data-approval]:not([data-answered])') === cardRef.current); }, [answered, askCount]);
-  useEffect(() => {
-    if (answered || whyOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      const allow = e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
-      const deny = e.key === 'Escape' && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey;
-      if ((!allow && !deny) || e.defaultPrevented || e.isComposing) return;
-      if (document.querySelector('[data-popup-open], [role="dialog"], [role="menu"]')) return;
-      const card = cardRef.current, at = document.activeElement;
-      if (document.querySelector('[data-approval]:not([data-answered])') !== card) return;
-      const inCard = !!at && !!card?.contains(at);
-      const idle = !at || at === document.body || (at.id === 'prompt' && !useApp.getState().draft.trim());
-      if (!card || (!inCard && !idle)) return;
-      e.preventDefault(); e.stopPropagation();
-      const th = document.getElementById('thread')?.getBoundingClientRect(), c = card.getBoundingClientRect();
-      if (th && (c.bottom < th.top + 40 || c.top > th.bottom - 40)) { card.scrollIntoView({ block: 'nearest' }); return; }
-      if (allow && (e.repeat || showUnread())) return;
-      void answer(allow);
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  });
-  const onKey = (e: React.KeyboardEvent) => {
-    // Esc with the reason field open closes it; it never denies without the reason.
-    if (e.key === 'Escape' && !answered) { e.preventDefault(); e.stopPropagation(); if (!whyOpen) void answer(false); else closeWhy(); }
-    else if ((e.target as HTMLElement).closest('form')) return; // typing in the reason form stays there
-    else if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey && e.key !== ' ') document.getElementById('prompt')?.focus();
-  };
-  return (
-    <section ref={cardRef} data-ask data-approval data-answered={answered || undefined} onKeyDown={onKey} className="ask my-4 overflow-clip rounded-[14px] border text-sm" aria-label={ask.worker ? `Approval needed for ${ask.worker}` : 'Approval needed'}>
-      <div className="flex flex-col gap-3 px-5 pt-4 pb-4">
-        <h3 className="font-display text-md font-semibold tracking-[-0.01em] break-words">{v.title}</h3>
-        {v.purpose && <p data-purpose dir="auto" className="text-base break-words text-text"><span className="text-text-2">Gemini says: </span>{v.purpose}</p>}
-        {v.path && <p className="font-mono text-[12.5px] break-all text-text">{v.path}</p>}
-        {v.session && <p className="font-mono text-[12.5px] text-text-2">command session {v.session}</p>}
-        {/* Always wrapped: a long command never hides its end (what follows && or a pipe) off to the side. */}
-        {v.preview.length > 0 && <Clipped open={whole} onOpen={showWhole} onBelow={n => { below.current.preview = n; }}><Lines lines={v.preview} wrap /></Clipped>}
-        <ul className="flex flex-col gap-2 text-text-2">
-          {v.notes.map(n => <Fact key={n} icon={TriangleAlert} className="font-medium text-text">{n}</Fact>)}
-          {v.workdir && <Fact icon={Folder}>Runs in <span className="font-mono text-[12.5px] break-all">{v.workdir}</span></Fact>}
-          {v.starts && <Fact icon={SquareTerminal}><span className="font-mono text-[12.5px] break-all">{v.starts}</span></Fact>}
-          {ask.new_programs?.length ? <Fact icon={Puzzle} data-first-use>{firstUse(ask.new_programs, plain)}</Fact> : null}
-          {v.limit && <Fact icon={Clock}>{v.limit}</Fact>}
-          {v.remember && <Fact icon={ListChecks}>Allow and remember runs this exact action without asking until it, or a file it reads, changes.</Fact>}
-          {!v.remember && v.held && v.suggestRule && <Fact icon={ListChecks}>{ruleCoverage(v.suggestRule, plain)}</Fact>}
-          {v.held && (ask.waits ? <Fact icon={Clock}>Gemini did not wait for this. When you allow it, Progravity runs it and tells Gemini.</Fact>
-            : <Fact icon={Clock}><Countdown due={ask.due} stays={ask.stays} /></Fact>)}
-        </ul>
-        {v.rest.length > 0 && (
-          <Clipped open={whole} onOpen={showWhole} onBelow={n => { below.current.rest = n; }}>
-            <ul className="px-3 py-2 font-mono text-[12.5px] break-all whitespace-pre-wrap text-text-2">
-              {v.rest.map(r => <li key={r}>{r}</li>)}
-            </ul>
-          </Clipped>
-        )}
-        {v.held && (
-          <details className="group">
-            <summary className="flex w-fit list-none items-center gap-1 rounded text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
-              <ChevronRight size={14} className="-ml-0.5 transition-transform group-open:rotate-90" aria-hidden="true" />Show the exact call
-            </summary>
-            <pre className="mono-block mt-2 max-h-65 px-3 py-2">{showUnseen(JSON.stringify(v.args, null, 2))}</pre>
-          </details>
-        )}
-        {failed && <p role="alert" className="text-bad">{failed}</p>}
-        {again && !answered && <p role="status" className="text-text">There was more to read, shown now. Press Ctrl+Enter again to allow it.</p>}
-      </div>
-      {whyOpen ? (
-        <form ref={whyForm} className="ask-foot sticky bottom-0 flex flex-col gap-2 border-t border-line px-5 py-3" onSubmit={e => { e.preventDefault(); void denyWithReason(); }}>
-          <label htmlFor={`why-${ask.id}`} className="font-medium">Tell Gemini why, or what to do instead</label>
-          {/* Read-only, not disabled, while it is sent: a disabled field drops focus. */}
-          <input ref={whyRef} id={`why-${ask.id}`} autoFocus={whyOpened.current} maxLength={500} value={why} readOnly={answered}
-            onChange={e => { setWhy(e.target.value); setWhyError(''); }}
-            aria-invalid={!!whyError} aria-describedby={whyError ? `why-error-${ask.id}` : undefined}
-            placeholder="For example: use the test fixture instead of the real file"
-            className="h-9 rounded-lg border border-line-2 bg-surface px-3 text-sm outline-none focus:border-accent" />
-          {whyError && <p id={`why-error-${ask.id}`} role="alert" className="text-bad">{whyError}</p>}
-          <div className="flex gap-2">
-            <Button type="submit" variant="you" disabled={answered || !why.trim()}>Deny and tell Gemini</Button>
-            <Button variant="ghost" disabled={answered} onClick={closeWhy}>Cancel</Button>
-          </div>
-        </form>
-      ) : (
-      // Sticky: on a card taller than the view (long command, high zoom) the buttons stay reachable.
-      <div className="ask-foot sticky bottom-0 flex flex-wrap items-center gap-2 border-t border-line px-5 py-3">
-        <Button variant="you" disabled={answered} onClick={() => void answer(true)} aria-keyshortcuts={first ? 'Control+Enter' : undefined}>{v.remember || (v.held && v.suggestRule) ? 'Allow once' : 'Allow'}{first && <kbd className="border-0! p-0!">Ctrl+Enter</kbd>}</Button>
-        {v.remember && <Button disabled={answered} onClick={() => void answer(true, true)}>Allow and remember</Button>}
-        {!v.remember && v.held && v.suggestRule && (
-          <Button className="max-w-full" disabled={answered} onClick={() => void answer(true, true)}><span className="truncate">{ruleLabel(v.suggestRule, plain)}</span></Button>
-        )}
-        <span className="ml-auto flex items-center">
-          <Button variant="ghost" className="text-bad hover:text-bad" disabled={answered} onClick={() => void answer(false)} aria-keyshortcuts={first ? 'Escape' : undefined}>Deny{first && <kbd>Esc</kbd>}</Button>
-          <IconButton ref={whyOpener} label="Deny and tell Gemini why" disabled={answered} onClick={() => { whyOpened.current = true; setWhy(''); }}><MessageSquareText size={15} /></IconButton>
-        </span>
-      </div>
-      )}
-    </section>
-  );
-}
-
 /** To the second, for the record of how a message was sent. */
 const exactTime = (ms: number) => `${clock(ms)}:${String(new Date(ms).getSeconds()).padStart(2, '0')}`;
 /** When a reply ended: the time today, with its day before that. */
@@ -1044,7 +547,8 @@ export const GeminiTurn = memo(function GeminiTurn({ m: reply, live, request, st
     row?.querySelector('summary')?.focus({ preventScroll: true });
   };
   return (
-    <CiteSources.Provider value={m.sources ?? []}>
+    <CiteSources.Provider value={m.sources ?? NO_SOURCES}>
+    <StreamingBlock.Provider value={live}>
     <Suggests.Provider value={!!last && !live && !waiting && !progress}>
     <article ref={turn} data-turn data-live={live || undefined} className="group/msg mb-9">
       {m.account_note && <AppNote className="mb-2">{m.account_note}</AppNote>}
@@ -1125,6 +629,7 @@ export const GeminiTurn = memo(function GeminiTurn({ m: reply, live, request, st
       )}
     </article>
     </Suggests.Provider>
+    </StreamingBlock.Provider>
     </CiteSources.Provider>
   );
 });
@@ -1272,154 +777,11 @@ const UserMessage = memo(function UserMessage({ m }: { m: Message }) {
   );
 });
 
-// A match may run across styled pieces (Gemini streams a sentence in many) but not out of its block
-// (a step's detail lines are blocks too).
-const BLOCK = 'p, li, pre, td, th, h1, h2, h3, h4, h5, h6, blockquote, summary, [data-step], [data-error], div, .mono-block > span';
-
-/** Each place one of `words` (see `plainText`) shows in the text under `root`, in reading order. Nothing unless
- *  all of them do. */
-export function findRanges(root: Node, words: string[]): Range[] {
-  const nodes: Text[] = [], starts: number[] = [], places: (number[] | null)[] = [];
-  let text = '', block: Element | null = null;
-  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  for (let n = walk.nextNode() as Text | null; n; n = walk.nextNode() as Text | null) {
-    const el = n.parentElement;
-    // Text that is not drawn is skipped, except inside a shut step, which opens when its match is reached.
-    if (!el || (!el.getClientRects().length && !el.closest('details:not([open])'))) continue;
-    const b = el.closest(BLOCK);
-    if (b !== block) { text += '\u0000'; block = b; }
-    const plain = plainPlaces(n.data);
-    starts.push(text.length); nodes.push(n); places.push(plain.at);
-    text += plain.text;
-  }
-  const hits = words.map(w => { const at: number[] = []; for (let i = text.indexOf(w); i >= 0; i = text.indexOf(w, i + w.length)) at.push(i); return at; });
-  if (!hits.every(at => at.length)) return [];
-  const found = hits.flatMap((at, w) => at.map(i => ({ from: i, to: i + words[w].length }))).sort((a, b) => a.from - b.from || b.to - a.to);
-  // Where the character at `i` of the text stands in its own node.
-  const place = (k: number, i: number) => { const at = places[k]; return at ? at[i - starts[k]] ?? nodes[k].data.length : i - starts[k]; };
-  const out: Range[] = [];
-  let k = 0;
-  for (const { from, to } of found) {
-    while (k + 1 < nodes.length && starts[k + 1] <= from) k++;
-    let e = k;
-    while (e + 1 < nodes.length && starts[e + 1] < to) e++;
-    const r = document.createRange();
-    r.setStart(nodes[k], place(k, from)); r.setEnd(nodes[e], place(e, to));
-    out.push(r);
-  }
-  return out;
-}
-
-const message = (body: Element, at: number) => body.querySelector(`[data-message="${at}"]`);
-
-/** Find in chat (Ctrl+F): a small bar over the thread; every match is marked with the browser's own
- *  highlights (the chat's text is not changed), Enter and Shift+Enter move between them, Esc closes.
- *  A search in the messages opens it too (`foundAt`): it starts at the message that was found, and marks each
- *  word in every message that has them all. `moved`: the bar has scrolled the thread. */
-function FindBar({ box, moved }: { box: RefObject<HTMLDivElement | null>; moved: () => void }) {
-  const { find, foundAt } = useApp(useShallow(s => ({ find: s.find, foundAt: s.foundAt })));
-  // What the bar shows; `found` holds the ranges and the current one between renders.
-  const [shown, setShown] = useState({ at: 0, count: 0 });
-  const found = useRef({ ranges: [] as Range[], at: 0 });
-  const q = findQuery(find);
-  /** Marks the current match; `jump` (the words changed, or Enter) brings it into view. */
-  const mark = (jump: boolean) => {
-    const f = found.current;
-    if (f.at >= f.ranges.length) f.at = 0;
-    setShown(s => (s.at === f.at && s.count === f.ranges.length ? s : { at: f.at, count: f.ranges.length }));
-    const r = f.ranges[f.at], view = box.current;
-    if (!r || !view) { CSS.highlights.delete('find-now'); return; }
-    // Above every match's tint, whichever highlight was registered last.
-    const now = new Highlight(r);
-    now.priority = 1;
-    CSS.highlights.set('find-now', now);
-    if (!jump) return;
-    const el = r.startContainer.parentElement;
-    for (let d = el?.closest('details:not([open])'); d; d = d.closest('details:not([open])')) d.setAttribute('open', '');
-    // First any box inside the thread that scrolls on its own (a step's lines, code, a wide table),
-    // then the thread, with the match a third of the way down.
-    for (let b = el; b && b !== view; b = b.parentElement) {
-      if (b.scrollHeight <= b.clientHeight && b.scrollWidth <= b.clientWidth) continue;
-      // Not a clipped one-line label (its overflow is hidden): that would stay shifted.
-      const s = getComputedStyle(b);
-      if (!/auto|scroll/.test(s.overflowX + s.overflowY)) continue;
-      const a = r.getBoundingClientRect(), f = b.getBoundingClientRect();
-      if (a.top < f.top || a.bottom > f.bottom) b.scrollTop += a.top - f.top - b.clientHeight / 3;
-      if (a.left < f.left || a.right > f.right) b.scrollLeft += a.left - f.left - b.clientWidth / 3;
-    }
-    const rect = r.getBoundingClientRect(), frame = view.getBoundingClientRect();
-    if (rect.top < frame.top + 56 || rect.bottom > frame.bottom - 16) view.scrollTop += rect.top - frame.top - frame.height / 3;
-    // At once, or a render before the scroll event takes a thread that was at its end back there.
-    moved();
-  };
-  // After the commit, so folds that hold a match are already open; then again whenever the thread's
-  // text changes (a reply streams, a fold opens or shuts), at most every 200 ms, without moving the view.
-  useEffect(() => {
-    const view = box.current, body = view?.querySelector('[data-thread-body]');
-    const words = foundAt?.words ?? (q ? [q] : []);
-    // The message to go to first: an older one may still have to be read (Earlier.tsx).
-    let target = foundAt?.message ?? null;
-    const scan = (jump: boolean) => {
-      const before = found.current.ranges[found.current.at];
-      const ranges = found.current.ranges = !body || !words.length ? [] : words.length === 1 ? findRanges(body, words)
-        : [...body.querySelectorAll('[data-message]')].flatMap(m => findRanges(m, words));
-      if (ranges.length) CSS.highlights.set('find', new Highlight(...ranges)); else CSS.highlights.delete('find');
-      const aim = target != null && body ? message(body, target) : null;
-      if (aim) {
-        target = null;
-        // The line the search showed, or the first match in the message.
-        const own = ranges.filter(r => aim.contains(r.startContainer)), line = foundAt!.line;
-        const shows = (r: Range) => plainText(r.startContainer.parentElement?.closest(BLOCK)?.textContent ?? '').replace(/\s+/g, ' ').includes(line);
-        const at = ranges.indexOf(own.find(shows) ?? own[0]);
-        found.current.at = Math.max(0, at);
-        mark(at >= 0);
-        // Its match is in something the thread cuts short, as a list of files: show the message.
-        const top = aim.firstElementChild?.getBoundingClientRect().top;
-        if (at < 0 && top != null) { view!.scrollTop += top - view!.getBoundingClientRect().top - 56; moved(); }
-        return;
-      }
-      // The match the user is at stays the current one when others come in above it.
-      const same = jump || !before ? -1 : ranges.findIndex(r => r.startContainer === before.startContainer && r.startOffset === before.startOffset);
-      if (same >= 0) found.current.at = same;
-      mark(jump && target == null);
-    };
-    found.current = { ranges: [], at: 0 };
-    scan(true);
-    if (!words.length || !body) return;
-    let timer = 0;
-    const watch = new MutationObserver(() => { if (!timer) timer = window.setTimeout(() => { timer = 0; scan(false); }, target == null ? 200 : 0); });
-    watch.observe(body, { childList: true, subtree: true, characterData: true });
-    return () => { watch.disconnect(); clearTimeout(timer); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- `mark` and `moved` read only refs and setters.
-  }, [q, foundAt, box]);
-  useEffect(() => () => { CSS.highlights.delete('find'); CSS.highlights.delete('find-now'); }, []);
-  if (find === null) return null;
-  const { at, count } = shown;
-  const go = (step: number) => { if (count) { found.current.at = (found.current.at + step + count) % count; mark(true); } };
-  const close = () => { useApp.setState({ find: null, foundAt: null }); document.getElementById('prompt')?.focus(); };
-  return (
-    // Esc closes from any of its controls, not only the field.
-    // The field has no outline of its own: the bar's border shows where focus is. It never runs wider
-    // than the chat, so the field shrinks first in a narrow window or at large text.
-    <div role="search" className="absolute top-2 right-5 z-10 flex max-w-[calc(100%-2.5rem)] items-center gap-0.5 rounded-xl border border-line bg-surface py-1 pr-1 pl-2.5 shadow-[var(--pop-shadow)] focus-within:border-accent"
-      onKeyDown={e => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); } }}>
-      <Search size={14} className="shrink-0 text-muted" aria-hidden="true" />
-      <input id="find" aria-label="Find in chat" placeholder="Find in chat" value={find} autoFocus spellCheck={false}
-        onChange={e => useApp.setState({ find: e.target.value, foundAt: null })}
-        onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); go(e.shiftKey ? -1 : 1); } }}
-        className="w-44 min-w-0 bg-transparent px-1.5 text-sm outline-none placeholder:text-muted" />
-      <span className="min-w-[68px] pr-1 text-right text-xs text-muted tabular-nums" aria-live="polite">
-        {q ? (count ? `${at + 1} of ${count}` : 'No matches') : ''}
-      </span>
-      <IconButton label="Previous match (Shift+Enter)" tipSide="bottom" disabled={!count} onClick={() => go(-1)}><ChevronUp size={15} /></IconButton>
-      <IconButton label="Next match (Enter)" tipSide="bottom" disabled={!count} onClick={() => go(1)}><ChevronDown size={15} /></IconButton>
-      <IconButton label="Close (Esc)" tipSide="bottom" onClick={close}><X size={15} /></IconButton>
-    </div>
-  );
-}
-
 const NO_HOOK_RUNS: HookRunEvent[] = [];
 const NO_ASKS: ShownAsk[] = [];
+const renderEarlierRow = (m: Message, prompt: Message | undefined, next: Message | undefined) => (
+  <Safe what="message">{m.role === 'user' ? <UserMessage m={m} /> : m.role === 'bang' ? <BangMessage m={m} /> : <GeminiTurn m={m} live={false} prompt={prompt} progress={wentOn(next)} />}</Safe>
+);
 
 export function Thread() {
   const { messages, chat, earlier, running, live, toBottom, request, step, checkpoints, queued, hookRuns, asks } = useApp(useShallow(s => ({
@@ -1501,9 +863,7 @@ export function Thread() {
     <div ref={box} onScroll={onScroll} data-region="conversation" tabIndex={0} role="region" aria-label="Conversation"
       className="min-h-0 flex-1 scroll-pb-16 overflow-y-auto outline-none [scrollbar-gutter:stable_both-edges] focus-visible:shadow-[inset_0_0_0_2px_var(--accent)]" id="thread">
       <div data-thread-body data-finding={finding || undefined} className={cx('mx-auto max-w-[772px] px-[14px] pb-12 max-[559px]:px-1.5', finding ? 'pt-16' : 'pt-5')}>
-        {!!chat && earlier > 0 && <Earlier key={chat} chat={chat} total={earlier} target={foundAt} box={box} row={(m, prompt, next) => (
-          <Safe what="message">{m.role === 'user' ? <UserMessage m={m} /> : m.role === 'bang' ? <BangMessage m={m} /> : <GeminiTurn m={m} live={false} prompt={prompt} progress={wentOn(next)} />}</Safe>
-        )} />}
+        {!!chat && earlier > 0 && <Earlier key={chat} chat={chat} total={earlier} target={foundAt} box={box} row={renderEarlierRow} />}
         {messages.map((m, i) => {
           // Keyed by chat and stable message id when available: an opened diff or step list never shifts across edits.
           const key = m.id ? `${chat}:${m.id}` : `${chat}:${i}`;

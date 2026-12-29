@@ -1,11 +1,11 @@
 {
   "name": "progravity",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "license": "MIT",
   "scripts": {
-    "build": "tauri build -- --no-default-features",
-    "build:local": "tauri build --config \"{\\\"bundle\\\":{\\\"createUpdaterArtifacts\\\":false}}\" -- --no-default-features",
+    "build": "node scripts/build-cli.mjs && tauri build --config src-tauri/tauri.cli.conf.json -- --no-default-features",
+    "build:local": "node scripts/build-cli.mjs && tauri build --config \"{\\\"bundle\\\":{\\\"createUpdaterArtifacts\\\":false}}\" --config src-tauri/tauri.cli.conf.json -- --no-default-features",
     "build:fast": "tauri build --no-bundle -- --profile fast-release --no-default-features",
     "clean": "cargo clean --manifest-path src-tauri/Cargo.toml -p progravity && cargo clean --manifest-path src-tauri/Cargo.toml -p progravity --profile fast-release",
     "tauri": "tauri"

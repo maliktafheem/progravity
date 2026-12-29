@@ -14,7 +14,7 @@ import { Panel } from './Panel';
 import { Launch } from './Launch';
 import { PrivacyGate, SettingsLoadError } from './Privacy';
 import { ChatMenu, Confirm, RenameRow, Sidebar } from './Sidebar';
-import { SettingsNav, SettingsPage, ShortcutSheet } from './Settings';
+import { ShortcutSheet } from './Shortcuts';
 import { CommandPalette } from './Palette';
 import { HandoffDialog } from './HandoffDialog';
 import { RewindDialog } from './RewindDialog';
@@ -30,6 +30,8 @@ import { applyTheme } from './theme';
 const ConnectionStep = lazy(() => import('./FirstRun').then(m => ({ default: m.ConnectionStep })));
 const HarnessStartDialog = lazy(() => import('./HarnessViews').then(m => ({ default: m.HarnessStartDialog })));
 const TerminalPane = lazy(() => import('./TerminalPane').then(m => ({ default: m.TerminalPane })));
+const SettingsNav = lazy(() => import('./Settings').then(m => ({ default: m.SettingsNav })));
+const SettingsPage = lazy(() => import('./Settings').then(m => ({ default: m.SettingsPage })));
 
 /** Mounts TerminalPane lazily on first open and keeps it mounted so the ConPTY session stays warm. */
 function LazyTerminal() {
@@ -240,6 +242,14 @@ function ChatTitle() {
   const box = useRef<HTMLSpanElement>(null);
   useEffect(() => setMode(''), [c?.id]);
   const back = () => { setMode(''); requestAnimationFrame(() => box.current?.querySelector('button')?.focus()); };
+  useEffect(() => {
+    if (mode !== 'confirm') return;
+    const onDown = (e: PointerEvent) => { if (!box.current?.contains(e.target as Node)) setMode(''); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); back(); } };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey, true);
+    return () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); };
+  }, [mode]);
   if (!c) return <span className="min-w-0 flex-1" />;
   if (mode === 'rename') return <span className="flex min-w-0 flex-1 items-center"><RenameRow c={c} done={back} className="max-w-[420px]" /></span>;
   return (
@@ -249,7 +259,7 @@ function ChatTitle() {
       {p && !p.plain && <span className="ml-2.5 max-w-[35%] shrink-0 truncate text-muted max-[559px]:sr-only">{p.name}</span>}
       <ChatMenu c={c} main={main} running={running} onRename={() => setMode('rename')} onDelete={() => setMode('confirm')} className="ml-1" />
       {mode === 'confirm' && (
-        <span className="pop absolute top-9 left-0 z-50 w-[320px] max-w-[calc(100vw-32px)]">
+        <span className="pop absolute top-9 right-0 z-50 w-[320px] max-w-[calc(100vw-32px)] sm:right-auto sm:left-0">
           <Confirm className="border-0 bg-transparent p-4" text="Delete here and in Gemini?" note={c.worktree ? 'You can bring the chat back here for 30 days, without its worktree.' : 'You can bring it back here for 30 days.'} action="Delete"
             onDo={() => { setMode(''); void deleteChat(c.id); }} onCancel={back} />
         </span>
@@ -455,10 +465,10 @@ export function App() {
           </div>
         ) : (
           <>
-            {view === 'settings' ? <Safe what="list of sections"><SettingsNav /></Safe> : sidebar && !compact && <><Safe what="sidebar"><Sidebar /></Safe><SidebarEdge /></>}
+            {view === 'settings' ? <Safe what="list of sections"><Suspense fallback={null}><SettingsNav /></Suspense></Safe> : sidebar && !compact && <><Safe what="sidebar"><Sidebar /></Safe><SidebarEdge /></>}
             <main style={{ minWidth: compact ? 0 : CHAT_MIN }} className="relative flex flex-1 flex-col overflow-hidden bg-panel">
               <Safe what="title"><MainBar /></Safe>
-              {view === 'settings' ? <SettingsPage /> : <>
+              {view === 'settings' ? <Suspense fallback={null}><SettingsPage /></Suspense> : <>
                 {empty ? <Safe what="new chat"><NewChat /></Safe> : <><Safe what="project goal"><ProjectGoal /></Safe><OpenChat /><Safe what="message box"><Composer /></Safe></>}
                 <Safe what="terminal"><LazyTerminal /></Safe><Announcer />
               </>}

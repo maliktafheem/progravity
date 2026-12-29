@@ -39,7 +39,7 @@ pub struct Attachment {
 }
 
 /// Private on-disk queue data. The UI sees only attachment names.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueuedFile {
     path: PathBuf,
     pasted: bool,
@@ -139,6 +139,9 @@ pub fn init(data: PathBuf) {
     clean_unqueued(&dir);
     let _ = DIR.set(dir);
 }
+
+#[cfg(test)]
+pub(crate) fn init_for_test() { let _ = DIR.set(PathBuf::from(crate::test_dir::home()).join("attachments")); }
 
 pub fn cleanup() {
     if let Some(dir) = DIR.get() { clean_unqueued(dir); }
@@ -339,7 +342,23 @@ pub async fn attach_paste(webview: Webview, request: Request<'_>) -> Result<Atta
     let page = PAGE.load(Ordering::Relaxed);
     let InvokeBody::Raw(bytes) = request.body() else { return Err("The pasted file arrived without its contents.".into()) };
     let raw = request.headers().get("x-name").and_then(|v| v.to_str().ok()).unwrap_or("");
-    let name = safe_name(&unescape(raw));
+    pasted(&unescape(raw), bytes, page)
+}
+
+/// A file whose bytes a program on the local bridge sent (a picture pasted there), as if it was pasted here.
+/// Returns the id that its message claims.
+pub(crate) fn received(name: &str, bytes: &[u8]) -> Result<String, String> {
+    pasted(name, bytes, PAGE.load(Ordering::Relaxed)).map(|a| a.id)
+}
+
+/// A received file that no message took.
+pub(crate) fn drop_received(id: &str) {
+    let a = FILES.lock().unwrap().remove(id);
+    if let Some(a) = a { discard(&a); }
+}
+
+fn pasted(name: &str, bytes: &[u8], page: u64) -> Result<Attachment, String> {
+    let name = safe_name(name);
     if let Some(r) = refusal(&name, bytes.len() as u64, true) { return Err(r); }
     let root = DIR.get().ok_or("The paste cache is unavailable. See the app log.")?;
     fs::create_dir_all(root).map_err(|e| format!("The pasted file could not be saved ({e})."))?;

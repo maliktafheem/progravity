@@ -1,27 +1,30 @@
 // Settings: its own page with a section list and a search on the left, so the sidebar keeps only projects and chats.
-import { lazy, Suspense, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { ArrowLeft, ChevronRight, Eye, EyeOff, Minus, Monitor, Moon, Plus, Search, Sun } from 'lucide-react';
+import { ArrowLeft, ChevronRight, Minus, Monitor, Moon, Plus, Search, Sun } from 'lucide-react';
 import { AccountsSettings } from './Accounts';
 import { Instructions } from './AgentFiles';
 import { ProjectActions } from './Actions';
+import { OtherApps } from './Connect';
 import { Notice } from './Composer';
 import { PermissionRulesSettings } from './PermissionRules';
 import { PrivacyFacts } from './Privacy';
+import { RelaySteps } from './RelaySteps';
 import { SchedulesSettings } from './Schedules';
 import { StorageSettings } from './Storage';
 import { Blocks } from './Thread';
 import type { AskShortcut, Block, Theme } from './tauri';
-import { comboOf, connView, hasUsage, keyRowsFor, NEW_CHAT_PERMS, PERM_ICON, permTone, PERMS, resetText, settingsFor, tokenCount } from './logic';
+import { comboOf, connView, hasUsage, NEW_CHAT_PERMS, PERM_ICON, permTone, PERMS, resetText, settingsFor, tokenCount } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, loadLocalBridge, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setOwnCopies, setLookInChats, setSuggestNotes, setLocalBridge, forgetRelayToken, setNewChatMode, setKeepAwake, setAwakeAfter, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, setupRelay, signInCloudflare, cancelCloudflare, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode } from './store';
+import { closeSettings, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setOwnCopies, setLookInChats, setSuggestNotes, forgetRelayToken, setNewChatMode, setKeepAwake, setAwakeAfter, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode } from './store';
 import { Bar } from './Chrome';
-import { Button, cx, FIELD, IconButton, IfDeveloper, Link, Mark, Safe, Segmented, Sheet, StatusMark, Toggle, type Segment } from './ui';
+import { Button, cx, IconButton, IfDeveloper, Mark, Safe, Segmented, StatusMark, Toggle, type Segment } from './ui';
 import { REPORT_NOTE, ReportProblem } from './Launch';
 import { SECTIONS, SETTINGS, sectionName } from './settingsMeta';
 import { Group, Line, Row } from './settingsUi';
+import { ShortcutSheet } from './Shortcuts';
 
-export { Group, Line, Row, SECTIONS, SETTINGS };
+export { Group, Line, RelaySteps, Row, SECTIONS, SETTINGS, ShortcutSheet };
 
 const HarnessLimits = lazy(() => import('./HarnessViews').then(m => ({ default: m.HarnessLimits })));
 
@@ -174,11 +177,6 @@ function OnItsOwn() {
   );
 }
 
-/** Cloudflare's token form, pre-filled (developers.cloudflare.com, "account-owned token template", user token format). */
-const TOKEN_FORM = 'https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys='
-  + encodeURIComponent(JSON.stringify([{ key: 'workers_scripts', type: 'edit' }, { key: 'account_settings', type: 'read' }]))
-  + '&accountId=%2A&zoneId=all&name=Progravity';
-
 const COMPACT_AT = [200_000, 400_000, 600_000, 900_000];
 /** When a chat's Gemini conversation is handed over to a fresh one (chat/handoff.rs). */
 function ChatMemory() {
@@ -253,70 +251,6 @@ function ThisComputer() {
   );
 }
 
-/** Both ways to the user's Cloudflare account: a sign-in in their browser, where this version has it, and a token.
- *  In Settings, Connection and the first run's step 2. */
-export function RelaySteps({ again }: { again?: boolean }) {
-  const { signIn, busy, signing } = useApp(useShallow(s => ({ signIn: s.signIn, busy: s.relayBusy, signing: s.relaySigning })));
-  if (!signIn) return <TokenSteps again={again} />;
-  return (
-    <div className="mt-3">
-      <p>Your browser opens Cloudflare. Sign in there, choose your account and allow Progravity to set up its relays. It does so once and keeps no access.</p>
-      <p className="mt-2">No account yet? <Link href="https://dash.cloudflare.com/sign-up" className="text-accent underline underline-offset-2">Make a free one</Link> first, and open <b className="font-medium text-text">Workers &amp; Pages</b> in its dashboard once; any name works if it asks for one.</p>
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button variant="primary" disabled={busy} onClick={() => void signInCloudflare()}>Sign in with Cloudflare</Button>
-        {signing && <Button variant="ghost" onClick={cancelCloudflare}>Cancel</Button>}
-      </div>
-      <details className="group mt-3">
-        <summary className="flex w-fit list-none items-center gap-1 rounded-md text-text-2 hover:text-text [&::-webkit-details-marker]:hidden">
-          <ChevronRight size={14} className="text-muted transition-transform group-open:rotate-90" />Use a token instead
-        </summary>
-        <p className="mt-2">With a token kept here, updates of the relay install by themselves.</p>
-        <TokenSteps again={again} />
-      </details>
-    </div>
-  );
-}
-
-/** How to get a Cloudflare token, and the field to paste it. */
-function TokenSteps({ again }: { again?: boolean }) {
-  const busy = useApp(s => s.relayBusy);
-  const [token, setToken] = useState('');
-  const [shown, setShown] = useState(false);
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    const t = token.trim();
-    if (!t) { useApp.setState({ relayStatus: 'Paste a Cloudflare API token first.' }); return; }
-    setToken(''); // the page forgets it at once; the core keeps it encrypted
-    void setupRelay(t);
-  };
-  return (
-    <>
-      <ol className="mt-3 flex flex-col gap-3">
-        {[
-          <>No Cloudflare account yet? <Link href="https://dash.cloudflare.com/sign-up" className="text-accent underline underline-offset-2">Make a free one</Link>. Then open <b className="font-medium text-text">Workers &amp; Pages</b> in its dashboard once; any name works if it asks for one.</>,
-          <>Open <Link href={TOKEN_FORM} className="text-accent underline underline-offset-2">Cloudflare's token form</Link>. It is filled in with the only two permissions Progravity needs (Workers Scripts, Edit; Account Settings, Read). Leave <b className="font-medium text-text">TTL</b> empty so the token never expires, then choose <b className="font-medium text-text">Continue to summary</b> and <b className="font-medium text-text">Create Token</b>.</>,
-          <>Paste the token here and choose <b className="font-medium text-text">{again ? 'Set up again' : 'Set up'}</b>. It stays encrypted on this computer and is used only to update Progravity's own relays.</>,
-        ].map((step, i) => (
-          <li key={i} className="flex gap-2.5">
-            <span aria-hidden="true" className="mt-px flex size-5 shrink-0 items-center justify-center rounded-full bg-fill text-xs font-semibold text-text-2 tabular-nums">{i + 1}</span>
-            <span className="min-w-0">{step}</span>
-          </li>
-        ))}
-      </ol>
-      <form onSubmit={submit} className="mt-3.5 flex gap-2">
-        <label htmlFor="relay-token" className="sr-only">Cloudflare API token</label>
-        <span className="relative flex min-w-0 flex-1">
-          <input id="relay-token" type={shown ? 'text' : 'password'} autoComplete="off" spellCheck={false} value={token} onChange={e => setToken(e.target.value)}
-            placeholder="Cloudflare API token"
-            className={cx(FIELD, 'min-w-0 flex-1 pr-9 font-mono text-[12.5px] placeholder:font-sans placeholder:text-sm')} />
-          {token && <IconButton label={shown ? 'Hide the token' : 'Show the token'} className="absolute top-0.5 right-0.5" onClick={() => setShown(!shown)}>{shown ? <EyeOff size={14} /> : <Eye size={14} />}</IconButton>}
-        </span>
-        <Button type="submit" variant="primary" disabled={busy}>{again ? 'Set up again' : 'Set up'}</Button>
-      </form>
-    </>
-  );
-}
-
 function RelayForm() {
   const { relay, relayNotice, relayBusy: busy, relayStatus: status, tokenKept } = useApp(useShallow(s => ({
     relay: s.relay, relayNotice: s.relayNotice, relayBusy: s.relayBusy, relayStatus: s.relayStatus, tokenKept: s.tokenKept,
@@ -355,38 +289,6 @@ function RelayForm() {
   );
 }
 
-function LocalBridgeSection() {
-  const status = useApp(s => s.bridgeStatus);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  useEffect(() => { void loadLocalBridge(); }, []);
-  const update = async (enabled: boolean, allowFullAccess?: boolean) => {
-    if (busy) return;
-    setBusy(true);
-    setError('');
-    const err = await setLocalBridge(enabled, allowFullAccess);
-    setBusy(false);
-    if (err) setError(err);
-  };
-  return (
-    <Group title="Other programs on this computer"
-      note="The command-line tool progravity-cli and other coding agents can work through Progravity. Only your Windows account can connect, and only to projects you added here. Your Google sign-in never leaves the app.">
-      <Switch label="Let other programs connect" on={status?.enabled ?? false} set={v => void update(v)}
-        text={status?.running ? `On for your Windows account. ${status.connected_clients === 1 ? '1 program is' : `${status.connected_clients} programs are`} connected.` : 'Off. The command line, MCP, ACP and the terminal view need it.'} />
-      {status?.enabled && <>
-        <Switch label="Allow Full access for them" on={status.allow_full_access} set={v => void update(true, v)} text="Off, they can go up to Auto." />
-        <div className="px-4 py-3 text-sm text-muted">
-          <p>Start it with one of these. The pipe is <span className="font-mono text-[12.5px] [overflow-wrap:anywhere]">{status.pipe_name}</span>.</p>
-          <ul className="mt-1.5 flex flex-col gap-0.5 font-mono text-[12.5px] text-text-2 [overflow-wrap:anywhere]">
-            <li>progravity-cli exec --project &lt;id&gt; --json &quot;…&quot;</li><li>progravity-cli mcp</li><li>progravity-cli acp</li><li>progravity-cli tui</li>
-          </ul>
-        </div>
-      </>}
-      {error && <Line bad>{error}</Line>}
-    </Group>
-  );
-}
-
 const CONN_MARK = { ok: 'ok', busy: 'work', you: 'you', bad: 'bad' } as const;
 
 function Connection() {
@@ -407,7 +309,7 @@ function Connection() {
         </div>
       </Group>
       <RelayForm />
-      <LocalBridgeSection />
+      <OtherApps />
     </>
   );
 }
@@ -448,56 +350,6 @@ function AccountsAndUsage() {
   );
 }
 
-// What each key does, in groups. Ctrl+/ shows them.
-const KEYS: [string, string, string][] = [
-  ['Ctrl N', 'New chat', 'Chats'], ['Ctrl K', 'Search chats, files, settings and actions', 'Chats'], ['Ctrl Tab', 'Next chat (Shift for the previous one)', 'Chats'],
-  ['Ctrl 1–9', 'Go to chat 1 to 9', 'Chats'], ['Ctrl Alt A', 'Go to the next chat that waits for you', 'Chats'], ['F2', 'Rename a chat, in the sidebar', 'Chats'],
-  ['Ctrl Click', 'Select several chats in the sidebar (Shift Click for a run)', 'Chats'], ['Ctrl Z', 'Undo the last archive, or a message taken out of the queue', 'Chats'],
-  ['Ctrl Enter', 'Send (Enter too, unless turned off in General)', 'Message box'], ['Shift Enter', 'New line', 'Message box'], ['↑', 'Your last message again, in an empty message box', 'Message box'],
-  ['@', 'Mention a file', 'Message box'], ['/', 'Use a command, at the start of a message', 'Message box'], ['!', 'Run a shell command yourself, at the start of a message', 'Message box'],
-  ['Ctrl Shift M', 'What Gemini may do (the mode)', 'Message box'], ['Ctrl Shift I', 'Model and thinking', 'Message box'], ['1–9', 'Pick a row in an open mode or model menu', 'Message box'],
-  ['Enter', 'Tell Gemini now, in the middle of its reply', 'While Gemini works'], ['Tab', 'Send when this reply ends', 'While Gemini works'],
-  ['Alt ↑', 'Move a waiting message up', 'While Gemini works'], ['Alt ↓', 'Move a waiting message down', 'While Gemini works'],
-  ['Ctrl Enter', 'Allow what Gemini asks for, with an empty message box', 'While Gemini works'], ['Esc', 'Deny what Gemini asks for, with an empty message box', 'While Gemini works'],
-  ['Ctrl F', 'Find in this chat', 'In a chat'], ['Ctrl O', 'Show or hide the steps of all replies', 'In a chat'], ['Esc Esc', 'Go back to an earlier point', 'In a chat'],
-  ['Ctrl `', 'Show or hide the terminal', 'Window'], ['Ctrl B', 'Show or hide the sidebar', 'Window'], ['F6', 'Move between sidebar, chat, message box and panel (Shift for back)', 'Window'],
-  ['Ctrl =', 'Larger text', 'Window'], ['Ctrl −', 'Smaller text', 'Window'], ['Ctrl 0', 'Text at 100%', 'Window'],
-  ['Ctrl ,', 'Settings', 'Window'], ['Esc', 'Close Settings', 'Window'], ['Ctrl /', 'This list of shortcuts', 'Window'],
-];
-
-function KeyRows({ query }: { query: string }) {
-  const rows = keyRowsFor(KEYS, query);
-  if (!rows.length) return <p role="status" className="px-4 py-3 text-sm text-muted">No shortcut matches "{query.trim()}".</p>;
-  return rows.map(([k, what, group], i) => (
-    <div key={k + what}>
-      {group !== rows[i - 1]?.[2] && <h3 className={cx('px-4 pb-1 text-sm font-semibold', i ? 'pt-4' : 'pt-1.5')}>{group}</h3>}
-      <div className="flex items-center justify-between gap-6 px-4 py-1.5 text-sm">
-        <span className="text-text-2">{what}</span>
-        <span className="flex shrink-0 gap-1">{k.split(' ').map((p, j) => <kbd key={j} className="min-w-6 text-center text-text-2">{p}</kbd>)}</span>
-      </div>
-    </div>
-  ));
-}
-
-/** The shortcut sheet (Ctrl+/ and Settings, About), with a search by what a key does or by the keys. */
-export function ShortcutSheet() {
-  const open = useApp(s => s.keys);
-  const box = useRef<HTMLInputElement>(null);
-  const [query, setQuery] = useState('');
-  useEffect(() => { if (!open) setQuery(''); }, [open]);
-  return (
-    // Focus goes to the search, not to Close and its tooltip; Tab moves on to the list, which scrolls with the arrow keys.
-    <Sheet open={open} onClose={() => useApp.setState({ keys: false })} initialFocus={box} still title="Keyboard shortcuts" className="h-[min(640px,calc(100vh-48px))] w-[min(520px,calc(100vw-32px))]">
-      <div className="mx-5 mb-3 flex h-8 shrink-0 items-center gap-2 rounded-lg border border-line-2 bg-surface px-2.5 focus-within:border-control">
-        <Search size={14} className="shrink-0 text-muted" aria-hidden="true" />
-        <input ref={box} type="search" aria-label="Search shortcuts" placeholder="Search by action or keys" value={query} spellCheck={false}
-          onChange={e => setQuery(e.target.value)} className="min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted" />
-      </div>
-      <div tabIndex={0} role="region" aria-label="Shortcuts" className="quiet-scroll min-h-0 flex-1 overflow-y-auto border-t border-line px-1 py-2 focus-visible:-outline-offset-2"><KeyRows query={query} /></div>
-    </Sheet>
-  );
-}
-
 function Updates() {
   const { update, note, core, whatsNew } = useApp(useShallow(s => ({ update: s.update, note: s.updateNote, core: s.core, whatsNew: s.whatsNew })));
   const state = update?.state ?? 'idle';
@@ -506,7 +358,10 @@ function Updates() {
   let action = <Button onClick={() => void checkUpdate()}>Check now</Button>;
   if (state === 'current') label = 'Progravity is up to date';
   // Not disabled while checking: a disabled button would drop keyboard focus. A second check is refused.
-  if (state === 'checking') label = 'Checking for updates';
+  if (state === 'checking') {
+    label = 'Checking for updates';
+    action = <Button aria-busy={true} onClick={() => void checkUpdate()}>Checking…</Button>;
+  }
   if (update?.state === 'available') {
     label = `Version ${update.version} is ready to install`;
     // Why Restart was refused (busy, no_update); a failure after the download shows as the failed state.
@@ -592,16 +447,31 @@ export function SettingsPage() {
   const meta = SECTIONS.find(s => s.id === section)!;
   const page = useRef<HTMLDivElement>(null);
   // A setting chosen by name (the search, the palette, a link): in view, marked for a moment, its control focused.
+  // Sections that load data asynchronously may mount the setting row after the initial render; watch briefly.
   useEffect(() => {
-    if (!at) return;
-    const found = [...page.current!.querySelectorAll<HTMLElement>('[data-setting]')].findLast(e => e.dataset.setting === at.name);
-    if (!found) return;
-    found.scrollIntoView({ block: 'center' });
-    found.querySelector<HTMLElement>('button, input, textarea, [role="switch"], [role="radio"][tabindex="0"]')?.focus({ preventScroll: true });
-    found.dataset.found = '';
-    const id = setTimeout(() => { delete found.dataset.found; }, 1600);
-    return () => { clearTimeout(id); delete found.dataset.found; };
-  }, [at]);
+    if (!at || !page.current) return;
+    let clearTimer: ReturnType<typeof setTimeout> | undefined;
+    let marked: HTMLElement | undefined;
+    const focusFound = () => {
+      const root = page.current;
+      if (!root) return false;
+      const found = [...root.querySelectorAll<HTMLElement>('[data-setting]')].findLast(e => e.dataset.setting === at.name);
+      if (!found) return false;
+      found.scrollIntoView({ block: 'center' });
+      found.querySelector<HTMLElement>('button, input, textarea, [role="switch"], [role="radio"][tabindex="0"]')?.focus({ preventScroll: true });
+      found.dataset.found = '';
+      marked = found;
+      clearTimer = setTimeout(() => { delete found.dataset.found; }, 1600);
+      return true;
+    };
+    if (focusFound()) {
+      return () => { clearTimeout(clearTimer); if (marked) delete marked.dataset.found; };
+    }
+    const obs = new MutationObserver(() => { if (focusFound()) obs.disconnect(); });
+    obs.observe(page.current, { childList: true, subtree: true });
+    const stopWatch = setTimeout(() => obs.disconnect(), 1500);
+    return () => { obs.disconnect(); clearTimeout(stopWatch); clearTimeout(clearTimer); if (marked) delete marked.dataset.found; };
+  }, [at, section]);
   return (
     <div ref={page} data-region="settings-page" tabIndex={-1} aria-label={meta.label} role="region" className="min-h-0 flex-1 overflow-y-auto overscroll-contain outline-none">
       <div className="mx-auto max-w-[724px] px-8 pt-8 pb-14 max-[559px]:px-4 max-[559px]:pt-5">

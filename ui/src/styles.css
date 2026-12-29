@@ -326,7 +326,7 @@ mark { background-color: var(--find); color: var(--text); border-radius: 2px; }
   /* The fold row draws one ring round the button and its model; the conversation's ring sits inside its
      box, where the rounded chat card does not clip it (accessibility checklist, 2026-12-14). */
   [data-fold]:focus-visible { outline: none; }
-  :has(> [data-fold]:focus-visible) { outline-color: Highlight; }
+  :has(> [data-fold]:focus-visible) { outline: 2px solid Highlight; outline-offset: 2px; outline-color: Highlight; }
   [data-region="conversation"]:focus-visible { outline-offset: -2px; }
   /* The one filled status mark keeps its fill, in the theme's own colours. */
   .mark-you circle:first-child { fill: Highlight; }

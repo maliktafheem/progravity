@@ -135,7 +135,7 @@ impl Row {
             && self.tried == other.tried
             && self.broke == other.broke
             && self.open == other.open
-            && serde_json::to_vec(&self.input).ok() == serde_json::to_vec(&other.input).ok()
+            && self.input.lists_as(&other.input)
     }
 
     /// Not in the sidebar: a subagent's chat, or a harness run's.

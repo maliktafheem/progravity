@@ -16,7 +16,7 @@ export function usePause(own?: string | null): { why: string; label: string; go:
       : { why: `It is not clear whether a message in "${unclear.title || 'Untitled chat'}" reached Gemini.`, label: 'Show chat', go: () => void jumpToChat({ id: unclear.chat, project: unclear.project }) };
   }
   const reason = own ?? paused;
-  return reason ? { why: forYou(reason), label: 'Continue', go: () => void resumeQueue() } : null;
+  return reason ? { why: forYou(reason), label: 'Continue', go: () => void resumeQueue(own && !paused ? (chat ?? undefined) : undefined) } : null;
 }
 
 export function PauseAction({ pause }: { pause: NonNullable<ReturnType<typeof usePause>> }) {

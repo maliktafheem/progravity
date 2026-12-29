@@ -43,7 +43,7 @@ export function MenuPopup({ children, label, side = 'top', align = 'start', fina
 export const groupLabel = 'px-3.5 pt-2 pb-1 text-xs font-medium text-muted';
 
 function ModelMenu() {
-  const { modes, failed, choice, conn, sending, running } = useApp(useShallow(s => ({ modes: s.modes, failed: s.modesFailed, choice: s.choice, conn: s.conn, sending: s.sending, running: s.running != null })));
+  const { modes, failed, choice, conn, sending, running } = useApp(useShallow(s => ({ modes: s.modes, failed: s.modesFailed, choice: s.choice, conn: s.conn, sending: s.sending, running: worksIn(s, s.chat) })));
   const { mode, level } = sendChoice(modes, choice);
   const levels = levelsOf(modes, mode);
   const retry = failed && conn === 'connected' && !running;

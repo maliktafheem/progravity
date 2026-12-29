@@ -155,6 +155,10 @@ fn classify<'a>(lines: impl Iterator<Item = &'a str> + Clone) -> Option<Reason> 
 /// Windows' absolute System32 `curl.exe` with DoH only when OS DNS negative-caching delays a brand-new
 /// `*.trycloudflare.com` hostname.
 async fn reachable(origin: &str) -> bool {
+    tokio::time::timeout(Duration::from_secs(30), reachable_inner(origin)).await.unwrap_or(false)
+}
+
+async fn reachable_inner(origin: &str) -> bool {
     #[cfg(windows)]
     let url = format!("{origin}/mcp");
     let host = origin.strip_prefix("https://").unwrap_or(origin).split('/').next().unwrap_or("");
@@ -162,32 +166,35 @@ async fn reachable(origin: &str) -> bool {
     let sys_curl = std::env::var_os("SystemRoot")
         .map(|r| std::path::PathBuf::from(r).join("System32").join("curl.exe"))
         .filter(|p| p.is_file());
-    for attempt in 0..20 {
-        if !host.is_empty() {
-            let h = host.to_owned();
-            if let Ok(Ok((status, _))) = tokio::task::spawn_blocking(move || {
-                crate::winhttp::request("POST", &h, "/mcp", "", &[])
-            }).await {
-                if status == 401 { return true; }
-            }
-        }
-        // On Windows, OS DNS can negative-cache a freshly created quick-tunnel subdomain for minutes;
-        // try System32's curl.exe with DoH as a fallback from attempt 2 onward without searching PATH.
+    for attempt in 0..16 {
+        // On Windows, try System32 curl.exe with DoH first on attempts 0..2 so querying a brand-new
+        // trycloudflare subdomain before propagation never negatively poisons the OS DNS cache.
         #[cfg(windows)]
-        if attempt >= 1 {
-            if let Some(curl) = &sys_curl {
-                let mut c = Command::new(curl);
-                c.args(["-s", "-o", "NUL", "-w", "%{http_code}", "-X", "POST",
-                        "--max-time", "5", "--doh-url", "https://1.1.1.1/dns-query", &url])
-                    .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-                    .creation_flags(0x0800_0000);
-                if let Ok(child) = crate::shell::create_process(|| c.spawn()) {
-                    if child.wait_with_output().await.is_ok_and(|out| out.stdout == b"401") { return true; }
+        if let Some(curl) = &sys_curl {
+            let mut c = Command::new(curl);
+            c.args(["-s", "-o", "NUL", "-w", "%{http_code}", "-X", "POST",
+                    "--max-time", "5", "--doh-url", "https://1.1.1.1/dns-query", &url])
+                .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .kill_on_drop(true);
+            if let Ok(child) = crate::shell::create_process(|| c.spawn()) {
+                if tokio::time::timeout(Duration::from_secs(6), child.wait_with_output()).await
+                    .is_ok_and(|res| res.is_ok_and(|out| out.stdout == b"401"))
+                {
+                    return true;
                 }
             }
         }
-        #[cfg(not(windows))]
-        let _ = attempt;
+        // Native WinHTTP respects corporate proxies and works when DoH to 1.1.1.1 is blocked.
+        if !host.is_empty() && (cfg!(not(windows)) || attempt >= 1) {
+            let h = host.to_owned();
+            if let Ok(Ok(Ok((status, _)))) = tokio::time::timeout(
+                Duration::from_secs(6),
+                tokio::task::spawn_blocking(move || crate::winhttp::request("POST", &h, "/mcp", "", &[])),
+            ).await {
+                if status == 401 { return true; }
+            }
+        }
         tokio::time::sleep(Duration::from_millis(1500)).await;
     }
     false

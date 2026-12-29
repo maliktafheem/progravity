@@ -28,7 +28,7 @@ pub(super) struct Fate {
 /// Where a job works. `Wait` says what it still needs.
 pub(super) enum Place { Project(Option<String>), Copy(ChatWorktree), Wait(String) }
 
-const CHANGES: [&str; 4] = ["edit_file", "write_file", "exec_command", "run_action"];
+const CHANGES: [&str; 8] = ["edit_file", "edit_many_files", "write_file", "delete_file", "move_file", "save_image", "exec_command", "run_action"];
 fn writes(j: &Job) -> bool {
     j.permission != Permission::Plan && !j.reads_only
         && j.definition.as_ref().and_then(|d| d.tools.as_ref()).is_none_or(|tools| tools.iter().any(|t| CHANGES.contains(&t.as_str())))

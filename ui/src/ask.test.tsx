@@ -65,3 +65,14 @@ it('changes the shortcut to a pressed combination and says why one does not work
   await press('j', { keyCode: 74, altKey: true, ctrlKey: true } as KeyboardEventInit, listening);
   expect(change()!.textContent).toBe('Ctrl+Alt+J');
 });
+
+it('does not overwrite main-window drafts in localStorage on close', async () => {
+  const saved = JSON.stringify({ 'chat:c1': { text: 'important draft', at: 1 } });
+  localStorage.setItem('progravity.drafts', saved);
+  await open();
+  // Simulate the main window editing a draft while Quick Ask is open, then closing Quick Ask.
+  const updated = JSON.stringify({ 'chat:c1': { text: 'newer main-window draft', at: 2 } });
+  localStorage.setItem('progravity.drafts', updated);
+  window.dispatchEvent(new Event('beforeunload'));
+  expect(localStorage.getItem('progravity.drafts')).toBe(updated);
+});

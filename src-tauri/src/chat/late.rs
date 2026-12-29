@@ -91,10 +91,11 @@ pub(super) fn keep(r: &mut Run, id: u64) -> Option<String> {
 /// What Gemini is told about a call that a click took over from its turn ([`take_over`]).
 pub(super) fn told(worker: bool) -> String { kept_message(worker) }
 
-/// The user clicks just as Gemini's time for the call ends: the answer counts all the same.
-pub(super) fn take_over(id: u64) {
+/// The user clicks just as Gemini's time for the call ends: the answer counts all the same. `chat`: only a call
+/// that this chat shows, for an answer from another program.
+pub(super) fn take_over(chat: Option<&str>, id: u64) {
     let mut runs = RUN.lock().unwrap();
-    let late = |r: &Run| r.asks.iter().any(|a| a.id == id && Instant::now() >= a.due);
+    let late = |r: &Run| chat.is_none_or(|chat| r.worker.as_ref().map_or(&r.chat, |w| &w.parent) == chat) && r.asks.iter().any(|a| a.id == id && Instant::now() >= a.due);
     let Some(page) = Page::all().find(|p| runs[p.i()].as_ref().is_some_and(late)) else { return };
     if runs[page.i()].as_mut().and_then(|r| keep(r, id)).is_some() { show_ask_in(&*runs, page); }
 }
@@ -138,6 +139,9 @@ pub(crate) fn chats() -> std::collections::BTreeSet<String> { waiting().iter().m
 
 /// The steps of a chat that still wait, as [`wake::Kept`] names them.
 pub(crate) fn open(chat: &str) -> Vec<String> { waiting().iter().filter(|w| w.chat == chat).map(|w| w.step.clone()).collect() }
+
+/// A step of the chat waits for an answer, or runs after one.
+pub(crate) fn unfinished(chat: &str) -> bool { STEPS.lock().unwrap().iter().any(|w| w.chat == chat) }
 
 /// They do not count any more: Stop, a chat that went back, was deleted or whose app closes.
 fn drop_where(pick: impl Fn(&Waiting) -> bool) {
@@ -196,6 +200,12 @@ impl Waiting {
         crate::hooks::pre(&self.scope, &self.tool, &self.args, deadline).await?;
         // The hook took its time. The chat may be stricter now, or work in another folder.
         self.refused()?;
+        let changed: Vec<String> = apart::paths(&self.tool, &self.args).into_iter().map(str::to_owned).collect();
+        if !changed.is_empty() && self.args["context_folder"].is_null() {
+            if let Some(why) = apart::claimed(&self.chat, &self.scope.root, &changed) {
+                return Err(format!("{why} Allow it again once that reply finishes."));
+            }
+        }
         let ran = async { Ok::<_, String>(match self.tool.as_str() {
             "exec_command" => {
                 let mut args = self.args.clone();
@@ -204,7 +214,7 @@ impl Waiting {
                 let late = Late { turn: self.dest.turn, asked: self.asked.clone() };
                 LATE.scope(late, tools::call_in(self.chat.clone(), self.scope.root.clone(), deadline, &self.tool, &args)).await?
             }
-            "mcp_call" => crate::mcp_client::call(&self.scope.project, &self.scope.root, &self.tool, &self.args, deadline).await?,
+            "mcp_call" => crate::mcp_client::call(&self.dest, &self.scope.project, &self.scope.root, &self.tool, &self.args, deadline).await?,
             "write_file" => tools::PENDING_WRITE.scope(self.version,
                 tools::call_for(&self.dest, self.scope.root.clone(), deadline, &self.tool, &self.args)).await?,
             // Undo counts it to the reply that asked for it.
@@ -238,7 +248,7 @@ impl Waiting {
         }
         STEPS.lock().unwrap().retain(|w| w.id != self.id);
         match saved {
-            Ok(step) => if let Some(app) = APP.get() {
+            Ok(step) => if let Some(app) = app() {
                 let _ = app.emit_to("main", "chat-tool-updated", json!({ "chat": self.dest.chat, "reply": self.dest.msg, "waited": self.step, "tool": step }));
             },
             Err(e) => log::add(format!("chat: a step that waited was not noted ({e})")),
@@ -259,6 +269,10 @@ impl Waiting {
         let started = Instant::now();
         let told = crate::server::Told::of(&self.tool, self.run().await, false);
         let ms = started.elapsed().as_millis() as u64;
+        if !told.failed {
+            let step = json!({ "name": self.tool, "args": self.args, "ok": true });
+            autocheck::worked(&self.chat, &[step]);
+        }
         self.save(|t| {
             (t["ok"], t["summary"], t["detail"], t["ms"]) = (json!(!told.failed), json!(told.shown), told.detail.clone(), json!(ms));
             t["time"] = json!(store::now()); // it ran now, not when Gemini asked
@@ -299,9 +313,10 @@ fn brief(args: &Value) -> String {
 }
 
 /// The user's answer. None: no step with this id waits here. An error leaves the card open.
-/// Returns the project whose permissions changed.
-pub(super) fn answer(id: u64, allow: bool, reason: Option<&str>, remember: bool) -> Option<Result<Option<String>, String>> {
-    let step = waiting().into_iter().find(|w| w.id == id)?;
+/// Returns the project whose permissions changed. `chat`: another program answers for this chat. That runs the
+/// step and teaches Auto nothing.
+pub(super) fn answer(chat: Option<&str>, id: u64, allow: bool, reason: Option<&str>, remember: bool) -> Option<Result<Option<String>, String>> {
+    let step = waiting().into_iter().find(|w| w.id == id && chat.is_none_or(|chat| w.chat == chat))?;
     // Claim while the card still belongs to this chat. Stop and a second click use the same lock.
     {
         let steps = STEPS.lock().unwrap();
@@ -311,7 +326,7 @@ pub(super) fn answer(id: u64, allow: bool, reason: Option<&str>, remember: bool)
     if allow {
         let checked = step.refused().and_then(|()| if remember { step.always() } else { Ok(None) });
         match checked {
-            Ok(rule) => changed = rule.or_else(|| step.knows()),
+            Ok(rule) => changed = rule.or_else(|| chat.is_none().then(|| step.knows()).flatten()),
             Err(e) => { step.answered.store(false, Ordering::SeqCst); return Some(Err(e)); }
         }
     }

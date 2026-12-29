@@ -239,7 +239,7 @@ impl Said {
 /// Some of the words, a bit for each.
 fn mask(words: &[Word], f: impl Fn(&Word) -> bool) -> u16 { words.iter().enumerate().fold(0, |has, (i, w)| has | u16::from(f(w)) << i) }
 /// Those that are in a text.
-fn which(words: &[Word], text: &str) -> u16 { mask(words, |w| w.find.is_match(text)) }
+fn which(words: &[Word], text: &str) -> u16 { mask(words, |w| text.contains(&w.text)) }
 fn every(words: &[Word]) -> u16 { mask(words, |_| true) }
 
 /// What a search saw in a chat: the words in any of its messages, and the newest message with the most of them.
@@ -335,11 +335,14 @@ impl Item {
         let gone = self.gone();
         let older = &mut self.words.older;
         let mut had = older.count();
-        if had < gone {
-            while had < gone && wanted() {
-                let message = recall::archived_in(root, &self.id, had as u64).unwrap_or_default();
+        if had < gone && wanted() {
+            let archive = recall::open_archive(root, &self.id);
+            let mut read_any = false;
+            while had < gone && (!read_any || wanted()) {
+                let message = archive.as_ref().and_then(|a| a.archived(had as u64)).unwrap_or_default();
                 older.add(&lines(&message), message.time);
                 had += 1;
+                read_any = true;
             }
             older.fit();
         }
@@ -400,6 +403,10 @@ struct Hit {
 
 /// Do `work` for every item, on as many threads as help.
 fn each<T: Send>(items: &mut [T], work: impl Fn(&mut T) + Sync) {
+    if items.len() <= 1 {
+        for item in items { work(item); }
+        return;
+    }
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8)).min(items.len());
     let queue = Mutex::new(items.iter_mut());
     let next = || queue.lock().unwrap().next();
@@ -408,7 +415,7 @@ fn each<T: Send>(items: &mut [T], work: impl Fn(&mut T) + Sync) {
 
 /// A word of a query, as `fold` writes it.
 #[derive(Clone)]
-struct Word { text: String, find: Regex }
+struct Word { text: String }
 
 /// The words of a query, the longest first. Of a pull request's address with more behind it, the address counts.
 fn words(query: &str) -> Result<Vec<Word>, String> {
@@ -418,7 +425,10 @@ fn words(query: &str) -> Result<Vec<Word>, String> {
     asked.sort_unstable_by_key(|w| (std::cmp::Reverse(w.len()), *w));
     asked.dedup();
     asked.truncate(MOST_WORDS);
-    asked.iter().map(|w| Ok(Word { text: (*w).into(), find: Regex::new(&regex::escape(w)).map_err(|_| TOO_LONG)? })).collect()
+    asked.iter().map(|w| {
+        if w.len() > 1000 { return Err(TOO_LONG.into()); }
+        Ok(Word { text: (*w).into() })
+    }).collect()
 }
 /// Those of the words that `has` names.
 fn some(words: &[Word], has: u16) -> Vec<Word> { words.iter().enumerate().filter(|(i, _)| has & 1 << i != 0).map(|(_, w)| w.clone()).collect() }
@@ -512,7 +522,7 @@ pub(super) fn in_project(project: &str, except: &str, query: &str, limit: usize,
         // A clipped excerpt can lose the prefix that identifies a secret. Match only visible text.
         let safe = scrub(&lines_at(&root, &id, message).join("\n"));
         let plain = fold(&safe);
-        if !words.iter().all(|w| w.find.is_match(&plain)) { continue; }
+        if !words.iter().all(|w| plain.contains(&w.text)) { continue; }
         let lines: Vec<_> = safe.lines().map(str::to_owned).collect();
         let excerpt = excerpt(&lines, &words).into_iter().map(|(text, _)| text).collect();
         places.push(Place { title: title.clone(), id, time, message: Some(message), excerpt });
@@ -520,7 +530,7 @@ pub(super) fn in_project(project: &str, except: &str, query: &str, limit: usize,
     for (id, title, time) in titles {
         if places.len() == limit { break; }
         let plain = fold(&title);
-        if places.iter().all(|p| p.id != id) && words.iter().all(|w| w.find.is_match(&plain)) { places.push(Place { id, title, time, message: None, excerpt: String::new() }); }
+        if places.iter().all(|p| p.id != id) && words.iter().all(|w| plain.contains(&w.text)) { places.push(Place { id, title, time, message: None, excerpt: String::new() }); }
     }
     Ok((places, more))
 }
@@ -540,7 +550,7 @@ fn find(query: &str, ticket: u64, read: Duration, running: &[String]) -> Result<
 
 /// The line that holds the most of the words, from shortly before the first of them.
 fn excerpt(lines: &[String], words: &[Word]) -> Vec<(String, bool)> {
-    let count = |line: &String| { let line = fold(line); words.iter().filter(|w| w.find.is_match(&line)).count() };
+    let count = |line: &String| { let line = fold(line); words.iter().filter(|w| line.contains(&w.text)).count() };
     let Some(line) = lines.iter().rev().max_by_key(|l| count(l)) else { return vec![] };
     let letters: Vec<char> = line.split_whitespace().collect::<Vec<_>>().join(" ").chars().collect();
     // The plain line, and which letter each of its bytes stands for.
@@ -550,10 +560,10 @@ fn excerpt(lines: &[String], words: &[Word]) -> Vec<(String, bool)> {
     }
     let mut marked = vec![false; letters.len()];
     for w in words {
-        for m in w.find.find_iter(&folded) {
+        for (start, matched) in folded.match_indices(&w.text) {
             // An accent written on its own belongs to the match before it.
-            let end = at.get(m.end()).copied().unwrap_or(letters.len());
-            marked[at[m.start()]..end].fill(true);
+            let end = at.get(start + matched.len()).copied().unwrap_or(letters.len());
+            marked[at[start]..end].fill(true);
         }
     }
     let first = marked.iter().position(|m| *m).unwrap_or(0);

@@ -155,6 +155,10 @@ export interface LocalBridgeStatus {
   running: boolean;
   pipe_name: string;
   connected_clients: number;
+  /** Commands and tools in another app's chats are approved in this window all the same. */
+  ask_here: boolean;
+  /** The full path of progravity-cli, when it is there. */
+  program: string | null;
 }
 /** `plain`: the built-in home of chats without a project (store.rs PLAIN); each of its chats works
  *  in a folder of its own, `<path>\<chat id>`. The sidebar lists its chats as Chats. */
@@ -1070,7 +1074,7 @@ export interface Commands {
   harness_adopt_file: [{ run: string; path: string }, HarnessRun];
   harness_library_get: [{ project: string }, HarnessLibrary];
   local_bridge_status: [{}, LocalBridgeStatus];
-  local_bridge_set: [{ enabled: boolean; allowFullAccess?: boolean }, LocalBridgeStatus];
+  local_bridge_set: [{ enabled: boolean; allowFullAccess?: boolean; askHere?: boolean }, LocalBridgeStatus];
 }
 
 export interface Rect { x: number; y: number; width: number; height: number }
@@ -1230,7 +1234,7 @@ export interface WindowControls {
   close(): void;
   startDragging(): void;
   isMaximized(): Promise<boolean>;
-  onResized(handle: () => void): void;
+  onResized(handle: () => void): Promise<(() => void) | unknown> | (() => void) | void;
 }
 
 interface TauriWindow {
@@ -1273,7 +1277,7 @@ function windowControls(w: TauriWindow): WindowControls {
     close: () => quiet(w.close()),
     startDragging: () => quiet(w.startDragging()),
     isMaximized: () => w.isMaximized().catch(() => false),
-    onResized: handle => quiet(w.onResized(handle)),
+    onResized: handle => w.onResized(handle).catch(() => {}),
   };
 }
 

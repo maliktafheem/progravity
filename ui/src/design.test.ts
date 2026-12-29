@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
-const sources = import.meta.glob('./*.tsx', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
+const sources = import.meta.glob('./**/*.tsx', { query: '?raw', import: 'default', eager: true }) as Record<string, string>;
 // Vitest leaves CSS imports empty, even with ?raw, so the stylesheet is read from disk.
 const css = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
 const all = { ...Object.fromEntries(Object.entries(sources).filter(([name]) => !name.includes('.test.'))), './styles.css': css };
@@ -29,7 +29,7 @@ describe('design rules in the source', () => {
   });
 
   it('tells states apart by shape, not by colour alone', () => {
-    const shapes = [...sources['./ui.tsx'].matchAll(/\{status === '(\w+)' && (.*)\}\r?\n/g)];
+    const shapes = [...(sources['./primitives.tsx'] ?? sources['./ui.tsx']).matchAll(/\{status === '(\w+)' && (.*)\}\r?\n/g)];
     expect(shapes.map(m => m[1])).toEqual(['work', 'you', 'ok', 'bad', 'hold', 'todo', 'new']);
     expect(new Set(shapes.map(m => m[2])).size).toBe(7);
   });
@@ -68,7 +68,7 @@ describe('design rules in the source', () => {
     // its ring on the row, so the button's own would be a second one (accessibility checklist, §4).
     expect(css).toMatch(/\[data-region="conversation"\]:focus-visible \{ outline-offset: -2px; \}/);
     expect(css).toMatch(/\[data-fold\]:focus-visible \{ outline: none; \}/);
-    expect(css).toMatch(/:has\(> \[data-fold\]:focus-visible\) \{ outline-color: Highlight; \}/);
+    expect(css).toMatch(/:has\(> \[data-fold\]:focus-visible\) \{[^}]*outline-color: Highlight;/);
   });
 
   it('puts no middle dots between facts: words and commas join them', () => {
@@ -89,7 +89,8 @@ describe('design rules in the source', () => {
     // button that also had `text-text` never showed, nor did `h-7` beside `h-8`.
     const layer = /@layer components \{([\s\S]*?)\n\}/.exec(css)![1];
     for (const c of ['btn', 'btn-primary', 'btn-secondary', 'btn-ghost', 'icon-btn']) expect(layer).toContain(`.${c} { @apply `);
-    const body = (name: string) => new RegExp(`export function ${name}\\(([\\s\\S]*?)\\n\\}`).exec(sources['./ui.tsx'])![1];
+    const uiSrc = sources['./primitives.tsx'] ?? sources['./ui.tsx'];
+    const body = (name: string) => new RegExp(`export function ${name}\\(([\\s\\S]*?)\\n\\}`).exec(uiSrc)![1];
     expect(body('Button')).toContain("className={cx('btn', `btn-${variant}`, className)}");
     expect(body('IconButton')).toContain("className={cx('icon-btn', className)}");
   });
@@ -100,7 +101,7 @@ describe('design rules in the source', () => {
   });
 
   it('lists every shortcut the window handles', () => {
-    const list = /const KEYS[^=]*= \[([\s\S]*?)\n\];/.exec(sources['./Settings.tsx'])![1];
+    const list = /const KEYS[^=]*= \[([\s\S]*?)\n\];/.exec(sources['./Shortcuts.tsx'] ?? sources['./Settings.tsx'])![1];
     const listed = [...list.matchAll(/\['([^']+)', '/g)].map(m => m[1].toLowerCase().split(' ').at(-1)!);
     const handler = /function useShortcuts\(\) \{([\s\S]*?)\n\}/.exec(sources['./App.tsx'])![1];
     // As the list writes them; "+" is the same key as "=", and the digits are one row.

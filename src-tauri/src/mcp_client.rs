@@ -376,6 +376,17 @@ pub(crate) fn shutdown_all() {
     }
 }
 
+/// Stop and drop any MCP server whose working directory is inside `root` (e.g. a worktree or copy being deleted).
+pub(crate) fn let_go(root: &Path) {
+    let mut servers = SERVERS.lock().unwrap();
+    let drop_keys: Vec<_> = servers.keys().filter(|(dir, _)| dir == root || dir.starts_with(root)).cloned().collect();
+    for key in drop_keys {
+        if let Some(slot) = servers.remove(&key) {
+            if let Some(job) = slot.job.lock().unwrap().upgrade() { job.stop(); }
+        }
+    }
+}
+
 fn live_slot(root: &Path, name: &str) -> Option<Arc<Slot>> {
     SERVERS.lock().unwrap().get(&(root.to_owned(), name.to_owned())).cloned()
 }
@@ -416,20 +427,36 @@ async fn request(
             client
         }
     };
-    let answer = match operation {
-        Request::List | Request::Refresh => client.list(root, server, deadline).await?,
+    let outcome: Result<Value, String> = match operation {
+        Request::List | Request::Refresh => client.list(root, server, deadline).await,
         Request::Call { tool, arguments } => {
-            let mut result = client.rpc("tools/call", json!({ "name": tool, "arguments": arguments }), deadline).await?;
-            // The protocol has an object here, and the app adds its own notes to it.
-            if !result.is_object() { return Err("The MCP server sent an invalid result.".into()); }
-            sanitize(&mut result, &redactor(root, server));
-            if result.to_string().len() > FRAME { return Err("The filtered MCP result exceeds 128 KiB.".into()); }
-            result
+            match client.rpc("tools/call", json!({ "name": tool, "arguments": arguments }), deadline).await {
+                Ok(mut result) => {
+                    // The protocol has an object here, and the app adds its own notes to it.
+                    if !result.is_object() {
+                        Err("The MCP server sent an invalid result.".into())
+                    } else {
+                        sanitize(&mut result, &redactor(root, server));
+                        if result.to_string().len() > FRAME {
+                            Err("The filtered MCP result exceeds 128 KiB.".into())
+                        } else {
+                            Ok(result)
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            }
         }
     };
-    client.last_used = Instant::now();
-    *saved = Some(client);
-    Ok(answer)
+    // Keep healthy MCP servers alive across normal JSON-RPC errors (e.g. invalid params -32602);
+    // only discard the client if the transport closed or timed out.
+    let keep = outcome.is_ok()
+        || (!client.incoming.is_closed() && Instant::now() < deadline);
+    if keep {
+        client.last_used = Instant::now();
+        *saved = Some(client);
+    }
+    outcome
 }
 
 fn requested_server(args: &Value) -> Result<Option<String>, String> {
@@ -437,9 +464,16 @@ fn requested_server(args: &Value) -> Result<Option<String>, String> {
         .map(str::to_ascii_lowercase).ok_or_else(|| "Supply a valid MCP server name.".into())).transpose()
 }
 
-pub(crate) async fn call(project: &str, root: &Path, name: &str, args: &Value, deadline: Instant) -> Result<Value, String> {
+pub(crate) async fn call(dest: &crate::chat::Dest, project: &str, root: &Path, name: &str, args: &Value, deadline: Instant) -> Result<Value, String> {
     let picked = requested_server(args)?;
-    let config = configured(Some(project), Some(root))?;
+    let mut config = configured(Some(project), Some(root))?;
+    // What the app in front of this message brings (connected.rs). The user's own server of that name counts first.
+    for (name, server) in crate::connected::offered(&dest.chat, dest.turn) {
+        if config.servers.len() >= MAX_MCP_SERVERS || !identifier(&name, 48) { continue; }
+        if let Some(server) = serde_json::from_value::<Server>(server).ok().filter(Server::valid) {
+            config.servers.entry(name.to_ascii_lowercase()).or_insert((server, "app"));
+        }
+    }
     if name == "mcp_call" {
         let server = picked.ok_or("Supply an MCP server name.")?;
         let tool = args["tool"].as_str().filter(|name| identifier(name, 128)).ok_or("Supply a valid MCP tool name.")?;
@@ -522,7 +556,12 @@ fn settings_config(project: Option<&str>) -> Result<(PathBuf, Discovery), String
     let config = configured(project, root.as_deref())?;
     let cwd = match root {
         Some(path) => path,
-        None => store::data_dir()?.canonicalize().map_err(|_| "The app data folder is unavailable.")?,
+        None => {
+            // Never launch projectless MCP servers inside %USERPROFILE%\.progravity.
+            let dir = std::env::temp_dir().join("progravity-mcp-cwd");
+            std::fs::create_dir_all(&dir).map_err(|_| "Could not prepare an isolated folder for MCP.")?;
+            dir.canonicalize().map_err(|_| "Could not prepare an isolated folder for MCP.")?
+        }
     };
     Ok((cwd, config))
 }

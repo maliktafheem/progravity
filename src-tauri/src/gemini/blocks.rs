@@ -68,6 +68,9 @@ fn uncited(s: &str) -> std::borrow::Cow<'_, str> {
 /// Strip Gemini's inline citation markers (`[cite: 1]`, `[cite: 1, 2]`, `[cite: 1-3]`) from
 /// prose while preserving fenced code blocks (`` ``` ``) and inline code spans (`` `...` ``).
 pub fn strip_citation_markers(input: &str) -> String {
+    if !input.contains("[cite:") {
+        return input.to_owned();
+    }
     let mut out = String::with_capacity(input.len());
     let mut in_fence = false;
     let lines: Vec<&str> = input.split('\n').collect();

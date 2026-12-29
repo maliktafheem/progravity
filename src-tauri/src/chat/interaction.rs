@@ -23,7 +23,7 @@ pub struct Input {
     ready_answer: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Queued {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     confirmed_media: Option<String>,
@@ -50,7 +50,7 @@ struct Queued {
     alone: bool,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BackgroundOrigin {
     Bridge,
@@ -148,7 +148,7 @@ impl From<&Run> for Config {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Request {
     id: String,
     reply: String,
@@ -225,7 +225,7 @@ pub struct Answer {
     other: Option<String>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 struct Decision {
     result: Value,
     permission: Option<Permission>,
@@ -243,10 +243,21 @@ pub(super) struct Gate {
 }
 
 impl Input {
+    /// Whether two inputs serialize to the same persisted queue/request state (ignoring in-memory wakes and ready answers).
+    pub(crate) fn lists_as(&self, other: &Self) -> bool {
+        self.paused == other.paused
+            && self.request == other.request
+            && self.steering == other.steering
+            && self.queue.iter().filter(|q| q.wake().is_none()).eq(other.queue.iter().filter(|q| q.wake().is_none()))
+    }
+
     /// A question, plan or step the user has not decided yet.
     pub fn waits(&self) -> bool {
         self.request.as_ref().is_some_and(|r| r.staged.is_none())
     }
+
+    /// The user's answer to a question waits for its turn.
+    pub(crate) fn answered(&self) -> bool { self.queue.iter().any(|q| q.kind == Kind::Answer) }
 
     /// A list of subagents waits for the user's Start.
     pub(crate) fn proposes_agents(&self) -> bool { self.request.as_ref().is_some_and(|r| matches!(r.prompt, Prompt::Agents { .. })) }
@@ -591,6 +602,10 @@ fn expose_step(input: &mut Value) {
     }
 }
 
+/// Tests only: Gemini's question as an open card leaves it.
+#[cfg(test)]
+pub(super) fn ask_for_test(input: &mut Input, request: Value) { input.request = Some(serde_json::from_value(request).unwrap()); }
+
 pub(super) fn emit_input(app: &AppHandle, chat: &str, input: &Input) {
     let _ = app.emit("chat-input", json!({ "chat": chat, "input": input.shown() }));
 }
@@ -837,14 +852,18 @@ pub fn chat_answer(
     answers: Vec<Answer>,
 ) -> Result<Value, String> {
     attach::main_only(&webview)?;
+    answer_question(&chat, &request_id, answers).map(|delivery| json!({ "delivery": delivery }))
+}
+
+/// Also for a program on the local bridge, which passes on what the user chose there.
+pub(crate) fn answer_question(chat: &str, request_id: &str, answers: Vec<Answer>) -> Result<&'static str, String> {
     let mut runs = RUN.lock().unwrap();
-    let request = open_request(&chat, &request_id)?;
+    let request = open_request(chat, request_id)?;
     let Prompt::Question { questions } = &request.prompt else {
         return Err("That request is not a question.".into());
     };
     let result = question_result(questions, answers)?;
-    let delivery = resolve(&mut runs, &chat, request, result, None)?;
-    Ok(json!({ "delivery": delivery }))
+    resolve(&mut runs, chat, request, result, None)
 }
 
 #[derive(Deserialize)]
@@ -862,6 +881,12 @@ pub fn chat_step_decide(
     let mut runs = RUN.lock().unwrap();
     let delivery = decide_step(&mut runs, &chat, &request_id, decision)?;
     Ok(json!({ "delivery": delivery }))
+}
+
+/// Also for the app the chat is in, which shows the step there.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn settle_step(chat: &str, request_id: &str, done: bool) -> Result<(), String> {
+    decide_step(&mut RUN.lock().unwrap(), chat, request_id, if done { StepDecision::Done } else { StepDecision::Skip }).map(|_| ())
 }
 
 fn decide_step(runs: &mut [Option<Run>; PAGES], chat: &str, request_id: &str, decision: StepDecision) -> Result<&'static str, String> {
@@ -883,15 +908,20 @@ pub async fn chat_plan_decide(
     steps: Option<Vec<PlanStep>>,
 ) -> Result<Value, String> {
     attach::main_only(&webview)?;
+    decide_plan(&chat, &request_id, permission, feedback, steps).await.map(|delivery| json!({ "delivery": delivery }))
+}
+
+pub(crate) async fn decide_plan(
+    chat: &str, request_id: &str, permission: Option<Permission>, feedback: Option<String>, steps: Option<Vec<PlanStep>>,
+) -> Result<&'static str, String> {
     let result = plan_result(permission, feedback, steps)?;
     let _clicks = lock_card_clicks().await;
     let mut runs = RUN.lock().unwrap();
-    let request = open_request(&chat, &request_id)?;
+    let request = open_request(chat, request_id)?;
     if !matches!(request.prompt, Prompt::Plan { .. }) {
         return Err("That request is not a plan.".into());
     }
-    let delivery = resolve(&mut runs, &chat, request, result, permission)?;
-    Ok(json!({ "delivery": delivery }))
+    resolve(&mut runs, chat, request, result, permission)
 }
 
 /// A step of the plan as the user left it on the card.
@@ -976,7 +1006,7 @@ fn resolve(
         if let Some(turn) = turn { wake::user_wrote(chat, turn); }
         return Ok("card");
     }
-    let send_while_paused = store::inspect_chats(|chats, pause| pause_reason(chats, pause).is_some());
+    let send_while_paused = store::inspect_chats(|chats, pause| chat_paused(chats, pause, chat).is_some());
     update(chat, |c| {
         c.input.request = None;
         // An approved plan names the mode the user goes on in here.
@@ -994,10 +1024,12 @@ fn resolve(
 #[tauri::command(async)]
 pub fn chat_request_dismiss(webview: tauri::Webview, chat: String, request_id: String) -> Result<(), String> {
     attach::main_only(&webview)?;
-    dismiss(&mut RUN.lock().unwrap(), &chat, &request_id)
+    dismiss_request(&chat, &request_id)
 }
 
-fn dismiss(runs: &mut [Option<Run>; PAGES], chat: &str, request_id: &str) -> Result<(), String> {
+pub(crate) fn dismiss_request(chat: &str, request_id: &str) -> Result<(), String> { dismiss(&mut RUN.lock().unwrap(), chat, request_id) }
+
+pub(super) fn dismiss(runs: &mut [Option<Run>; PAGES], chat: &str, request_id: &str) -> Result<(), String> {
     let gate = runs
         .iter_mut()
         .flatten()
@@ -1323,17 +1355,59 @@ pub(super) fn move_queued(chat: &str, id: &str, before: Option<(&str, &str)>) ->
 pub fn chat_queue_resume(app: AppHandle, webview: tauri::Webview, chat: Option<String>) -> Result<(), String> {
     attach::main_only(&webview)?;
     let runs = RUN.lock().unwrap();
-    if runs.iter().flatten().any(|r| r.stop && !r.harness && r.worker.is_none()) {
+    if runs.iter().flatten().any(|r| r.stop && !r.harness && r.worker.is_none()
+        && chat.as_deref().is_none_or(|id| r.chat == id)) {
         return Err("Wait for the stopped turn to finish before resuming the queue.".into());
     }
-    let affected = store::inspect_chats(|chats, _| chats.iter().filter(|c| c.input.paused().is_some())
-        .map(|c| c.id.clone()).collect::<Vec<_>>());
+    drop(runs);
+    let affected = match chat.as_deref() {
+        Some(id) => vec![id.to_owned()],
+        None => store::inspect_chats(|chats, _| chats.iter().filter(|c| c.input.paused().is_some())
+            .map(|c| c.id.clone()).collect::<Vec<_>>()),
+    };
     store::resume_queue(chat.as_deref())?;
     for id in affected {
         if let Some(c) = store::chat(&id) { emit_input(&app, &id, &c.input); }
     }
     queue_changed(&app);
     Ok(())
+}
+
+/// Messages of programs that are gone, as after a restart. Nobody would see their replies.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn drop_unseen() {
+    let gone = store::inspect_chats(|chats, _| chats.iter().filter(|c| !crate::connected::shown(&c.id)).flat_map(|c| c.input.queue.iter()
+        .filter(|q| matches!(q.background, Some(BackgroundOrigin::Bridge))).map(|q| (c.id.clone(), q.id.clone()))).collect::<Vec<_>>());
+    for (chat, id) in gone {
+        if let Err(e) = take_queued(&chat, &id) { log::add(format!("local bridge: a waiting message was not removed ({e})")); }
+    }
+}
+
+/// Goes on with a paused queue for a message from another app in `chat`. The user's own messages keep waiting for
+/// them: a pause of every chat goes on only when none of theirs waits anywhere, a chat's own pause when none waits there.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn resume_for_app(app: &AppHandle, chat: Option<&str>) -> Result<(), String> {
+    let (global, own, affected) = store::inspect_chats(|chats, pause| {
+        let global = global_pause(chats, pause).is_some();
+        let reached = |c: &&store::Row| global || chat.is_none_or(|id| c.id == id);
+        (global,
+            chats.iter().filter(reached).flat_map(|c| &c.input.queue).any(|q| !matches!(q.background, Some(BackgroundOrigin::Bridge | BackgroundOrigin::Wake(_)))),
+            chats.iter().filter(reached).filter(|c| c.input.paused().is_some()).map(|c| c.id.clone()).collect::<Vec<_>>())
+    });
+    if !global && affected.is_empty() { return Ok(()); }
+    if own { return Err("You paused the messages that wait in Progravity. Press Continue in its window, then send this again.".into()); }
+    store::resume_queue(if global { None } else { chat })?;
+    for id in affected { if let Some(c) = store::chat(&id) { emit_input(app, &id, &c.input); } }
+    queue_changed(app);
+    Ok(())
+}
+
+/// Another app stopped only this reply, or it failed while all that waits comes from other apps. Whoever waits there
+/// sees one chat, not the queue, so a pause would only break their messages off.
+fn others_go_on(r: &Run) -> bool {
+    if r.page_failed || store::has_uncertain_delivery() { return false; }
+    if r.stop { return stopped_alone(r.turn); }
+    crate::connected::has(&r.chat) && store::inspect_chats(|chats, _| chats.iter().flat_map(|c| &c.input.queue).all(|q| matches!(q.background, Some(BackgroundOrigin::Bridge))))
 }
 
 pub(super) fn finish(r: &Run, failed: bool) {
@@ -1351,6 +1425,8 @@ pub(super) fn finish(r: &Run, failed: bool) {
     } else {
         None
     };
+    // Another app's Stop, or its failed reply, leaves its chat's next message free to go out.
+    let reason = reason.filter(|_| !others_go_on(r));
     if r.has_input {
         let result = update(&r.chat, |c| {
             for item in c.input.queue.iter_mut().filter(|q| q.kind == Kind::Media) {
@@ -1471,29 +1547,74 @@ pub(super) fn has_queue() -> bool {
     store::inspect_chats(|chats, _| chats.iter().any(|c| c.input.has_queue()))
 }
 
-pub(super) fn pause_reason<'a>(chats: &'a [store::Row], pause: Option<&'a str>) -> Option<&'a str> {
+/// Global pause reason affecting every chat (uncertain delivery or an explicit global queue pause).
+pub(super) fn global_pause<'a>(chats: &'a [store::Row], pause: Option<&'a str>) -> Option<&'a str> {
     if chats.iter().any(|c| c.unresolved.is_some()) { return Some(receipt::UNCERTAIN); }
-    pause.or_else(|| chats.iter().find_map(|c| c.input.paused()))
+    pause
 }
 
-pub(super) fn check_queue_not_paused() -> Result<(), String> {
+/// Pause reason for one specific chat: a global pause, or that chat's own pause.
+pub(super) fn chat_paused<'a>(chats: &'a [store::Row], pause: Option<&'a str>, chat: &str) -> Option<&'a str> {
+    global_pause(chats, pause).or_else(|| chats.iter().find(|c| c.id == chat).and_then(|c| c.input.paused()))
+}
+
+pub(super) fn check_queue_not_paused(chat: Option<&str>) -> Result<(), String> {
     store::inspect_chats(|chats, pause| {
-        if pause_reason(chats, pause).is_some() { Err("The chat queue is paused.".into()) } else { Ok(()) }
+        let paused = chat.map_or_else(|| global_pause(chats, pause), |id| chat_paused(chats, pause, id));
+        if paused.is_some() { Err("The chat queue is paused.".into()) } else { Ok(()) }
+    })
+}
+
+/// Stop also takes back a decision that became a queued answer as the previous reply ended.
+#[cfg(windows)]
+pub(super) fn cancel_continuation(chat: &str) -> Result<(), String> {
+    if !store::chat(chat).is_some_and(|c| c.input.request.is_some() || c.input.answered() || c.input.waiting_wake().is_some()) { return Ok(()); }
+    update(chat, |c| {
+        c.input.request = None;
+        c.input.ready_answer = None;
+        c.input.queue.retain(|q| q.kind != Kind::Answer && q.wake().is_none());
+        c.input.clear_empty_pause();
+        Ok(())
+    })?;
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn bridge_mode(chat: &str, id: &str, mode: Permission) -> Result<(), String> {
+    update(chat, |c| {
+        let item = c.input.queue.iter_mut().find(|q| q.id == id && matches!(q.background, Some(BackgroundOrigin::Bridge)))
+            .ok_or("That message is no longer queued.")?;
+        item.config.permission = Some(mode);
+        Ok(())
     })
 }
 
 #[cfg(windows)]
 pub(super) fn remove_bridge_queue_item(chat: &str, id: &str) -> Result<(), String> {
     let files = update(chat, |c| {
-        let index = c.input.queue.iter().position(|item| item.id == id && item.kind == Kind::Message)
+        let index = c.input.queue.iter().position(|item| item.id == id && matches!(item.background, Some(BackgroundOrigin::Bridge)))
             .ok_or("That queued message has already started or been removed.")?;
         let files = c.input.queue.remove(index).attachments;
         c.input.clear_empty_pause();
         Ok(files)
     })?;
     for file in files { file.discard(); }
-    if let Some(app) = app() { queue_changed(&app); }
+    if let Some(app) = app() {
+        withdrawn(&app, &[(chat.to_owned(), id.to_owned())]);
+        queue_changed(&app);
+    }
     Ok(())
+}
+
+/// What a message waits for, for the app it came from: Gemini itself, its limit, or the chat at work.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn waits_for(app: &AppHandle, chat: &str) -> Value {
+    if let Some((why, user)) = crate::startup::trouble(app) { return json!({ "connect": why, "user": user }); }
+    if super::ready().is_err() { return json!({ "connect": "Progravity is connecting to Gemini.", "user": false }); }
+    if let Some(until) = held_until() { return json!({ "until": until }); }
+    let busy = RUN.lock().unwrap().iter().flatten().find(|r| r.chat != chat && r.worker.is_none()).map(|r| r.chat.clone());
+    busy.and_then(|busy| store::chat_title(&busy)).map_or(Value::Null, |title| json!({ "chat": title }))
 }
 
 fn ordered_items(chats: &[store::Row]) -> Vec<(&store::Row, &Queued)> {
@@ -1513,10 +1634,11 @@ pub(super) fn queue_snapshot() -> Value {
     let agents = only_subagents(&*runs).map(|(chat, permission)| json!({ "chat": chat, "permission": permission }));
     let holds: BTreeMap<_, _> = runs.iter().flatten().filter_map(|r| r.folder.notice.as_ref().map(|line| (&r.chat, line))).collect();
     store::inspect_chats(|chats, pause| {
-        let paused = pause_reason(chats, pause);
+        let paused = global_pause(chats, pause);
         let items: Vec<_> = ordered_items(chats).into_iter().enumerate().map(|(i, (c, q))| json!({
             "id": q.id, "chat": c.id, "title": c.title, "project": c.project, "kind": q.kind,
             "preview": q.wake().map_or_else(|| q.text.chars().take(160).collect(), wake::lines), "position": i + 1, "config": q.config, "alone": q.waits_for_all(), "wake": q.wake().is_some(),
+            "paused": c.input.paused(),
             "attachment_names": q.attachments.iter().map(attach::QueuedFile::name).collect::<Vec<_>>(),
         })).collect();
         // The chat with the message that pauses it, to go there.
@@ -1526,12 +1648,13 @@ pub(super) fn queue_snapshot() -> Value {
 }
 
 pub(super) fn enqueue_send(app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES], alone: bool) -> Result<Value, String> {
-    enqueue_with_title(app, t, mentions, runs, None, None, alone)
+    enqueue_with_title(app, t, mentions, runs, (None, None), None, alone)
 }
 
 pub(super) fn enqueue_with_title(
-    app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES], requested_title: Option<&str>,
-    background: Option<BackgroundOrigin>, alone: bool,
+    app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES],
+    // The title and the id that a new chat gets, when the caller has them.
+    (requested_title, fresh): (Option<&str>, Option<&str>), background: Option<BackgroundOrigin>, alone: bool,
 ) -> Result<Value, String> {
     if RESTARTING.load(Ordering::Relaxed) { return Err("Wait for the account change or restart before queueing a message.".into()); }
     if t.text.len() > TEXT_LIMIT { return Err("Queued messages can contain up to 120,000 bytes. Attach longer text as a file.".into()); }
@@ -1544,6 +1667,9 @@ pub(super) fn enqueue_with_title(
     let chat_id = t.chat.as_deref().or(reserved.as_ref().map(store::Reservation::id));
     let p = store::workspace_project(project, chat_id)?;
     let root = crate::files::workspace_root(project, chat_id)?;
+    // The id another program already knows the new chat by.
+    let named = fresh.filter(|_| chat_id.is_none()).map(store::reserve_chat).transpose()?;
+    let chat_id = chat_id.or(named.as_ref().map(store::Reservation::id));
     crate::files::validate_mentions(&root, &mentions)?;
     let mut item = Queued::new(t.text, Kind::Message, Config { mode: t.mode, level: t.level, permission: Some(t.permission) });
     item.confirmed_media = t.confirmed_media;
@@ -1614,6 +1740,7 @@ impl Dispatch {
             #[cfg(not(windows))]
             let bridge = (false, false);
             self.item.check_bridge_permission(bridge)?;
+            if !crate::connected::owns(&self.chat, &self.item.id) { return Err("The program that sent this message disconnected.".into()); }
         }
         if matches!(self.item.kind, Kind::Message | Kind::Steer) {
             check_queued_text(&self.item.text)?;
@@ -1658,7 +1785,7 @@ fn select_next(chats: &[store::Row], pause: Option<&str>) -> Option<Dispatch> { 
 
 /// The messages that only wait for running turns, in order.
 fn waiting<'a>(chats: &'a [store::Row], pause: Option<&'a str>) -> impl Iterator<Item = Dispatch> + 'a {
-    let paused = pause_reason(chats, pause);
+    let paused = global_pause(chats, pause);
     let items = if paused == Some(receipt::UNCERTAIN) { vec![] } else { ordered_items(chats) };
     items.into_iter().filter(move |(c, item)| {
         (paused.is_none() && c.input.paused().is_none()) || c.input.ready_answer.as_deref() == Some(&item.id)
@@ -1749,10 +1876,20 @@ pub(super) async fn run_queue(app: AppHandle) {
             let checked = next.clone();
             let files = tauri::async_runtime::spawn_blocking(move || checked.check_files()).await
                 .map_err(|e| e.to_string()).and_then(|r| r);
-            if dispatch(&app, next, files) { break; }
+            match dispatch_step(&app, next, files) {
+                DispatchStep::Advance => {}
+                DispatchStep::Stop => break,
+                DispatchStep::RetryAfter(wait) => {
+                    let at = tokio::time::Instant::now() + wait;
+                    next_wake = Some(next_wake.map_or(at, |cur| cur.min(at)));
+                    break;
+                }
+            }
         }
     }
 }
+
+enum DispatchStep { Advance, Stop, RetryAfter(Duration) }
 
 fn schedule_refuses(item: &Queued, chat: &str) -> bool {
     let (Some(BackgroundOrigin::Schedule(id)), Some(permission)) = (&item.background, item.config.permission) else { return false };
@@ -1768,20 +1905,20 @@ pub(crate) fn dispatch_head(app: &AppHandle) -> Option<bool> {
         Admission::Ready { next, .. } => *next,
         _ => return None,
     };
-    Some(dispatch(app, next, Ok(vec![])))
+    Some(!matches!(dispatch_step(app, next, Ok(vec![])), DispatchStep::Advance))
 }
 
 /// Check the head again after file work. Only the same item, still eligible, can claim the page.
-fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attachment>, String>) -> bool {
+fn dispatch_step(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attachment>, String>) -> DispatchStep {
     let mut runs = RUN.lock().unwrap();
     let (next, engine) = match admission(&runs) {
-        Admission::Idle => return true,
-        Admission::Maintenance(_) => return false,
+        Admission::Idle => return DispatchStep::Stop,
+        Admission::Maintenance(_) => return DispatchStep::Advance,
         Admission::Ready { next, main } => (next, main),
     };
     if (next.item.id.as_str(), &next.item.files, next.archived, &next.project, &next.account)
         != (checked.item.id.as_str(), &checked.item.files, checked.archived, &checked.project, &checked.account) {
-        return false;
+        return DispatchStep::Advance;
     }
     let item = &next.item;
     let start = files.map_err(Refused::Fail).and_then(|files| {
@@ -1795,26 +1932,31 @@ fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attach
         Ok(mut started) => {
             started.engine = engine.map(|guard| Engine::new(Page::MAIN, guard));
             apart::started(&next.chat);
+            let continuation = item.wake().is_some() || item.kind == Kind::Answer;
+            if matches!(item.background, Some(BackgroundOrigin::Bridge)) || continuation {
+                crate::connected::started(&next.chat, started.turn);
+            } else { crate::connected::sent_here(&next.chat); }
             let _ = app.emit_to("main", "chat-started", json!({
                 "chat": next.chat, "turn": started.turn, "reply": started.msg, "id": item.id,
                 "text": item.text, "permission": item.config.permission, "mode": item.config.mode, "level": item.config.level,
-                "wake": item.wake().is_some(),
+                "wake": item.wake().is_some(), "answer": item.kind == Kind::Answer,
             }));
             if item.wake().is_some() { wake::went(&next.chat); }
-            else if item.is_users() { wake::user_wrote(&next.chat, started.turn); }
+            else if item.is_users() || matches!(item.background, Some(BackgroundOrigin::Bridge)) { wake::user_wrote(&next.chat, started.turn); }
             // A subagent's question that moved into this reply (`start_turn`): the UI knows the reply only now.
             show_ask_in(&*runs, started.page);
             if let Some(c) = store::chat(&next.chat) { emit_input(app, &next.chat, &c.input); }
             queue_changed(app);
             tauri::async_runtime::spawn(drive(app.clone(), started, None));
             agents::wake(); // subagents that let this message go first
+            DispatchStep::Stop
         }
-        Err(Refused::Wait(_)) => {}
+        Err(Refused::Wait(_)) => DispatchStep::RetryAfter(Duration::from_secs(2)),
         // A schedule paused, deleted or lowered while its run was on its way here: the run is
         // withdrawn, as Pause, Delete and Edit do, and the other queued messages go on.
         Err(Refused::Fail(_)) if schedule_refuses(item, &next.chat) => {
             if let Err(err) = take_queued(&next.chat, &item.id) { store_failed(app, &err); }
-            return false;
+            DispatchStep::Advance
         }
         // Nobody asked for a wake to go now, so one that cannot start holds up no other message: its news
         // waits in the chat, which says so.
@@ -1822,23 +1964,28 @@ fn dispatch(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::Attach
             crate::log::add(format!("queue: background work could not go on by itself ({e})"));
             wake::refused(&next.chat);
             // Out of the queue now, or the next look finds it there again at once (a full disk).
-            return store::update_chat_atomic(&next.chat, |c| { c.input.set_wake(None); Ok(()) }).is_err();
+            if store::update_chat_atomic(&next.chat, |c| { c.input.set_wake(None); Ok(()) }).is_err() {
+                DispatchStep::Stop
+            } else {
+                DispatchStep::Advance
+            }
         }
         Err(Refused::Fail(e)) => {
             crate::schedules::turn_status(&next.chat, Some(&item.id), "failed");
-            if let Err(err) = store::pause_queue(&e) { store_failed(app, &err); }
             if let Err(err) = update(&next.chat, |c| {
                 c.input.finish(Some(&e));
                 Ok(())
             }) {
                 store::hold_queue(&next.chat);
                 store_failed(app, &err);
+            } else if let Some(c) = store::chat(&next.chat) {
+                emit_input(app, &next.chat, &c.input);
             }
             crate::notifications::show(app, &next.chat, crate::notifications::Event::Failed(&e));
             queue_changed(app);
+            DispatchStep::Advance
         }
     }
-    true
 }
 
 /// The message that brings the files Gemini asked to see.
@@ -2285,15 +2432,22 @@ mod tests {
         assert_eq!(move_queued(&b, &answer, None).unwrap_err(), "This answer goes out next with its turn, so it cannot be moved.");
         store::update_chat_atomic(&b, |c| { c.input.ready_answer = None; c.input.queue.retain(|q| q.id != answer); Ok(()) }).unwrap();
         assert_eq!(order(), ["A1", "B1"], "refusals change nothing");
-        // A paused chat's message moves and stays paused.
+        // A paused chat's message moves and stays paused, without blocking unrelated chats.
         store::update_chat_atomic(&b, |c| { c.input.paused = Some("The turn was stopped.".into()); Ok(()) }).unwrap();
         move_queued(&b, &b1, Some((&a, &a1))).unwrap();
         assert_eq!(order(), ["B1", "A1"]);
         assert_eq!(store::chat(&b).unwrap().input.paused(), Some("The turn was stopped."));
-        // As before the move, a paused chat holds the whole queue until it is resumed.
+        assert_eq!(store::inspect_chats(select_next).unwrap().item.id, a1, "chat B's pause must not block chat A");
+        // Resuming only chat A leaves chat B paused; resuming chat B unblocks B1 ahead of A1.
+        store::resume_queue(Some(&a)).unwrap();
+        assert_eq!(store::chat(&b).unwrap().input.paused(), Some("The turn was stopped."));
+        store::resume_queue(Some(&b)).unwrap();
+        assert_eq!(store::inspect_chats(select_next).unwrap().item.id, b1, "after Resume the moved message goes first");
+        // A global queue pause holds every chat until global Resume.
+        store::pause_queue("Stopped.").unwrap();
         assert!(store::inspect_chats(select_next).is_none());
         store::resume_queue(None).unwrap();
-        assert_eq!(store::inspect_chats(select_next).unwrap().item.id, b1, "after Resume the moved message goes first");
+        assert_eq!(store::inspect_chats(select_next).unwrap().item.id, b1);
         // The order is saved and kept across a restart.
         store::load(path).unwrap();
         assert_eq!(order(), ["B1", "A1"]);
@@ -2802,7 +2956,7 @@ mod tests {
         let steer = enqueue(7, Some("undelivered steer".into()), Kind::Steer, None).unwrap();
         chat_stop(Some(7));
         assert!(receive(TOOLS[0], ask_args).unwrap_err().contains(STOPPED));
-        finish_run(Page::MAIN, false).await;
+        finish_run(Page::MAIN, false, false).await;
         assert!(enqueue(7, Some("too late".into()), Kind::Steer, None).is_err());
         store::load(path.clone()).unwrap();
         assert_eq!(open_request(&chat, &id).unwrap().id, id);

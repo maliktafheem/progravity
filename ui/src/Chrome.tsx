@@ -18,13 +18,28 @@ function useWindowState() {
   const [max, setMax] = useState(false);
   const [active, setActive] = useState(document.hasFocus());
   useEffect(() => {
-    const sync = () => { void bridge.win.isMaximized().then(setMax); };
+    let alive = true;
+    let unlisten: (() => void) | undefined;
+    const sync = () => { void bridge.win.isMaximized().then(v => { if (alive) setMax(v); }); };
     sync();
-    bridge.win.onResized(sync);
+    const res = bridge.win.onResized(sync);
+    if (typeof res === 'function') unlisten = res;
+    else if (res && typeof (res as Promise<unknown>).then === 'function') {
+      void (res as Promise<unknown>).then(fn => {
+        if (typeof fn !== 'function') return;
+        if (!alive) (fn as () => void)();
+        else unlisten = fn as () => void;
+      });
+    }
     const on = () => setActive(true), off = () => setActive(false);
     window.addEventListener('focus', on);
     window.addEventListener('blur', off);
-    return () => { window.removeEventListener('focus', on); window.removeEventListener('blur', off); };
+    return () => {
+      alive = false;
+      unlisten?.();
+      window.removeEventListener('focus', on);
+      window.removeEventListener('blur', off);
+    };
   }, []);
   return { max, active };
 }

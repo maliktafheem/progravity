@@ -10,7 +10,7 @@ use windows::{
         Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle,
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SECURITY_IDENTIFICATION},
-        System::{Pipes::GetNamedPipeServerProcessId, Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION}},
+        System::{Pipes::GetNamedPipeServerProcessId, Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION}},
     },
 };
 
@@ -58,9 +58,9 @@ pub fn pipe_name(sid: &str) -> String {
 fn wide(path: &Path) -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() }
 
 fn user_security<T>(sid: &str, use_attrs: impl FnOnce(&mut SECURITY_ATTRIBUTES) -> T) -> Result<T, String> {
-    // Owner-only DACL plus Medium-Integrity Mandatory Label so Low-Integrity / AppContainer
-    // processes running as the same user cannot connect to the local bridge pipe or write the token.
-    let sddl: Vec<u16> = format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NW;;;ME)").encode_utf16().chain([0]).collect();
+    // Owner-only DACL plus Medium-Integrity Mandatory Label (No Write Up + No Read Up) so Low-Integrity / AppContainer
+    // processes running as the same user cannot connect to the local bridge pipe or read/write the token.
+    let sddl: Vec<u16> = format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NWNR;;;ME)").encode_utf16().chain([0]).collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), 1, &mut sd, None) }
         .map_err(|_| SECURITY_ERROR)?;
@@ -81,7 +81,7 @@ pub fn create_pipe(name: &str, sid: &str, first: bool) -> Result<NamedPipeServer
 
 pub fn connect_pipe(name: &str, user: &str) -> Result<NamedPipeClient, String> {
     let pipe = ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION.0).open(name)
-        .map_err(|_| "Open Progravity and turn on Let other programs connect in Settings, Connection.")?;
+        .map_err(|_| "Open Progravity and turn on Let other apps connect in Settings, Connection.")?;
     let mut pid = 0;
     unsafe {
         GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).map_err(|_| SECURITY_ERROR)?;
@@ -149,4 +149,21 @@ pub fn remove_token(data: &Path) {
     if let Ok(path) = token_path(data).and_then(|path| { open_token(&path)?; Ok(path) }) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+/// Both executables check the saved opt-in before a background launch.
+pub fn background_enabled(data: &Path) -> bool {
+    data.is_absolute() && std::fs::read(data.join("settings.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|settings| settings["localBridgeEnabled"] == true)
+}
+
+/// Starts a program that goes on when the one that asked for it ends, also where that one's children end with it.
+pub fn start_detached(program: &Path, argument: &str) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let start = |flags: u32| std::process::Command::new(program).arg(argument).stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(flags).spawn().map(|_| ());
+    let flags = DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0;
+    // Not every job lets its programs leave.
+    start(flags | CREATE_BREAKAWAY_FROM_JOB.0).or_else(|_| start(flags))
 }

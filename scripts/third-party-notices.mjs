@@ -65,6 +65,11 @@ const omitted = {
   'webview2-com-macros@0.8.1': join(assets, 'webview2-rs-LICENSE.txt'),
   'webview2-com-sys@0.39.1': join(assets, 'webview2-rs-LICENSE.txt'),
 };
+for (const key of Object.keys(omitted)) {
+  if (!shipped.has(key)) {
+    throw new Error(`Stale omitted-license entry in scripts/third-party-notices.mjs: ${key} is not in Cargo.lock`);
+  }
+}
 
 const lock = json(join(ui, 'package-lock.json')).packages;
 const npm = json(join(ui, 'dist', '.vite', 'licenses.json'));

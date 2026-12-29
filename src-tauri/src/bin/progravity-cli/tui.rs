@@ -136,6 +136,7 @@ struct Session {
     project: Option<String>,
     chat: Option<String>,
     cancel: Option<oneshot::Sender<()>>,
+    task: Option<String>,
 }
 
 impl Session {
@@ -221,7 +222,7 @@ impl Session {
             }
             Action::Approve(id, allow) => {
                 let chat = self.chat.as_deref().ok_or_else(|| invalid("That chat is unavailable."))?;
-                bridge_call("chat_approve", json!({"chat":chat,"id":id,"allow":allow})).await?;
+                bridge_call("chat_approve", json!({"chat":chat,"task":self.task,"id":id,"allow":allow})).await?;
                 self.state.approval = None;
             }
             Action::Send(text) => self.send(text, updates)?,
@@ -279,7 +280,10 @@ impl Session {
             }
         };
         match event.as_str() {
-            "queued" => self.chat = data["chat"].as_str().map(str::to_owned),
+            "queued" => {
+                self.chat = data["chat"].as_str().map(str::to_owned);
+                self.task = data["queued"].as_str().map(str::to_owned);
+            }
             "started" => {
                 self.state.connection = "connected".into();
                 self.state.model = label(&data["model"], "Default").into();

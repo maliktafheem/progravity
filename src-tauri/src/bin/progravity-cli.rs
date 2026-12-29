@@ -11,6 +11,9 @@ mod bridge_windows;
 #[path = "progravity-cli/adapters.rs"]
 mod adapters;
 #[cfg(windows)]
+#[path = "progravity-cli/acp.rs"]
+mod acp;
+#[cfg(windows)]
 #[path = "progravity-cli/tui.rs"]
 mod tui;
 #[cfg(windows)]
@@ -45,7 +48,7 @@ fn main() {
 }
 
 #[cfg(windows)]
-const UNAVAILABLE: &str = "Open Progravity and turn on Let other programs connect in Settings, Connection.";
+const UNAVAILABLE: &str = "Open Progravity and turn on Let other apps connect in Settings, Connection.";
 #[cfg(windows)]
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
@@ -104,6 +107,26 @@ async fn bridge_call(method: &str, params: Value) -> Result<Value, Error> {
     Bridge::connect().await?.call(method, params).await
 }
 
+/// Makes sure that Progravity runs, for an app that uses it as its agent: starts it in the tray when it is closed.
+/// Whether other programs may connect at all stays the user's to say, once, in its settings.
+#[cfg(windows)]
+async fn awake() -> Result<(), Error> {
+    let error = match Bridge::connect().await {
+        Ok(_) => return Ok(()),
+        Err(error) if error.code != "disabled" => return Err(error),
+        Err(error) => error,
+    };
+    let enabled = std::env::var_os("USERPROFILE").is_some_and(|home| bridge_windows::background_enabled(&PathBuf::from(home).join(".progravity")));
+    let program = std::env::current_exe().ok().map(|exe| exe.with_file_name("progravity.exe")).filter(|path| path.is_file());
+    let (true, Some(program)) = (enabled, program) else { return Err(error) };
+    bridge_windows::start_detached(&program, "--background").map_err(|_| Error::new("disabled", "Progravity could not start. Open it, then try again."))?;
+    for _ in 0..120 {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if Bridge::connect().await.is_ok() { return Ok(()); }
+    }
+    Err(Error::new("disabled", "Progravity started, but it does not answer. Open its window to see why, then try again."))
+}
+
 #[cfg(windows)]
 async fn resolve_project(bridge: &mut Bridge, requested: &str) -> Result<String, Error> {
     match bridge.call("project_resolve", json!({"project": requested})).await {
@@ -127,6 +150,7 @@ async fn resolve_project(bridge: &mut Bridge, requested: &str) -> Result<String,
 struct Target {
     chat: Option<String>,
     queued: Option<String>,
+    task: Option<String>,
     turn: Option<u64>,
 }
 
@@ -134,7 +158,10 @@ struct Target {
 impl Target {
     fn consider(&mut self, event: &str, data: &Value) {
         if event == "queued" || event == "started" { self.chat = data["chat"].as_str().map(str::to_owned); }
-        if event == "queued" { self.queued = data["queued"].as_str().map(str::to_owned); }
+        if event == "queued" {
+            self.queued = data["queued"].as_str().map(str::to_owned);
+            self.task = self.queued.clone();
+        }
         if event == "started" {
             self.turn = data["turn"].as_u64();
             self.queued = None;
@@ -144,7 +171,7 @@ impl Target {
     async fn stop(&self) {
         if let Some(chat) = &self.chat {
             if self.turn.is_none() && self.queued.is_none() { return; }
-            let _ = bridge_call("chat_stop", json!({"chat":chat, "turn":self.turn, "queued":self.queued})).await;
+            let _ = bridge_call("chat_stop", json!({"chat":chat, "turn":self.turn, "queued":self.queued, "task":self.task})).await;
         }
     }
 }
@@ -288,13 +315,15 @@ fn prompt(value: Option<String>) -> Result<String, Error> {
 #[cfg(windows)]
 async fn run() -> Result<(), Error> {
     let mut args = std::env::args().skip(1);
-    let command = args.next().unwrap_or_else(|| "--help".into());
+    // An app that starts this as its agent talks to it on stdin. In a terminal it says what it can do.
+    let command = args.next().unwrap_or_else(|| if io::IsTerminal::is_terminal(&io::stdin()) { "--help" } else { "acp" }.into());
     match command.as_str() {
         "--help" | "-h" => {
             println!("progravity-cli status [--json]\nprogravity-cli projects [--json]\nprogravity-cli chats [--project <id>] [--json]\nprogravity-cli exec --project <id-or-name> [--chat <id>] [--mode plan|ask|accept_edits|auto] [--model <name>] [--level <name>] [--json] [--timeout <sec>] [prompt | -]\nprogravity-cli mcp\nprogravity-cli acp\nprogravity-cli tui [--project <id>] [--chat <id>]");
             return Ok(());
         }
-        "mcp" | "acp" if args.len() == 0 => return adapters::run(&command).await,
+        "mcp" if args.len() == 0 => return adapters::run().await,
+        "acp" if args.len() == 0 => return acp::run().await,
         _ => {}
     }
     let options = options(args)?;
@@ -311,18 +340,14 @@ async fn run() -> Result<(), Error> {
         let project = resolve_project(&mut bridge, options.project.as_deref().ok_or_else(|| invalid("Provide --project."))?).await?;
         let prompt = prompt(options.prompt)?;
         let deadline = options.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
-        let mut printed = String::new();
+        let mut printed = Text::default();
         let result = turn(bridge, json!({"project":project,"chat":options.chat,"prompt":prompt,"mode":options.mode,
             "model":options.model,"level":options.level}), deadline, |event, data| {
             if options.json { return output(&json!({"event":event,"data":data})); }
             match event {
-                "text" => {
-                    let text = data["text"].as_str().unwrap_or_default();
-                    if let Some(delta) = text.strip_prefix(&printed) {
-                        print!("{}", terminal_safe(delta));
-                        let _ = io::stdout().flush();
-                    }
-                    printed = text.into();
+                "text" | "done" => {
+                    print!("{}", terminal_safe(&printed.next(data["text"].as_str().unwrap_or_default(), event == "done")));
+                    let _ = io::stdout().flush();
                 }
                 "tool" => eprintln!("[tool] {}", terminal_safe(data["name"].as_str().unwrap_or_default())),
                 "approval" if data["ask"].is_object() => eprintln!("[approval] Review the pending request in Progravity."),
@@ -331,7 +356,7 @@ async fn run() -> Result<(), Error> {
             }
             Ok(())
         }, None).await;
-        if !options.json && !printed.is_empty() { println!(); }
+        if !options.json && !printed.shown.is_empty() { println!(); }
         return result.map(|_| ());
     }
     let (method, params) = match command.as_str() {
@@ -354,6 +379,38 @@ async fn run() -> Result<(), Error> {
     Ok(())
 }
 
+/// The part of a growing reply that is new. Progravity sends the whole text each time, as Markdown it closes at the end:
+/// the last word can still be in bold, and the last block an open code block.
+#[cfg(windows)]
+#[derive(Default)]
+struct Text {
+    shown: String,
+    /// It follows another reply, which it is kept apart from.
+    after: bool,
+}
+
+#[cfg(windows)]
+impl Text {
+    fn after() -> Self { Self { after: true, ..Self::default() } }
+
+    /// What to show now. `last`: nothing of this text changes any more.
+    fn next(&mut self, text: &str, last: bool) -> String {
+        let sure = if last { text } else {
+            let open = text.strip_suffix("\n```").filter(|t| t.lines().filter(|l| l.trim_start().starts_with("```")).count() % 2 == 1);
+            open.unwrap_or(text).trim_end_matches(|c: char| c.is_whitespace() || "*_`~)]|$".contains(c))
+        };
+        let new = if let Some(new) = sure.strip_prefix(self.shown.as_str()) { new.to_owned() }
+            // Gemini rewrote what was shown, and that stays shown. In the end the text from the changed paragraph on follows.
+            else if last && !self.shown.starts_with(sure) {
+                let same: usize = self.shown.chars().zip(sure.chars()).take_while(|(a, b)| a == b).map(|(a, _)| a.len_utf8()).sum();
+                format!("\n\n{}", &sure[sure[..same].rfind("\n\n").map_or(0, |at| at + 2)..])
+            } else { return String::new() };
+        if new.is_empty() { return new; }
+        self.shown = sure.into();
+        if std::mem::take(&mut self.after) { format!("\n\n{new}") } else { new }
+    }
+}
+
 #[cfg(windows)]
 fn terminal_safe(text: &str) -> String {
     text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
@@ -368,4 +425,20 @@ fn terminal_output_keeps_text_and_removes_control_characters() {
     let escaped = escape_json_controls(&frame);
     assert!(escaped.contains("\\u009b") && !escaped.chars().any(char::is_control));
     assert_eq!(serde_json::from_str::<Value>(&escaped).unwrap(), model_text);
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn a_growing_reply_is_shown_once() {
+    let all = |texts: &[&str]| { let mut t = Text::default(); let last = texts.len() - 1; texts.iter().enumerate().map(|(i, x)| t.next(x, i == last)).collect::<Vec<_>>() };
+    assert_eq!(all(&["Hello", "Hello from", "Hello from **here**", "Hello from **here and there**."]), ["Hello", " from", " **here", " and there**."]);
+    // A code block is closed in every state of it.
+    let code = all(&["Look:\n\n```rust\nfn a\n```", "Look:\n\n```rust\nfn a() {}\nfn b\n```", "Look:\n\n```rust\nfn a() {}\nfn b() {}\n```\n\nDone", "Look:\n\n```rust\nfn a() {}\nfn b() {}\n```\n\nDone."]);
+    assert_eq!(code.concat(), "Look:\n\n```rust\nfn a() {}\nfn b() {}\n```\n\nDone.");
+    assert_eq!(all(&["| A | B |", "| A | B |\n| 1 |", "| A | B |\n| 1 | 2 |"]).concat(), "| A | B |\n| 1 | 2 |");
+    // Rewritten text is not taken back.
+    assert_eq!(all(&["One.\n\nTwo is wrong", "One.\n\nTwo was", "One.\n\nTwo was right."]), ["One.\n\nTwo is wrong", "", "\n\nTwo was right."]);
+    assert_eq!(all(&["The end", "The end"]), ["The end", ""]);
+    let mut next = Text::after();
+    assert_eq!((next.next("Part", false), next.next("Part two", true)), ("\n\nPart".into(), " two".into()));
 }

@@ -55,6 +55,8 @@ export async function renderApp(search: string, opts: { width?: number; ask?: bo
     await act(async () => { root.render(<Ask />); });
     await settle(50);
   } else {
+    // Pre-resolve lazy Settings chunk in tests so synchronous openSettings() assertions don't race cold Vitest transforms.
+    await import('../Settings');
     await act(async () => { root.render(<App />); void store.start(); });
     await settle(1000);
   }

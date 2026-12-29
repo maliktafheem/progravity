@@ -20,6 +20,9 @@ mod chat;
 mod checks;
 mod chrome;
 mod connect;
+#[cfg_attr(not(windows), allow(dead_code))] // Only the local bridge uses it, which needs Windows.
+mod connected;
+mod crash;
 mod diagnostics;
 #[cfg(debug_assertions)]
 mod devbridge;
@@ -124,7 +127,11 @@ fn app_commands_are_scoped_to_the_local_ui_surface() {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().skip(1).any(|arg| arg == notifications::BACKGROUND)
+        && !store::data_dir().is_ok_and(|data| bridge_windows::background_enabled(&data)) { return; }
     if script::engine::ran() { return; }
+    crash::install();
     #[cfg(windows)]
     let restart_browser = gemini::restart_marker();
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
@@ -333,6 +340,7 @@ fn main() {
             if let tauri::RunEvent::Exit = event {
                 app.state::<server::Shared>().lock().unwrap().persist(); // when Google last read the tool lists
                 store::close();
+                shell::shutdown_all();
                 terminal::close_all();
                 mcp_client::shutdown_all();
                 type_errors::shutdown_all();
@@ -480,15 +488,12 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
         .map_err(|e| ("Could not load connection.json", Reason::saved_state(&e)))?;
     store::load(data.join("chats.json")).map_err(|e| ("Could not load chats.json", Reason::saved_state(&e)))?;
     schedules::load(data.join("schedules.json")).map_err(|e| ("Could not load schedules.json", Reason::saved_state(&e)))?;
+    // Started by another app that uses it: the user sees nothing of it, once its first questions are answered.
+    let hidden = (std::env::args().skip(1).any(|arg| arg == notifications::BACKGROUND) && api::settings().local_bridge_enabled && api::settings().privacy_accepted).then_some(false);
     // Both windows share a browser and WebView2 requires the same arguments and folder for both.
     let profiles: Vec<_> = conn.lock().unwrap().saved.accounts().map(|account| account.profile).collect();
     for profile in profiles { gemini::trim_code_cache(&data, profile); }
-    if let Err(e) = std::fs::remove_dir_all(data.join("startup-ui")) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            log::add(format!("startup: could not remove stale startup-ui: {e}"));
-        }
-    }
-    build_main_window(app, data.clone(), None).map_err(|_| ("Could not open Progravity", Reason::MainWindowFailed))?;
+    build_main_window(app, data.clone(), hidden).map_err(|_| ("Could not open Progravity", Reason::MainWindowFailed))?;
     tray::install(app).map_err(|_| ("Could not start the Progravity tray", Reason::MainWindowFailed))?;
 
     app.manage(conn.clone());
@@ -498,8 +503,14 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     attach::init(data.clone());
     // Defer maintenance sweeps off the cold-startup critical path (1 thread instead of 5 competing at t=0).
     let has_chats = store::has_chats();
+    let sweep_data = data.clone();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(2));
+        if let Err(e) = std::fs::remove_dir_all(sweep_data.join("startup-ui")) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::add(format!("startup: could not remove stale startup-ui: {e}"));
+            }
+        }
         chat::bin::sweep();
         if has_chats {
             store::bring_beside();
@@ -1130,7 +1141,7 @@ async fn run_relay(app: &AppHandle, conn: &server::Shared, i: usize, r: relay::C
             // can be waiting in another page when its first subagent needs to link.
             let attempt = async {
                 if i == 0 { startup::work(app, Step::Tools, "Waiting to open Gemini’s Connected Apps", 60); }
-                let engine = Arc::new(if linked { chat::settings_engine().await }
+                let engine = Arc::new(if i == 0 { chat::settings_engine().await }
                     else { chat::settings_engine_on(gemini::Page::from_entry(i)).await });
                 engine.check().map_err(|_| Reason::EngineWakeFailed)?;
                 let (id, secret) = {
@@ -1315,19 +1326,20 @@ async fn connect_gemini(engine: &Arc<chat::Engine>, app: &AppHandle, i: usize, u
         }
         Ok(())
     }.await;
+    let page = engine.page();
     match result {
         Ok(()) => {
             gemini::hollow::append_hollow_log(&format!("link e{} verified", i + 1));
-            // Close the temporary real Gemini page now that the custom app is linked, and clear
+            // Close only this temporary real Gemini page now that the custom app is linked, and clear
             // hollow connector caches so cYRIkd discovers the newly linked connector immediately.
             gemini::hollow::clear_caches();
-            let _ = gemini::close_real_pages(app).await;
+            let _ = gemini::close_real_page(app, page).await;
             Ok(())
         }
         Err(reason) => {
             gemini::hollow::append_hollow_log(&format!("link e{} failed={reason:?}", i + 1));
             if !matches!(reason, Reason::SignInRequired | Reason::RobotCheck) {
-                let _ = gemini::close_real_pages(app).await;
+                let _ = gemini::close_real_page(app, page).await;
             }
             Err(reason)
         }

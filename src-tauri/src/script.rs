@@ -175,12 +175,14 @@ async fn drive(script: &Arc<Script>, from: &From, start: Start) -> Result<Value,
     // What Gemini has to know of a step whose result only the script saw.
     let mut news = News::default();
     let (mut running, few) = (JoinSet::new(), Arc::new(Semaphore::new(AT_ONCE)));
+    let mut dispatched: usize = 0;
+    let mut stopped_early = false;
     let end = loop {
         tokio::select! {
             biased;
-            () = crate::chat::wait_for_stop(script.turn) => break Err(crate::chat::STOPPED.to_owned()),
-            () = script.stop.notified() => break Err("The script was stopped, as you asked.".into()),
-            () = tokio::time::sleep_until(until) => break Err("The script ran longer than 10 minutes and was ended.".into()),
+            () = crate::chat::wait_for_stop(script.turn) => { stopped_early = true; break Err(crate::chat::STOPPED.to_owned()); }
+            () = script.stop.notified() => { stopped_early = true; break Err("The script was stopped, as you asked.".into()); }
+            () = tokio::time::sleep_until(until) => { stopped_early = true; break Err("The script ran longer than 10 minutes and was ended.".into()); }
             Some(answer) = running.join_next() => {
                 let Ok((id, mut result)) = answer else { break Err(GONE.into()) };
                 news.take_from(&mut result);
@@ -188,6 +190,18 @@ async fn drive(script: &Arc<Script>, from: &From, start: Start) -> Result<Value,
             }
             said = engine.said.recv() => match said {
                 Some(Said::Call { id, name, args }) => {
+                    // Enforce host-side allowlist and call cap BEFORE spawning any task.
+                    if !TOOLS.contains(&name.as_str()) {
+                        let result = Err(format!("{name} is not available in scripts."));
+                        if let Err(e) = engine.send(&Answer { id, result }).await { break Err(e); }
+                        continue;
+                    }
+                    if dispatched >= CALLS {
+                        let result = Err(format!("A script makes at most {CALLS} calls."));
+                        if let Err(e) = engine.send(&Answer { id, result }).await { break Err(e); }
+                        continue;
+                    }
+                    dispatched += 1;
                     let (script, from, few) = (script.clone(), from.clone(), few.clone());
                     running.spawn(async move {
                         let Ok(_place) = few.acquire_owned().await else { return (id, Err(GONE.into())) };
@@ -201,9 +215,18 @@ async fn drive(script: &Arc<Script>, from: &From, start: Start) -> Result<Value,
         }
     };
     drop(engine);
-    // A call that still runs goes to its end like one of Gemini's own, and counts. One that waits for its place never starts.
+    // A call that still runs goes to its end unless the script was stopped; one waiting for its place never starts.
     few.close();
-    while let Some(answer) = running.join_next().await { if let Ok((_, mut result)) = answer { news.take_from(&mut result); } }
+    if stopped_early {
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(answer) = running.join_next().await {
+                if let Ok((_, mut result)) = answer { news.take_from(&mut result); }
+            }
+        }).await;
+        running.abort_all();
+    } else {
+        while let Some(answer) = running.join_next().await { if let Ok((_, mut result)) = answer { news.take_from(&mut result); } }
+    }
     match end {
         Ok((value, printed)) => {
             let mut told = json!({});

@@ -5,13 +5,15 @@ use flate2::read::DeflateDecoder;
 use quick_xml::{escape::resolve_predefined_entity, events::{BytesStart, Event}, Reader, XmlVersion};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::{collections::HashMap, io::Read};
+use std::{cell::Cell, collections::HashMap, io::Read};
 
 pub(super) const ROWS: usize = 1000;
 const COLUMNS: usize = 60;
 const SHEETS: usize = 30;
 /// One part of the file, unpacked.
 const PART: u64 = 48 * 1024 * 1024;
+/// Cumulative unpacked bytes across all parts of one archive (zip-bomb protection).
+const TOTAL_UNPACKED: u64 = 64 * 1024 * 1024;
 const BLOCKS: usize = 3000;
 /// The text of all sheets shown: many cells can share one long text.
 const SHOWN: usize = 8 * 1024 * 1024;
@@ -32,7 +34,7 @@ pub(crate) struct Sheet {
     pub drawings: bool,
 }
 
-struct Zip { bytes: Vec<u8>, parts: HashMap<String, (usize, u16, usize)> }
+struct Zip { bytes: Vec<u8>, parts: HashMap<String, (usize, u16, usize)>, unpacked: Cell<u64> }
 
 impl Zip {
     fn open(bytes: Vec<u8>) -> Option<Self> {
@@ -50,7 +52,7 @@ impl Zip {
             parts.insert(path, (long(at + 42)?, method, size));
             at += 46 + name + short(at + 30)? + short(at + 32)?;
         }
-        Some(Self { bytes, parts })
+        Some(Self { bytes, parts, unpacked: Cell::new(0) })
     }
 
     /// A part's text. None when the file has no such part.
@@ -62,13 +64,19 @@ impl Zip {
             self.bytes.get(start..start.checked_add(size)?)
         };
         let data = data().ok_or(DAMAGED)?;
+        let remaining = TOTAL_UNPACKED.saturating_sub(self.unpacked.get());
+        let cap = PART.min(remaining);
         let mut text = Vec::new();
         match method {
-            0 => text.extend_from_slice(data),
-            8 => { DeflateDecoder::new(data).take(PART + 1).read_to_end(&mut text).map_err(|_| DAMAGED)?; }
+            0 => {
+                if data.len() as u64 > cap { return Err(LARGE.into()); }
+                text.extend_from_slice(data);
+            }
+            8 => { DeflateDecoder::new(data).take(cap + 1).read_to_end(&mut text).map_err(|_| DAMAGED)?; }
             _ => return Err("The file is packed in a way that Progravity cannot read.".into()),
         }
-        if text.len() as u64 > PART { return Err(LARGE.into()); }
+        if text.len() as u64 > cap { return Err(LARGE.into()); }
+        self.unpacked.set(self.unpacked.get().saturating_add(text.len() as u64));
         String::from_utf8(text).map(Some).map_err(|_| DAMAGED.into())
     }
 }
@@ -370,25 +378,25 @@ impl Node {
 }
 
 /// The document as a tree. `val` is the one attribute the reader needs of most elements.
-fn tree(text: &str) -> Result<Node, String> {
+fn tree(text: &str, budget: &mut usize) -> Result<Node, String> {
     let mut open = vec![Node::default()];
-    let (mut deep, mut count) = (false, 0);
+    let mut deep = false;
     xml(text, |x| {
         match x {
             Xml::Open(name, e) => {
                 let key = match name { "abstractNum" => "abstractNumId", "num" => "numId", "lvl" => "ilvl", "style" => "styleId", _ => "val" };
                 open.push(Node { name: name.into(), val: attr(e, key), ..Node::default() });
                 deep = open.len() > 200;
-                count += 1;
+                *budget += 1;
             }
             Xml::Close(_) => if let Some(node) = open.pop_if(|_| true) {
                 if let Some(parent) = open.last_mut() { parent.kids.push(node); } else { open.push(node); return false; }
             },
             Xml::Text(text) => if let Some(last) = open.last_mut().filter(|n| n.name == "t") { last.text.push_str(text); },
         }
-        !deep && count <= NODES
+        !deep && *budget <= NODES
     })?;
-    if count > NODES { return Err(LARGE.into()); }
+    if *budget > NODES { return Err(LARGE.into()); }
     if deep || open.len() != 1 { return Err(DAMAGED.into()); }
     Ok(open.remove(0))
 }
@@ -397,21 +405,55 @@ fn tree(text: &str) -> Result<Node, String> {
 /// Pictures, colours and the layout stay out.
 pub(super) fn word(bytes: Vec<u8>) -> Result<(Value, bool), String> {
     let zip = Zip::open(bytes).ok_or(DAMAGED)?;
-    let document = tree(&zip.read("word/document.xml")?.ok_or(DAMAGED)?)?;
+    let mut budget = 0usize;
+    let document = tree(&zip.read("word/document.xml")?.ok_or(DAMAGED)?, &mut budget)?;
     let body = document.kid("document").and_then(|d| d.kid("body")).ok_or(DAMAGED)?;
-    let read = |part: &str| zip.read(part).map(|t| t.map(|t| tree(&t)).transpose()).and_then(|t| t).map(Option::unwrap_or_default);
-    let doc = Word { styles: read("word/styles.xml")?, numbering: read("word/numbering.xml")? };
+    let mut read = |part: &str| zip.read(part).map(|t| t.map(|t| tree(&t, &mut budget)).transpose()).and_then(|t| t).map(Option::unwrap_or_default);
+    let styles_node = read("word/styles.xml")?;
+    let numbering_node = read("word/numbering.xml")?;
+    let doc = Word::new(&styles_node, &numbering_node);
     let mut out = doc.blocks(body);
     let more = out.len() > BLOCKS;
     out.truncate(BLOCKS);
     Ok((Value::from(out), more))
 }
 
-struct Word { styles: Node, numbering: Node }
+struct Word<'a> {
+    styles: HashMap<&'a str, &'a Node>,
+    num_to_abstract: HashMap<&'a str, &'a str>,
+    abstract_nums: HashMap<&'a str, &'a Node>,
+}
+
+impl<'a> Word<'a> {
+    fn new(styles_root: &'a Node, numbering_root: &'a Node) -> Self {
+        let mut styles = HashMap::new();
+        if let Some(list) = styles_root.kid("styles") {
+            for s in &list.kids {
+                if s.name == "style" {
+                    if let Some(id) = s.val.as_deref() { styles.entry(id).or_insert(s); }
+                }
+            }
+        }
+        let mut num_to_abstract = HashMap::new();
+        let mut abstract_nums = HashMap::new();
+        if let Some(list) = numbering_root.kid("numbering") {
+            for n in &list.kids {
+                match (n.name.as_str(), n.val.as_deref()) {
+                    ("num", Some(id)) => {
+                        if let Some(aid) = n.val_of("abstractNumId") { num_to_abstract.entry(id).or_insert(aid); }
+                    }
+                    ("abstractNum", Some(id)) => { abstract_nums.entry(id).or_insert(n); }
+                    _ => {}
+                }
+            }
+        }
+        Self { styles, num_to_abstract, abstract_nums }
+    }
+}
 
 struct Item { level: usize, ordered: bool, text: Vec<Value> }
 
-impl Word {
+impl Word<'_> {
     fn blocks(&self, parent: &Node) -> Vec<Value> {
         let mut out = vec![];
         let mut items: Vec<Item> = vec![];
@@ -444,7 +486,7 @@ impl Word {
     }
 
     fn style(&self, id: &str) -> Option<&Node> {
-        self.styles.kid("styles")?.kids.iter().find(|s| s.name == "style" && s.val.as_deref() == Some(id))
+        self.styles.get(id).copied()
     }
 
     fn heading(&self, format: Option<&Node>, style: &str) -> Option<usize> {
@@ -465,10 +507,10 @@ impl Word {
         let number = number.or_else(|| self.style(style)?.kid("pPr")?.kid("numPr"))?;
         let id = number.val_of("numId").filter(|id| *id != "0")?;
         let level = number.val_of("ilvl").and_then(|l| l.parse::<usize>().ok()).unwrap_or(0).min(8);
-        let all = &self.numbering.kid("numbering")?.kids;
-        let kind = all.iter().find(|n| n.name == "num" && n.val.as_deref() == Some(id)).and_then(|n| n.val_of("abstractNumId"))
-            .and_then(|kind| all.iter().find(|n| n.name == "abstractNum" && n.val.as_deref() == Some(kind)))
-            .and_then(|n| n.kids.iter().find(|l| l.name == "lvl" && l.val.as_deref() == Some(level.to_string().as_str())))
+        let level_s = level.to_string();
+        let kind = self.num_to_abstract.get(id)
+            .and_then(|aid| self.abstract_nums.get(aid))
+            .and_then(|n| n.kids.iter().find(|l| l.name == "lvl" && l.val.as_deref() == Some(level_s.as_str())))
             .and_then(|l| l.val_of("numFmt"));
         Some((level, !matches!(kind, None | Some("bullet" | "none"))))
     }

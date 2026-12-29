@@ -369,7 +369,8 @@ impl WebSocket {
     }
 
     fn upgrade((session, conn, req): (Handle, Handle, Handle), headers: &str) -> Result<WebSocket, String> {
-        let h: Vec<u16> = headers.encode_utf16().collect();
+        use zeroize::Zeroize;
+        let mut h: Vec<u16> = headers.encode_utf16().collect();
         unsafe {
             WinHttpSetOption(Some(req.0), WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, None).map_err(|e| format!("upgrade: {e}"))?;
             let old = WinHttpSetStatusCallback(req.0, Some(completed),
@@ -377,6 +378,7 @@ impl WebSocket {
                 WINHTTP_CALLBACK_STATUS_READ_COMPLETE | WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE |
                 WINHTTP_CALLBACK_STATUS_REQUEST_ERROR | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, 0);
             if old.is_some_and(|callback| callback as usize == usize::MAX) {
+                h.zeroize();
                 return Err(format!("callback: {}", windows::core::Error::from_thread()));
             }
             let (events, _, ready) = Events::new(false);
@@ -384,10 +386,12 @@ impl WebSocket {
             let option = WinHttpSetOption(Some(req.0), WINHTTP_OPTION_CONTEXT_VALUE, Some(&(context as usize).to_ne_bytes()));
             if let Err(e) = option {
                 drop(Box::from_raw(context));
+                h.zeroize();
                 return Err(format!("callback context: {e}"));
             }
-            WinHttpSendRequest(req.0, (!h.is_empty()).then_some(&h[..]), None, 0, 0, context as usize)
-                .map_err(upgrade_error)?;
+            let sent = WinHttpSendRequest(req.0, (!h.is_empty()).then_some(&h[..]), None, 0, 0, context as usize);
+            h.zeroize();
+            sent.map_err(upgrade_error)?;
             wait_upgrade(&ready)?;
             WinHttpReceiveResponse(req.0, std::ptr::null_mut()).map_err(upgrade_error)?;
             wait_upgrade(&ready)?;
@@ -448,8 +452,11 @@ impl WebSocket {
                 WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE => {
                     let ws = self.ws.lock().unwrap();
                     let ws = ws.as_ref().ok_or("shut_down")?;
-                    let (mut code, mut used) = (0u16, 0u32);
-                    let e = unsafe { WinHttpWebSocketQueryCloseStatus(ws.0, &mut code, None, 0, &mut used) };
+                    // RFC 6455 close reason is at most 123 bytes; passing 0 causes ERROR_INSUFFICIENT_BUFFER (122).
+                    let (mut code, mut reason, mut used) = (0u16, [0u8; 123], 0u32);
+                    let e = unsafe {
+                        WinHttpWebSocketQueryCloseStatus(ws.0, &mut code, Some(reason.as_mut_ptr().cast()), reason.len() as u32, &mut used)
+                    };
                     return Err(if e == 0 { close_kind(code) } else { "closed_unknown" });
                 }
                 _ => return Err("binary"),

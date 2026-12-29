@@ -252,7 +252,9 @@ async function buildInstaller(root, tauriDir, signing, keyFile) {
   execFileSync(process.execPath, ['--test', 'scripts/node.test.mjs', 'src-tauri/relay/worker.test.mjs'],
     { cwd: root, stdio: 'inherit' });
 
-  const build = [join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), 'build'];
+  // Only the builds that bundle the CLI make it: a fast build would otherwise wait for a second LTO build.
+  execFileSync(process.execPath, [join(root, 'scripts', 'build-cli.mjs')], { cwd: root, stdio: 'inherit' });
+  const build = [join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), 'build', '--config', join(tauriDir, 'tauri.cli.conf.json')];
   if (signing) build.push('--config', JSON.stringify(signing.config));
   build.push('--', '--no-default-features');
   execFileSync(process.execPath, build, {
@@ -319,7 +321,11 @@ async function release(args) {
     console.log(`The bridge latest.json for v1.0.0 points to ${entry.url}.`);
   }
   if (signing) {
-    const files = [join(root, installer), join(tauriDir, 'target', 'release', 'progravity.exe')];
+    const files = [
+      join(root, installer),
+      join(tauriDir, 'target', 'release', 'progravity.exe'),
+      join(tauriDir, 'assets', 'progravity-cli.exe'),
+    ];
     console.log(`Authenticode: ${checkAuthenticode(authenticode(root, files), signing.thumbprint)} files validly signed and timestamped.`);
   }
 

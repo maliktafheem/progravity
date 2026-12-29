@@ -24,7 +24,7 @@ impl Away {
 
     fn cards(&self) -> Vec<Value> { open_asks(&self.id) }
     fn click(&self, allow: bool, reason: Option<&str>) -> Result<Option<String>, String> {
-        late::answer(self.cards()[0]["ask"]["id"].as_u64().unwrap(), allow, reason, false).expect("the card is open")
+        late::answer(None, self.cards()[0]["ask"]["id"].as_u64().unwrap(), allow, reason, false).expect("the card is open")
     }
     async fn replied(&self, messages: usize) -> store::Chat {
         until("the chat was answered", || { let c = store::chat(&self.id).unwrap(); c.messages.len() == messages && c.messages[messages - 1].done.is_some() && idle() }).await;
@@ -56,7 +56,7 @@ async fn a_command_waits_for_the_user_and_its_result_goes_on_the_chat() {
 
     a.sim.push(answer(CONV, "All tests pass."));
     a.click(true, None).unwrap();
-    assert!(a.cards().is_empty() && late::answer(cards[0]["ask"]["id"].as_u64().unwrap(), true, None, false).is_none(), "a second click runs nothing");
+    assert!(a.cards().is_empty() && late::answer(None, cards[0]["ask"]["id"].as_u64().unwrap(), true, None, false).is_none(), "a second click runs nothing");
     // The step has its answer before the command may end: a shell that starts fast would otherwise put the end in it.
     let step = a.step().await;
     std::fs::write(a.scene.root.join("go"), "").unwrap();
@@ -223,7 +223,7 @@ async fn a_subagents_step_waits_in_the_chat_that_started_it() {
     assert_eq!((cards.len(), &cards[0]["ask"]["worker"], &cards[0]["detached"]), (1, &json!("agent-1"), &json!(true)));
     assert!(refusal(&d.sim.calls()[0].1).contains("the chat that started you gets the result"));
     d.sim.push(answer(CONV, "agent-1 is through."));
-    late::answer(cards[0]["ask"]["id"].as_u64().unwrap(), true, None, false).unwrap().unwrap();
+    late::answer(None, cards[0]["ask"]["id"].as_u64().unwrap(), true, None, false).unwrap().unwrap();
     let chat = d.replied(4).await;
     assert!(d.scene.root.join("a.txt").exists() && open_asks(&d.chat).is_empty());
     let prompt = d.sim.sends().last().unwrap().prompt.clone();

@@ -26,15 +26,19 @@ pub async fn diagnostic_report(app: AppHandle, webview: Webview) -> Result<Strin
     );
     let connection = app.try_state::<server::Shared>().map(|state| {
         let state = state.lock().unwrap();
+        let entries_up = state.live.iter().filter(|e| e.origin.is_some()).count();
         Connection::from_saved(
             &state.saved,
             state.live.first().and_then(|entry| entry.relay_version),
+            entries_up,
         )
     });
     let steps = startup::diagnostics(&app.state::<startup::Startup>());
     let mode = crate::chat::diagnostic_mode();
     let events = log::diagnostics();
     let settings = crate::api::loaded_settings();
+    let crash = crate::crash::read_sanitized();
+    let hollow_tail = read_hollow_log_tail();
     write_app_state(
         &mut report,
         connection,
@@ -42,6 +46,8 @@ pub async fn diagnostic_report(app: AppHandle, webview: Webview) -> Result<Strin
         &steps,
         mode,
         &events,
+        crash.as_deref(),
+        hollow_tail.as_deref(),
     );
     Ok(report)
 }
@@ -51,19 +57,28 @@ struct Connection {
     relay_version: Option<u32>,
     accounts: usize,
     token_kept: bool,
+    entries_linked: usize,
+    entries_up: usize,
 }
 
 impl Connection {
-    fn from_saved(saved: &server::Saved, relay_version: Option<u32>) -> Self {
+    fn from_saved(saved: &server::Saved, relay_version: Option<u32>, entries_up: usize) -> Self {
+        let entries_linked = saved
+            .entries()
+            .filter(|e| e.relay.as_ref().is_some_and(|r| r.linked.is_some()))
+            .count();
         Self {
             stable: saved.entry(0).relay.is_some(),
             relay_version,
             accounts: saved.accounts().count(),
             token_kept: saved.relay_credential.is_some(),
+            entries_linked,
+            entries_up,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_app_state(
     report: &mut String,
     connection: Option<Connection>,
@@ -71,6 +86,8 @@ fn write_app_state(
     steps: &[(startup::Step, startup::DiagnosticState, u128); 5],
     active_mode: Option<Permission>,
     events: &[(u64, Event)],
+    last_crash: Option<&str>,
+    hollow_tail: Option<&str>,
 ) {
     if let Some(connection) = connection {
         let kind = if connection.stable {
@@ -80,8 +97,8 @@ fn write_app_state(
         };
         writeln!(
             report,
-            "Connection: {kind}\nAccounts: {}",
-            connection.accounts
+            "Connection: {kind}\nAccounts: {}\nEntries: {} linked, {} active (max {})",
+            connection.accounts, connection.entries_linked, connection.entries_up, server::MAX_ENTRIES
         )
         .unwrap();
         writeln!(report, "Cloudflare token kept: {}", if connection.token_kept { "yes" } else { "no" }).unwrap();
@@ -141,6 +158,15 @@ fn write_app_state(
     } else {
         report.push_str("Settings: unknown\n");
     }
+    if let Some(crash) = last_crash.filter(|s| !s.is_empty()) {
+        report.push_str("\nLast crash breadcrumb\n");
+        report.push_str(crash);
+        report.push('\n');
+    }
+    if let Some(tail) = hollow_tail.filter(|s| !s.is_empty()) {
+        report.push_str("\nRecent engine log (sanitized)\n");
+        report.push_str(tail);
+    }
     writeln!(
         report,
         "\nRecent log counts: completed turns={turns}, tool calls={tools}, failures={failures}"
@@ -148,6 +174,43 @@ fn write_app_state(
     .unwrap();
     report.push_str("\nRecent app log (UTC, diagnostic codes)\n");
     append_log(report, events);
+}
+
+/// Read the last few allowlisted non-secret diagnostic lines from hollow.log (never raw errors,
+/// URLs, paths, or tokens).
+fn read_hollow_log_tail() -> Option<String> {
+    let path = crate::store::data_dir().ok()?.join("hollow.log");
+    let text = std::fs::read_to_string(path).ok()?;
+    sanitize_hollow_tail(&text)
+}
+
+fn sanitize_hollow_tail(text: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    for line in text.lines().rev() {
+        let Some((ts, msg)) = line.split_once(' ') else { continue };
+        if !ts.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b':' | b'T' | b'Z' | b'.')) {
+            continue;
+        }
+        let msg = msg.trim();
+        let allowed = msg.starts_with("relay e")
+            || msg.starts_with("crash: ")
+            || msg.starts_with("update check ")
+            || msg.starts_with("step ");
+        if !allowed || msg.contains("http") || msg.contains(":\\") || msg.contains('/') || msg.contains('@') {
+            continue;
+        }
+        let clean: String = msg
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '=' | '_' | '-' | '.' | ':' | '(' | ')'))
+            .take(100)
+            .collect();
+        if clean.is_empty() { continue; }
+        kept.push(format!("{ts} {clean}\n"));
+        if kept.len() >= 10 { break; }
+    }
+    if kept.is_empty() { return None; }
+    kept.reverse();
+    Some(kept.concat())
 }
 
 fn append_log(report: &mut String, events: &[(u64, Event)]) {
@@ -326,20 +389,25 @@ mod tests {
         let mut report = String::new();
         write_app_state(
             &mut report,
-            Some(Connection::from_saved(&saved, Some(2))),
+            Some(Connection::from_saved(&saved, Some(2), 1)),
             Some(&settings),
             &steps,
             None,
             &events,
+            Some("kind=panic\nversion=1.4.0\nlocation=chat.rs:10:2"),
+            sanitize_hollow_tail("2026-12-29T00:00:00Z relay e1 drop why=heartbeat_timeout\n2026-12-29T00:00:01Z private https://secret.example/x\n").as_deref(),
         );
         for expected in [
             "Connection: stable address",
             "Accounts: 1",
+            "Entries: 1 linked, 1 active (max 16)",
             "Relay script: 2",
             "Cloudflare token kept: yes",
             "NeedsUser(SignInRequired) at 200 ms",
             "Main turn mode (active or last recent): Ask first",
             "keep awake=false",
+            "kind=panic",
+            "relay e1 drop why=heartbeat_timeout",
             "completed turns=1, tool calls=1, failures=1",
             "StoreRestored",
             "Startup Tools Failed(TunnelClosed)",
@@ -351,6 +419,7 @@ mod tests {
             "worker@private.test",
             "Private Google Name",
             "workers.dev",
+            "secret.example",
         ] {
             assert!(!report.contains(secret));
         }
@@ -383,7 +452,7 @@ mod tests {
         let mut events = vec![(1, Event::Fatal(startup::Reason::SavedStateLocked)); 399];
         events.push((2, Event::Code(Code::PageRecoveryFailed)));
         let steps = startup::diagnostics(&startup::Startup::new(0));
-        write_app_state(&mut report, None, None, &steps, None, &events);
+        write_app_state(&mut report, None, None, &steps, None, &events, None, None);
         assert!(report.len() <= REPORT_LIMIT);
         assert!(report.starts_with("Header\n"));
         assert!(report.contains("Connection: unknown\nAccounts: unknown\n"));

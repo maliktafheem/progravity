@@ -132,7 +132,14 @@ pub(super) fn run(mut input: impl BufRead, output: impl Write + 'static) -> io::
     runtime.set_interrupt_handler(Some(Box::new(out_of_time.clone())));
     let Ok(context) = Context::full(&runtime) else { return say(&broken()) };
     let end = context.with(|ctx| -> io::Result<Said> {
-        let print = { let printed = printed.clone(); move |text: String| { let mut all = printed.borrow_mut(); if all.len() < PRINTED { all.push_str(&text); } } };
+        let print = { let printed = printed.clone(); move |text: String| {
+            let mut all = printed.borrow_mut();
+            if all.len() < PRINTED {
+                let avail = PRINTED - all.len();
+                if text.len() <= avail { all.push_str(&text); }
+                else { all.push_str(&text[..text.floor_char_boundary(avail)]); }
+            }
+        } };
         let call = { let output = output.clone(); move |id: u32, name: String, args: String| {
             let args = serde_json::from_str(&args).unwrap_or_default();
             // When the app is gone, the next answer does not come either.

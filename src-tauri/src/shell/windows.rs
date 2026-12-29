@@ -372,11 +372,34 @@ pub(super) fn exit_code(process: &OwnedHandle) -> io::Result<i32> {
     Ok(code as i32)
 }
 
+#[cfg(test)]
 pub(super) fn wait_exit(process: &OwnedHandle) -> io::Result<i32> {
     if unsafe { WaitForSingleObject(raw(process), u32::MAX) } != WAIT_OBJECT_0 {
         return Err(io::Error::last_os_error());
     }
     exit_code(process)
+}
+
+/// Wait for `process` up to `timeout`; returns `Ok(None)` if still running so the thread never leaks on drop.
+pub(super) fn wait_exit_timeout(process: &OwnedHandle, timeout_ms: u32) -> io::Result<Option<i32>> {
+    match unsafe { WaitForSingleObject(raw(process), timeout_ms) } {
+        WAIT_OBJECT_0 => exit_code(process).map(Some),
+        w if w == windows::Win32::Foundation::WAIT_TIMEOUT => Ok(None),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Duplicate the current thread's handle so another thread can cancel its blocking synchronous ReadFile/WriteFile.
+pub(super) fn current_thread_handle() -> Option<OwnedHandle> {
+    use windows::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut dup = HANDLE::default();
+    unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut dup, 0, false, DUPLICATE_SAME_ACCESS).ok()? };
+    Some(unsafe { own(dup) })
+}
+
+pub(super) fn cancel_thread_io(thread: &OwnedHandle) {
+    let _ = unsafe { windows::Win32::System::IO::CancelSynchronousIo(raw(thread)) };
 }
 
 #[test]

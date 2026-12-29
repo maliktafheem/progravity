@@ -369,10 +369,11 @@ impl Session {
     fn stop(&self, reason: StopReason) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if let Some(job) = state.job.as_ref().filter(|_| state.stop_reason.is_none()) {
-            if matches!(job.active(), Ok(false)) {
-                return Ok(());
-            }
-            job.stop().map_err(|e| format!("Could not stop the command: {e}"))?;
+            // Helpers such as conhost can outlive a finished command and hold its pipes: end them too, but a
+            // command that has already finished keeps its own result.
+            let finished = matches!(job.active(), Ok(false));
+            let _ = job.stop();
+            if finished { return Ok(()); }
             state.stop_reason = Some(reason);
             drop(state);
             self.event("updated");
@@ -668,6 +669,14 @@ pub(crate) fn command_of(chat: &str, id: u32) -> Option<String> { COMMANDS.lock(
 pub(crate) fn stop(chat: &str, id: u32) -> Result<(), String> {
     let session = COMMANDS.lock().unwrap().get(id, chat).ok_or(UNKNOWN_COMMAND)?;
     session.stop(StopReason::User)
+}
+
+/// Stop every active command session on app shutdown so no child processes outlive Progravity.
+pub(crate) fn shutdown_all() {
+    let sessions: Vec<_> = COMMANDS.lock().unwrap().running.clone();
+    for s in sessions {
+        let _ = s.stop(StopReason::User);
+    }
 }
 
 /// Before the user is asked about a call and anything runs: only a chat of its own can be woken later, and a watch
@@ -1488,37 +1497,86 @@ pub(crate) async fn capture_script(
         platform::spawn_program_io(shell, &args, root, true, None).map_err(|error| {
             format!("Could not start the local shell (OS code {}).", error.raw_os_error().unwrap_or(0))
         })?;
-    let read = move |mut pipe: std::io::PipeReader| {
-        let mut out = Vec::new();
-        let mut buf = [0; 4096];
-        let mut truncated = false;
-        loop {
-            let n = pipe.read(&mut buf)?;
-            if n == 0 { break; }
-            let keep = n.min(limit.saturating_sub(out.len()));
-            out.extend_from_slice(&buf[..keep]);
-            truncated |= keep < n;
-        }
-        Ok::<_, std::io::Error>((String::from_utf8_lossy(&out).into_owned(), truncated))
+    #[cfg(windows)]
+    type ThreadHandle = std::os::windows::io::OwnedHandle;
+    #[cfg(not(windows))]
+    type ThreadHandle = ();
+    let (out_th, err_th, in_th) = (
+        std::sync::Arc::new(Mutex::new(None::<ThreadHandle>)),
+        std::sync::Arc::new(Mutex::new(None::<ThreadHandle>)),
+        std::sync::Arc::new(Mutex::new(None::<ThreadHandle>)),
+    );
+    let read = move |mut pipe: std::io::PipeReader, slot: std::sync::Arc<Mutex<Option<ThreadHandle>>>| {
+        #[cfg(windows)]
+        { *slot.lock().unwrap() = platform::current_thread_handle(); }
+        #[cfg(not(windows))]
+        let _ = &slot;
+        let mut read = || {
+            let mut out = Vec::new();
+            let mut buf = [0; 4096];
+            let mut truncated = false;
+            loop {
+                let n = pipe.read(&mut buf)?;
+                if n == 0 { break; }
+                let keep = n.min(limit.saturating_sub(out.len()));
+                out.extend_from_slice(&buf[..keep]);
+                truncated |= keep < n;
+            }
+            Ok::<_, std::io::Error>((String::from_utf8_lossy(&out).into_owned(), truncated))
+        };
+        let read = read();
+        // The pool runs other work on this thread next: a late cancel must not reach that.
+        #[cfg(windows)]
+        { *slot.lock().unwrap() = None; }
+        read
     };
-    let writer = tokio::task::spawn_blocking(move || input.write_all(&data));
-    let stdout = tokio::task::spawn_blocking(move || read(output));
-    let stderr = tokio::task::spawn_blocking(move || read(stderr.expect("separate stderr")));
-    let mut wait = tokio::task::spawn_blocking(move || platform::wait_exit(&process));
+    let in_slot = in_th.clone();
+    let writer = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        { *in_slot.lock().unwrap() = platform::current_thread_handle(); }
+        let wrote = input.write_all(&data);
+        #[cfg(windows)]
+        { *in_slot.lock().unwrap() = None; }
+        wrote
+    });
+    let out_slot = out_th.clone();
+    let stdout = tokio::task::spawn_blocking(move || read(output, out_slot));
+    let err_slot = err_th.clone();
+    let stderr = tokio::task::spawn_blocking(move || read(stderr.expect("separate stderr"), err_slot));
+    let wait_budget = deadline.saturating_duration_since(std::time::Instant::now());
+    let mut wait = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let ms = wait_budget.as_millis().min(u32::MAX as u128) as u32;
+            match platform::wait_exit_timeout(&process, ms)? {
+                Some(code) => Ok(Some(code)),
+                None => platform::wait_exit_timeout(&process, SCRIPT_GRACE.as_millis() as u32),
+            }
+        }
+        #[cfg(not(windows))]
+        { platform::wait_exit(&process).map(Some) }
+    });
     let exit = tokio::time::timeout_at(deadline.into(), &mut wait).await;
-    // Descendants can hold a pipe after the shell exits. Closing the job ends those too.
+    // Explicitly terminate the job on timeout (and drop it in all cases) so descendants release pipes and exit.
+    if exit.is_err() { let _ = job.stop(); }
     drop(job);
-    // Another process can keep a pipe open, or the process can take long to end (a test hung here twice on
-    // 2026-12-29): never wait for that past a short grace. The blocking reads end when the pipes close.
     let grace = || tokio::time::Instant::now() + SCRIPT_GRACE;
     let exit_code = match exit {
-        Ok(Ok(Ok(code))) => Some(code),
+        Ok(Ok(Ok(Some(code)))) => Some(code),
+        Ok(Ok(Ok(None))) => None,
         Ok(_) => return Err("Could not read the local shell exit code.".into()),
         Err(_) => { let _ = tokio::time::timeout_at(grace(), wait).await; None }
     };
     let until = grace();
-    let _ = tokio::time::timeout_at(until, writer).await;
+    let cancel_io = || {
+        #[cfg(windows)]
+        for slot in [&in_th, &out_th, &err_th] {
+            if let Some(h) = slot.lock().unwrap().as_ref() { platform::cancel_thread_io(h); }
+        }
+    };
+    if tokio::time::timeout_at(until, writer).await.is_err() { cancel_io(); }
     let (stdout, stderr) = (tokio::time::timeout_at(until, stdout).await, tokio::time::timeout_at(until, stderr).await);
+    if stdout.is_err() || stderr.is_err() { cancel_io(); }
     let ((stdout, a), (stderr, b)) = match (stdout, stderr) {
         (Ok(Ok(Ok(out))), Ok(Ok(Ok(err)))) => (out, err),
         // Cut off at its deadline and not ended yet: what it said is lost with it.

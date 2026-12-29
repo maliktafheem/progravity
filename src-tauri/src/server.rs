@@ -124,6 +124,9 @@ struct InactiveAccount {
 }
 
 impl Saved {
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        std::iter::once(&self.first).chain(&self.more).chain(&self.extra)
+    }
     pub fn entry(&self, i: usize) -> &Entry {
         if i == 0 { &self.first } else if i < BASE_ENTRIES { &self.more[i - 1] } else { &self.extra[i - BASE_ENTRIES] }
     }
@@ -487,7 +490,8 @@ impl Inner {
     }
 
     fn available(&self, i: usize, now: Instant) -> bool {
-        self.live[i].retry_after.is_none_or(|at| at <= now) && (!self.full || self.linked(i))
+        self.live[i].retry_after.is_none_or(|at| at <= now)
+            && (!self.full || self.linked(i) || *self.live[i].repair.borrow())
     }
 
     /// Keep entries 2 to `HOLD` wanted, made when the Cloudflare token allows it.
@@ -498,6 +502,7 @@ impl Inner {
     }
 
     /// Per entry, for the live check: Worker saved, linked with the current tools, ready, wanted.
+    #[cfg(debug_assertions)]
     pub(crate) fn entries_state(&self) -> Vec<serde_json::Value> {
         (0..self.live.len()).map(|i| json!({
             "entry": i + 1, "worker": self.saved.entry(i).relay.is_some(), "linked": self.linked(i),
@@ -519,7 +524,7 @@ impl Inner {
             .filter(|&i| self.saved.entry(i).relay.is_some())
             .min_by_key(|&i| (!self.relay_ready(i), !self.linked(i), self.live[i].wanted.is_none()))
             .or_else(|| {
-                if self.full { return None; }
+                if self.full || self.cooling() { return None; }
                 self.saved.relay_credential.as_ref()?;
                 let (_, max) = self.capacity();
                 free.iter().copied().find(|&i| i >= BASE_ENTRIES && i <= self.live.len() && i < max && (i == self.live.len() || self.available(i, now)))
@@ -730,7 +735,7 @@ pub(crate) struct TestRelay {
 #[cfg(test)]
 impl Drop for TestRelay {
     fn drop(&mut self) {
-        let mut g = self.state.lock().unwrap();
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         g.saved.entry_mut(self.entry).relay = None;
         g.live[self.entry].transport = Default::default();
     }
@@ -1175,11 +1180,23 @@ async fn run_admitted(admitted: Result<crate::chat::Admit, String>, tool: &str, 
 }
 
 /// What the project's type checker and hooks say after a call.
-async fn after_call(hook: Option<(crate::hooks::Scope, Instant)>, tool: &str, args: &Value, outcome: &mut Result<Value, String>) {
-    let Some((scope, deadline)) = hook else { return };
+async fn after_call(hook: Option<(crate::hooks::Scope, Instant)>, turn: Option<u64>, tool: &str, args: &Value, outcome: &mut Result<Value, String>) {
+    let Some((mut scope, deadline)) = hook else { return };
+    // Refresh root in case `apart::route` moved the chat into its own copy during the call.
+    if let Some(root) = turn.and_then(crate::chat::run_info).map(|info| info.project) {
+        scope.root = root;
+    }
     match outcome {
-        Ok(value) if tool == "mcp_call" && value["isError"] == true => {}
-        Ok(value) if tool == crate::script::TOOL && value["error"].is_string() => {}
+        Ok(value) if tool == "mcp_call" && value["isError"] == true => {
+            let mut error = value["error"].as_str().unwrap_or("MCP tool returned an error.").to_owned();
+            crate::hooks::failed(&scope, tool, args, deadline, &mut error).await;
+            value["error"] = json!(error);
+        }
+        Ok(value) if tool == crate::script::TOOL && value["error"].is_string() => {
+            let mut error = value["error"].as_str().unwrap_or_default().to_owned();
+            crate::hooks::failed(&scope, tool, args, deadline, &mut error).await;
+            value["error"] = json!(error);
+        }
         Ok(value) => {
             crate::type_errors::after(&scope, deadline, value).await;
             crate::hooks::post(&scope, tool, args, deadline, value).await;
@@ -1242,7 +1259,7 @@ pub(crate) fn nested(caller: crate::binding::Caller, page: crate::gemini::Page, 
         };
         let hook = hook_of(&admitted);
         let mut outcome = run_admitted(admitted, &tool, &args, caller, page).await;
-        after_call(hook, &tool, &args, &mut outcome).await;
+        after_call(hook, dest.as_ref().map(|d| d.turn), &tool, &args, &mut outcome).await;
         let mut told = Told::of(&tool, outcome, false);
         if let Some(command) = told.final_command() { crate::shell::heard(command); }
         let ms = arrived.elapsed().as_millis() as u64;
@@ -1467,7 +1484,7 @@ async fn mcp_request(a: At, request: Request) -> Response {
                 Some(Err(error)) => (Err(error), None),
                 None => (run_admitted(admitted, tool, &args, caller, page).await, None),
             };
-            after_call(hook, tool, &args, &mut outcome).await;
+            after_call(hook, dest.as_ref().map(|d| d.turn), tool, &args, &mut outcome).await;
             let harness = dest.as_ref().is_some_and(|d| crate::store::chat_harness(&d.chat).is_some());
             let mut told = Told::of(tool, outcome, harness);
             let is_error = told.failed;
@@ -1837,11 +1854,15 @@ mod tests {
         let mut g = state.lock().unwrap();
         g.saved.relay_credential = Some(serde_json::from_value(json!({"token":"synthetic", "account":"123456789012345678901234567890ab"})).unwrap());
         assert_eq!(g.request_free(&[4,5]), Some(4));
+        // A transient failure puts entry 4 on cooldown and must NOT cascade-provision new Workers 5..16.
         g.failed_extra(4, false);
-        assert_eq!(g.request_free(&[4,5]), Some(5));
+        assert_eq!(g.request_free(&[4,5]), None);
+        // Existing saved Workers are still yielded to while entry 4 cools down.
         g.saved.entry_mut(1).relay = Some(serde_json::from_value(json!({"origin":"https://sim.invalid","secret":"test"})).unwrap());
+        assert_eq!(g.request_free(&[1,4,5]), Some(1));
         g.failed_extra(1, false);
-        assert_eq!(g.request_free(&[1,4,5]), Some(5));
+        assert_eq!(g.request_free(&[1,4,5]), None);
+        // Once cooldown expires, entry 1 can be picked again; a Google refusal sets `full` and keeps linked entry 2 usable.
         g.live[1].retry_after = Some(Instant::now());
         assert_eq!(g.request_free(&[1]), Some(1));
         g.failed_extra(1, true);

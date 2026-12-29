@@ -11,6 +11,8 @@ use crate::gemini::sim::{self, Card, Downlink, Ev, Frame, Reply, Sim};
 mod asides;
 mod autochecks;
 mod bangs;
+#[cfg(windows)] // The local bridge is a Windows pipe.
+mod connected;
 mod copies;
 mod cut;
 mod scripts;
@@ -3402,7 +3404,7 @@ async fn a_message_runs_beside_subagents_but_an_automatic_goal_waits() {
     assert!(agents(&d), "the message box can say that a message goes out now: {}", interaction::queue_snapshot());
     let waits = [d.message(Some(&d.chat), "Next step of a goal", Permission::Auto, true)];
     let schedule = interaction::enqueue_with_title(&d.scene.app, d.scene.turn(Some(&d.chat), "Every day", Permission::Auto), vec![], &mut RUN.lock().unwrap(),
-        None, Some(interaction::BackgroundOrigin::Schedule("daily".into())), false).unwrap();
+        (None, None), Some(interaction::BackgroundOrigin::Schedule("daily".into())), false).unwrap();
     for item in waits.iter().chain([&schedule]) {
         // Each of them alone at the head of the queue.
         let (chat, id) = (item["chat"].as_str().unwrap(), item["queued"].as_str().expect("it waits"));
@@ -4016,7 +4018,7 @@ async fn a_chat_keeps_the_mode_chosen_there_whatever_starts_by_itself() {
 
     // A schedule starts a chat in Auto, a program works in the user's chat in Auto, and the user waits.
     let queue = |chat: Option<&str>, text: &str, background| interaction::enqueue_with_title(&scene.app,
-        scene.turn(chat, text, Permission::Auto), vec![], &mut RUN.lock().unwrap(), None, background, false).unwrap()["chat"].as_str().unwrap().to_owned();
+        scene.turn(chat, text, Permission::Auto), vec![], &mut RUN.lock().unwrap(), (None, None), background, false).unwrap()["chat"].as_str().unwrap().to_owned();
     let nightly = queue(None, "Nightly", Some(interaction::BackgroundOrigin::Bridge));
     queue(Some(&a), "From a program", Some(interaction::BackgroundOrigin::Bridge));
     queue(Some(&a), "Later", None);

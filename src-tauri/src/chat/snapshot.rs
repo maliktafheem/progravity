@@ -27,20 +27,29 @@ pub(super) async fn manual(
     page: Page,
     guard: Option<tokio::sync::MutexGuard<'static, ()>>,
 ) {
-    let _guard = match guard {
-        Some(guard) => guard,
-        None => engine_lock(page).lock().await,
-    };
+    // Snapshots run over the hollow engine and do not need to lock Page::MAIN across a 150 s turn.
+    drop(guard);
     let Some(choice) = store::chat(&chat).and_then(|c| manual_choice(&c).ok()) else {
         // Unknown model for an existing conversation: the next reply makes the snapshot instead.
         log::add("chat: manual snapshot left for the next reply (the chat's model is not known)".into());
         interaction::wake_queue();
         return;
     };
-    if let Some(pending) = reserve(&app, page, &chat, choice) {
-        drive(&app, page, pending).await;
-        if !interaction::has_queue() {
-            read_usage_hollow(&app).await;
+    // Pick `page` if free, otherwise any free RUN slot so a busy main page never drops a manual snapshot.
+    let target = {
+        let runs = RUN.lock().unwrap();
+        if runs[page.i()].is_none() {
+            Some(page)
+        } else {
+            Page::all().find(|p| runs[p.i()].is_none())
+        }
+    };
+    if let Some(target) = target {
+        if let Some(pending) = reserve(&app, target, &chat, choice) {
+            drive(&app, target, pending).await;
+            if !interaction::has_queue() {
+                read_usage_hollow(&app).await;
+            }
         }
     }
     interaction::wake_queue();

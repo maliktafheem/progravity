@@ -441,6 +441,27 @@ pub fn ready(app: &AppHandle) -> bool {
     app.state::<Startup>().snapshot.lock().unwrap().ready
 }
 
+/// Returns the failure detail when startup is stuck on a non-retryable issue (e.g. sign-in, robot check, refused relay).
+pub fn blocked(app: &AppHandle) -> Option<String> {
+    let startup = app.state::<Startup>();
+    let snapshot = startup.snapshot.lock().unwrap();
+    if snapshot.ready { return None; }
+    snapshot.steps.iter().find_map(|s| match &s.progress {
+        Progress::Failed { issue } if !issue.reason.retryable() => Some(issue.detail.to_owned()),
+        _ => None,
+    })
+}
+
+/// What keeps Gemini from being ready, in the user's words, and whether only they can change that, in this window.
+pub fn trouble(app: &AppHandle) -> Option<(&'static str, bool)> {
+    let startup = app.try_state::<Startup>()?;
+    let snapshot = startup.snapshot.lock().unwrap();
+    snapshot.steps.iter().find_map(|row| match &row.progress {
+        Progress::NeedsUser { issue } | Progress::Failed { issue } => Some((issue.detail, issue.action != Action::Retry)),
+        _ => None,
+    })
+}
+
 pub fn begin_signin(app: &AppHandle) {
     let startup = app.state::<Startup>();
     let mut snapshot = startup.snapshot.lock().unwrap();

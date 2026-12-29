@@ -508,9 +508,10 @@ fn preamble(chat: &Chat, root: Option<&std::path::Path>, snapshot: Option<&str>,
                         read_order.push(path.into());
                     }
                 }
-                Some("edit_file" | "write_file") if ok => {
+                Some("edit_file" | "edit_many_files" | "write_file" | "delete_file" | "move_file") if ok => {
                     for edited in crate::tools::changes::edited(event) {
-                        let Some((added, removed)) = counts(edited.summary).filter(|_| !edited.path.is_empty()) else { continue };
+                        if edited.path.is_empty() { continue; }
+                        let (added, removed) = counts(edited.summary).unwrap_or((0, 0));
                         let key = path_key(&edited.path);
                         let unread = !reads.contains(&key);
                         let file = changes.entry(key).or_default();

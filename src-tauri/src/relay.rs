@@ -685,9 +685,13 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
         }
     };
     tokio::pin!(writer);
-    // A heartbeat the relay answers without waking up; silence means the connection is dead,
-    // which TCP alone can take minutes to notice.
-    let mut beat = tokio::time::interval(Duration::from_secs(15));
+    // Idle-only 30 s heartbeat answered by the relay without waking the Durable Object; silence
+    // means the connection is dead, which TCP alone can take minutes to notice.
+    let mut beat = tokio::time::interval_at(
+        (Instant::now() + Duration::from_secs(30)).into(),
+        Duration::from_secs(30),
+    );
+    beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut heard = Instant::now();
     // Why it ended, as a fixed word: the relay's close code, a lost connection, a send that failed.
     let why = loop {
@@ -695,7 +699,7 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
             biased;
             _ = up.closed() => break "app",
             _ = &mut writer => break "send_failed",
-            _ = tokio::time::sleep_until((heard + Duration::from_secs(35)).into()) => {
+            _ = tokio::time::sleep_until((heard + Duration::from_secs(65)).into()) => {
                 append_hollow_log(&format!("relay e{} heartbeat_timeout", i + 1));
                 break "heartbeat_timeout";
             }
@@ -726,6 +730,7 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
                 });
             }
             _ = beat.tick() => {
+                if heard.elapsed() < Duration::from_secs(25) { continue; }
                 match send.try_send("ping".into()) {
                     Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break "send_failed",
@@ -756,6 +761,9 @@ fn publishing(set_up_at: Option<u64>, now: u64) -> bool {
 }
 
 fn connect_error(error: String, set_up_at: Option<u64>, now: u64) -> (String, bool) {
+    if error == "the relay answered 429" && publishing(set_up_at, now) {
+        return (PUBLISHING.into(), true);
+    }
     if error != "the relay answered 403" { return (error, false); }
     if publishing(set_up_at, now) {
         (PUBLISHING.into(), true)
@@ -826,7 +834,7 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
                         up.closed().await;
                         return;
                     }
-                    (pause, last_err) = (1, PUBLISHING.into());
+                    (pause, last_err) = (4, PUBLISHING.into());
                 } else {
                     (pause, last_err) = (1, String::new());
                     append_hollow_log(&format!("relay e{entry} up"));
@@ -844,13 +852,21 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
                 }
                 append_hollow_log(&format!("relay e{entry} failed={code} ms={}", elapsed.as_millis()));
                 if publishing {
-                    pause = 1; // try again every second until the new version answers
+                    // Stay well under worker.js's 20/min failed-signin limit while publishing propagates.
+                    pause = 4;
                 }
                 // Retry clears the failure in the UI, so even an identical result must wake it.
                 let _ = up.send_replace(Err(why.clone()));
                 if why != last_err {
                     log::add(format!("relay e{entry}: cannot connect: {code}"));
-                    last_err = why;
+                    last_err = why.clone();
+                }
+                if why == SETUP_AGAIN {
+                    // Persistent 403 outside publishing needs user action or manual retry; don't hammer every 30s forever.
+                    tokio::select! {
+                        _ = up.closed() => return,
+                        Ok(()) = retry.changed() => { pause = 1; continue; }
+                    }
                 }
             }
         }

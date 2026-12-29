@@ -16,6 +16,7 @@ pub(super) fn family(r: &Run) -> &str { r.worker.as_ref().map_or(&r.chat, |w| &w
 #[derive(Default)]
 pub(super) struct Folder {
     changed: BTreeSet<PathBuf>,
+    wide: bool,
     waiting: Option<u64>,
     pub(super) notice: Option<String>,
 }
@@ -122,10 +123,14 @@ fn key(path: PathBuf) -> PathBuf {
 }
 
 /// Why the changes of `chat` must wait in its copy: another running chat is still changing one of `files`
-/// (relative to `folder`, as Git names them).
+/// (relative to `folder`, as Git names them), or running a folder-wide command in `folder`.
 pub(crate) fn claimed(chat: &str, folder: &Path, files: &[String]) -> Option<String> {
     let runs = RUN.lock().unwrap();
+    let folder_key = key(folder.to_owned());
     runs.iter().flatten().filter(|r| !r.harness && !r.snapshot && family(r) != chat).find_map(|r| {
+        if r.folder.wide && key(r.project.clone()) == folder_key {
+            return Some(format!("Waits for \"{}\" to finish with the folder.", title(r)));
+        }
         let file = files.iter().find(|f| r.folder.changed.contains(&key(folder.join(f.replace('/', std::path::MAIN_SEPARATOR_STR)))))?;
         Some(format!("Waits for \"{}\" to finish with {file}.", title(r)))
     })
@@ -133,16 +138,24 @@ pub(crate) fn claimed(chat: &str, folder: &Path, files: &[String]) -> Option<Str
 
 /// Chats whose changes wait in their copy for another chat's reply to end, with how their reply was asked.
 static HELD: Mutex<BTreeMap<String, interaction::Config>> = Mutex::new(BTreeMap::new());
+/// Serializes automatic bring-back tasks so concurrent copies never drop each other on `WORKSPACE_BUSY`.
+static BRINGING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// A reply ended: changes that waited for it come into the project now.
+/// A reply or workspace mutation ended: changes that waited for it come into the project now.
 pub(super) fn bring_held(app: &AppHandle) {
-    let held: Vec<_> = std::mem::take(&mut *HELD.lock().unwrap()).into_iter().collect();
-    if held.is_empty() { return; }
+    if HELD.lock().unwrap().is_empty() { return; }
     let app = app.clone();
-    // One after another: a copy coming back reserves the project's workspace.
+    // Serialized: one copy coming back reserves the project's workspace.
     tauri::async_runtime::spawn(async move {
+        let _bringing = BRINGING.lock().await;
+        let held: Vec<_> = std::mem::take(&mut *HELD.lock().unwrap()).into_iter().collect();
         for (chat, asked) in held {
-            if let Err(e) = copy_back_as(&app, &chat, Some(asked)).await { log::add(format!("copies: waiting changes did not come back yet ({e})")); }
+            if let Err(e) = copy_back_as(&app, &chat, Some(asked.clone())).await {
+                if e == WORKSPACE_BUSY || e.contains("Stop or wait for running replies") {
+                    HELD.lock().unwrap().entry(chat).or_insert(asked);
+                }
+                log::add(format!("copies: waiting changes did not come back yet ({e})"));
+            }
         }
     });
 }
@@ -186,20 +199,40 @@ pub(crate) async fn route(a: &mut Admit, name: &str, args: &Value) -> Result<Opt
         };
         let context = tools::other_root(&project, name, args)?;
         let root = context.as_deref().unwrap_or(&a.project);
+        let root_key = key(root.to_owned());
         let targets = paths.iter().map(|p| tools::resolve_at(root, Path::new(p), true).map(key)).collect::<Result<Vec<_>, _>>()?;
         let conflict = RUN.lock().unwrap().iter().flatten().filter(|r| !r.harness && !r.snapshot && family(r) != own).find_map(|r| {
             let file = targets.iter().position(|p| r.folder.changed.contains(p)).map(|i| paths[i]);
-            let folder = (wide || early) && (r.project == root || r.folder.changed.iter().any(|p| p.starts_with(key(root.to_owned()))));
-            file.or(folder.then_some("the folder")).map(|path| (r.turn, title(r), path))
+            let other_wide = r.folder.wide && key(r.project.clone()) == root_key;
+            let folder = (wide || early) && (key(r.project.clone()) == root_key || r.folder.changed.iter().any(|p| p.starts_with(&root_key)));
+            file.or((other_wide || folder).then_some("the folder")).map(|path| (r.turn, title(r), path))
         });
         let Some((other, who, path)) = conflict else {
+            if wide && context.is_none() {
+                if let Some(r) = RUN.lock().unwrap().iter_mut().flatten().find(|r| r.turn == turn) {
+                    r.folder.wide = true;
+                }
+            }
             return Ok((!paths.is_empty()).then_some(Writes { _files: files, targets }));
         };
         if !tried && can_copy && context.is_none() && store::chat_worktree(&own).is_none() && crate::api::settings().own_copies {
             tried = true;
+            let old_root = a.project.clone();
+            // Release global FILES before slow copy creation so other projects never stall.
+            drop(files);
             let _work = crate::update::project_work()?;
-            match copies::make(root, &store::folder()?, &project, &store::new_id()).await {
+            let folder = store::folder()?;
+            let copy_id = store::new_id();
+            let make = tokio::select! {
+                biased;
+                _ = wait_for_stop(turn) => Err(STOPPED.to_owned()),
+                res = tokio::time::timeout_at(a.deadline.into(), copies::make(&old_root, &folder, &project, &copy_id)) => {
+                    res.map_err(|_| "The call expired while making a copy. Try again.".to_owned()).and_then(|r| r)
+                }
+            };
+            match make {
                 Ok(copy) => {
+                    let files = tools::FILES.lock().await;
                     let enter = || -> Result<(), String> {
                         let mut runs = RUN.lock().unwrap();
                         let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop && r.sent.is_some()).ok_or(STOPPED)?;
@@ -207,17 +240,33 @@ pub(crate) async fn route(a: &mut Admit, name: &str, args: &Value) -> Result<Opt
                         recheck_hook_admission(r, a, name, args)?;
                         store::set_copy(&own, Some(copy.clone()))?;
                         r.project = PathBuf::from(&copy.path);
+                        if wide { r.folder.wide = true; }
                         r.folder.notice = Some(format!("Works in its own copy, because \"{who}\" is changing {path}."));
                         Ok(())
                     };
-                    if let Err(e) = enter() { ready::drop_folder(&copy).await; return Err(e); }
-                    a.project = copy.path.into();
+                    if let Err(e) = enter() {
+                        drop(files);
+                        ready::drop_folder(&copy).await;
+                        return Err(e);
+                    }
+                    let copy_root = PathBuf::from(&copy.path);
+                    tools::remap_seen(&a.dest.chat, &old_root, &copy_root);
+                    if let Some(Some(expected)) = a.replaces {
+                        if let Some(remapped) = tools::pending_version(&a.dest.chat, &project, &copy_root, args) {
+                            if remapped.same_content(&expected) { a.replaces = Some(Some(remapped)); }
+                        }
+                    }
+                    a.project = copy_root;
                     if let Some(app) = app() { crate::git::emit_chat(&app, &own); }
                     notify();
                     // Earlier claims stay in the project. No other chat shares this copy.
                     return Ok((!paths.is_empty()).then_some(Writes { _files: files, targets: vec![] }));
                 }
-                Err(why) => log::add(format!("copies: none made, because {why}")),
+                Err(why) if why == STOPPED || why.starts_with("The call expired") => return Err(why),
+                Err(why) => {
+                    log::add(format!("copies: none made, because {why}"));
+                    continue;
+                }
             }
         }
         if early { return Err("No separate copy is available. Continue here on different files.".into()); }
@@ -357,6 +406,7 @@ pub(crate) async fn copy_drop(app: &AppHandle, chat: &str) -> Result<(), String>
     let (_, copy) = at_rest(chat)?;
     let _work = crate::update::project_work()?;
     crate::shell::kill_owned(chat);
+    crate::mcp_client::let_go(Path::new(&copy.path));
     crate::tools::checkpoints::forget_workspace(chat, Path::new(&copy.path));
     store::set_copy(chat, None)?;
     KEPT.lock().unwrap().remove(chat);

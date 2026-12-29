@@ -192,7 +192,7 @@ async fn bring_ignored(main: &Path, root: &Path, prefix: &Path) -> Result<(), St
     let from = format!("--exclude-from={INCLUDE}");
     let listed = read(main, &["ls-files", "--others", "--ignored", &from, "-z"]).await?;
     let mut bytes = 0;
-    for path in nul_records(listed.metadata()?)?.filter(|p| !p.split('/').any(|part| PACKAGES.contains(&part))) {
+    for path in nul_records(listed.metadata()?)?.filter(|p| !p.split('/').any(|part| PACKAGES.contains(&part) || part.eq_ignore_ascii_case(".git"))) {
         bytes += fs::symlink_metadata(main.join(path)).map_or(0, |m| m.len());
         if bytes > MAX_INCLUDED { crate::log::add(format!("copies: {INCLUDE} names more than 256 MB, the rest was left out")); break; }
         if let Err(e) = copy_file(main, root, path) { crate::log::add(format!("copies: one file of {INCLUDE} was left out ({e})")); }
@@ -200,12 +200,25 @@ async fn bring_ignored(main: &Path, root: &Path, prefix: &Path) -> Result<(), St
     Ok(())
 }
 
-/// `root` was made just now, so no link leads out of it.
+/// `root` was made just now, so no link leads out of it; verify `from` has no traversal or symlink ancestors inside `main`.
 fn copy_file(main: &Path, root: &Path, path: &str) -> Result<(), String> {
-    let (from, to) = (main.join(path), root.join(path));
+    let rel = Path::new(path);
+    let mut cur = main.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else { return Err("Invalid path in copy.".into()); };
+        cur.push(part);
+        let meta = fs::symlink_metadata(&cur).map_err(|e| e.to_string())?;
+        if meta.file_type().is_symlink() { return Err("Refusing to copy symlinked path.".into()); }
+    }
+    let from = cur;
+    let to = root.join(rel);
     if !fs::symlink_metadata(&from).map_err(|e| e.to_string())?.is_file() || to.symlink_metadata().is_ok() { return Ok(()); }
     fs::create_dir_all(to.parent().ok_or(FORMAT_ERROR)?).map_err(|e| e.to_string())?;
-    fs::copy(&from, &to).map(|_| ()).map_err(|e| e.to_string())
+    let mut opts = fs::File::options();
+    opts.read(true);
+    let mut src = crate::tools::open_verified(&from, &opts).map_err(|e| e.to_string())?;
+    let mut dst = fs::File::create_new(&to).map_err(|e| e.to_string())?;
+    std::io::copy(&mut src, &mut dst).map(|_| ()).map_err(|e| e.to_string())
 }
 
 async fn link_packages(main: &Path, root: &Path) -> Result<(), String> {
@@ -227,7 +240,8 @@ async fn link(from: &Path, to: &Path) -> Result<(), String> {
     let mut command = Command::new("cmd");
     command.args(["/D", "/C", "mklink", "/J"]).args(&names).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
         .creation_flags(0x0800_0000).kill_on_drop(true); // CREATE_NO_WINDOW
-    let done = tokio::time::timeout(Duration::from_secs(10), command.status()).await.map_err(|_| "mklink did not end")?.map_err(|e| e.to_string())?;
+    let mut child = crate::shell::create_process(|| command.spawn()).map_err(|e| e.to_string())?;
+    let done = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.map_err(|_| "mklink did not end")?.map_err(|e| e.to_string())?;
     if done.success() && to.canonicalize().ok() == from.canonicalize().ok() { Ok(()) } else { Err("mklink failed".into()) }
 }
 

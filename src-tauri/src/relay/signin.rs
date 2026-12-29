@@ -110,11 +110,13 @@ async fn run(client: &str, wait: Duration, open: impl FnOnce(String) -> Result<(
     let (close, closed) = oneshot::channel::<()>();
     let server = tokio::spawn(axum::serve(listener, router).with_graceful_shutdown(async { let _ = closed.await; }).into_future());
     let cancelled = CANCEL.notified();
+    tokio::pin!(cancelled);
+    cancelled.as_mut().enable();
     let code = match open(page) {
         Err(e) => Err(format!("Your browser could not be opened: {e}")),
         Ok(()) => tokio::select! {
             answer = answered => answer.unwrap_or(Err(CANCELLED)).map_err(str::to_owned),
-            () = cancelled => Err(CANCELLED.into()),
+            () = &mut cancelled => Err(CANCELLED.into()),
             () = tokio::time::sleep(wait) => Err(TOO_LATE.into()),
         },
     };

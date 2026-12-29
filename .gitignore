@@ -3,6 +3,7 @@ dist/
 src-tauri/target/
 src-tauri/gen/
 /src-tauri/assets/cloudflared.exe
+/src-tauri/assets/progravity-cli.exe
 /src-tauri/assets/.cloudflared-*/
 /src-tauri/assets/THIRD-PARTY-NOTICES.txt
 *.log

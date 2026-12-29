@@ -84,23 +84,25 @@ pub async fn call_admitted(mut a: crate::chat::Admit, name: &str, args: &Value) 
         return tokio::select! {
             biased;
             _ = crate::chat::wait_for_stop(a.dest.turn) => Err(crate::chat::STOPPED.into()),
-            result = crate::mcp_client::call(&info.project_id, &a.project, name, args, a.deadline) => result,
+            result = crate::mcp_client::call(&a.dest, &info.project_id, &a.project, name, args, a.deadline) => result,
         };
     }
     let before = a.project.clone();
     let writes = crate::chat::apart::route(&mut a, name, args).await?;
-    if let Some((prepared, approval)) = a.action.take() {
+    let moved = before != a.project;
+    let turn = a.dest.turn;
+    let mut result = if let Some((prepared, approval)) = a.action.take() {
         context_argument(name, args)?;
-        return DEADLINE.scope(a.deadline, async {
+        DEADLINE.scope(a.deadline, async {
             let wait = budget(None, 30_000)?.unwrap_or(30_000);
             crate::shell::run_action(prepared, approval, a, wait).await
-        }).await;
-    }
-    let turn = a.dest.turn;
-    let run = REPLY.scope(a.dest.msg, call_unlocked(a.dest.chat, a.project.clone(), a.deadline, name, args));
-    let mut result = match a.replaces { Some(version) => PENDING_WRITE.scope(version, run).await, None => run.await }?;
+        }).await?
+    } else {
+        let run = REPLY.scope(a.dest.msg, call_unlocked(a.dest.chat, a.project.clone(), a.deadline, name, args));
+        match a.replaces { Some(version) => PENDING_WRITE.scope(version, run).await, None => run.await }?
+    };
     if let Some(writes) = writes { writes.done(turn); }
-    if before != a.project { result["workspace"] = json!("You now work in your own copy. Use relative paths. Changes return automatically at reply end."); }
+    if moved { result["workspace"] = json!("You now work in your own copy. Use relative paths. Changes return automatically at reply end."); }
     Ok(result)
 }
 
@@ -195,6 +197,8 @@ impl FileVersion {
 
     /// As a chat keeps it (chat/noticed.rs): when the file was written, and what is in it.
     pub(crate) fn stamp(&self) -> String { format!("{}:{}", nanos(self.modified), hex(&self.sha256)) }
+
+    pub(crate) fn same_content(&self, other: &Self) -> bool { self.sha256 == other.sha256 }
 }
 
 fn nanos(time: SystemTime) -> u128 { time.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos()) }
@@ -319,6 +323,35 @@ static LAST_EDIT: Mutex<VecDeque<Edit>> = Mutex::new(VecDeque::new());
 pub(crate) fn forget_file_version(file: &Path) {
     SEEN.lock().unwrap().retain(|((_, path), _)| path != file);
     LAST_EDIT.lock().unwrap().retain(|edit| edit.file != file);
+}
+
+/// Remap a chat's previously read file records when it moves mid-turn from `from_root` into a copy at `to_root`.
+/// Only remaps entries whose copy content matches the previously seen SHA-256.
+pub(crate) fn remap_seen(owner: &str, from_root: &Path, to_root: &Path) {
+    let entries: Vec<(PathBuf, FileVersion)> = {
+        let seen = SEEN.lock().unwrap();
+        seen.iter().filter(|((id, path), _)| id == owner && path.starts_with(from_root))
+            .map(|((_, path), v)| (path.clone(), *v)).collect()
+    };
+    if entries.is_empty() { return; }
+    let mut updates = Vec::new();
+    for (old_path, old_ver) in entries {
+        let Ok(rel) = old_path.strip_prefix(from_root) else { continue };
+        let Ok(new_path) = resolve_at(to_root, rel, false) else { continue };
+        if let Ok((text, modified)) = search::read_plain(&new_path) {
+            if let Some(new_ver) = FileVersion::of(modified, &text) {
+                if new_ver.sha256 == old_ver.sha256 {
+                    updates.push((old_path, new_path, new_ver));
+                }
+            }
+        }
+    }
+    if updates.is_empty() { return; }
+    let mut seen = SEEN.lock().unwrap();
+    for (old_path, new_path, new_ver) in updates {
+        seen.retain(|((id, p), _)| !(id == owner && (*p == old_path || *p == new_path)));
+        remember(&mut seen, (owner.to_owned(), new_path), new_ver);
+    }
 }
 
 fn mtime(f: &Path) -> Option<SystemTime> {

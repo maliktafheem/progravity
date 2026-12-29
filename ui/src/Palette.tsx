@@ -314,7 +314,7 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
           role="combobox"
           aria-expanded={true}
           aria-controls="palette-list"
-          aria-activedescendant={active ? `palette-opt-${active.id}` : undefined}
+          aria-activedescendant={clamped >= 0 ? `palette-opt-${clamped}` : undefined}
           aria-label="Search chats, messages, settings and things to do"
           autoComplete="off"
           spellCheck={false}
@@ -337,7 +337,7 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
               <div key={item.id}>
                 {item.group !== filtered[idx - 1]?.group && <div className="px-2.5 pt-3 pb-1 text-xs font-medium text-muted">{item.group}</div>}
                 <button
-                  id={`palette-opt-${item.id}`}
+                  id={`palette-opt-${idx}`}
                   data-palette-id={item.id}
                   type="button"
                   role="option"
