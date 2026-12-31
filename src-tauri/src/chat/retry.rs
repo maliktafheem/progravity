@@ -4,7 +4,7 @@ use super::*;
 // A resend costs another prompt. Match the object of "I can't …" or the subject of
 // "… isn't available", never an unrelated project word elsewhere in the paragraph.
 #[cfg(test)]
-pub(super) fn denies_access(blocks: &Value, used_tools: bool) -> bool { denial(blocks, used_tools).is_some() }
+pub(super) fn denies_access(blocks: &Value, used_tools: bool) -> bool { denial(blocks, used_tools, "").is_some() }
 
 pub(super) fn tool_name(name: &str) -> bool {
     tools::READ_ONLY.contains(&name) || agents::TOOLS.contains(&name) || matches!(name,
@@ -12,8 +12,8 @@ pub(super) fn tool_name(name: &str) -> bool {
         "write_stdin" | "run_action" | "run_script" | "web_fetch" | "screenshot" | "mcp_list_tools" | "mcp_call")
 }
 
-/// The words of the reply that say so, in small letters.
-pub(super) fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
+/// The rule that judged the reply, and its words that say so, in small letters. `asked`: what the user wrote.
+pub(super) fn denial(blocks: &Value, used_tools: bool, asked: &str) -> Option<(&'static str, String)> {
     use regex::Regex;
     use std::sync::LazyLock;
 
@@ -23,6 +23,8 @@ pub(super) fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
         r"(?:^|\(|\bi have |\bthere are |\bbecause |\band )(?:no|0|zero) (?:more |additional )?tool calls ",
         r"(?:(?:(?:are|were) )?(?:available|permitted|allowed)|left|remaining|remain)\b",
         r"|\bthis session started with (?:zero|0|no) remaining tool calls\b",
+        // Seen live 2026-12-30 from 4 Neon High after a reply that met no tools: "locked this chat at 0 remaining tool calls".
+        r"|\blocked (?:this|the) (?:chat|session|conversation) at (?:zero|0|no) remaining tool calls\b",
         // Seen live 2026-12-12 from subagents on 4 Hydrogen Low.
         r"|\btool calls (?:are|were) (?:unavailable|not available)\b",
         r"|^there are no (?:gemini on steroids |progravity )?tool calls or tool results in this chat\b",
@@ -31,6 +33,20 @@ pub(super) fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
         // Seen live 2026-12-14 from 4 Neon High after its own edits and command had run.
         r"|\btool access (?:is|was) (?:unavailable|not available)\b|\bi have no tool access\b",
     )).unwrap());
+    // A limit counts only for Gemini itself, now: an agent that the user builds has tool calls and limits too.
+    static SELF: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"\bi (?:physically |currently |still )?(?:could not|couldn't|cannot|can't|was unable|wasn't able|am unable|have|hit|reached|exhausted|used up)\b|\bi'm unable\b|\bto me\b",
+        r"|\b(?:this|the current) (?:chat|session|turn|conversation|environment)\b|\bthe session hit\b|^(?:sorry, |unfortunately, )?(?:no|cannot|could not|couldn't|unable)\b",
+    )).unwrap());
+    // Whatever the exact words: the reply used no tool and says that Progravity or its tools are missing.
+    static MISSING: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
+        r"\b(?:progravity|project tools|local tools)\b(?:'s)?(?: \w+){0,5} (?:(?:is|are|was|were)(?: \w+)? (?:not|no longer)|(?:isn|aren|wasn|weren)'t)(?: \w+){0,2} (?:connected|available|accessible|loaded|exposed|attached|registered|enabled|reachable)\b",
+        r"|\b(?:progravity|project tools|local tools)\b(?:'s)?(?: \w+){0,5} (?:is|are|was|were)(?: \w+)? (?:unavailable|disconnected|offline)\b",
+        r"|\b(?:i|we)(?: \w+)? (?:don't|do not|no longer)(?: \w+){0,2} (?:have|see)(?: \w+){0,4} (?:progravity|project tools|local tools)\b",
+        r"|\b(?:no|without|lost)(?: \w+)? (?:access|connection) to(?: \w+)? (?:progravity|project tools|local tools)\b",
+        r"|\bi(?: \w+)? (?:can't|cannot|couldn't|could not|am unable to)(?: \w+){0,2} (?:access|reach|use|call|see|find)(?: \w+){0,3} (?:progravity|project tools|local tools)\b",
+    )).unwrap());
+    static SUPPOSED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(?:and |but |so )?(?:if|when|whenever|why|whether|once|unless|until|while)\b").unwrap());
     static ACTIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(concat!(
         r"^(?:i (?:don't|do not) have (?:direct )?access to |i have no access to |",
         r"(?:i (?:cannot|can't)|i(?:'m| am) unable to) (?:directly )?",
@@ -43,7 +59,7 @@ pub(super) fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
         r"| to me$",
     )).unwrap());
     static PASSIVE: LazyLock<Regex> = LazyLock::new(|| Regex::new(
-        r" (?:is not|are not|isn't|aren't) (?:currently )?(?:available|exposed|registered)$| (?:is|are) unavailable$"
+        r" (?:is not|are not|isn't|aren't) (?:currently )?(?:available|exposed|registered|connected)$| (?:is|are) unavailable$"
     ).unwrap());
 
     fn target(s: &str) -> bool {
@@ -58,8 +74,9 @@ pub(super) fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
             || s.split(" and ").all(tool_name)
             || s.strip_suffix(" tool").or_else(|| s.strip_suffix(" tools")).is_some_and(|kind| {
                 // "the local Progravity file and command tools" (live 2026-12-15).
+                // "the Progravity local file and shell tools" (live 2026-12-30) too.
                 let kind = kind.strip_prefix("progravity's ").unwrap_or(kind)
-                    .trim_start_matches("local ").trim_start_matches("progravity ");
+                    .trim_start_matches("local ").trim_start_matches("progravity ").trim_start_matches("local ");
                 matches!(kind, "file" | "shell" | "project" | "local" | "progravity" | "mcp" | "file system" |
                     "planning" | "shell-execution" | "planning or shell-execution")
                     || kind.split(" and ").all(|k| tool_name(k) || matches!(k, "file" | "command" | "shell" | "project" | "subagent"))
@@ -93,32 +110,47 @@ pub(super) fn denial(blocks: &Value, used_tools: bool) -> Option<String> {
         }
         let collapsed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
         // A full stop ends a sentence only before a space or at the end: "test.txt" stays one word.
-        BUDGET.find(&text).map(|m| m.as_str().to_owned()).or_else(|| collapsed.split(['!', '?', ';']).flat_map(|p| p.split(". ")).find(|sentence| {
-            let s = sentence.trim().trim_end_matches('.');
+        fn sentences(text: &str) -> impl Iterator<Item = &str> { text.split(['!', '?', ';']).flat_map(|p| p.split(". ")).map(|s| s.trim().trim_end_matches('.')) }
+        if let Some(hit) = sentences(&text).find_map(|s| BUDGET.find(s).filter(|m| {
+            // To the end of the clause, so that the reason after it does not count.
+            let end = s[m.end()..].find(',').map_or(s.len(), |i| m.end() + i);
+            SELF.is_match(&s[..end])
+        })) { return Some(("budget", hit.as_str().to_owned())); }
+        let topic = asked.to_lowercase();
+        if !used_tools && !["progravity", "project tools", "local tools"].iter().any(|t| topic.contains(t)) {
+            if let Some(s) = sentences(&collapsed).find(|s| MISSING.is_match(s) && !SUPPOSED.is_match(s)) { return Some(("missing", s.to_owned())); }
+        }
+        let named = sentences(&collapsed).find_map(|s| {
             let s = s.strip_prefix("sorry, ").or_else(|| s.strip_prefix("unfortunately, ")).unwrap_or(s);
             let claim = s.split_once(',').map_or(s, |(head, _)| head);
             let claim = CONTEXT.find(claim).map_or(claim, |m| &claim[..m.start()]);
             if let Some(verb) = ACTIVE.find(claim) {
                 let object = &claim[verb.end()..];
-                return target(object) || [" or ", " to "].iter().any(|sep| {
-                    object.split_once(sep).is_some_and(|(first, _)| target(first))
-                }) || listed(&s[verb.end()..]);
+                // "I can't use PowerShell to click buttons, so …" explains a purpose. Alone, the sentence is a refusal.
+                let whole = claim.len() == s.len() && !object.contains(": ");
+                return (target(object) || object.split_once(" or ").is_some_and(|(first, _)| target(first))
+                    || whole && object.split_once(" to ").is_some_and(|(first, _)| target(first)) || listed(&s[verb.end()..])).then_some(s);
             }
             if let Some(verb) = PASSIVE.find(claim) {
                 // "test.txt was not created because the … tools are not available": the subject starts after "because".
                 let subject = &claim[..verb.start()];
                 let subject = subject.rsplit_once(" because ").map_or(subject, |(_, after)| after);
+                // "Quick heads-up before anything else: the … tools aren't connected" (live 2026-12-30).
+                let subject = subject.rsplit_once(": ").map_or(subject, |(_, after)| after);
                 let subject = subject.strip_suffix(" required for this task").unwrap_or(subject);
                 let strong = subject.ends_with("tool") || subject.ends_with("tools") || claim.ends_with("exposed")
                     || s.ends_with("not available in this session") || s.ends_with("unavailable in this environment");
-                return target(subject) && (!used_tools || strong);
+                // What it says of the tools, without who says it: a file that says so is quoted.
+                let from = subject.as_ptr() as usize - claim.as_ptr() as usize;
+                return (target(subject) && (!used_tools || strong)).then_some(&claim[from..]);
             }
-            if used_tools { return false; }
+            if used_tools { return None; }
             let lack = claim.strip_prefix("i have ").or_else(|| claim.strip_prefix("there are ")).unwrap_or(claim);
-            let Some(noun) = lack.strip_prefix("no ") else { return false };
+            let noun = lack.strip_prefix("no ")?;
             let noun = noun.strip_suffix(" are available").or_else(|| noun.strip_suffix(" available")).unwrap_or(noun);
-            noun.ends_with("tools") && target(noun)
-        }).map(|s| s.trim().trim_end_matches('.').to_owned()))
+            (noun.ends_with("tools") && target(noun)).then_some(s)
+        }).map(|s| ("named", s.to_owned()));
+        named
     })
 }
 
@@ -178,9 +210,11 @@ pub(super) fn misspelled(blocks: &Value, used: bool, asked: &str, results: &[Str
 }
 
 // A reply that already used tools can only continue in its own Gemini conversation.
-pub(super) fn should_retry(blocks: &Value, used: bool, blocked: bool, url: &str, results: &[String]) -> bool {
-    !blocked && (!used || url.starts_with("/app/"))
-        && (denial(blocks, used).is_some_and(|claim| !read_it(&claim, results)) || gemini_failed(blocks))
+/// The name of the rule that says so, for the log.
+pub(super) fn should_retry(blocks: &Value, used: bool, blocked: bool, url: &str, results: &[String], asked: &str) -> Option<&'static str> {
+    if blocked || used && !url.starts_with("/app/") { return None; }
+    if gemini_failed(blocks) { return Some("failed"); }
+    denial(blocks, used, asked).filter(|(_, claim)| !read_it(claim, results) && !asked.to_lowercase().contains(claim)).map(|(rule, _)| rule)
 }
 
 /// Cap automatic retries on immediate boilerplate Gemini errors so a transient or anti-abuse

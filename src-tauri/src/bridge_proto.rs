@@ -5,6 +5,9 @@ use std::io;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const MAX_FRAME: usize = 1024 * 1024;
+/// The tasks that go on after the app ended by itself, in the data folder. Quit empties it.
+#[cfg_attr(test, allow(dead_code))]
+pub const OPEN_TASKS: &str = "open-tasks.json";
 
 #[derive(Deserialize, Serialize)]
 pub struct Request {

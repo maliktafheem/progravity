@@ -40,6 +40,8 @@ const MAX_NEWS: usize = 12_000;
 const MAX_NAME: usize = 60;
 /// Jobs kept in agents.json; the oldest finished ones go first.
 const MAX_JOBS: usize = 200;
+/// Their answers together: the file is written whole with each change of a job.
+const MAX_KEPT: usize = 4 << 20;
 /// A result longer than this is cut, with a note (read_file's limit is 256 KB).
 const MAX_RESULT: usize = 100_000;
 /// Tool steps shown in progress (the subagent's own chat keeps all of them).
@@ -156,8 +158,8 @@ pub struct Job {
     back: Option<String>,
     #[serde(skip)]
     sent_back: u32,
-    /// Asked to stop: it ends as cancelled.
-    #[serde(skip)]
+    /// Stop can still be in progress when the app closes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     cancel: bool,
     /// Why it is still queued.
     #[serde(skip)]
@@ -245,10 +247,14 @@ impl Jobs {
         let next = self.next_number(&parent) + jobs.len() as u32;
         let mut gone = vec![];
         let mut room = Ok(());
-        while room.is_ok() && self.list.len() + jobs.len() > MAX_JOBS {
+        let kept = |list: &[Job]| list.iter().filter_map(|j| j.result.as_ref()).map(String::len).sum::<usize>();
+        while room.is_ok() && (self.list.len() + jobs.len() > MAX_JOBS || kept(&self.list) > MAX_KEPT) {
             let Some(i) = self.list.iter().position(|j| !j.status.active() && !j.paused
                 // One that another still builds on is not lost: that one would start without it.
-                && !self.list.iter().chain(&jobs).any(|later| later.parent == j.parent && (later.status.active() || later.paused) && later.after.contains(&j.handle))) else { room = Err("The subagent queue is full.".into()); break };
+                && !self.list.iter().chain(&jobs).any(|later| later.parent == j.parent && (later.status.active() || later.paused) && later.after.contains(&j.handle))) else {
+                    if self.list.len() + jobs.len() > MAX_JOBS { room = Err("The subagent queue is full.".into()); }
+                    break
+                };
             let old = &self.list[i];
             room = store::with_recall_folder(&old.parent, |root| crate::chat::recall::archive_job(root, old)).transpose().map(|_| ());
             if room.is_ok() { gone.push((i, self.list.remove(i))); }
@@ -348,40 +354,24 @@ pub fn init(app: &AppHandle) {
     tauri::async_runtime::spawn(run(app.clone()));
 }
 
-/// Earliest scheduled wakeup for paused models or resting retries, capped at 15 s.
-fn next_wakeup() -> Duration {
-    let now = Instant::now();
-    let max_wait = Duration::from_secs(15);
-    let mut best = max_wait;
-    for until in PAUSED.lock().unwrap().values() {
-        if let Some(rem) = until.checked_duration_since(now) {
-            best = best.min(rem);
-        } else {
-            return Duration::from_millis(50);
-        }
-    }
-    for j in &JOBS.lock().unwrap().list {
-        if j.status == Status::Queued {
-            if let Some(until) = j.rest {
-                if let Some(rem) = until.checked_duration_since(now) {
-                    best = best.min(rem);
-                } else {
-                    return Duration::from_millis(50);
-                }
-            }
-        }
-    }
-    best.max(Duration::from_millis(50))
+/// How long until a model's pause or a job's rest is over, 15 s at most. `looked`: when the last pass began. What was
+/// over by then it has dealt with.
+fn next_wakeup(looked: Instant) -> Duration {
+    let pause = PAUSED.lock().unwrap().values().copied().filter(|until| *until > looked).min();
+    let rest = JOBS.lock().unwrap().list.iter().filter(|j| j.status == Status::Queued).filter_map(|j| j.rest).filter(|until| *until > looked).min();
+    [pause, rest].into_iter().flatten().min().map_or(Duration::from_secs(15), |until| until.saturating_duration_since(Instant::now()))
+        .clamp(Duration::from_millis(50), Duration::from_secs(15))
 }
 
 /// Start queued jobs as pages come free.
 pub(crate) async fn run(app: AppHandle) {
     loop {
+        let looked = Instant::now();
         dispatch(&app);
         // Wake immediately on WAKE or at the exact next retry/pause boundary (max 15 s).
         tokio::select! {
             _ = WAKE.notified() => {}
-            _ = tokio::time::sleep(next_wakeup()) => {}
+            _ = tokio::time::sleep(next_wakeup(looked)) => {}
         }
     }
 }
@@ -394,6 +384,11 @@ pub(crate) fn limit_over() {
 
 fn interrupt(list: &mut [Job], held: &BTreeSet<String>) {
     for j in list.iter_mut().filter(|j| j.status.active()) {
+        if j.cancel {
+            j.status = Status::Cancelled;
+            j.finished = Some(store::now());
+            continue;
+        }
         // A running job's prompt may have reached Gemini, whatever was recorded.
         j.restartable = j.status == Status::Queued;
         j.sent |= j.status == Status::Running;
@@ -713,7 +708,9 @@ async fn wait(info: &chat::RunInfo, turn: u64, deadline: Instant, args: &Value) 
         }
     };
     if handles.is_empty() {
-        return Ok(json!({ "agents": [], "summary": "no subagents running", "note": "No subagent is running or unread in this chat." }));
+        let read = JOBS.lock().unwrap().list.iter().filter(|j| j.parent == info.chat).map(|j| j.handle.clone()).collect::<Vec<_>>().join(", ");
+        let again = if read.is_empty() { String::new() } else { format!(" Name a handle to read its answer again: {read}.") };
+        return Ok(json!({ "agents": [], "summary": "no subagents running", "note": format!("No subagent is running or unread in this chat.{again}") }));
     }
     // Back at once with a result not read yet; else when one of them finishes, or all are done.
     loop {
@@ -726,7 +723,7 @@ async fn wait(info: &chat::RunInfo, turn: u64, deadline: Instant, args: &Value) 
         let ready = {
             let g = JOBS.lock().unwrap();
             let jobs: Vec<&Job> = g.list.iter().filter(|j| j.parent == info.chat && handles.contains(&j.handle)).collect();
-            jobs.iter().any(|j| !j.status.active() && !j.told) || jobs.iter().all(|j| !j.status.active())
+            jobs.iter().any(|j| !j.status.active() && !j.told) || jobs.iter().all(|j| !order::goes_on(&g, j))
         };
         let stopped = chat::run_info(turn).is_none_or(|r| r.stop);
         if stopped { return Err("The parent reply stopped waiting.".into()); }
@@ -774,7 +771,7 @@ fn wait_result(parent: &str, handles: &[String], cursor: Option<&serde_json::Map
         out.push(v);
     }
     if changed { let _ = save(&g); } // `told` only saves a repeated answer; the shared store reports failures
-    let running: Vec<&str> = g.list.iter().filter(|j| j.parent == parent && handles.contains(&j.handle) && j.status.active()).map(|j| j.handle.as_str()).collect();
+    let running: Vec<&str> = g.list.iter().filter(|j| j.parent == parent && handles.contains(&j.handle) && order::goes_on(&g, j)).map(|j| j.handle.as_str()).collect();
     let summary = out.iter().map(|a| format!("{} {}", a["handle"].as_str().unwrap_or(""), a["status"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", ");
     let mut v = json!({ "agents": out, "summary": summary, "cursor": next });
     if !running.is_empty() { v["note"] = json!(format!("Still running: {}. Call wait_agent again to keep waiting.", running.join(", "))); }
@@ -784,7 +781,7 @@ fn wait_result(parent: &str, handles: &[String], cursor: Option<&serde_json::Map
 /// Cancel `handle` of chat `parent`: a queued job at once, a running one by stopping its turn.
 /// Repeatable; a finished job stays as it is.
 pub fn cancel(parent: &str, handle: &str) -> Result<Value, String> {
-    let running = {
+    let (running, saved) = {
         let mut g = JOBS.lock().unwrap();
         let i = g.list.iter().position(|j| j.parent == parent && j.handle == handle).ok_or_else(|| format!("No subagent {handle} in this chat."))?;
         let j = &mut g.list[i];
@@ -799,7 +796,11 @@ pub fn cancel(parent: &str, handle: &str) -> Result<Value, String> {
                 saved?;
                 return Ok(out);
             }
-            Status::Running => { j.cancel = true; j.id.clone() }
+            Status::Running => {
+                j.cancel = true;
+                let id = j.id.clone();
+                (id, save(&g))
+            }
             // Paused by the user, it still waits to go on.
             Status::Interrupted if j.paused => {
                 (j.status, j.paused, j.error) = (Status::Cancelled, false, None);
@@ -814,22 +815,34 @@ pub fn cancel(parent: &str, handle: &str) -> Result<Value, String> {
         }
     };
     chat::stop_worker(&running);
+    saved?;
     Ok(json!({ "summary": format!("{handle} is stopping"), "note": "Its reply is being stopped. wait_agent shows it as cancelled once it has." }))
 }
 
 /// Stop one subagent of `parent`, or all of them (the UI's Stop one / Stop all).
 #[tauri::command]
-pub fn agents_cancel(chat: String, handle: Option<String>) -> Result<(), String> {
+pub fn agents_cancel(webview: tauri::Webview, chat: String, handle: Option<String>) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    stop(&chat, handle.as_deref())
+}
+
+/// Not under the run lock: a running one is stopped with it.
+pub(crate) fn stop(chat: &str, handle: Option<&str>) -> Result<(), String> {
     let handles: Vec<String> = JOBS.lock().unwrap().list.iter()
-        .filter(|j| j.parent == chat && (j.status.active() || j.paused) && handle.as_ref().is_none_or(|h| *h == j.handle))
+        .filter(|j| j.parent == chat && (j.status.active() || j.paused) && handle.is_none_or(|h| h == j.handle))
         .map(|j| j.handle.clone()).collect();
-    for h in handles { cancel(&chat, &h)?; }
+    for h in handles { cancel(chat, &h)?; }
     Ok(())
 }
 
 /// A chat's subagents, oldest first, with their results.
 #[tauri::command]
-pub fn agents_list(chat: String) -> Value {
+pub fn agents_list(webview: tauri::Webview, chat: String) -> Result<Value, String> {
+    crate::attach::main_only(&webview)?;
+    Ok(listed(&chat))
+}
+
+pub(crate) fn listed(chat: &str) -> Value {
     let g = JOBS.lock().unwrap();
     json!(g.list.iter().filter(|j| j.parent == chat).map(|j| {
         let mut v = seen(j, true);
@@ -915,7 +928,7 @@ pub fn progress(job: &str, ev: &Value) {
     emit(j);
 }
 
-fn one_line(text: &str, most: usize) -> String {
+pub(crate) fn one_line(text: &str, most: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= most { line } else { line.chars().take(most - 1).chain(['…']).collect() }
 }
@@ -946,7 +959,7 @@ fn news_id(job: &str) -> String { format!("{NEWS}{job}") }
 /// it starts the chat's next message (chat/wake.rs). One that somebody stopped has no news.
 ///
 /// Its answer comes with what the app recorded: a subagent can report wrongly what it did.
-fn report(j: &mut Job, root: Option<&std::path::Path>, others_work: bool) {
+fn report(j: &mut Job, root: Option<&std::path::Path>, others_work: bool, left_behind: &str) {
     let (Some(root), Status::Done | Status::Failed) = (root, j.status) else { return };
     let name = j.name.clone().unwrap_or_else(|| one_line(&title(&j.brief), MAX_NAME));
     let took = crate::shell::ran(Duration::from_millis(j.finished.unwrap_or(0).saturating_sub(j.started.unwrap_or(j.created))));
@@ -959,6 +972,7 @@ fn report(j: &mut Job, root: Option<&std::path::Path>, others_work: bool) {
         text.push_str(&format!("\nIts answer:\n{}", result.chars().take(MAX_NEWS).collect::<String>()));
         if long { text.push_str(&format!("\n[Cut here. wait_agent with {} has the whole answer.]", j.handle)); }
     }
+    if j.status == Status::Failed { text.push_str(left_behind); }
     let news = chat::wake::News { text: line, ask: "Tell the user in a line or two what the subagents found or changed.".into(), ..Default::default() };
     let after = others_work.then(|| tokio::time::Instant::now() + WAIT_FOR_OTHERS);
     if !others_work { crate::shell::tell_now(&j.parent); }
@@ -977,15 +991,25 @@ pub(crate) fn heard<'a>(ids: impl Iterator<Item = &'a str>) {
     let _ = save(&g); // only keeps the news from being repeated after a restart
 }
 
+/// How many subagents of each chat work or wait their turn.
+pub(crate) fn at_work() -> BTreeMap<String, usize> {
+    let mut all = BTreeMap::new();
+    let g = JOBS.lock().unwrap();
+    for j in g.list.iter().filter(|j| order::goes_on(&g, j) && !j.paused) { *all.entry(j.parent.clone()).or_default() += 1; }
+    all
+}
+
 /// The chats that still wait for a subagent, also for one that is paused.
-pub(crate) fn parents() -> std::collections::BTreeSet<String> {
-    JOBS.lock().unwrap().list.iter().filter(|j| j.status.active() || j.paused).map(|j| j.parent.clone()).collect()
+pub(crate) fn parents() -> BTreeSet<String> {
+    let g = JOBS.lock().unwrap();
+    g.list.iter().filter(|j| order::goes_on(&g, j) || j.paused).map(|j| j.parent.clone()).collect()
 }
 
 /// Queue `j` again, to go on in its own chat. `now`: the parent chat's mode.
 fn again(j: &mut Job, now: Option<Permission>) {
     // As the chat is set now, and never with more than it had.
-    j.permission = [Some(j.permission), now].into_iter().flatten().min_by_key(|p| p.rank()).unwrap_or(Permission::Ask);
+    let mode = now.filter(|p| p.rank() < j.permission.rank()).unwrap_or(j.permission);
+    j.permission = crate::connected::resumed_mode(&j.parent, mode);
     (j.status, j.error, j.result, j.finished, j.told, j.noted) = (Status::Queued, None, None, None, false, false);
     (j.turn, j.cancel, j.restartable, j.again, j.paused, j.held, j.looked) = (0, false, false, true, false, false, false);
     (j.idle, j.rest, j.started, j.sent_back) = (0, None, None, 0);
@@ -994,10 +1018,11 @@ fn again(j: &mut Job, now: Option<Permission>) {
 }
 
 /// Go on with a subagent that the app's end or an error interrupted: in its own chat, which knows what it did.
-/// Only the user does this, so its prompt is never sent again by the app itself.
+/// The user does this, or the start after a crash ([`resume`]).
 fn go_on(parent: &str, handle: &str) -> Result<(), String> {
     if !worker_relay_configured() { return Err("Subagents need the stable address with its subagent entries. Set it up in Settings, Connection.".into()); }
-    let now = store::chat(parent).ok_or("That chat no longer exists.")?.permission;
+    // A chat of another app starts careful here, whatever mode its user chose there (as for wake.rs).
+    let now = store::chat(parent).ok_or("That chat no longer exists.")?.permission.filter(|p| *p != Permission::Ask || !crate::connected::has(parent));
     let mut g = JOBS.lock().unwrap();
     if g.list.iter().filter(|j| j.parent == parent && j.status.active()).count() >= MAX_ACTIVE {
         return Err(format!("This chat already has {MAX_ACTIVE} subagents queued or running. Wait for some to finish."));
@@ -1011,6 +1036,75 @@ fn go_on(parent: &str, handle: &str) -> Result<(), String> {
     emit(&g.list[i]);
     wake();
     Ok(())
+}
+
+/// The app ended while these worked, and the user did not end it (chat/journal.rs). One with an unclear message waits
+/// for them.
+pub(crate) fn resume(ids: &[String]) {
+    let found: Vec<_> = JOBS.lock().unwrap().list.iter().filter(|j| ids.contains(&j.id) && j.status == Status::Interrupted && !j.paused)
+        .map(|j| (j.parent.clone(), j.handle.clone(), j.chat.clone())).collect();
+    for (parent, handle, chat) in found {
+        if chat.and_then(|id| store::chat(&id)).is_some_and(|c| chat::receipt::unresolved(&c).is_some()) { continue; }
+        if let Err(e) = go_on(&parent, &handle) { log::add(format!("agents: {handle} does not go on after the start ({e})")); }
+    }
+}
+
+/// How the subagents of `chat` that worked since then stand, for the run report.
+pub(crate) fn ended_since(chat: &str, since: u64) -> Option<String> {
+    let g = JOBS.lock().unwrap();
+    let mine: Vec<_> = g.list.iter().filter(|j| j.parent == chat && j.started.is_some_and(|at| at >= since)).collect();
+    let done = mine.iter().filter(|j| j.status == Status::Done).count();
+    let rest = mine.len() - done;
+    match (done, rest) {
+        (0, 0) => None,
+        (_, 0) => Some(format!("{done} subagent{} done.", if done == 1 { "" } else { "s" })),
+        _ => Some(format!("{} subagents: {done} done, {rest} not.", mine.len())),
+    }
+}
+
+/// Those at work, for the next start.
+pub(crate) fn active() -> Vec<String> { JOBS.lock().unwrap().list.iter().filter(|j| j.status.active()).map(|j| j.id.clone()).collect() }
+
+/// The subagents of `chat` that only the user can let go on, or whose changes only they can take, each with a line that
+/// says so. One they answered about before is not among them.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn unfinished(chat: &str) -> Vec<(String, String)> {
+    JOBS.lock().unwrap().list.iter().filter(|j| j.parent == chat && !j.status.active() && !j.paused && !j.looked).filter_map(|j| {
+        let name = j.name.clone().unwrap_or_else(|| one_line(&title(&j.brief), MAX_NAME));
+        let line = match (j.status, copy::shown(j)) {
+            (Status::Interrupted, _) => "was interrupted and can go on where it stopped.".into(),
+            (Status::Failed, _) => format!("failed and can try to go on. {}", one_line(j.error.as_deref().unwrap_or_default(), 300)),
+            (_, Some(crate::git::copies::State::Kept { why })) => format!("has changes that are still in its own copy and not in the project. {}", why.unwrap_or_default()),
+            _ => return None,
+        };
+        Some((j.handle.clone(), format!("- **{name}** {}", line.trim_end())))
+    }).collect()
+}
+
+/// The user's answer about these. Returns what did not work.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) async fn settle_unfinished(chat: &str, handles: &[String], yes: bool) -> Vec<String> {
+    let mut trouble = vec![];
+    for handle in handles {
+        let stopped = {
+            let mut g = JOBS.lock().unwrap();
+            let Some(i) = g.list.iter().position(|j| j.parent == chat && j.handle == *handle) else { continue };
+            g.list[i].looked = true;
+            let _ = save(&g); // At worst they are asked once more.
+            matches!(g.list[i].status, Status::Interrupted | Status::Failed)
+        };
+        if !yes { continue; }
+        let done = if stopped { go_on(chat, handle) } else { copy::bring_back(chat, handle).await.map(|_| ()) };
+        if let Err(e) = done { trouble.push(e); }
+    }
+    trouble
+}
+
+/// The folder a subagent works in.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn folder(chat: &str, handle: &str) -> Option<PathBuf> {
+    let (project, own) = JOBS.lock().unwrap().list.iter().find(|j| j.parent == chat && j.handle == handle).map(|j| (j.project.clone(), j.chat.clone()))?;
+    crate::files::workspace_root(&project, own.as_deref()).ok()
 }
 
 /// The user switched off going on after the usage limit: those that wait for the reset end now, as they would have
@@ -1078,6 +1172,8 @@ pub(crate) struct Back { pub text: String, pub clash: bool }
 /// A subagent's turn ended: save its result before anyone can read that it finished.
 pub(crate) fn finished(job: &str, o: Outcome, back: Option<Back>) {
     let mut deleted_chat = None;
+    // A page that went away is no Stop: whoever waits for this subagent has to hear of it.
+    let o = Outcome { error: o.error.or_else(|| o.crashed.then(|| "Gemini's page went away before it finished.".into())), ..o };
     let place = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).map(|j| (j.project.clone(), j.parent.clone()));
     let own = JOBS.lock().unwrap().list.iter().find(|j| j.id == job).and_then(|j| j.chat.clone());
     let own = own.and_then(|c| store::chat(&c));
@@ -1114,6 +1210,8 @@ pub(crate) fn finished(job: &str, o: Outcome, back: Option<Back>) {
                 j.status = Status::Queued;
                 j.waiting = Some(AT_LIMIT.into());
                 deleted_chat = j.chat.take();
+                // Its copy is as it was made: the next try starts in it.
+                if let Some(copy) = own.as_ref().and_then(|c| store::own_copy(&c.id)) { crate::git::copies::ready::back(job, copy); }
             }
             // The limit cut it off at work: it goes on in its own chat after the reset, or when the user takes another
             // account, however often that happens. Only where no message of it is unclear.
@@ -1135,7 +1233,7 @@ pub(crate) fn finished(job: &str, o: Outcome, back: Option<Back>) {
                 log::add(format!("agents: {} goes on, {:?} plan steps open{}", j.handle, work.open, error.map(|e| format!(", after: {e}")).unwrap_or_default()));
                 (j.status, j.again) = (Status::Queued, true);
             }
-            error if o.stopped || o.crashed || j.cancel => {
+            error if o.stopped || j.cancel => {
                 // Nobody continues a stopped subagent's chat: end the commands it left running.
                 if let Some(c) = j.chat.clone() { tauri::async_runtime::spawn(async move { crate::shell::kill_owned(&c) }); }
                 j.status = if j.cancel { Status::Cancelled } else { Status::Interrupted };
@@ -1148,6 +1246,7 @@ pub(crate) fn finished(job: &str, o: Outcome, back: Option<Back>) {
                 (j.status, j.again, j.idle) = (Status::Queued, true, u32::from(next == Next::Done));
             }
             Some(e) => {
+                if let Some(c) = j.chat.clone().filter(|_| o.crashed) { tauri::async_runtime::spawn(async move { crate::shell::kill_owned(&c) }); }
                 j.status = Status::Failed;
                 j.error = Some(e);
                 j.result = (!text.is_empty()).then(|| cut(text));
@@ -1189,15 +1288,9 @@ pub(crate) fn finished(job: &str, o: Outcome, back: Option<Back>) {
         let turn = g.list[i].turn;
         // Only hold this finished report for siblings actively running or queued to run soon;
         // never stall 180 s waiting on a sibling that is paused by the user or waiting on a usage limit.
-        let others = asks
-            || g.list.iter().any(|j| {
-                j.parent == parent
-                    && j.turn == turn
-                    && j.status.active()
-                    && !j.held
-                    && !j.limited
-            });
-        report(&mut g.list[i], root.as_deref(), others);
+        let others = asks || g.list.iter().any(|j| j.parent == parent && j.turn == turn && order::goes_on(&g, j) && !j.held && j.waiting.as_deref() != Some(AT_LIMIT));
+        let left_behind = order::left_behind(&g, &parent);
+        report(&mut g.list[i], root.as_deref(), others, &left_behind);
         copy::after_end(&g.list[i]);
         emit(&g.list[i]);
     }
@@ -1290,7 +1383,9 @@ pub fn note_for(parent: &str, handoff: bool) -> (Option<String>, Vec<String>) {
     let mut parts = vec![];
     if proposed { parts.push("the list you proposed still waits for the user's Start, and nothing of it runs".into()); }
     for j in g.list.iter().filter(|j| j.parent == parent) {
-        if j.status.active() {
+        if order::blocked(&g, j) {
+            parts.push(format!("{} does not start, because work it comes after did not finish: it starts once the user lets that go on, or cancel it and start it again without after", j.handle));
+        } else if j.status.active() {
             parts.push(format!("{} is still {}", j.handle, if j.held { "paused by the user" } else if j.status == Status::Queued { "queued" } else { "running" }));
         } else if j.paused {
             parts.push(format!("{} is paused by the user, who lets it go on", j.handle));
@@ -1304,7 +1399,7 @@ pub fn note_for(parent: &str, handoff: bool) -> (Option<String>, Vec<String>) {
     }
     if parts.is_empty() { return (None, finished); }
     // The user wrote while they work, so this reply is for the message, not for waiting on them.
-    let working = g.list.iter().any(|j| j.parent == parent && j.status.active());
+    let working = g.list.iter().any(|j| j.parent == parent && order::goes_on(&g, j));
     let beside = if working { " They work on beside this reply: wait for them only if the message below needs their answers." } else { "" };
     (Some(format!("(Progravity: subagents of this chat: {}. Read their answers with wait_agent before relying on them.{beside})", parts.join("; "))), finished)
 }
@@ -1443,7 +1538,7 @@ fn dispatch(app: &AppHandle) {
                 if job.again && own.is_none() && job.sent { note.push_str(TRIED); }
                 if own.is_none() { note.push_str(&order::earlier(&job).unwrap_or_default()); }
                 if own.is_some() && said.is_some() { note.push_str(words::FROM_USER); }
-                tauri::async_runtime::spawn(chat::drive(app.clone(), started, Some(note)));
+                crate::chat::spawn_turn(chat::drive(app.clone(), started, Some(note)));
                 // The message box shows whether a message can go out beside the subagents that work now.
                 chat::interaction::queue_changed(app);
             }
@@ -1542,7 +1637,7 @@ pub(crate) fn test_add(like: &str, handle: &str, brief: &str) -> String {
     let mut g = JOBS.lock().unwrap();
     let first = g.list.iter().find(|j| j.id == like).unwrap().clone();
     let id = format!("{}/{handle}", first.parent);
-    g.list.push(Job { id: id.clone(), handle: handle.into(), brief: brief.into(), status: Status::Queued, chat: None, waiting: None, error: None, finished: None, cancel: false, ..first });
+    g.list.push(Job { id: id.clone(), handle: handle.into(), brief: brief.into(), status: Status::Queued, chat: None, waiting: None, error: None, finished: None, cancel: false, sent: false, ..first });
     id
 }
 
@@ -1557,6 +1652,16 @@ pub(crate) fn test_after(like: &str, handle: &str, brief: &str) -> String {
     wake();
     id
 }
+
+/// Tests only: the id of a chat's subagent.
+#[cfg(test)]
+pub(crate) fn test_id(parent: &str, handle: &str) -> String {
+    JOBS.lock().unwrap().list.iter().find(|j| j.parent == parent && j.handle == handle).unwrap().id.clone()
+}
+
+/// Tests only: as if the user had not answered about it.
+#[cfg(test)]
+pub(crate) fn test_ask_again(id: &str) { JOBS.lock().unwrap().list.iter_mut().find(|j| j.id == id).unwrap().looked = false; }
 
 /// Tests only: queue `id` again.
 #[cfg(test)]
@@ -1691,6 +1796,23 @@ mod tests {
         Job { pulls: vec![], heard: vec![], said: vec![], back: None, sent_back: 0, id: format!("{parent}/{handle}"), handle: handle.into(), parent: parent.into(), project: "p".into(), key: None, name: None, brief: "b".into(), definition: None,
               permission: Permission::Ask, mode: None, level: None, seen: None, status, chat: None, result: None, error: None, steps: 0,
               recent: vec![], created: 0, started: None, finished: None, after: vec![], paused: false, looked: false, asked: None, sent: false, restartable: false, told: false, noted: false, turn: 1, cancel: false, waiting: None, again: false, limited: false, idle: 0, rest: None, files: vec![], reads_only: false, copy: None, held: false }
+    }
+
+    /// What was over when the last pass began is dealt with, so the loop does not run for it again and again.
+    #[test]
+    fn a_pause_that_is_over_wakes_nobody_twice() {
+        let _store = store::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = Instant::now();
+        let rests = |until: Instant| {
+            PAUSED.lock().unwrap().insert("m".into(), until);
+            JOBS.lock().unwrap().list = vec![Job { rest: Some(until), ..job("c", "agent-1", Status::Queued) }];
+        };
+        rests(now - Duration::from_millis(1));
+        assert_eq!(next_wakeup(now), Duration::from_secs(15));
+        rests(now + Duration::from_secs(3));
+        assert!(next_wakeup(now) <= Duration::from_secs(3));
+        PAUSED.lock().unwrap().clear();
+        test_clear();
     }
 
     #[test]
@@ -1844,6 +1966,15 @@ mod tests {
         let replay = wait_result("test-wait", &handles[..1], None);
         assert_eq!(replay["agents"][0]["result"], first["agents"][0]["result"]);
         forget(|_| true);
+    }
+
+    #[test]
+    fn a_crash_during_stop_does_not_restart_a_worker() {
+        let mut j = job("parent", "agent-1", Status::Running);
+        j.cancel = true;
+        let mut saved: Job = serde_json::from_value(json!(j)).unwrap();
+        interrupt(std::slice::from_mut(&mut saved), &BTreeSet::new());
+        assert_eq!(saved.status, Status::Cancelled);
     }
 
     #[test]

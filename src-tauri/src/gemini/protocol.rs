@@ -106,10 +106,7 @@ impl TurnFrame {
         let counter = self.counter?;
         let conversation = self.conversation.as_deref()?;
         let reply = self.reply.as_deref()?;
-        let entry = self.tool_announcement.as_ref().and_then(|tool| {
-            if !tool.is_calling() {
-                return None;
-            }
+        let entry = self.tool_announcement.as_ref().filter(|tool| tool.is_calling() || tool.is_delivered()).and_then(|tool| {
             let suffix = tool.connector_id.strip_prefix(CONNECTOR_PREFIX)?;
             if suffix.is_empty()
                 || !suffix
@@ -125,12 +122,14 @@ impl TurnFrame {
             let (idx, _) = matching.next()?;
             matching.next().is_none().then_some(idx)
         });
+        let calling = self.tool_announcement.as_ref().is_some_and(ToolAnnouncement::is_calling);
         Some(BindingRecord {
             position: self.position,
             counter,
             conversation,
             reply,
-            entry,
+            entry: entry.filter(|_| calling),
+            delivered: entry.filter(|_| !calling),
         })
     }
 }
@@ -1720,10 +1719,13 @@ mod tests {
         for ev in &events {
             if let WebChannelEvent::Content(frame) = ev {
                 if let Some(rec) = frame.to_binding_record(&titles) {
-                    if let Some(entry) = rec.entry {
-                        announced.push(entry);
-                    }
+                    let entry = rec.entry;
                     cap.record(sent, Instant::now(), rec);
+                    if let Some(entry) = entry {
+                        announced.push(entry);
+                        // The call comes between its announcement and its result, and binds.
+                        assert_eq!(binding::caller_with_hollow(0, Instant::now(), Vec::new(), vec![sid]).await.caller, Caller::Hollow(sid));
+                    }
                 }
             }
         }
@@ -1736,11 +1738,7 @@ mod tests {
         });
         assert!(delivered.unwrap().has_turn_content(), "a status 4 frame still counts as turn activity");
 
-        // The one call binds; a second, unannounced call fails closed.
-        assert_eq!(
-            binding::caller_with_hollow(0, Instant::now(), Vec::new(), vec![sid]).await.caller,
-            Caller::Hollow(sid)
-        );
+        // A second, unannounced call fails closed.
         assert_eq!(
             binding::caller_with_hollow(0, Instant::now(), Vec::new(), vec![sid]).await.caller,
             Caller::Nobody

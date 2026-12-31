@@ -1,5 +1,5 @@
 // Subagent thread views, screen reader announcements, chat ordering/marks, palette ranking, and layout columns.
-import type { AgentInfo, Block, ChatSummary, Input, Message, PullLink, PullStanding, QueueSnapshot, StartupState, ToolEvent, Wakes } from '../tauri';
+import type { AgentInfo, Block, ChatSummary, Input, Message, PullLink, PullStanding, Standing, StartupState, ToolEvent, Wakes } from '../tauri';
 import { ago, blocksText, elapsed, lowerFirst, plainText, plural, resetTime, searchable } from './format';
 import { failureText, forYou, fromList, nextAction, stepArg, stepLines, stepVerb, STOPPED_BY_USER } from './steps';
 import { changedFiles, filesText, planState } from './work';
@@ -72,8 +72,8 @@ const liveAsks = (live: LiveAsks) => !!live && (!!live.ask || (!!live.offer && !
 
 /** The chats that wait for the user, in list order: an undecided question, plan or step, a subagent's
  *  approval (`asks`, by chat), and each running turn that waits. */
-export function waitingChats(chats: ChatSummary[], running: string | null, live: LiveAsks, asks: Record<string, unknown[]> = {}, others: Record<string, { live: LiveAsks }> = {}): string[] {
-  const ids = chats.filter(c => c.waiting || asks[c.id]?.length).map(c => c.id);
+export function waitingChats(chats: ChatSummary[], running: string | null, live: LiveAsks, asks: Record<string, unknown[]> = {}, others: Record<string, { live: LiveAsks }> = {}, stands: Record<string, Standing> = {}): string[] {
+  const ids = chats.filter(c => c.waiting || asks[c.id]?.length || stands[c.id]?.is === 'you').map(c => c.id);
   if (running && liveAsks(live)) ids.push(running);
   for (const [id, t] of Object.entries(others)) if (liveAsks(t.live)) ids.push(id);
   return [...new Set(ids)];
@@ -364,23 +364,23 @@ export function interruptedChats(chats: ChatSummary[]): ChatSummary[] {
 /** How a chat stands. `says`: in two or three words, on its mark in the sidebar. `line`: a sentence, on the start page. */
 export interface ChatMark { status: 'you' | 'bad' | 'hold' | 'work' | 'new' | 'todo'; says: string; line: string }
 /** `others`: the ones at work beside `running`. `step`: where a working one stands. */
-export interface Around { waiting: string[]; running: string | null; others?: Record<string, unknown>; step?: (chat: string) => string | null; queue?: QueueSnapshot | null; open: string | null; now: number }
+export interface Around { waiting: string[]; running: string | null; others?: Record<string, unknown>; stands?: Record<string, Standing>; step?: (chat: string) => string | null; open: string | null; now: number }
+const STANDS = { you: 'you', failed: 'bad', paused: 'hold', works: 'work', waits: 'todo' } as const;
 /** One mark says it all: the first of these that is so. An unread reply is one that ended while you were elsewhere. */
-export function chatMark(c: ChatSummary, { waiting, running, others, step, queue, open, now }: Around): ChatMark | null {
+export function chatMark(c: ChatSummary, { waiting, running, others, stands, step, open, now }: Around): ChatMark | null {
   const m = (status: ChatMark['status'], says: string, line = says): ChatMark => ({ status, says, line });
-  if (waiting.includes(c.id)) return m('you', 'Waiting for you', 'Waits for your answer');
-  if (c.id === queue?.unclear?.chat) return m('you', 'Did your message arrive?', 'It is not clear whether your message reached Gemini');
+  const at = stands?.[c.id];
+  if (at?.is === 'you') return m('you', at.why);
+  if (waiting.includes(c.id)) return m('you', 'Waits for your answer');
   if (c.id === running || others?.[c.id]) return m('work', 'Working', step?.(c.id) ?? 'Gemini works in it');
   if (c.unread_file) return m('bad', 'This chat could not be read');
   if (c.interrupted) return m('bad', 'Cut off when the app closed', 'Cut off when the app closed. What it did is saved.');
-  const waits = !!queue?.items.some(q => q.chat === c.id);
-  const why = queue?.holds?.[c.id];
-  if (waits && queue!.paused) return m('hold', 'A message waits, paused', 'A message waits here until you press Continue');
+  if (at) return m(STANDS[at.is], at.why, at.until && now ? `${at.why}, ${resetTime(at.until, now)}` : at.why);
   // Changes that wait for another chat come back by themselves: nothing for the user to do.
-  if (c.copy?.why?.startsWith('Waits for ') && !waits) return m('todo', 'Its changes wait', c.copy.why.replace(/\.$/, ''));
-  if (c.copy && !waits) return m('you', 'Its changes are not in the project', 'Its changes are still in its own copy of the project');
+  if (c.copy?.why?.startsWith('Waits for ')) return m('todo', 'Its changes wait', c.copy.why.replace(/\.$/, ''));
+  if (c.copy) return m('you', 'Its changes are not in the project', 'Its changes are still in its own copy of the project');
   if (c.unread && c.id !== open) return m('new', 'New reply', `Finished ${ago(c.updated, now)}`);
-  return waits ? m('todo', 'A message waits its turn', queue!.held_until ? `A message goes out ${resetTime(queue!.held_until, now)}, when the usage limit resets` : why ? `A message waits: ${why[0].toLowerCase()}${why.slice(1).replace(/\.$/, '')}` : 'A message goes out when Gemini is free') : null;
+  return null;
 }
 export type OtherChat = ChatMark & { chat: ChatSummary };
 const OTHER_ORDER = ['you', 'bad', 'hold', 'work', 'new', 'todo'] as const;

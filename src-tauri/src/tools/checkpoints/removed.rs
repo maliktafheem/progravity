@@ -483,7 +483,7 @@ mod tests {
         let chat = store::start_turn_for_account(None, &[], None, &project.id, "Big image", [
             store::Message { role: "user".into(), ..Default::default() },
             store::Message { role: "gemini".into(), id: "reply".into(), ..Default::default() },
-        ], (None, crate::accounts::DEFAULT)).unwrap();
+        ], (None, crate::accounts::DEFAULT, None)).unwrap();
         let owner = Owner { data, chat: &chat, reply: "reply" };
         let bytes: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
         let path = root.join("hero.png");
@@ -525,7 +525,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            (None, crate::accounts::DEFAULT),
+            (None, crate::accounts::DEFAULT, None),
         )
         .unwrap();
         let owner = Owner {

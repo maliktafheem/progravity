@@ -1,5 +1,26 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
+#[cfg(all(windows, not(test)))]
+#[path = "../server/dpapi.rs"]
+mod dpapi;
+
+#[cfg(all(windows, not(test)))]
+#[path = "../shell/host.rs"]
+#[allow(dead_code)]
+mod host;
+#[cfg(all(windows, not(test)))]
+#[path = "progravity-cli/runner.rs"]
+#[allow(dead_code)]
+mod shell;
+#[cfg(all(windows, not(test)))]
+mod browse {
+    pub fn display_path(path: &std::path::Path) -> String {
+        let path = path.to_string_lossy();
+        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") { return format!(r"\\{rest}"); }
+        path.strip_prefix(r"\\?\").unwrap_or(&path).into()
+    }
+}
+
 #[cfg(windows)]
 #[path = "../bridge_proto.rs"]
 mod bridge_proto;
@@ -56,8 +77,8 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 fn invalid(message: &str) -> Error { Error::new("invalid_request", message) }
 
 #[cfg(windows)]
-struct Bridge {
-    pipe: BufReader<NamedPipeClient>,
+struct Bridge<S = NamedPipeClient> {
+    pipe: BufReader<S>,
     sequence: u64,
 }
 
@@ -68,13 +89,17 @@ impl Bridge {
             .ok_or_else(|| Error::new("disabled", UNAVAILABLE))?.join(".progravity");
         let sid = bridge_windows::current_sid().map_err(|message| Error::new("unauthorized", message))?;
         let pipe = bridge_windows::connect_pipe(&bridge_windows::pipe_name(&sid), &sid)
-            .map_err(|message| Error::new("disabled", message))?;
+            .map_err(|message| Error::new(if message == bridge_windows::NOT_THERE { "disabled" } else { "busy" }, message))?;
         let token = bridge_windows::read_token(&data).map_err(|_| Error::new("disabled", UNAVAILABLE))?;
         let mut bridge = Self { pipe: BufReader::new(pipe), sequence: 0 };
         bridge.call("auth", json!({"token": token})).await?;
         Ok(bridge)
     }
 
+}
+
+#[cfg(windows)]
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> Bridge<S> {
     async fn send(&mut self, method: &str, params: Value) -> Result<String, Error> {
         self.sequence += 1;
         let id = self.sequence.to_string();
@@ -93,7 +118,8 @@ impl Bridge {
 
     async fn call(&mut self, method: &str, params: Value) -> Result<Value, Error> {
         let expected = self.send(method, params).await?;
-        match timeout(Duration::from_secs(10), self.read()).await
+        // A side question takes as long as Gemini does.
+        match timeout(Duration::from_secs(if method == "command" { 600 } else { 10 }), self.read()).await
             .map_err(|_| Error::new("busy", "Timed out waiting for the local bridge."))?? {
             Frame::Result { id, result } if id == expected => Ok(result),
             Frame::Error { id, error } if id == expected => Err(error),
@@ -107,9 +133,16 @@ async fn bridge_call(method: &str, params: Value) -> Result<Value, Error> {
     Bridge::connect().await?.call(method, params).await
 }
 
+/// Progravity has this chat's task on its list of open ones. It is empty after the user quit.
+#[cfg(all(windows, not(test)))]
+fn open_task(chat: &str) -> bool {
+    std::env::var_os("USERPROFILE").and_then(|home| std::fs::read(PathBuf::from(home).join(".progravity").join(bridge_proto::OPEN_TASKS)).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|open| open["chats"][chat].is_object())
+}
+
 /// Makes sure that Progravity runs, for an app that uses it as its agent: starts it in the tray when it is closed.
 /// Whether other programs may connect at all stays the user's to say, once, in its settings.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 async fn awake() -> Result<(), Error> {
     let error = match Bridge::connect().await {
         Ok(_) => return Ok(()),
@@ -119,6 +152,12 @@ async fn awake() -> Result<(), Error> {
     let enabled = std::env::var_os("USERPROFILE").is_some_and(|home| bridge_windows::background_enabled(&PathBuf::from(home).join(".progravity")));
     let program = std::env::current_exe().ok().map(|exe| exe.with_file_name("progravity.exe")).filter(|path| path.is_file());
     let (true, Some(program)) = (enabled, program) else { return Err(error) };
+    let marker = program.with_file_name(".progravity-updating");
+    for _ in 0..120 {
+        if !marker.exists() { break; }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if marker.exists() { return Err(Error::new("busy", "Progravity is updating. Try again when it finishes.")); }
     bridge_windows::start_detached(&program, "--background").map_err(|_| Error::new("disabled", "Progravity could not start. Open it, then try again."))?;
     for _ in 0..120 {
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -318,6 +357,8 @@ async fn run() -> Result<(), Error> {
     // An app that starts this as its agent talks to it on stdin. In a terminal it says what it can do.
     let command = args.next().unwrap_or_else(|| if io::IsTerminal::is_terminal(&io::stdin()) { "--help" } else { "acp" }.into());
     match command.as_str() {
+        #[cfg(not(test))]
+        "job-host" => return shell::run().await.map_err(|_| Error::new("internal", "Command runner failed.")),
         "--help" | "-h" => {
             println!("progravity-cli status [--json]\nprogravity-cli projects [--json]\nprogravity-cli chats [--project <id>] [--json]\nprogravity-cli exec --project <id-or-name> [--chat <id>] [--mode plan|ask|accept_edits|auto] [--model <name>] [--level <name>] [--json] [--timeout <sec>] [prompt | -]\nprogravity-cli mcp\nprogravity-cli acp\nprogravity-cli tui [--project <id>] [--chat <id>]");
             return Ok(());

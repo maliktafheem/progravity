@@ -3,9 +3,9 @@ import { flushSync } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import { Tooltip } from '@base-ui/react/tooltip';
 import { ArrowDownToLine, PanelRight, SquarePen, SquareTerminal } from 'lucide-react';
-import { announcement, CHAT_MIN, columnMax, COLUMNS, findChat, PLAIN, isTextEntry, panelHasWork, nextRegion, shownChat, spokenOf, waitingChats } from './logic';
+import { announcement, CHAT_MIN, columnMax, COLUMNS, findChat, PLAIN, isTextEntry, panelHasWork, nextRegion, shownChat, spokenOf } from './logic';
 import { bridge } from './tauri';
-import { answerQuit, worksIn, chatIsEmpty, deleteChat, closeHandoffDialog, closeHarnessStart, closeRewindDialog, closeSettings, closeWorktreeDialog, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, NARROW_QUERY, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp, wideView } from './store';
+import { answerQuit, needsYou, chatPlace, worksIn, chatIsEmpty, deleteChat, closeHandoffDialog, closeHarnessStart, closeRewindDialog, closeSettings, closeWorktreeDialog, setWidth, cycleChat, jumpToChatSlot, jumpToNextWaiting, NARROW_QUERY, newChat, openRewindDialog, openSettings, runUndoToast, selectChat, selectProject, setPalette, setNavOpen, setPanelOpen, stepZoom, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp, wideView } from './store';
 import { ProjectGoal } from './MainChat';
 import { Composer } from './Composer';
 import { Thread } from './Thread';
@@ -65,15 +65,14 @@ function Announcer() {
 
 /** Other chats that wait for the user's decision, while the sidebar that lists them is not on screen; a click opens the first. */
 function WaitingElsewhere() {
-  const others = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks, s.others).filter(id => id !== s.chat)
+  const others = useApp(useShallow(s => needsYou(s).filter(id => id !== s.chat)
     .map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
   const first = others[0];
-  // A main chat goes by its project's name.
-  const place = useApp(s => { const p = s.projects.find(p => first && p.id === first.project); return p?.main_chat === first?.id ? p?.name : undefined; });
+  const place = useApp(s => (first ? chatPlace(s, first.id) : ''));
   if (!others.length) return null;
-  const label = others.length === 1 ? `Waiting in ${place || first.title || 'Untitled chat'}` : `${others.length} chats waiting`;
+  const label = others.length === 1 ? `Waiting in ${place}` : `${others.length} chats waiting`;
   return (
-    <Tip label={others.length === 1 ? 'Open that chat' : `Opens ${place || first.title || 'Untitled chat'} first`}>
+    <Tip label={others.length === 1 ? 'Open that chat' : `Opens ${place} first`}>
       <button type="button" onClick={() => { selectProject(first.project); void selectChat(first.id); }}
         className="flex h-[30px] max-w-[260px] min-w-0 items-center gap-1.5 rounded-[7px] px-2 text-xs font-semibold text-accent hover:bg-fill">
         {/* In a narrow window the chat's title needs the room: the mark and the count stay. */}
@@ -238,6 +237,7 @@ function ChatTitle() {
   const p = useApp(s => s.projects.find(x => x.id === s.project));
   const c = useApp(s => findChat(s, s.chat));
   const { main, running } = useApp(useShallow(s => ({ main: !!c && p?.main_chat === c.id, running: worksIn(s, c?.id) })));
+  const empty = useApp(chatIsEmpty);
   const [mode, setMode] = useState<'' | 'confirm' | 'rename'>('');
   const box = useRef<HTMLSpanElement>(null);
   useEffect(() => setMode(''), [c?.id]);
@@ -251,12 +251,15 @@ function ChatTitle() {
     return () => { document.removeEventListener('pointerdown', onDown, true); document.removeEventListener('keydown', onKey, true); };
   }, [mode]);
   if (!c) return <span className="min-w-0 flex-1" />;
+  // The start page has a heading of its own.
+  const Title = empty ? 'span' : 'h1';
   if (mode === 'rename') return <span className="flex min-w-0 flex-1 items-center"><RenameRow c={c} done={back} className="max-w-[420px]" /></span>;
   return (
     // Grows from zero, so a narrow bar shortens the title before the buttons at its right.
     <span ref={box} className="relative flex min-w-0 flex-1 items-center text-sm">
-      <span className="min-w-0 truncate font-semibold">{c.title || 'Untitled chat'}</span>
+      <Title className="min-w-0 truncate font-semibold">{c.title || 'Untitled chat'}</Title>
       {p && !p.plain && <span className="ml-2.5 max-w-[35%] shrink-0 truncate text-muted max-[559px]:sr-only">{p.name}</span>}
+      {c.app && <Tip label={`The last message came from ${c.app}. You can write here too.`}><span tabIndex={0} data-app className="ml-2.5 max-w-[25%] shrink-0 truncate rounded-md bg-fill px-1.5 text-xs text-text-2 max-[559px]:sr-only">{c.app}</span></Tip>}
       <ChatMenu c={c} main={main} running={running} onRename={() => setMode('rename')} onDelete={() => setMode('confirm')} className="ml-1" />
       {mode === 'confirm' && (
         <span className="pop absolute top-9 right-0 z-50 w-[320px] max-w-[calc(100vw-32px)] sm:right-auto sm:left-0">

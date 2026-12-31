@@ -7,10 +7,11 @@ import { Archive, ArchiveRestore, Bell, ChevronRight, Clock, Ellipsis, ExternalL
 import type { ChatSummary, Project } from './tauri';
 import { Bar, Brand, SidebarToggle } from './Chrome';
 import { age, bulkPlan, chatMark, COLUMNS, CONN_MARK, connView, otherChats, PERM_ICON, PERMS, pickRange, PLAIN, togglePick, waitingChats } from './logic';
-import { addProject, worksIn, clearPicked, deleteChat, helpConnection, jumpToChat, newChat, openHandoffDialog, openProjectFolder, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, organizeChat, organizePicked, prefs, removeProject, selectChat, selectProject, setPalette, useApp, openHarnessStart, openMain, setMain } from './store';
+import { addProject, needsYou, scheduleMissed, worksIn, clearPicked, deleteChat, jumpToChat, newChat, openHandoffDialog, openProjectFolder, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, organizeChat, organizePicked, prefs, removeProject, selectChat, selectProject, setPalette, useApp, openHarnessStart, openMain, setMain } from './store';
 import { Button, cx, IconButton, StatusMark, Tip } from './ui';
 import { AccountMenu } from './Accounts';
 import { StartMain } from './MainChat';
+import { ConnHelp } from './Launch';
 
 /** The right end of a row: what it shows gives way to its menu while the pointer or focus is on the row. */
 const ASIDE = 'shrink-0 group-focus-within:invisible group-hover:invisible group-has-data-popup-open:invisible';
@@ -204,7 +205,7 @@ const ChatRow = memo(function ChatRow({ c, now, withProject, main, inside }: { c
   const project = useApp(s => withProject ? s.projects.find(p => p.id === c.project)?.name : undefined);
   const { active, isRunning, status, says, picked } = useApp(useShallow(s => {
     const liveHere = s.running === c.id ? s.live : null;
-    const mark = chatMark(c, { waiting: waitingChats([c], s.running, liveHere, s.asks, s.others), running: s.running, others: s.others, queue: s.queue, open: s.chat, now: 0 });
+    const mark = chatMark(c, { waiting: waitingChats([c], s.running, liveHere, s.asks, s.others), running: s.running, others: s.others, stands: s.stands, open: s.chat, now: 0 });
     return { active: s.chat === c.id, isRunning: worksIn(s, c.id), status: mark?.status, says: mark?.says ?? '', picked: s.picked.includes(c.id) };
   }));
   const [mode, setMode] = useState<'' | 'confirm' | 'rename'>('');
@@ -307,10 +308,10 @@ function Fold({ open, toggle, label, icon }: { open: boolean; toggle: () => void
   );
 }
 
-const INSIDE = { you: 'A chat in it waits for you', work: 'Gemini works in it', bad: 'A chat in it was cut off when the app closed', hold: 'A message in it waits, paused', new: 'A new reply in it', todo: 'A message in it waits its turn' } as const;
+const INSIDE = { you: 'A chat in it waits for you', work: 'Gemini works in it', bad: 'A reply in it did not finish', hold: 'Something in it waits until you continue', new: 'A new reply in it', todo: 'Something in it waits its turn' } as const;
 /** A folded list still says that something in it waits, works, was cut off, holds a message or is unread: the most pressing one. */
 function Inside({ chats, className }: { chats: ChatSummary[]; className?: string }) {
-  const status = useApp(s => otherChats(chats, { waiting: waitingChats(chats, s.running, s.live, s.asks, s.others), running: s.running, others: s.others, queue: s.queue, open: null, now: 0 })[0]?.status);
+  const status = useApp(s => otherChats(chats, { waiting: waitingChats(chats, s.running, s.live, s.asks, s.others), running: s.running, others: s.others, stands: s.stands, open: null, now: 0 })[0]?.status);
   return status ? <Tip label={INSIDE[status]}><span className={cx('mr-1 flex', className)}><StatusMark status={status} label={INSIDE[status]} /></span></Tip> : null;
 }
 
@@ -430,7 +431,7 @@ const NAV = 'flex h-8 w-full items-center gap-2.5 rounded-[7px] px-2 text-left t
 
 /** The chats that wait for the user, in one place. With one, a click goes there; with several, it lists them. */
 function WaitingForYou() {
-  const chats = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks, s.others).map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
+  const chats = useApp(useShallow(s => needsYou(s).map(id => s.chats.find(c => c.id === id)).filter(c => !!c)));
   const projects = useApp(s => s.projects);
   const row = <><Bell size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">Waiting for you</span></>;
   if (chats.length === 1) {
@@ -467,12 +468,14 @@ function WorkingChats() {
     const ids = new Set<string>();
     if (s.running) ids.add(s.running);
     for (const id of Object.keys(s.others)) ids.add(id);
+    for (const [id, at] of Object.entries(s.stands)) if (at.is === 'works') ids.add(id);
+    for (const id of needsYou(s)) ids.delete(id); // "Waiting for you" has them
     if (ids.size === 0 || (ids.size === 1 && s.chat && ids.has(s.chat))) return [] as ChatSummary[];
     return [...ids].map(id => s.chats.find(c => c.id === id)).filter((c): c is ChatSummary => !!c);
   }));
   const projects = useApp(s => s.projects);
   if (!chats.length) return null;
-  const row = <><StatusMark status="work" size={14} /><span className="min-w-0 flex-1 truncate">Working</span></>;
+  const row = <><StatusMark status="work" /><span className="min-w-0 flex-1 truncate">Working</span></>;
   const badge = <span className="min-w-5 shrink-0 rounded-full bg-fill px-1.5 text-center text-xs leading-[18px] font-semibold text-text-2 tabular-nums">{chats.length}</span>;
   if (chats.length === 1) {
     return (
@@ -504,6 +507,7 @@ function WorkingChats() {
 const NO_CHATS: ChatSummary[] = [];
 
 export function Sidebar() {
+  const missed = useApp(scheduleMissed);
   const { all, chats, conn, archived } = useApp(useShallow(s => ({ all: s.projects, chats: s.chats, conn: s.conn, archived: s.archived ?? NO_CHATS })));
   const projects = useMemo(() => all.filter(p => !p.plain), [all]);
   const width = useApp(s => s.widths.sidebar);
@@ -530,7 +534,7 @@ export function Sidebar() {
         <button type="button" aria-haspopup="dialog" onClick={() => setPalette(true)} className={NAV}><Search size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">Search</span><span className="text-xs text-muted">Ctrl K</span></button>
         <WaitingForYou />
         <WorkingChats />
-        <button type="button" onClick={() => openSettings('schedules')} className={NAV}><Clock size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">Schedules</span></button>
+        <button type="button" onClick={() => openSettings('schedules')} className={NAV}><Clock size={16} aria-hidden="true" /><span className="min-w-0 flex-1 truncate">Schedules</span>{missed && <StatusMark status="bad" label="A scheduled run did not finish" size={14} />}</button>
       </div>
       <PickedBar />
       <nav className="quiet-scroll min-h-24 flex-1 overflow-y-auto px-2 pt-1 pb-3" aria-label="Projects">
@@ -558,7 +562,7 @@ export function Sidebar() {
             <StatusMark status={CONN_MARK[cv.state]} />
             <span className="flex min-w-0 flex-1 flex-col items-start gap-2">
               <span>{cv.text}</span>
-              {cv.action && <Button className="btn-sm" onClick={() => helpConnection(cv.action!)}>{cv.action}</Button>}
+              <ConnHelp cv={cv} />
             </span>
           </div></Tip>
         )}

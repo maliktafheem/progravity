@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { ruleLabel, replyReceipt, stepLines, replyDiff, changedSince, chatMark, comboOf, joinable, typeErrors, otherChats, type Around, failureText, share, researchPlan, mdLink, plainPath, mathStyle, COMMAND_ASKS, typedText, heldText, storageRows, interruptedChats, interruptedHeading, planLine, bulkPlan, pickRange, togglePick, menuNumber, keyRowsFor, isTextEntry, recallSent, steersOf, followScroll, appendDraft, typesText, quietFor, quietText, blocksMarkdown, chatAtSlot, commandLimit, diffLines, extractHunkPatch, findQuery, foldText, hasUsage, commandState, nextWaitingChat, orderedChats, rankPalette, replyMeta, age, checkView, outputParts, applyPick, askView, ruleCoverage, newChatSuggestions, withSuggestion, gitBranchLine, pickerAt, planSteps, connView, detailLines, enterSends, fileKind, filePath, fileSize, tokenCount, isNewChatPerm, pasteAttaches, latestPlan, planState, queueMove, forYou, stepSummary, scriptView, matchesSearch, selectedLevel, sendChoice, stepArg, stepChat, stepVerb, workBrief, workTitle, changedFiles, nextRegion, tabKey, noticedText } from './logic';
 import { editedFiles } from './Recover';
-import type { ChatSummary, Modes, Queued, QueueSnapshot, ToolEvent } from './tauri';
+import type { ChatSummary, Modes, Queued, Standing, ToolEvent } from './tauri';
 
 describe('modes and approvals', () => {
   it('lets a new chat start by itself only in a mode that asks before commands', () => {
@@ -183,7 +183,8 @@ describe('connection', () => {
   it('maps the core states to words and the one helpful action', () => {
     expect(connView('connected')).toEqual({ state: 'ok', text: 'Connected to Gemini', action: null });
     expect(connView('sign in to Gemini').action).toBe('Open Gemini');
-    expect(connView('failed: 403, trying again in 4 min').text).toContain('4 min');
+    expect(connView('failed: The temporary address closed. Press Try again.')).toEqual({ state: 'bad', text: 'The temporary address closed. Press Try again.', action: 'Show Gemini' });
+    expect(connView('failed: Add a new token in Connection settings.').action).toBe('Open Settings');
     expect(connView('the relay says: set up the stable address again')).toMatchObject({ state: 'bad', action: 'Open Settings' });
     expect(connView('').state).toBe('busy');
   });
@@ -944,7 +945,6 @@ describe('joinable', () => {
     expect(joinable([q('a'), q('b'), q('c')])).toBe(3);
     expect(joinable([q('a', { kind: 'media' }), q('b'), q('c'), q('d', { config: { mode: 'High', level: null, permission: 'plan' } })])).toBe(2);
     expect(joinable([q('a'), q('b', { background: { wake: [] } }), q('c')])).toBe(0);
-    expect(joinable([q('a'), q('b', { alone: true })])).toBe(0);
     expect(joinable([q('a', { account: '1' }), q('b', { account: '2' })])).toBe(0);
   });
 });
@@ -1063,28 +1063,32 @@ describe('failureText', () => {
 
 describe('one mark for a chat', () => {
   const chat = (id: string, more: Partial<ChatSummary> = {}) => ({ id, title: id, project: 'p1', updated: 1, ...more }) as ChatSummary;
-  const queue = (paused: string | null, more: object = {}) => ({ items: [{ chat: 'a' }], paused, ...more }) as unknown as QueueSnapshot;
+  const stands = (is: Standing['is'], until?: number) => ({ stands: { a: { is, why: 'Why', until } } });
   const at = (more: Partial<Around> = {}): Around => ({ waiting: [], running: null, open: null, now: 1, ...more });
 
   it('is the most pressing thing that is so', () => {
     const all = chat('a', { interrupted: true, unread: true });
-    expect(chatMark(all, at({ waiting: ['a'], running: 'a', queue: queue('x') }))!.status).toBe('you');
+    expect(chatMark(all, at({ waiting: ['a'], running: 'a', ...stands('paused') }))!.status).toBe('you');
     expect(chatMark(all, at({ running: 'a', step: () => 'Step 2 of 4' }))).toEqual({ status: 'work', says: 'Working', line: 'Step 2 of 4' });
     expect(chatMark(all, at())!.status).toBe('bad');
     expect(chatMark(chat('a', { unread: true }), at())!.status).toBe('new');
     expect(chatMark(chat('a', { unread: true }), at({ open: 'a' }))).toBeNull();
   });
 
-  it('says that a message waits there, and why it does', () => {
-    expect(chatMark(chat('a'), at({ queue: queue(null) }))).toMatchObject({ status: 'todo', line: 'A message goes out when Gemini is free' });
-    expect(chatMark(chat('a'), at({ queue: queue('The app restarted.') }))).toMatchObject({ status: 'hold', says: 'A message waits, paused' });
-    expect(chatMark(chat('b'), at({ queue: queue('The app restarted.') }))).toBeNull();
-    expect(chatMark(chat('b'), at({ queue: queue('x', { unclear: { chat: 'b', title: 'b', project: 'p1' } }) }))!.status).toBe('you');
+  it('says what the core says of a chat that is not at rest', () => {
+    const marks = (['you', 'failed', 'paused', 'works', 'waits'] as const).map(is => chatMark(chat('a'), at(stands(is)))!);
+    expect(marks.map(m => m.status)).toEqual(['you', 'bad', 'hold', 'work', 'todo']);
+    expect(marks[0]).toMatchObject({ says: 'Why', line: 'Why' });
+    const until = new Date(2026, 11, 30, 18, 40).getTime();
+    expect(chatMark(chat('a'), at({ ...stands('waits', until), now: until - 60_000 }))!.line).toMatch(/^Why, at .*40/);
+    expect(chatMark(chat('b'), at(stands('paused')))).toBeNull();
+    // The reply that runs is known here first, but what only the user can settle goes before it.
+    expect(chatMark(chat('a'), at({ ...stands('you'), running: 'a' }))!.status).toBe('you');
   });
 
   it('puts the most pressing chat first, without the open, archived and unreadable ones', () => {
     const list = [chat('a'), chat('b', { unread: true }), chat('c', { interrupted: true }), chat('d', { interrupted: true, archived: true }), chat('e', { unread_file: 'damaged' }), chat('f', { interrupted: true })];
-    expect(otherChats(list, at({ open: 'f', queue: queue('x') })).map(o => [o.chat.id, o.status])).toEqual([['c', 'bad'], ['a', 'hold'], ['b', 'new']]);
+    expect(otherChats(list, at({ open: 'f', ...stands('paused') })).map(o => [o.chat.id, o.status])).toEqual([['c', 'bad'], ['a', 'hold'], ['b', 'new']]);
   });
 });
 

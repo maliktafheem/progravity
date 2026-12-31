@@ -2,6 +2,10 @@
 use super::*;
 use crate::local_bridge::TestClient;
 
+mod back;
+mod commands;
+mod night;
+
 /// Gemini's time for a call is over quickly.
 struct Window;
 impl Window { fn short() -> Self { TEST_ASK_WINDOW.store(250, Ordering::Relaxed); Self } }
@@ -12,7 +16,6 @@ struct Front { task: Value, client: TestClient, sim: Sim, title: String, _runner
 impl Front {
     async fn new() -> Front {
         let scene = Scene::new().await;
-        *USAGE.lock().unwrap() = Value::Null;
         let _settings = Box::new(crate::api::test_settings(|s| (s.wake_chats, s.local_bridge_enabled, s.local_bridge_ask_here) = (true, true, false)));
         let _runner = QueueRunner::start(&scene);
         let (sim, title) = (Sim::install(vec![]), entry_title(&scene, 0));
@@ -150,7 +153,7 @@ async fn a_new_folder_is_asked_about_in_the_app() {
 async fn a_paused_queue_does_not_send_the_user_here() {
     let mut f = Front::new().await;
     let waits = |f: &Front, text: &str, background| {
-        interaction::enqueue_with_title(&f.scene.app, f.scene.turn(None, text, Permission::Ask), vec![], &mut RUN.lock().unwrap(), (None, None), background, false).unwrap();
+        interaction::enqueue_with_title(&f.scene.app, f.scene.turn(None, text, Permission::Ask), vec![], &mut RUN.lock().unwrap(), (None, None), background).unwrap();
         interaction::pause("The turn was stopped.");
         assert!(interaction::check_queue_not_paused(None).is_err());
     };
@@ -254,6 +257,18 @@ async fn training(f: &mut Front, background: bool) -> String {
 async fn ended(f: &mut Front) { loop { let (event, _) = f.client.next().await; if event == "result" || event == "failed" { break; } } }
 
 fn kept(chat: &str) -> bool { crate::shell::list(chat).first().is_some_and(|c| c["ended_at"].is_null() && c["background"] == true) }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_results_say_why_before_done() {
+    let mut f = Front::new().await;
+    let chat = training(&mut f, true).await;
+    until("the reply ended", idle).await;
+    wake::count_for_test(&chat, 3);
+    std::fs::write(f.scene.root.join("go"), "").unwrap();
+    let (done, events) = f.to("done").await;
+    assert!(done["text"].as_str().unwrap().contains("without progress"), "{done} {events:?}");
+    crate::shell::drop_for_test(&chat);
+}
 
 /// T3 Code sends what the user writes during a reply as Stop and then that message. Stop alone ends it all afterwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -374,11 +389,13 @@ async fn a_message_that_waits_in_line_says_for_what_and_stops_at_once() {
     f.to("result").await;
 }
 
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_picture_and_a_chat_id_come_from_the_other_app() {
     crate::attach::init_for_test();
     let mut f = Front::new().await;
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let png = PIXEL;
     let first = f.client.call("file_add", json!({ "name": "image-1.png", "data": &png[..40], "last": false })).await.unwrap();
     assert!(f.beside("file_add", json!({"name":"a.png","file":first["file"],"data":"YQ==","last":true})).await.is_err());
     let file = f.client.call("file_add", json!({ "name": "image-1.png", "file": first["file"], "data": &png[40..], "last": true })).await.unwrap();
@@ -401,24 +418,25 @@ async fn a_picture_and_a_chat_id_come_from_the_other_app() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_usage_limit_says_when_it_ends_and_the_task_goes_on_there() {
     let mut f = Front::new().await;
-    interaction::TEST_RESET_MARGIN.store(200, Ordering::Relaxed);
-    let reset = store::now() + 4_000;
+    f.sim.pause_wall_time();
+    let reset = store::now() + 300_000;
     f.sim.set_usage(sim::usage(100, Some(reset)));
     f.sim.push(answer(CONV, "You've reached your usage limit. Limit resets at 5 PM."));
     f.send("Say hello", "auto").await;
     // The request stays open with a row that says what it waits for, and the reply after the reset comes in it.
-    let waits = loop { let (data, _) = f.to("beat").await; if !data["waits"].is_null() { break data["waits"].clone(); } };
+    // The first beat can precede the usage read that supplies the reset time.
+    let waits = loop { let (data, _) = f.to("beat").await; if !data["waits"]["until"].is_null() { break data["waits"].clone(); } };
     assert_eq!((&waits["limit"], &waits["until"]), (&json!(true), &json!(reset)), "{waits}");
     f.sim.push(answer(CONV, "Hello."));
     f.sim.set_usage(sim::usage(3, None));
-    let done = f.to("done").await.0;
-    assert_eq!(done["text"], "Hello.");
-    assert!(store::now() >= reset, "not before the reset");
+    tokio::time::advance(Duration::from_secs(240)).await;
+    assert!(store::now() < reset && f.sim.sends().len() == 1, "not before the reset");
+    tokio::time::advance(Duration::from_secs(125)).await;
+    assert_eq!(f.to("result").await.0["text"], "Hello.");
     interaction::clear_hold(&f.scene.app);
-    interaction::TEST_RESET_MARGIN.store(interaction::RESET_MARGIN_MS, Ordering::Relaxed);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -489,4 +507,99 @@ async fn words_written_after_the_last_step_go_on_in_the_same_request() {
     assert_eq!(f.to("result").await.0["text"], "More.");
     assert!(f.sim.sends()[1].prompt.contains("Then say more"), "{}", f.sim.sends()[1].prompt);
     assert!(crate::connected::has(&chat), "the chat is still the app's");
+}
+
+/// A chat whose first message started a subagent that waits at the gate `one`, and a second one that comes after it.
+async fn delegated(f: &mut Front) -> (String, tokio::task::JoinHandle<()>, crate::server::TestRelay) {
+    let state = f.scene.app.state::<crate::server::Shared>().inner().clone();
+    let relay = crate::server::test_relay(&state, 1);
+    agents::test_clear();
+    f.sim.push(calls_then(&f.title, &[("start_agent", json!({ "brief": "Check notes" }))], "It works."));
+    f.sim.push(gated("5c0ffee9", REPLY2, "one", "Checked."));
+    let runs = tokio::spawn(agents::run(f.scene.app.clone()));
+    f.send("Delegate it", "auto").await;
+    let chat = f.to("queued").await.0["chat"].as_str().unwrap().to_owned();
+    until("the subagent works", || f.sim.waiting_at("one")).await;
+    until("the reply ended", || store::chat(&chat).unwrap().messages[1].done.is_some()).await;
+    agents::test_after(&agents::test_id(&chat, "agent-1"), "agent-2", "Then count");
+    (chat, runs, relay)
+}
+
+fn statuses(chat: &str) -> [Value; 2] { let all = agents::listed(chat); [all[0]["status"].clone(), all[1]["status"].clone()] }
+
+/// Only Stop itself ends the subagents: the other app has no list of them with a Stop of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_from_the_app_ends_the_subagents_unless_a_message_follows() {
+    let mut f = Front::new().await;
+    let (chat, runs, _relay) = delegated(&mut f).await;
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    f.sim.push(answer(CONV, "It still works."));
+    let mut more = f.message("How far?", "auto");
+    more["chat"] = json!(chat);
+    f.client.send("chat_send", more).await;
+    assert_eq!(f.to("text").await.0["text"], "It still works.", "beside the subagents");
+    tokio::time::sleep(APP_STOP_GRACE + Duration::from_millis(300)).await;
+    assert_eq!(statuses(&chat), ["running", "queued"], "a steer leaves them");
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    until("both are stopped", || idle() && statuses(&chat) == ["cancelled", "cancelled"]).await;
+    runs.abort();
+    agents::test_clear();
+    crate::binding::forget_owed();
+}
+
+/// Words that Gemini had not read when the user pressed Stop went out as a message, and the subagents went on (live
+/// 2026-12-31).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_right_after_a_steer_ends_everything_and_hands_the_words_back() {
+    let mut f = Front::new().await;
+    let (chat, runs, _relay) = delegated(&mut f).await;
+    f.sim.push(gated(CONV, "5e1f0003", "two", "Never seen."));
+    f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    ended(&mut f).await;
+    let mut more = f.message("How far?", "auto");
+    more["chat"] = json!(chat);
+    f.client.send("chat_send", more).await;
+    f.to("started").await;
+    until("it works", || f.sim.waiting_at("two")).await;
+    let sends = f.sim.sends().len();
+    f.beside("chat_steer", json!({ "chat": chat, "text": "Also count" })).await.unwrap();
+    let stopped = f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.unwrap();
+    assert_eq!(stopped["unread"], json!(["Also count"]));
+    ended(&mut f).await;
+    until("all is stopped", || idle() && statuses(&chat) == ["cancelled", "cancelled"]).await;
+    assert_eq!((f.sim.sends().len(), queued(&chat)), (sends, (vec![], vec![])));
+    runs.abort();
+    agents::test_clear();
+    crate::binding::forget_owed();
+}
+
+/// Only the user lets an interrupted one go on, and they are asked where they write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_subagent_is_asked_about_before_the_next_message() {
+    let mut f = Front::new().await;
+    let (chat, runs, _relay) = delegated(&mut f).await;
+    runs.abort();
+    let first = agents::test_id(&chat, "agent-1");
+    agents::test_interrupt(&first);
+    ended(&mut f).await;
+    until("it stopped", || idle() && !agents::test_job(&first).unwrap().error.unwrap_or_default().starts_with("The app closed")).await;
+    let mut more = f.message("Go on", "auto");
+    more["chat"] = json!(chat);
+    for (allow, after) in [(false, "interrupted"), (true, "queued")] {
+        if allow { agents::test_ask_again(&first); }
+        f.sim.push(answer(CONV, "Fine."));
+        f.client.send("chat_send", more.clone()).await;
+        let ask = f.to("unfinished").await.0;
+        assert!(ask["body"].as_str().unwrap().contains("**Check notes** was interrupted"), "{ask}");
+        f.beside("folder_answer", json!({ "id": ask["id"], "allow": allow })).await.unwrap();
+        f.to("text").await;
+        assert_eq!(statuses(&chat)[0], after);
+        f.beside("chat_stop", json!({ "chat": chat, "turn": null })).await.ok();
+        ended(&mut f).await;
+    }
+    until("Stop ended them", || idle() && statuses(&chat)[0] == "cancelled").await;
+    agents::test_clear();
+    crate::binding::forget_owed();
 }

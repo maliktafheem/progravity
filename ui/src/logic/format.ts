@@ -1,5 +1,5 @@
 // Pure text, time, markdown, search normalization, and UI formatting helpers.
-import type { BinEntry, Block, Inline, StoragePartId, StorageReport, Usage } from '../tauri';
+import type { BinEntry, Block, Inline, StoragePartId, QueueSnapshot, StorageReport, Usage } from '../tauri';
 
 /** A URL as host and path, without the scheme ("example.com/docs/a"). */
 export const shortUrl = (u: string) => u.replace(/^https?:\/\//i, '').replace(/\/$/, '');
@@ -457,8 +457,14 @@ export function moment(ms: number, now = Date.now()): string {
 }
 
 /** The line on messages held at Gemini's usage limit: when they go, in the 24-hour clock of this
- *  computer, with the day when it is not today. */
-export const heldText = (until: number, now = Date.now()): string => `Sends ${resetTime(until, now)}, when the usage limit resets`;
+ *  computer, with the day when it is not today. Null: the reset time is not known yet. */
+export const heldText = (until?: number | null, now = Date.now()): string => (until ? `Sends ${resetTime(until, now)}, when the usage limit resets` : 'Sends when the usage limit resets');
+/** What holds up the waiting messages of `chat`, or of all chats (null): the usage limit, or what the core says of
+ *  that chat. Null when nothing does, or when the queue is paused (said elsewhere). */
+export function waitText(queue: Pick<QueueSnapshot, 'paused' | 'held' | 'held_until' | 'holds'> | null, chat: string | null): string | null {
+  if (!queue || queue.paused) return null;
+  return queue.held ? heldText(queue.held_until) : (chat && queue.holds[chat]?.replace(/\.$/, '')) || null;
+}
 /** "at 18:40", "tomorrow at 18:40", "Friday at 18:40". */
 export function resetTime(until: number, now = Date.now()): string {
   const at = new Date(until), today = new Date(now);

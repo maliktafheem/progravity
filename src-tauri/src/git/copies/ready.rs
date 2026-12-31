@@ -46,6 +46,9 @@ pub(crate) fn make(key: &str, project: &str, chat: Option<&str>, then: impl FnOn
 /// It started, with its copy or without.
 pub(crate) fn taken(key: &str) { READY.lock().unwrap().remove(key); }
 
+/// It did not start after all.
+pub(crate) fn back(key: &str, copy: ChatWorktree) { READY.lock().unwrap().insert(key.into(), Ready::There(copy, Instant::now())); }
+
 /// Delete those whose owner does not wait for one any more.
 pub(crate) fn tidy(waits: impl Fn(&str) -> bool) {
     let mut ready = READY.lock().unwrap();

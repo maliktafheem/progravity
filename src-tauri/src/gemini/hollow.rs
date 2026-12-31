@@ -37,7 +37,8 @@ static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 static OPEN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static ACTIVE_ACCOUNT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static LAST_ACTIVITY_MS: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_HOLLOW_STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The steps at work in the page, by name.
+static STEPS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static HOLLOW_CRASHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static HOLLOW_GENERATION: AtomicU64 = AtomicU64::new(1);
 static HOLLOW_SCRIPT_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -58,25 +59,27 @@ pub fn set_experiment_config(batch_ofs01: Option<bool>) -> Value {
     })
 }
 
-struct StepGuard {
-    track_activity: bool,
-}
-impl StepGuard {
-    fn enter(track_activity: bool) -> Self {
-        ACTIVE_HOLLOW_STEPS.fetch_add(1, Ordering::Relaxed);
-        if track_activity {
-            touch_activity();
-        }
-        Self { track_activity }
+struct StepGuard<'a>(&'a str);
+impl<'a> StepGuard<'a> {
+    fn enter(step: &'a str) -> Self {
+        STEPS.lock().unwrap().push(step.into());
+        if step != "ping" { touch_activity(); }
+        Self(step)
     }
 }
-impl Drop for StepGuard {
+impl Drop for StepGuard<'_> {
     fn drop(&mut self) {
-        ACTIVE_HOLLOW_STEPS.fetch_sub(1, Ordering::Relaxed);
-        if self.track_activity {
-            touch_activity();
-        }
+        let mut steps = STEPS.lock().unwrap();
+        if let Some(i) = steps.iter().position(|s| s == self.0) { steps.swap_remove(i); }
+        drop(steps);
+        if self.0 != "ping" { touch_activity(); }
     }
+}
+/// What needs the page as it is: its steps at work and the replies being read.
+fn at_work() -> Vec<String> {
+    let mut all = STEPS.lock().unwrap().clone();
+    all.extend((0..ACTIVE_STREAMS.load(Ordering::SeqCst)).map(|_| "reply".into()));
+    all
 }
 type CachedList<T> = std::sync::Mutex<Option<(String, Instant, Vec<T>)>>;
 const CACHE_TTL: Duration = Duration::from_secs(300);
@@ -89,7 +92,6 @@ static CONNECTORS_CACHE: std::sync::LazyLock<CachedList<ConnectedApp>> =
 pub fn clear_caches() {
     *MODELS_CACHE.lock().unwrap() = None;
     *CONNECTORS_CACHE.lock().unwrap() = None;
-    STOPPED.lock().unwrap().clear();
     HOLLOW_BOOTSTRAPPED.store(false, Ordering::Release);
 }
 
@@ -344,6 +346,9 @@ pub struct HollowTurnRequest {
     /// request after a card, where Gemini waits for the tool.
     #[serde(default)]
     pub first_secs: Option<u64>,
+    /// How long Google may stay quiet once it has taken the message and before the model shows itself.
+    #[serde(default)]
+    pub quiet_secs: Option<u64>,
     #[serde(default)]
     pub batch_ofs01: Option<bool>,
     /// Gemini web's media tools: Video 1 landscape or 2 portrait, 3 Create music, 4 a Deep
@@ -675,9 +680,7 @@ pub async fn suspend_if_idle(app: &AppHandle, suspend_secs: u64) -> Result<bool,
         return Ok(false);
     }
     let idle_ms = suspend_secs.saturating_mul(1000);
-    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0 {
-        return Ok(false);
-    }
+    if !at_work().is_empty() { return Ok(false); }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
@@ -688,12 +691,7 @@ pub async fn suspend_if_idle(app: &AppHandle, suspend_secs: u64) -> Result<bool,
         return Ok(false);
     }
     let _guard = OPEN_LOCK.lock().await;
-    if HOLLOW_SUSPENDED.load(Ordering::SeqCst)
-        || ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0
-        || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0
-    {
-        return Ok(false);
-    }
+    if HOLLOW_SUSPENDED.load(Ordering::SeqCst) || !at_work().is_empty() { return Ok(false); }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
@@ -951,9 +949,7 @@ pub async fn sleep_if_idle(app: &AppHandle, idle_secs: u64) -> Result<bool, Stri
         return Ok(false);
     }
     let idle_ms = idle_secs.saturating_mul(1000);
-    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0 {
-        return Ok(false);
-    }
+    if !at_work().is_empty() { return Ok(false); }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
@@ -967,13 +963,52 @@ pub async fn sleep_if_idle(app: &AppHandle, idle_secs: u64) -> Result<bool, Stri
     }
     // Re-check activity & in-flight steps/streams inside OPEN_LOCK so a concurrent turn cannot hit a closed window.
     let _guard = OPEN_LOCK.lock().await;
-    if ACTIVE_HOLLOW_STEPS.load(Ordering::Relaxed) > 0 || ACTIVE_STREAMS.load(Ordering::SeqCst) > 0 {
-        return Ok(false);
-    }
+    if !at_work().is_empty() { return Ok(false); }
     if idle_ms > 0 && crate::store::now().saturating_sub(LAST_ACTIVITY_MS.load(Ordering::Relaxed)) < idle_ms {
         return Ok(false);
     }
     close_locked(app).await
+}
+
+/// A chat's move into its notebook takes Google 1 to 7 seconds.
+const PAGE_FREE_WITHIN: Duration = Duration::from_secs(10);
+
+/// Loads the page anew before a message goes out once more. The caller knows that no other reply uses it, so only
+/// upkeep can (a chat's move into its notebook, a look at the usage), and that ends by itself. A stream still open in
+/// the page has no reader then, and does not keep it.
+pub async fn renew(app: &AppHandle) -> Result<(), String> {
+    let left = free(at_work, PAGE_FREE_WITHIN).await;
+    if !left.is_empty() {
+        append_hollow_log(&format!("recovery host retained by={}", left.join(",")));
+        return Ok(());
+    }
+    let _guard = OPEN_LOCK.lock().await;
+    // A step enters before it takes this lock, so one that came just now is seen here.
+    let left = at_work();
+    if left.is_empty() && close_locked(app).await? { append_hollow_log("recovery host refreshed"); }
+    else { append_hollow_log(&format!("recovery host retained by={}", left.join(","))); }
+    Ok(())
+}
+
+/// Waits until nothing is at work, and returns what still is after `within`.
+async fn free(at_work: impl Fn() -> Vec<String>, within: Duration) -> Vec<String> {
+    let until = tokio::time::Instant::now() + within;
+    loop {
+        let left = at_work();
+        if left.is_empty() || tokio::time::Instant::now() >= until { return left; }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_page_waits_for_upkeep_but_not_for_ever() {
+    let started = tokio::time::Instant::now();
+    let moving = || if started.elapsed() < Duration::from_secs(7) { vec!["move_to_notebook".to_owned()] } else { vec![] };
+    assert!(free(moving, PAGE_FREE_WITHIN).await.is_empty(), "a move that ends does not keep the page");
+    assert!(started.elapsed() < Duration::from_secs(8));
+    let hung = || vec!["move_to_notebook".to_owned()];
+    assert_eq!(free(hung, PAGE_FREE_WITHIN).await, ["move_to_notebook"], "the log names what kept it");
+    assert!(started.elapsed() < Duration::from_secs(18));
 }
 
 /// Run a temporary one-shot hollow live look (`view_media` / `screenshot`): upload the media
@@ -1026,7 +1061,7 @@ pub async fn run_step(app: &AppHandle, step: &str, args: Value) -> Result<Value,
     if super::sim::active() {
         return super::sim::step(app, step, &args).await;
     }
-    let _step_guard = StepGuard::enter(step != "ping");
+    let _step_guard = StepGuard::enter(step);
     if step != "ping" {
         let _guard = OPEN_LOCK.lock().await;
         wake_if_suspended(app).await?;
@@ -1571,6 +1606,9 @@ const UPLOAD_GC_EVERY: u64 = 4;
 /// Why an upload stopped before its last part: `should_stop` said so.
 pub(crate) const UPLOAD_STOPPED: &str = "The upload was stopped.";
 
+/// The page keeps this many uploads (`hollow.js` `UPLOAD_MAX_PENDING`). The next one waits for a place.
+static UPLOADS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 /// How often one part is sent again after a dropped connection, a busy server or a step that ran out
 /// of time: with 1, 2, 4, 8 and 8 s between them, about as long as a reply waits for the network.
 const UPLOAD_RETRIES: u32 = 5;
@@ -1697,6 +1735,12 @@ pub async fn upload_from<R: std::io::Read + std::io::Seek>(
         return Err("The file is too large for Gemini. Remove it, then send again.".into());
     }
     let filename = filename.replace(['\r', '\n'], "_");
+    let _place = tokio::select! {
+        place = UPLOADS.acquire() => place,
+        _ = async {
+            while !should_stop() { tokio::time::sleep(Duration::from_millis(100)).await; }
+        } => return Err(UPLOAD_STOPPED.into()),
+    };
     ensure_bootstrapped(app).await?;
     let mut res = upload_once(app, &filename, size, src, &mut on_progress, &should_stop).await?;
     let upload_status = res.get("status").and_then(Value::as_u64).unwrap_or(0);
@@ -1961,9 +2005,8 @@ pub(crate) async fn saved_reply(
 const TOOLS_KEPT: Duration = Duration::from_secs(300);
 /// A list this old may run out while the message is on its way, so the message waits for the five minutes to be over.
 const TOOLS_ENDING: Duration = Duration::from_secs(295);
-/// Google reads all lists within 7 seconds of being asked. One it does not read is still fresh there: the app
-/// started again and knows nothing of the last reading.
-const TOOLS_READ_WITHIN: Duration = Duration::from_secs(12);
+/// Google reads all lists within 10 seconds of being asked, once 12.6 (157 readings of 2026-12-28 to 30).
+const TOOLS_READ_WITHIN: Duration = Duration::from_secs(15);
 /// A message 1.6 seconds after a reading still met the old list, one after 3 seconds never (live 2026-12-27).
 const TOOLS_SETTLE: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(3) };
 
@@ -1975,54 +2018,94 @@ pub fn tools_stale(app: &AppHandle) -> bool {
 /// meets such a reading starts 9 seconds later, and one in ten never gets a reply. Gemini's own page does the same:
 /// while its user types, it opens a request with an empty query, which asks Gemini nothing.
 ///
-/// The entry's own server sees each reading, so nothing here is guessed.
-pub async fn freshen_tools(app: &AppHandle, model: (&str, u32, u32)) -> Result<(), String> {
+/// The entry's own server sees each reading, so nothing here is guessed. A list is read only when its server saw it:
+/// an entry whose connection dropped meanwhile was never read, and Google then had no tools of it for the message
+/// (live 2026-12-30, Gemini claimed a tool-call limit). Returns those entries, so the message can wait for them.
+pub async fn freshen_tools(app: &AppHandle, model: (&str, u32, u32)) -> Result<Vec<usize>, String> {
     static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _one = ONE.lock().await;
-    let state = app.state::<crate::server::Shared>();
-    let left = state.lock().unwrap().tools_left(TOOLS_ENDING, TOOLS_KEPT);
-    if !left.is_zero() { tokio::time::sleep(left).await; }
-    let mut stale = state.lock().unwrap().stale_tools(TOOLS_KEPT);
-    if !stale.is_empty() {
+    let state = app.state::<crate::server::Shared>().inner().clone();
+    let mut unread: Vec<usize> = vec![];
+    // Another entry can connect while Google reads (29 of 87 readings in the log of 2026-12-29 and 30), and a list that
+    // Google left unread is asked for once more.
+    for _ in 0..3 {
+        let left = state.lock().unwrap().tools_left(TOOLS_ENDING, TOOLS_KEPT);
+        if !left.is_zero() { tokio::time::sleep(left).await; }
+        let mut stale = state.lock().unwrap().stale_tools(TOOLS_KEPT);
+        if stale.is_empty() { break; }
         ensure_bootstrapped(app).await?;
         let titles: Vec<String> = stale.iter().map(|&i| crate::server::title(app, i)).collect();
         let named: Vec<[String; 2]> = connected_apps(app).await?.into_iter()
             .filter(|a| titles.contains(&a.title)).map(|a| [a.connector_id, a.title]).collect();
         // A saved connector can have disappeared from Gemini since the last turn.
         stale.retain(|&i| named.iter().any(|pair| pair[1] == crate::server::title(app, i)));
-        if stale.is_empty() { return Ok(()); }
-        let id = format!("w{}", next_stream_id());
-        let asked = Instant::now();
-        let (hex, mode, think) = model;
-        let ask = run_step_with_refresh(app, "warm_tools", json!({ "id": id, "modelHexId": hex, "mode": mode, "think": think,
-            "toolMentions": named, "holdMs": TOOLS_READ_WITHIN.as_millis() as u64 }));
-        let read = async {
-            while state.lock().unwrap().stale_tools(asked.elapsed()).iter().any(|i| stale.contains(i)) {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        };
-        let (said, warm_ok) = tokio::select! {
-            biased;
-            () = read => ("read".to_owned(), true),
-            res = ask => match res {
-                Ok(v) if v["ok"] == true => (format!("unread status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-")), true),
-                Ok(v) => (format!("failed status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-")), false),
-                Err(_) => ("no_answer".into(), false),
-            },
-        };
-        close_stream(app, &id).await;
-        // Only mark unread entries as still-fresh when Google actually accepted warm_tools (status 200);
-        // never stamp failed warmups (4xx/5xx/botguard/network error) as fresh for 5 minutes.
-        if warm_ok && said != "read" {
-            let mut state = state.lock().unwrap();
-            let kept = state.stale_tools(asked.elapsed());
-            for i in stale.iter().copied().filter(|i| kept.contains(i)) { state.tools_read(i, TOOLS_SETTLE); }
+        if stale.is_empty() { break; }
+        let Some(read) = read_tools(app, &state, &stale, named, model).await else { break };
+        if !read.dropped.is_empty() { return Ok(read.dropped); }
+        // Google does not read a list that it still keeps. That fits one whose last reading nobody knows, and one left
+        // unread twice: a message must not wait for ever.
+        let mut inner = state.lock().unwrap();
+        for i in read.unread {
+            if unread.contains(&i) || !inner.tools_read_known(i) { inner.tools_read(i, TOOLS_SETTLE); } else { unread.push(i); }
         }
-        append_hollow_log(&format!("tools {} {said} after_ms={}", stale.iter().map(|i| format!("e{}", i + 1)).collect::<Vec<_>>().join(","), asked.elapsed().as_millis()));
     }
     let last = state.lock().unwrap().tools_last_read();
     if let Some(left) = last.and_then(|age| TOOLS_SETTLE.checked_sub(age)) { tokio::time::sleep(left).await; }
-    Ok(())
+    Ok(vec![])
+}
+
+/// Gemini names another app for the entry than the one its calls came through. If our server sees Google read the tools
+/// through it, it is ours all the same. Otherwise Progravity on another computer has linked itself in our place, and
+/// the message would reach that one. Nothing is linked again by itself: both would take it from each other in turn.
+pub async fn check_connector(app: &AppHandle, entry: usize, pair: &[String; 2], model: (&str, u32, u32)) -> Result<(), String> {
+    let state = app.state::<crate::server::Shared>().inner().clone();
+    let Some(read) = read_tools(app, &state, &[entry], vec![pair.clone()], model).await else { return Ok(()) };
+    if !read.dropped.is_empty() { return Ok(()); }
+    if read.unread.is_empty() { state.lock().unwrap().own_connector(entry, &pair[0]); return Ok(()); }
+    append_hollow_log(&format!("link e{} elsewhere", entry + 1));
+    state.lock().unwrap().live[entry].elsewhere = true;
+    let _ = tauri::Emitter::emit(app, "relay-info", crate::relay::current(app));
+    Err("Progravity on another computer uses this Google account now, so Gemini’s tools lead there. To use it here, press Link again in Progravity’s Settings, Connection. That disconnects the other one.".into())
+}
+
+/// Entries whose list Google did not read: away meanwhile, or connected all the time.
+struct Unread { dropped: Vec<usize>, unread: Vec<usize> }
+
+/// One empty request that has Google read the lists of `stale`. None when Google did not take it.
+async fn read_tools(
+    app: &AppHandle, state: &crate::server::Shared, stale: &[usize], named: Vec<[String; 2]>, (hex, mode, think): (&str, u32, u32),
+) -> Option<Unread> {
+    let dropped = std::sync::Mutex::new(Vec::new());
+    let id = format!("w{}", next_stream_id());
+    let asked = Instant::now();
+    let ask = run_step_with_refresh(app, "warm_tools", json!({ "id": id, "modelHexId": hex, "mode": mode, "think": think,
+        "toolMentions": named, "holdMs": TOOLS_READ_WITHIN.as_millis() as u64 }));
+    let left = || {
+        let state = state.lock().unwrap();
+        let mut dropped = dropped.lock().unwrap();
+        let unread: Vec<usize> = stale.iter().copied().filter(|&i| !state.tools_read_within(i, asked.elapsed())).collect();
+        for &i in &unread { if !state.connected(i) && !dropped.contains(&i) { dropped.push(i); } }
+        unread
+    };
+    let read = async { while !left().is_empty() { tokio::time::sleep(Duration::from_millis(50)).await; } };
+    let (said, taken) = tokio::select! {
+        biased;
+        () = read => ("read".to_owned(), true),
+        res = ask => match res {
+            Ok(v) if v["ok"] == true => (format!("unread status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-")), true),
+            Ok(v) => (format!("failed status_{} {}", v["status"], v["stage"].as_str().unwrap_or("-")), false),
+            Err(_) => ("no_answer".into(), false),
+        },
+    };
+    close_stream(app, &id).await;
+    let mut unread = left();
+    let mut dropped = std::mem::take(&mut *dropped.lock().unwrap());
+    dropped.retain(|i| unread.contains(i));
+    unread.retain(|i| !dropped.contains(i));
+    let names = |entries: &[usize]| entries.iter().map(|i| format!("e{}", i + 1)).collect::<Vec<_>>().join(",");
+    let away = if dropped.is_empty() { String::new() } else { format!(" dropped={}", names(&dropped)) };
+    append_hollow_log(&format!("tools {} {said}{away} after_ms={}", names(stale), asked.elapsed().as_millis()));
+    (taken || !dropped.is_empty()).then_some(Unread { dropped, unread })
 }
 
 pub(crate) async fn run_stream(
@@ -2187,7 +2270,10 @@ pub(crate) async fn run_stream(
     let idle_limit = Duration::from_secs(req.timeout_secs.unwrap_or(180).clamp(15, 600));
     let first_limit = req.first_secs.filter(|_| req.parent_response_id.is_none())
         .map_or(idle_limit, |s| Duration::from_secs(s.clamp(15, 600)).min(idle_limit));
-    let mut content_deadline = tokio::time::Instant::now() + first_limit;
+    let begun = tokio::time::Instant::now();
+    let mut content_deadline = begun + first_limit;
+    let quiet_limit = req.quiet_secs.map(Duration::from_secs).filter(|q| *q < first_limit);
+    let mut thinks = false;
     let mut saw_content = false;
     let mut first_content_ms: Option<u64> = None;
     let mut total_bytes: usize = 0;
@@ -2277,7 +2363,7 @@ pub(crate) async fn run_stream(
                 }
                 break Err(if saw_content {
                     format!("Gemini wrote nothing more for {} minutes, so this reply is incomplete. Check its steps, then press Continue.", idle_limit.as_secs().div_ceil(60))
-                } else { no_content_reason(first_limit) });
+                } else { no_content_reason(begun.elapsed()) });
             }
         };
         let drained = match drain_result {
@@ -2300,6 +2386,7 @@ pub(crate) async fn run_stream(
             if !chunk.is_empty() {
                 total_bytes += chunk.len();
                 if chunks.len() < 12 { chunks.push(format!("{}:{}", started.elapsed().as_millis(), chunk.len())); }
+                let mut data = false;
                 if let Err(e) = parser.feed(chunk.as_bytes(), |ev| match ev {
                     WebChannelEvent::Ack => {}
                     WebChannelEvent::Unrecognised => {
@@ -2316,6 +2403,8 @@ pub(crate) async fn run_stream(
                         ended = true;
                     }
                     WebChannelEvent::Content(frame) => {
+                        data = true;
+                        thinks |= frame.thoughts.as_ref().is_some_and(|s| !s.trim().is_empty());
                         if frame.unrecognised {
                             unrecognised += 1;
                             note_why(&mut unrecognised_why);
@@ -2454,6 +2543,16 @@ pub(crate) async fn run_stream(
                     page_error = Some(code.into());
                     ended = true;
                 }
+                if data && !saw_content {
+                    // Once the model thinks, the reply is on its way, and only the length of a pause counts. Frames
+                    // about the reply alone stay under half a kilobyte.
+                    thinks |= chunk.len() > 1000;
+                    if thinks {
+                        content_deadline = begun + idle_limit;
+                    } else if let Some(quiet) = quiet_limit.filter(|_| reply_id.is_some()) {
+                        content_deadline = (begun + first_limit).min(tokio::time::Instant::now() + quiet);
+                    }
+                }
             }
         }
         // From here on Google writes it, until its end or an error of its own. One that waits for the answer to a
@@ -2590,8 +2689,9 @@ fn uncertain_send(started: Instant) -> HollowTurnResult {
 /// How `no_content_reason` starts, for the log and for a better reason that replaces it.
 const NO_CONTENT: &str = "Gemini did not answer within ";
 
-fn no_content_reason(limit: Duration) -> String {
-    format!("{NO_CONTENT}{} minutes. Press Try again.", limit.as_secs().div_ceil(60))
+fn no_content_reason(waited: Duration) -> String {
+    let waited = match waited.as_secs() { s @ 0..120 => format!("{s} seconds"), s => format!("{} minutes", s.div_ceil(60)) };
+    format!("{NO_CONTENT}{waited}. Press Try again.")
 }
 
 /// The same after the last of `times` tries (chat.rs `AGAIN`).

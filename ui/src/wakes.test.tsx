@@ -3,8 +3,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { announcement, askView, recallSent, spokenOf, stepArg, type Spoken } from './logic';
 import { harnessTask } from './harness';
-import type { GoalRun } from './goal';
-import type { Chat, Message, Wakes } from './tauri';
+import type { Message, Wakes } from './tauri';
 import { button, click, forget, renderApp, settle } from './testing/dom';
 
 let unmount: (() => void) | null = null;
@@ -51,8 +50,8 @@ describe('background work in the chat', () => {
 
   it('behind a paused queue says so, and offers what opens the queue instead of Continue', async () => {
     const { store } = await open('?s=chat&background');
-    const queue = store.useApp.getState().queue;
-    store.useApp.setState({ running: null, wakes: { c1: wakes({ pending: true, held: 'paused' }) }, queue: { items: [], ...queue, paused: 'The app restarted. Resume the queue when ready.' } });
+    const queue = store.useApp.getState().queue!;
+    store.useApp.setState({ running: null, wakes: { c1: wakes({ pending: true, held: 'paused' }) }, queue: { ...queue, paused: 'The app restarted. Resume the queue when ready.' } });
     await settle();
     expect(waits()!.textContent).toContain('The next background result waits, because the queue is paused. The app restarted.');
     expect([...waits()!.querySelectorAll('button')].map(b => b.textContent)).toEqual(['Continue']);
@@ -149,11 +148,27 @@ describe('a watch', () => {
   });
 });
 
+describe('a long task', () => {
+  it('shows the next look with its reason, and what could cut a long command short until it is closed', async () => {
+    const { emit } = await open('?s=chat&background');
+    expect(document.querySelector('[data-last-line]')!.textContent).toContain('transforming (412)');
+    await emit('command-update', { chat: 'c1', id: 15, kind: 'output', expires_at: null, stop_reason: null, last_line: 'transforming (600)' });
+    expect(document.querySelector('[data-last-line]')!.textContent).toBe('transforming (600)');
+    await emit('chat-wake', wakes({ pending: true, look: { at: Date.now() + 25 * 60_000, reason: 'The first result is written.' } }));
+    expect(document.querySelector('[data-looks-again]')!.textContent).toMatch(/^Gemini looks again (today|tomorrow) at \d\d:\d\d: The first result is written\.$/);
+    await emit('long-run-check', { chat: 'c1', text: 'What could cut it short.' });
+    const row = document.querySelector('[data-long-run]')!;
+    expect(row.textContent).toContain('What could cut it short.');
+    await click(row.querySelector('button'));
+    expect(document.querySelector('[data-long-run]')).toBeNull();
+  });
+});
+
 describe('a result that waits', () => {
   it('says why, and Continue lets Gemini go on', async () => {
     const { core, emit } = await open('?s=chat&background=row');
     expect(waits()!.getAttribute('role')).toBe('status');
-    expect(waits()!.textContent).toContain('Gemini went on by itself 5 times. Its next result waits for you.');
+    expect(waits()!.textContent).toContain('Gemini went on by itself 5 times without getting further. Its next result waits for you.');
     const went: unknown[] = [];
     core('chat_wake_go', a => { went.push(a); });
     await click(waits()!.querySelector('button'));
@@ -186,7 +201,7 @@ it('the setting is on by default and is saved', async () => {
   core('settings_set', a => { saved.push(a as never); });
   const toggle = document.querySelector('[aria-label="Continue by itself"]')!;
   expect(toggle.getAttribute('aria-checked')).toBe('true');
-  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('After 5 such replies in a row it waits for you.');
+  expect(document.querySelector('[data-region="settings-page"]')!.textContent).toContain('After 3 such replies in a row without a new step it waits for you.');
   await click(toggle);
   await settle();
   expect(saved.at(-1)!.settings.wakeChats).toBe(false);
@@ -227,76 +242,32 @@ describe('a reply that the usage limit cut off', () => {
   });
 });
 
-describe('a goal whose reply left work in the background', () => {
-  const goal: GoalRun = { id: 'g', chat: 'c1', project: 'p1', objective: 'Make the build pass', maxTurns: 5, requiredCheck: null, perm: 'ask', status: 'active', turnsUsed: 1,
-    activeTurn: 7, expectedReplyId: 'r7', startedAt: 1, updatedAt: 1, pauseReason: null, completionSummary: null, history: [] };
-  const reply = (id: string, s: string): Message => ({ id, role: 'gemini', done: 2, blocks: s.split('\n').map(line => ({ t: 'p' as const, c: [{ s: line }] })), receipt: { mode: 'ask', input_sha256: 'x', delivery: 'confirmed', attempts: [] } as never });
-  const setUp = async () => {
-    const r = await open('?s=chat');
-    const chat: { messages: Message[]; wakes: Wakes } = { messages: [reply('r7', 'The build runs.\nGOAL_CONTINUE: read its result')], wakes: wakes({ pending: true }) };
-    const sent: { text: string; afterAgents?: boolean }[] = [];
-    r.core('chat_get', () => ({ id: 'c1', project: 'p1', title: 't', updated: 1, ...chat }) as Chat);
-    r.core('chat_send', a => { sent.push(a as never); return { chat: 'c1', turn: 9, reply: 'r9' }; });
-    r.store.useApp.setState({ goals: { c1: goal }, running: 'c1', turn: 7, live: { blocks: [], status: '', tools: [], segments: null, started: 1, heard: 1 } });
-    await r.emit('chat', { chat: 'c1', turn: 7, done: true });
-    await settle(50);
-    return { ...r, chat, sent, now: () => r.store.useApp.getState().goals.c1 };
-  };
+describe('the goal of a chat', () => {
+  const bar = () => document.querySelector('[aria-label="Goal status"]')!;
 
-  it('waits, takes the reply the work starts as its next turn, then goes on', async () => {
-    const { emit, chat, sent, now } = await setUp();
-    expect(sent).toEqual([]);
-    expect(now()).toMatchObject({ status: 'active', turnsUsed: 1, activeTurn: null });
-    expect(document.querySelector('[aria-label="Goal status"]')!.textContent).toContain('Goes on when the background work ends.');
-    await emit('chat-started', { chat: 'c1', turn: 8, reply: 'r8', id: 'w', text: 'x', permission: 'ask', wake: true });
-    expect(now()).toMatchObject({ turnsUsed: 2, activeTurn: 8, expectedReplyId: 'r8', waitingPrompt: null });
-    chat.messages = [...chat.messages, reply('r8', 'One error is left.\nGOAL_CONTINUE: fix it')];
-    chat.wakes = wakes();
-    await emit('chat', { chat: 'c1', turn: 8, done: true });
-    await settle(50);
-    expect(sent).toHaveLength(1);
-    expect(sent[0].text).toContain('Goal mode (turn 3 of 5)');
-    expect(sent[0].text).toContain('fix it');
-    expect(sent[0].afterAgents).toBe(true);
-    expect(now()).toMatchObject({ turnsUsed: 3, activeTurn: 9 });
+  it('says how it stands, what waits, and what each reply said', async () => {
+    const { store, emit } = await open('?s=chat&goal');
+    expect(bar().textContent).toContain('Reply 3 of 5');
+    expect(bar().textContent).toContain('Must pass test.');
+    await click(button('Details'));
+    expect(bar().querySelectorAll('li')).toHaveLength(2);
+    const goal = store.useApp.getState().goals.c1;
+    await emit('goal', { chat: 'c1', goal: { ...goal, state: 'paused', why: 'You stopped it.' } });
+    expect(bar().textContent).toContain('Goal paused');
+    expect(bar().textContent).toContain('You stopped it.');
+    expect(button('Continue')).toBeTruthy();
+    await emit('goal', { chat: 'c1', goal: { ...goal, state: 'met', why: 'The check test passed.' } });
+    expect(bar().textContent).toContain('Goal met');
+    await emit('goal', { chat: 'c1', goal: null });
+    expect(bar()).toBeNull();
   });
 
-  it('goes on after the usage limit as the same turn, and pauses when the user does not want that', async () => {
-    const { store, emit, core } = await open('?s=chat&limit');
-    const cut = store.useApp.getState().messages.at(-1)!;
-    const chat = { id: 'c1', project: 'p1', title: 't', updated: 1, messages: [{ ...cut, id: 'r7' }], input: store.useApp.getState().input, wakes: wakes({ pending: true, limit: true }) };
-    core('chat_get', () => chat as never);
-    store.useApp.setState({ goals: { c1: goal }, running: 'c1', turn: 7, live: { blocks: [], status: '', tools: [], segments: null, started: 1, heard: 1 } });
-    await emit('chat', { chat: 'c1', turn: 7, done: true });
-    await settle(50);
-    const now = () => store.useApp.getState().goals.c1;
-    expect(now()).toMatchObject({ status: 'active', turnsUsed: 0, activeTurn: null });
-    expect(document.querySelector('[aria-label="Goal status"]')!.textContent).toContain('Goes on when the usage limit has reset.');
-    await emit('chat-started', { chat: 'c1', turn: 8, reply: 'r8', id: 'z1', text: 'x', permission: 'ask', wake: true });
-    expect(now()).toMatchObject({ turnsUsed: 1, activeTurn: 8, expectedReplyId: 'r8' });
-    store.useApp.setState({ goals: { c1: { ...goal, waitingPrompt: 'Go on' } } });
-    store.cancelAfterLimit();
-    expect(now().status).toBe('paused');
-  });
-
-  it('sends its step once nothing can start a reply any more', async () => {
-    const { emit, chat, sent, now } = await setUp();
-    chat.wakes = wakes();
-    await emit('chat-wake', wakes());
-    await settle(50);
-    expect(sent).toHaveLength(1);
-    expect(sent[0].text).toContain('read its result');
-    expect(now()).toMatchObject({ turnsUsed: 2, activeTurn: 9, waitingPrompt: null });
-  });
-
-  it('sends nothing after Pause', async () => {
-    const { store, emit, chat, sent, now } = await setUp();
-    store.pauseGoal('c1');
-    chat.wakes = wakes();
-    await emit('chat-wake', wakes());
-    await emit('chat-started', { chat: 'c1', turn: 8, reply: 'r8', id: 'w', text: 'x', permission: 'ask', wake: true });
-    await settle(50);
-    expect(sent).toEqual([]);
-    expect(now()).toMatchObject({ status: 'paused', turnsUsed: 1, activeTurn: null });
+  it('asks the core for every change', async () => {
+    const { core } = await open('?s=chat&goal=spent');
+    const asked: unknown[] = [];
+    core('goal_change', a => { asked.push(a); });
+    await click(button('3 more replies'));
+    await click(button('Dismiss goal'));
+    expect(asked).toEqual([{ chat: 'c1', to: 'more' }, { chat: 'c1', to: 'drop' }]);
   });
 });

@@ -49,7 +49,11 @@ pub(crate) async fn bring(chat: &str, reply: &str, project: &str, home: Option<&
                     let _git = crate::git::wait_for_mutation().await;
                     crate::checks::invalidate_workspace(project, own.as_deref())?;
                     match write(chat, reply, folder.clone(), Some(Path::new(&copy.path)), changes).await {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            if let Some(allowed) = store::project(project).and_then(|p| p.type_errors) {
+                                crate::type_errors::returned(owner, &folder, &files, allowed);
+                            }
+                        }
                         Err(Failed::Moved) if tries < 3 => { tries += 1; continue; }
                         Err(Failed::Moved) => return Err("The project's files changed again and again while the app wrote.".into()),
                         Err(Failed::Not(e)) => return Err(e),
@@ -85,7 +89,8 @@ fn hold(root: &Path, ignores: &crate::agent_files::ProjectIgnores, change: Chang
     if !may_write(&change.path) { return Err(format!("{} is a file that only the user changes.", change.path).into()); }
     let file = resolve_at(root, rel, true)?;
     ignores.check(&file, false)?;
-    if change.old.iter().chain(&change.new).any(|bytes| bytes.len() > MAX_UNDO_BYTES) {
+    let limit = if REPLY.try_with(|_| ()).is_ok() { MAX_UNDO_BYTES } else { 20 * 1024 * 1024 };
+    if change.old.iter().chain(&change.new).any(|bytes| bytes.len() > limit) {
         return Err(format!("{} exceeds the 16 MB Undo limit. Its changes remain in the copy.", change.path).into());
     }
     let mut options = std::fs::File::options();
@@ -162,6 +167,17 @@ async fn write(chat: &str, reply: &str, root: PathBuf, forget_copy: Option<&Path
     check_workspace_root(&root)?;
     let forget = forget_copy.map(|p| (chat.to_owned(), p.to_path_buf()));
     OWNER.scope(chat.into(), REPLY.scope(reply.into(), ROOT.scope(root.clone(), async move { all(&root, forget.as_ref(), changes) }))).await
+}
+
+pub(crate) async fn restore(chat: &str, root: &Path, changes: Vec<Change>) -> Result<(),String> {
+    let _files = FILES.lock().await;
+    check_workspace_root(root)?;
+    OWNER.scope(chat.into(), ROOT.scope(root.to_owned(), async {
+        all(root,None,changes).map_err(|error| match error {
+            Failed::Moved => "Files changed after the preview. Preview again.".into(),
+            Failed::Not(reason) => reason,
+        })
+    })).await
 }
 
 fn all(root: &Path, forget_copy: Option<&(String, PathBuf)>, mut changes: Vec<Change>) -> Result<(), Failed> {

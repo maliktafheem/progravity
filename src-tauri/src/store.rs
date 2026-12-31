@@ -54,6 +54,7 @@ struct Files {
     listed: bool,
     /// A file that could not be written a moment ago, and again now, is not tried with every save.
     try_late: Option<Instant>,
+    logs: std::collections::HashMap<String, std::sync::Arc<StepLog>>,
 }
 
 /// Chats with their messages that stay in memory: those used last, and none that was not used for a while.
@@ -87,8 +88,8 @@ impl Data {
 
     fn has_queue(&self) -> bool { self.rows.iter().any(|r| r.input.has_queue()) }
 
-    /// A message somewhere waits for the user to say whether it reached Gemini.
-    fn uncertain(&self) -> bool { self.rows.iter().any(|r| r.unresolved.is_some()) }
+    /// A message in this chat waits for the user to say whether it reached Gemini.
+    fn uncertain(&self, id: &str) -> bool { self.row(id).is_some_and(|r| r.unresolved.is_some()) }
 
     /// Make this the chat in memory, with its row. It is not saved by that. Returns the one it replaces.
     fn put(&mut self, chat: Chat) -> Option<Slot> {
@@ -197,7 +198,13 @@ impl Data {
 
     fn save_one(&mut self, history: &Path, id: &str) -> Result<(), String> {
         let Some(slot) = self.held.get_mut(id).filter(|s| s.unsaved) else { return Ok(()) };
+        let log = self.files.as_ref().and_then(|f| f.logs.get(id)).cloned();
+        let _writing = log.as_ref().map(|l| l.writer.lock().unwrap());
         let stamp = files::save(history, &slot.chat, &self.projects)?;
+        if let Some(log) = &log {
+            log.pending.lock().unwrap().clear();
+            self.files.as_mut().unwrap().logs.remove(id);
+        }
         slot.unsaved = false;
         if let Some(row) = self.rows.iter_mut().find(|r| r.id == id) { (row.stamp, row.here) = (Some(stamp), true); }
         self.index_later();
@@ -360,9 +367,13 @@ mod tend {
 pub(crate) fn close() {
     let mut g = DATA.lock().unwrap();
     let Some((path, data)) = g.as_mut() else { return };
-    let unsaved = data.held.values().any(|s| s.unsaved);
-    if let Some(files) = &mut data.files { files.try_late = None; }
-    if unsaved { let _ = data.save(path, &[]); }
+    if let Some(files) = &mut data.files {
+        files.try_late = None;
+        for id in files.logs.keys() {
+            if let Some(slot) = data.held.get_mut(id) { slot.unsaved = true; }
+        }
+    }
+    if data.held.values().any(|s| s.unsaved) { let _ = data.save(path, &[]); }
     if data.files.as_ref().is_some_and(|f| f.index_due.is_some()) { tend::index_now(path, data); }
 }
 
@@ -374,6 +385,7 @@ pub(crate) fn word_or<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(d: 
 }
 
 // The user's own title is the one Gemini never replaces.
+fn saved_aim<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<crate::chat::goal::Goal>, D::Error> { word_or(d, None) }
 fn saved_title_source<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TitleSource, D::Error> { word_or(d, TitleSource::User) }
 pub(crate) fn saved_detached<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Detached>, D::Error> { word_or(d, Some(Detached::Bin)) }
 // None is an ordinary fork.
@@ -407,7 +419,7 @@ pub fn load(path: PathBuf) -> Result<(), String> {
             Err(why) => { stay_with_whole(&path, data, &why) }
         }
     };
-    data.queue_pause = data.has_queue().then(|| "The app restarted. Press Continue to send what waits.".into());
+    data.queue_pause = data.has_queue().then(|| crate::chat::interaction::RESTARTED.into());
     ensure_plain(&mut data, &root);
     if data.files.is_some() && data.held.values().any(|s| s.unsaved) { let _ = data.save(&path, &[]); }
     *DATA.lock().unwrap() = Some((path, data));
@@ -665,6 +677,8 @@ pub fn save_chats() -> Result<(), String> {
 
 
 pub fn now() -> u64 {
+    #[cfg(test)]
+    if let Some(ms) = crate::gemini::sim::virtual_now() { return ms; }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
@@ -1179,6 +1193,7 @@ fn checked_worktree_path(data_dir: &Path, chat: &Row, worktree: &ChatWorktree) -
     }
     let checkout = if worktree.is_copy() { crate::git::copies::root(data_dir, &chat.project, worktree) }
         else { crate::git::managed_worktree_root(data_dir, &chat.project, &chat.id, worktree) }.ok()?;
+    if !crate::tools::entry_metadata(&checkout.join(".git")).is_ok_and(|m| m.is_file()) { return None; }
     let rel = root.strip_prefix(&checkout).ok()?;
     let resolved = crate::tools::resolve_at(&checkout, rel, false).ok()?;
     (resolved == root && resolved.is_dir()).then_some(())
@@ -1211,15 +1226,25 @@ pub fn pause_queue(reason: &str) -> Result<(), String> {
     if data.files.is_some() { Ok(()) } else { data.save(path, &[]) }
 }
 
+/// The app ended by itself, so what waited in these chats goes on. Every other chat that waits keeps its own pause.
+pub(crate) fn lift_restart_pause(chats: &[&str]) {
+    if let Some((_, data)) = DATA.lock().unwrap().as_mut() { data.queue_pause.take_if(|why| why == crate::chat::interaction::RESTARTED); }
+    for id in chats {
+        let lifted = update_chat_memory(id, |c| { if c.input.paused() == Some(crate::chat::interaction::RESTARTED) { c.input.resume(); } Ok(()) });
+        if let Err(e) = lifted { crate::log::add(format!("queue: a chat stays paused after the start ({e})")); }
+    }
+}
+
 pub fn resume_queue(chat: Option<&str>) -> Result<(), String> {
     let targets: Vec<String> = match chat {
         Some(id) => vec![id.to_owned()],
-        None => inspect_chats(|chats, _| chats.iter().filter(|c| c.input.paused().is_some()).map(|c| c.id.clone()).collect()),
+        // One with a message that may have arrived waits until the user settles that.
+        None => inspect_chats(|chats, _| chats.iter().filter(|c| c.input.paused().is_some() && c.unresolved.is_none()).map(|c| c.id.clone()).collect()),
     };
     let mut g = ready(&targets.iter().map(String::as_str).collect::<Vec<_>>())?;
     let (path, data) = g.as_mut().expect("store not loaded");
     if chat.is_some_and(|id| data.row(id).is_none()) { return Err(NO_CHAT.into()); }
-    if data.uncertain() {
+    if chat.is_some_and(|id| data.uncertain(id)) {
         return Err("Settle the uncertain delivery before resuming the queue.".into());
     }
     let pause = if chat.is_none() { data.queue_pause.take() } else { None };
@@ -1240,8 +1265,8 @@ pub fn resume_queue(chat: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn has_uncertain_delivery() -> bool {
-    DATA.lock().unwrap().as_ref().is_some_and(|(_, d)| d.uncertain())
+pub fn has_uncertain_delivery(chat: &str) -> bool {
+    DATA.lock().unwrap().as_ref().is_some_and(|(_, d)| d.uncertain(chat))
 }
 
 /// Save the user's message and its reply together before sending. After a failed save nothing has changed.
@@ -1249,13 +1274,13 @@ pub fn has_uncertain_delivery() -> bool {
 /// now). `parent`: the chat that started a new subagent chat.
 #[cfg(test)]
 pub fn start_turn(chat: Option<&str>, active: &[String], parent: Option<&str>, project: &str, title: &str, messages: [Message; 2], queued: Option<&str>) -> Result<String, String> {
-    start_turn_for_account(chat, active, parent, project, title, messages, (queued, crate::accounts::DEFAULT))
+    start_turn_for_account(chat, active, parent, project, title, messages, (queued, crate::accounts::DEFAULT, None))
 }
 
-pub fn start_turn_for_account(chat: Option<&str>, _active: &[String], parent: Option<&str>, project: &str, title: &str, mut messages: [Message; 2], (queued, account): (Option<&str>, &str)) -> Result<String, String> {
+pub fn start_turn_for_account(chat: Option<&str>, _active: &[String], parent: Option<&str>, project: &str, title: &str, mut messages: [Message; 2], (queued, account, choice): (Option<&str>, &str, Option<&Value>)) -> Result<String, String> {
     let mut g = ready(chat.as_slice())?;
     let (path, data) = g.as_mut().expect("store not loaded");
-    if queued.is_some() && data.uncertain() {
+    if queued.is_some() && chat.is_some_and(|id| data.uncertain(id)) {
         return Err("Settle the uncertain delivery before resuming the queue.".into());
     }
     let mut next = prepare_chat(data, chat, parent, project, title, account)?;
@@ -1272,10 +1297,7 @@ pub fn start_turn_for_account(chat: Option<&str>, _active: &[String], parent: Op
     if messages[0].handoff.is_some() {
         next.compact_snapshot = None;
         next.snapshot_attempted = None;
-        next.hollow_token = None;
-        next.hollow_reply_id = None;
-        next.hollow_turn_index = 0;
-        next.turn_choice = None;
+        next.starts_over();
         if next.detached.take().is_some() {
             next.compact_notes = None;
             next.fork_preamble = None;
@@ -1307,6 +1329,8 @@ pub fn start_turn_for_account(chat: Option<&str>, _active: &[String], parent: Op
         next.tokens_trimmed = 0;
         next.tokens_trimmed_estimated = false;
     }
+    // What goes on by itself later uses it, also when this reply is stopped.
+    next.turn_choice = choice.cloned();
     next.updated = changed(next.updated);
     for msg in &mut messages { msg.time.get_or_insert(next.updated); }
     next.messages.extend(messages);
@@ -1316,6 +1340,14 @@ pub fn start_turn_for_account(chat: Option<&str>, _active: &[String], parent: Op
 
 fn trim_messages(path: &Path, next: &mut Chat) -> Result<(), String> {
     let mut over = next.messages.len().saturating_sub(MAX_MESSAGES);
+    let mut bytes = 0;
+    for (i, message) in next.messages.iter().enumerate().rev() {
+        bytes += serde_json::to_vec(message).map_err(|e| e.to_string())?.len();
+        if bytes > 2 * 1024 * 1024 - 16384 && next.messages.len() - i > 20 {
+            over = over.max(i + 1);
+            break;
+        }
+    }
     if over > 0 && next.messages.get(over).is_some_and(|m| m.role == "gemini")
         && next.messages[over - 1].role == "user"
     {
@@ -1374,11 +1406,11 @@ fn prepare_chat(data: &Data, chat: Option<&str>, parent: Option<&str>, project: 
         if !data.rows.iter().any(|r| r.id.eq_ignore_ascii_case(&id)) && !crate::chat::bin::holds(&id) { break id; }
     });
     Ok(Chat {
-        id: fresh, project: project.into(), title: title.into(), title_source: TitleSource::Prompt,
+        app: None, id: fresh, project: project.into(), title: title.into(), title_source: TitleSource::Prompt,
         pinned: false, archived: false, project_context_pending: false, prompt_version: 0, main_told: None, context_told: None, style: if parent.is_none() { crate::api::settings().answer_style } else { None }, parent: parent.map(str::to_string), harness_run: None, worktree: None,
         url: None, stopped_url: None, hollow_token: None, hollow_reply_id: None, hollow_turn_index: 0, turn_choice: None, permission: None, updated: now(), last_seen_at: None, reply_finished_at: None, messages: vec![], pending_bangs: vec![], agent_context: vec![], input: Default::default(), background: vec![], previous_urls: vec![], notebook: None,
         account_id: account.into(), compact_notes: None, fork_preamble: None, fork_reason: None, fork_from_url: None, fork_tokens: 0, compact_snapshot: None, snapshot_attempted: None, last_page: None, recall_archived: 0,
-        goal: None, tokens_trimmed: 0, tokens_trimmed_estimated: false, interrupted: None, kept_paused: None, detached: None,
+        goal: None, tokens_trimmed: 0, tokens_trimmed_estimated: false, aim: None, interrupted: None, kept_paused: None, detached: None,
     })
 }
 
@@ -1407,7 +1439,14 @@ pub(crate) fn saved_for_test(path: &Path) -> Value {
     let read = |path: &Path| serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap();
     if !history.is_dir() { return read(path); }
     let chats: Vec<Value> = inspect_chats(|chats, _| chats.iter().map(|c| c.id.clone()).collect::<Vec<_>>()).iter()
-        .map(|id| read(&files::file(&history, id))["chat"].take()).collect();
+        .map(|id| {
+            let path = files::file(&history, id);
+            let value = read(&path)["chat"].take();
+            if !path.with_extension("running.jsonl").exists() { return value; }
+            let mut chat: Chat = serde_json::from_value(value).unwrap();
+            files::replay(&path, &mut chat).unwrap();
+            serde_json::to_value(chat).unwrap()
+        }).collect();
     serde_json::json!({ "projects": read(&history.join("projects.json"))["projects"], "chats": chats })
 }
 
@@ -1806,14 +1845,23 @@ impl Chat {
         Ok(())
     }
 
+    /// The app goes on with the cut-off reply by itself: no card asks about it.
+    pub(crate) fn goes_on_again(&mut self) { self.interrupted = None; }
+
+    /// The next message goes into a new conversation of Gemini's, which has nothing of the one before.
+    pub(crate) fn starts_over(&mut self) {
+        self.hollow_token = None;
+        self.hollow_reply_id = None;
+        self.hollow_turn_index = 0;
+        self.agent_context.clear();
+    }
+
     /// Go on without the Gemini conversations it had: the next message starts a new one with a summary.
     pub(crate) fn leave_gemini(&mut self, why: Detached) {
         self.url = None;
         self.previous_urls.clear();
         self.notebook = None;
-        self.hollow_token = None;
-        self.hollow_reply_id = None;
-        self.hollow_turn_index = 0;
+        self.starts_over();
         self.turn_choice = None;
         self.compact_snapshot = None;
         self.snapshot_attempted = None;
@@ -1921,20 +1969,111 @@ pub fn add_tool(chat: &str, msg: &str, ev: Value, tokens: u64) -> Result<(), Str
     add_step(chat, msg, ev, tokens, None)
 }
 
-/// Save a tool event with its reply, what the call and its result added to the conversation, and the
-/// reply's text so far: a quit or a crash then keeps both (`Message::keep_text`).
-pub fn add_step(chat: &str, msg: &str, ev: Value, tokens: u64, text: Option<(Value, Option<Value>)>) -> Result<(), String> {
-    update_chat(chat, |c| {
-        let m = c.reply(msg)?;
-        // The reply already ended: its work fold lists the steps, so a late one joins it.
+#[derive(Clone, Serialize, Deserialize)]
+struct Step {
+    reply: String,
+    index: usize,
+    updated: u64,
+    event: Value,
+    tokens: u64,
+    text: Option<(Value, Option<Value>)>,
+}
+
+impl Step {
+    fn apply(self, m: &mut Message) {
         if let Some(work) = m.segments.as_mut().and_then(|s| s["work"].as_array_mut()) {
             work.push(serde_json::json!({ "tool": m.tools.len() }));
         }
-        m.tools.push(ev);
-        m.add_tokens(tokens);
-        if let Some(text) = text { m.keep_text(text); }
-        Ok(())
-    })
+        m.tools.push(self.event);
+        m.add_tokens(self.tokens);
+        if let Some(text) = self.text { m.keep_text(text); }
+    }
+}
+
+// Queue in trace order while the reply is locked. Only this chat waits for its disk flush.
+#[derive(Default)]
+struct StepLog {
+    pending: Mutex<Vec<Step>>,
+    writer: Mutex<()>,
+}
+
+pub(crate) struct Flush { chat: String, path: PathBuf, log: std::sync::Arc<StepLog> }
+
+impl Flush {
+    fn write(&self) -> io::Result<()> {
+        let _writer = self.log.writer.lock().unwrap();
+        let mut pending = std::mem::take(&mut *self.log.pending.lock().unwrap());
+        if pending.is_empty() { return Ok(()); }
+        self.append(&pending).inspect_err(|_| {
+            let mut queue = self.log.pending.lock().unwrap();
+            pending.append(&mut queue);
+            *queue = pending;
+        })
+    }
+
+    fn append(&self, pending: &[Step]) -> io::Result<()> {
+        use std::io::Write;
+        let path = self.path.parent().unwrap().canonicalize()?.join(self.path.file_name().unwrap());
+        let path = &path;
+        let mut file = while_held(|| {
+            match std::fs::File::create_new(path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists =>
+                    crate::tools::open_verified(path, std::fs::File::options().read(true).append(true)),
+                result => result,
+            }
+        })?;
+        let before = file.metadata()?.len();
+        let mut bytes = Vec::new();
+        for step in pending {
+            serde_json::to_writer(&mut bytes, step)?;
+            bytes.push(b'\n');
+        }
+        file.write_all(&bytes).and_then(|()| file.sync_all()).inspect_err(|_| { let _ = file.set_len(before); })
+    }
+
+    pub(crate) fn finish(self) -> Result<(), String> {
+        self.write().map_err(|e| {
+            if let Some((_, data)) = DATA.lock().unwrap().as_mut() {
+                if let Some(slot) = data.held.get_mut(&self.chat) { slot.unsaved = true; }
+            }
+            let error = save_error("The running reply", e);
+            report_error(&error);
+            error
+        })
+    }
+}
+
+pub(crate) fn prepare_step(chat: &str, msg: &str, ev: Value, tokens: u64, text: Option<(Value, Option<Value>)>) -> Result<Option<Flush>, String> {
+    let mut g = ready(&[chat])?;
+    let (path, data) = g.as_mut().ok_or(NO_CHAT)?;
+    let slot = data.held.get_mut(chat).ok_or(NO_CHAT)?;
+    let updated = changed(slot.chat.updated);
+    let m = slot.chat.reply(msg)?;
+    let step = Step { reply: msg.into(), index: m.tools.len(), updated, event: ev, tokens, text };
+    if m.done.is_some() || slot.unsaved || data.files.is_none() || step.event["name"] == "deep_research" {
+        step.apply(m);
+        slot.chat.updated = updated;
+        let chat_data = data.held.remove(chat).unwrap().chat;
+        data.put(chat_data);
+        data.save(path, &[chat])?;
+        return Ok(None);
+    }
+    let log = data.files.as_mut().unwrap().logs.entry(chat.into()).or_default().clone();
+    log.pending.lock().unwrap().push(step.clone());
+    step.apply(m);
+    slot.chat.updated = updated;
+    slot.used = Instant::now();
+    let row = data.rows.iter_mut().find(|r| r.id == chat).ok_or(NO_CHAT)?;
+    row.updated = updated;
+    row.busy = true;
+    row.open = true;
+    let file = files::file(&files::folder(path.parent().ok_or(NO_FOLDER)?), chat);
+    Ok(Some(Flush { chat: chat.into(), path: file.with_extension("running.jsonl"), log }))
+}
+
+pub fn add_step(chat: &str, msg: &str, ev: Value, tokens: u64, text: Option<(Value, Option<Value>)>) -> Result<(), String> {
+    if let Some(flush) = prepare_step(chat, msg, ev, tokens, text)? { flush.finish()?; }
+    Ok(())
 }
 
 /// Change the saved tool event of reply `msg` that `find` picks, and return it as saved. The chat's

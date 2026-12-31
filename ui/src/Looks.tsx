@@ -54,7 +54,11 @@ function load(image: string) {
       if (type === 'video/mp4') videos.add(image);
       if (type === 'audio/mpeg') tracks.add(image);
       return URL.createObjectURL(new Blob([b], { type }));
-    }, () => null);
+    }, () => {
+      // Only this try failed: the next time it is shown, it is read again.
+      if (urls.get(image) === url) urls.delete(image);
+      return null;
+    });
     urls.set(image, url);
   }
   return url;

@@ -311,11 +311,30 @@ fn clear_cache_contents(directory: &Path) -> Result<(), &'static str> {
     Ok(())
 }
 
+// The installer renames running clients. Windows lets us remove the old image after
+// the last client closes, which can be later than the first restart after an update.
+#[cfg(windows)]
+fn clear_old_clients(folder: &Path) {
+    let Ok(files) = fs::read_dir(folder) else { return };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let Some(id) = name.to_str().and_then(|s| s.strip_prefix("progravity-cli.old-ns"))
+            .and_then(|s| s.strip_suffix(".tmp.exe")) else { continue };
+        if id.len() == 5 && id.bytes().all(|c| c.is_ascii_alphanumeric()) && file.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
+}
+
 pub fn schedule_cleanup() {
     tauri::async_runtime::spawn(async {
         // A freshly relaunched app can start before the NSIS process releases its executable.
         tokio::time::sleep(Duration::from_secs(15)).await;
         let _ = tauri::async_runtime::spawn_blocking(|| {
+            #[cfg(windows)]
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(folder) = exe.parent().filter(|dir| dir.join("uninstall.exe").is_file()) { clear_old_clients(folder); }
+            }
             if let Ok(_cache) = INSTALLER_CACHE.try_lock() {
                 if cache_path().and_then(|path| clear_cache(&path)).is_err() {
                     crate::log::add("update: cache cleanup failed".into());
@@ -395,6 +414,22 @@ pub fn schedule(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn only_retired_cli_images_are_removed_after_their_last_user_leaves() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let retired = dir.path().join("progravity-cli.old-nsh1234.tmp.exe");
+        let other = dir.path().join("progravity-cli.old-backup.exe");
+        fs::write(&other, "").unwrap();
+        let locked = fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&retired).unwrap();
+        clear_old_clients(dir.path());
+        assert!(retired.exists());
+        drop(locked);
+        clear_old_clients(dir.path());
+        assert!(other.exists() && !retired.exists());
+    }
 
     #[test]
     fn check_starts_from_idle_or_failure_and_refuses_overlapping_work() {

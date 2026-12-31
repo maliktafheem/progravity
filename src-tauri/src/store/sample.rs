@@ -108,3 +108,32 @@ fn measure() {
     time("a third start", &mut || super::load(path.clone()).unwrap());
     if let Ok(index) = std::fs::metadata(dir.join("history/index.json")) { println!("index {:.0} KB", index.len() as f64 / 1e3); }
 }
+
+#[test]
+#[ignore = "disk timing"]
+fn measure_step_cost() {
+    let _store = super::TEST_STORE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for weight in [850, 12100, 37000, 155000] {
+        let own = crate::test_dir::test_dir();
+        let path = own.path().join("chats.json");
+        let mut data = history(1, 200, weight);
+        let reply = &mut data["chats"][0]["messages"][199];
+        reply.as_object_mut().unwrap().remove("done");
+        let msg = reply["id"].as_str().unwrap().to_string();
+        recall(own.path(), &data);
+        std::fs::write(&path, data.to_string()).unwrap();
+        super::load(path).unwrap();
+        let one = id('c', 0);
+        let size = super::files::file(&own.path().join("history"), &one).metadata().unwrap().len();
+        let mut samples = Vec::new();
+        for i in 0..21 {
+            let step = json!({"name":"exec_command","args":{"cmd":"npm test"},"ok":true,"detail":words(i,400)});
+            let at = std::time::Instant::now();
+            super::add_step(&one, &msg, step, 10, None).unwrap();
+            samples.push(at.elapsed().as_micros());
+        }
+        samples.sort_unstable();
+        println!("{size} bytes: median {} us, p90 {} us, max {} us", samples[10],samples[18],samples[20]);
+        super::close();
+    }
+}

@@ -1,11 +1,11 @@
 // Background work (chat/wake.rs): what the thread and the strip show when Gemini goes on by itself.
-import { ChevronRight, Info, Play, X } from 'lucide-react';
+import { ChevronRight, Clock, Info, Play, TriangleAlert, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import type { CommandSummary, WakeNews, Wakes } from './tauri';
-import { clock } from './logic';
+import { clock, moment } from './logic';
 import { endWatch, letGeminiGoOn, useApp } from './store';
 import { PauseAction, usePause } from './QueuePause';
-import { BarRow, Button, StatusMark, Tip } from './ui';
+import { BarRow, Button, IconButton, StatusMark, Tip } from './ui';
 
 /** The app sent the message that starts here, because background work has news: quiet lines in its own words,
  *  never a bubble of the user's. A line with output opens it. */
@@ -32,7 +32,7 @@ export function WakeLine({ news }: { news: WakeNews[] }) {
 }
 
 const HELD: Record<Exclude<NonNullable<Wakes['held']>, 'paused'>, (what: string, row: number) => string> = {
-  row: (_, n) => `Gemini went on by itself ${n} times. Its next result waits for you.`,
+  row: (_, n) => `Gemini went on by itself ${n} times without getting further. Its next result waits for you.`,
   failed: what => `The last reply did not finish, so the ${what} waits for you.`,
   account: what => `Another Google account is in use now. Continue takes the ${what} there, in a new Gemini conversation.`,
 };
@@ -43,15 +43,32 @@ export function WakeWaits() {
     const w = s.chat ? s.wakes[s.chat] : undefined;
     return { chat: s.chat, held: w?.held, row: w?.row ?? 0, what: w?.plan ? 'rest of Gemini\'s plan' : 'next background result' };
   }));
-  const pause = usePause();
+  const pause = usePause(null);
   if (!chat || !held) return null;
   // Continue cannot open a paused queue: what does is offered instead.
-  const paused = held === 'paused' ? pause ?? { why: '', label: '', go: null } : null;
+  const paused = held === 'paused' ? pause ?? { why: '', go: null } : null;
   return (
     <BarRow role="status" data-wake-waits mark={<StatusMark status="hold" />}
       actions={paused ? <PauseAction pause={paused} /> : <Button className="btn-sm" onClick={() => { document.getElementById('prompt')?.focus(); void letGeminiGoOn(chat); }}><Play size={12} />Continue</Button>}>
       {paused || held === 'paused' ? `The ${what} waits, because the queue is paused. ${paused?.why ?? ''}` : HELD[held](what, row)}
     </BarRow>
+  );
+}
+
+/** Gemini set itself a next look at its task (`look_again`): when, and why. */
+export function LooksAgain() {
+  const look = useApp(s => (s.chat ? s.wakes[s.chat]?.look : null));
+  if (!look) return null;
+  return <BarRow role="status" data-looks-again mark={<Clock size={14} />}>Gemini looks again {moment(look.at)}: {look.reason}</BarRow>;
+}
+
+/** What could get in the way of the long command that just started, until the user closes it. */
+export function LongRunCheck() {
+  const chat = useApp(s => s.chat), text = useApp(s => (s.chat ? s.longRun[s.chat] : undefined));
+  if (!chat || !text) return null;
+  return (
+    <BarRow role="status" data-long-run mark={<TriangleAlert size={14} />}
+      actions={<IconButton label="Dismiss" onClick={() => { document.getElementById('prompt')?.focus(); useApp.setState(s => ({ longRun: { ...s.longRun, [chat]: '' } })); }}><X size={14} /></IconButton>}>{text}</BarRow>
   );
 }
 

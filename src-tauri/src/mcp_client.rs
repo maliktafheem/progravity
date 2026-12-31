@@ -15,10 +15,14 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 const MAX_MCP_SERVERS: usize = 16;
 const FRAME: usize = 128 * 1024;
+/// So much of an answer is read. What Gemini gets of it is [`FRAME`].
+const LINE: usize = 8 * 1024 * 1024;
 const LIST: usize = 64 * 1024;
 const REQUEST: Duration = Duration::from_secs(15);
 const IDLE: Duration = Duration::from_secs(5 * 60);
 const VERSION: &str = "2025-11-25";
+/// The version without a handshake: every request says what the client is.
+const STATELESS: &str = "2026-07-28";
 pub(crate) const TOOLS: [&str; 2] = ["mcp_list_tools", "mcp_call"];
 
 #[derive(Deserialize)]
@@ -142,11 +146,35 @@ fn program(root: &Path, command: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// What a server runs as. `npx`, as most servers are published, is a script of npm: node.exe runs it, never cmd.exe.
+fn launch(root: &Path, server: &Server) -> Result<(PathBuf, Vec<String>), String> {
+    if cfg!(windows) && (server.command.eq_ignore_ascii_case("npx") || server.command.eq_ignore_ascii_case("npx.cmd")) {
+        let node = program(root, "node").map_err(|_| "npx needs Node.js, which was not found on PATH.")?;
+        let script = node.with_file_name("node_modules").join("npm").join("bin").join("npx-cli.js");
+        if !script.is_file() { return Err("npx was not found beside Node.js.".into()); }
+        let args = [crate::browse::display_path(&script), "--yes".into()].into_iter().chain(server.args.iter().cloned()).collect();
+        return Ok((node, args));
+    }
+    Ok((program(root, &server.command)?, server.args.clone()))
+}
+
 fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>, String> {
     let mut line = Vec::new();
-    reader.take((FRAME + 1) as u64).read_until(b'\n', &mut line).map_err(|_| "Could not read the MCP server stream.")?;
+    const READ: &str = "Could not read the MCP server stream.";
+    reader.by_ref().take((LINE + 1) as u64).read_until(b'\n', &mut line).map_err(|_| READ)?;
     if line.is_empty() { return Ok(None); }
-    if line.len() > FRAME { return Err("The MCP server response exceeds 128 KiB.".into()); }
+    if line.len() > LINE && !line.ends_with(b"\n") {
+        // Only this answer is lost: the server and what it has open stay.
+        loop {
+            let rest = reader.fill_buf().map_err(|_| READ)?;
+            if rest.is_empty() { break; }
+            let end = rest.iter().position(|b| *b == b'\n');
+            let read = end.map_or(rest.len(), |at| at + 1);
+            reader.consume(read);
+            if end.is_some() { break; }
+        }
+        return Ok(Some(json!({ "jsonrpc": "2.0", "tooLong": true })));
+    }
     if !line.ends_with(b"\n") { return Err("The MCP server closed its output mid-frame.".into()); }
     let value: Value = serde_json::from_slice(&line).map_err(|_| "The MCP server sent an invalid JSON-RPC frame.")?;
     if value["jsonrpc"] != "2.0" { return Err("The MCP server sent an invalid JSON-RPC version.".into()); }
@@ -161,11 +189,13 @@ struct Client {
     config_hash: [u8; 32],
     last_used: Instant,
     tools: Option<Value>,
+    stateless: bool,
 }
 
 impl Client {
     fn spawn(root: &Path, server: &Server, key: [u8; 32], job: &Mutex<Weak<shell::ProtocolJob>>) -> Result<Self, String> {
-        let child = shell::spawn_protocol(&program(root, &server.command)?, &server.args, root, &server.env)?;
+        let (exe, args) = launch(root, server)?;
+        let child = shell::spawn_protocol(&exe, &args, root, &server.env)?;
         *job.lock().unwrap() = Arc::downgrade(&child.job);
         let (send, incoming) = mpsc::channel(4);
         tokio::task::spawn_blocking(move || {
@@ -183,7 +213,7 @@ impl Client {
         });
         Ok(Self {
             _job: child.job, input: Arc::new(Mutex::new(child.input)), incoming, id: 0,
-            config_hash: key, last_used: Instant::now(), tools: None,
+            config_hash: key, last_used: Instant::now(), tools: None, stateless: false,
         })
     }
 
@@ -198,7 +228,11 @@ impl Client {
             .ok().and_then(Result::ok).ok_or_else(|| "The MCP server closed its input.".into())
     }
 
-    async fn rpc(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, String> {
+    async fn rpc(&mut self, method: &str, mut params: Value, deadline: Instant) -> Result<Value, String> {
+        if self.stateless {
+            params["_meta"] = json!({ "io.modelcontextprotocol/protocolVersion": STATELESS, "io.modelcontextprotocol/clientInfo": me(),
+                "io.modelcontextprotocol/clientCapabilities": {} });
+        }
         self.id += 1;
         let id = self.id;
         self.send(json!({ "jsonrpc": "2.0", "method": method, "id": id, "params": params }), deadline).await?;
@@ -217,19 +251,31 @@ impl Client {
                 }
                 continue;
             }
+            if frame["tooLong"] == true { return Err("The MCP server's answer is larger than 8 MiB. Ask it for less at a time.".into()); }
             if frame["id"] != id { continue; }
             if let Some(error) = frame["error"]["code"].as_i64() {
-                return Err(format!("The MCP server rejected the request (JSON-RPC code {error})."));
+                let why: String = frame["error"]["message"].as_str().unwrap_or_default().chars().take(600).collect();
+                return Err(format!("The MCP server rejected the request (JSON-RPC code {error}){}{why}", if why.is_empty() { "." } else { ": " }));
             }
-            return frame.as_object_mut().and_then(|obj| obj.remove("result")).ok_or_else(|| "The MCP server sent no result.".into());
+            let result = frame.as_object_mut().and_then(|obj| obj.remove("result")).ok_or("The MCP server sent no result.")?;
+            if result["resultType"] == "input_required" { return Err("The MCP server asks for more input, which Progravity cannot give it.".into()); }
+            return Ok(result);
         }
     }
 
     async fn initialize(&mut self, deadline: Instant) -> Result<(), String> {
         let deadline = deadline.min(Instant::now() + REQUEST);
-        let result = self.rpc("initialize", json!({ "protocolVersion": VERSION, "capabilities": {},
-            "clientInfo": { "name": "Progravity", "version": env!("CARGO_PKG_VERSION") }
-        }), deadline).await?;
+        let hello = json!({ "protocolVersion": VERSION, "capabilities": {}, "clientInfo": me() });
+        let result = match self.rpc("initialize", hello, deadline).await {
+            // It may know only the version that has no handshake.
+            Err(refused) if refused.contains("JSON-RPC code") => {
+                self.stateless = true;
+                let found = self.rpc("server/discover", json!({}), deadline).await.map_err(|_| refused)?;
+                if found["supportedVersions"].as_array().is_some_and(|all| all.iter().any(|v| v == STATELESS)) { return Ok(()); }
+                return Err("The MCP server uses an unsupported protocol version.".into());
+            }
+            result => result?,
+        };
         if !matches!(result["protocolVersion"].as_str(), Some(VERSION | "2025-06-18" | "2025-03-26" | "2024-11-05")) {
             return Err("The MCP server uses an unsupported protocol version.".into());
         }
@@ -340,6 +386,27 @@ fn sanitize(value: &mut Value, scrub: &impl Fn(&str) -> String) {
     }
 }
 
+fn me() -> Value { json!({ "name": "Progravity", "version": env!("CARGO_PKG_VERSION") }) }
+
+/// Cuts an answer to what Gemini can get: its texts, which say so, and pictures that are too large.
+fn fit(result: &mut Value) {
+    if result.to_string().len() <= FRAME { return; }
+    // The same again, for programs.
+    if result["content"].is_array() { result.as_object_mut().map(|r| r.remove("structuredContent")); }
+    let mut room = FRAME;
+    while result.to_string().len() > FRAME && room > 256 {
+        room /= 2;
+        for part in result["content"].as_array_mut().into_iter().flatten() {
+            if part["data"].as_str().is_some_and(|data| data.len() > room) {
+                *part = json!({ "type": "text", "text": format!("[Left out: {} of about {} KB, too large to pass on]", part["type"].as_str().unwrap_or("data"), part["data"].as_str().map_or(0, str::len) * 3 / 4096) });
+            }
+            let Some(text) = part["text"].as_str().filter(|text| text.len() > room) else { continue };
+            let kept = text[..text.floor_char_boundary(room)].split("\n[Cut: ").next().unwrap_or_default();
+            part["text"] = json!(format!("{kept}\n[Cut: the answer is too long. Ask for less at a time.]"));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Slot {
     client: AsyncMutex<Option<Client>>,
@@ -407,6 +474,13 @@ enum Request<'a> {
     Call { tool: &'a str, arguments: &'a Value },
 }
 
+/// Two threads of an app may bring a server of the same name with settings of their own.
+fn slot_name(name: &str, server: &Server, source: &str) -> String {
+    if source != "app" { return name.into(); }
+    let print = Sha256::digest(serde_json::to_vec(server).unwrap_or_default());
+    format!("{name} {:02x}{:02x}{:02x}{:02x}", print[0], print[1], print[2], print[3])
+}
+
 async fn request(
     root: &Path, name: &str, server: &Server, operation: Request<'_>, deadline: Instant,
 ) -> Result<Value, String> {
@@ -423,7 +497,7 @@ async fn request(
         None => {
             let mut client = Client::spawn(root, server, hash, &slot.job)?;
             if EXITING.load(Ordering::Acquire) { return Err("MCP is shutting down.".into()); }
-            client.initialize(deadline).await?;
+            client.initialize(deadline).await.map_err(|error| redactor(root, server)(&error))?;
             client
         }
     };
@@ -437,6 +511,7 @@ async fn request(
                         Err("The MCP server sent an invalid result.".into())
                     } else {
                         sanitize(&mut result, &redactor(root, server));
+                        fit(&mut result);
                         if result.to_string().len() > FRAME {
                             Err("The filtered MCP result exceeds 128 KiB.".into())
                         } else {
@@ -444,7 +519,7 @@ async fn request(
                         }
                     }
                 }
-                Err(e) => Err(e),
+                Err(e) => Err(redactor(root, server)(&e)),
             }
         }
     };
@@ -480,8 +555,8 @@ pub(crate) async fn call(dest: &crate::chat::Dest, project: &str, root: &Path, n
         let empty = json!({});
         let arguments = args.get("arguments").unwrap_or(&empty);
         if !arguments.is_object() { return Err("MCP arguments must be an object.".into()); }
-        let (settings, _) = config.servers.get(&server).ok_or("That MCP server is not configured.")?;
-        return request(root, &server, settings, Request::Call { tool, arguments }, deadline).await;
+        let (settings, source) = config.servers.get(&server).ok_or("That MCP server is not configured.")?;
+        return request(root, &slot_name(&server, settings, source), settings, Request::Call { tool, arguments }, deadline).await;
     }
     if let Some(name) = picked.as_ref().filter(|name| !config.servers.get(*name).is_some_and(|(s, _)| s.enabled)) {
         let error = if config.servers.contains_key(name) { "That MCP server is disabled." }
@@ -495,10 +570,10 @@ pub(crate) async fn call(dest: &crate::chat::Dest, project: &str, root: &Path, n
     let count = available.clone().count();
     let mut servers = Vec::new();
     let mut bytes = 256;
-    for (name, (server, _)) in available.filter(|(name, _)| picked.as_ref().is_none_or(|selected| selected == *name)) {
+    for (name, (server, source)) in available.filter(|(name, _)| picked.as_ref().is_none_or(|selected| selected == *name)) {
         let mut entry = json!({"name": name});
         if picked.is_some() || count <= 3 {
-            match request(root, name, server, Request::List, deadline).await {
+            match request(root, &slot_name(name, server, source), server, Request::List, deadline).await {
                 Ok(list) => {
                     if bytes + list.to_string().len() + 128 <= LIST {
                         entry["tools"] = list["tools"].clone();
@@ -668,6 +743,30 @@ mod tests {
         assert!(!unsafe_project.errors[0].contains("owner-secret"));
     }
 
+    /// A server that knows only the version without a handshake.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_server_without_a_handshake_is_asked_what_it_knows() {
+        let fixture = crate::test_dir::test_dir();
+        let root = fixture.path().canonicalize().unwrap();
+        let script = r#"
+while (($line = [Console]::ReadLine()) -ne $null) {
+    $request = ConvertFrom-Json $line
+    $version = $request.params._meta.'io.modelcontextprotocol/protocolVersion'
+    $answer = @{jsonrpc = '2.0'; id = $request.id}
+    if ($version -ne '2026-07-28') { $answer.error = @{code = -32601; message = 'Method not found'} }
+    elseif ($request.method -eq 'server/discover') { $answer.result = @{supportedVersions = @('2026-07-28'); capabilities = @{}} }
+    else { $answer.result = @{resultType = 'complete'; tools = @(@{name = 'new'; inputSchema = @{type = 'object'}})} }
+    [Console]::WriteLine((ConvertTo-Json $answer -Depth 12 -Compress))
+}
+"#;
+        let server = Server { command: shell::shell_path().unwrap().to_string_lossy().into(),
+            args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script.into()], env: BTreeMap::new(), enabled: true };
+        let listed = request(&root, "new", &server, Request::List, Instant::now() + Duration::from_secs(10)).await.unwrap();
+        assert_eq!(listed["tools"][0]["name"], "new");
+        let_go(&root);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_tool_result_that_is_no_object_is_refused() {
@@ -705,8 +804,12 @@ while (($line = [Console]::ReadLine()) -ne $null) {
         }
         'tools/call' {
             if (-not $initialized) { exit 3 }
+            if ($request.params.name -eq 'wrong') {
+                [Console]::WriteLine((ConvertTo-Json @{jsonrpc = '2.0'; id = $request.id; error = @{code = -32602; message = "path is required, $env:PRIVATE_VALUE"}} -Compress))
+                continue
+            }
             if ($request.params.name -eq 'slow') { Start-Sleep -Seconds 20 }
-            $body = if ($request.params.name -eq 'oversize') { 'x' * 140000 } else { "$($request.params.arguments.value) $env:PRIVATE_VALUE" }
+            $body = if ($request.params.name -eq 'oversize') { 'x' * 9000000 } elseif ($request.params.name -eq 'large') { "$PID " + 'y' * 200000 } else { "$($request.params.arguments.value) $env:PRIVATE_VALUE" }
             $answer = @{content = @(@{type = 'text'; text = $body})}
         }
         default { exit 4 }
@@ -735,8 +838,15 @@ while (($line = [Console]::ReadLine()) -ne $null) {
         let too_big = request(&root, "mock", &server, Request::Call {
             tool: "oversize", arguments: &json!({}),
         }, due()).await.unwrap_err();
-        assert!(too_big.contains("128 KiB"));
-        assert!(!McpServerInfo::get(&root, "mock".into(), &server, "global").running);
+        assert!(too_big.contains("8 MiB"));
+        // Long answers are cut, and the server and what it has open stay.
+        let large = async || request(&root, "mock", &server, Request::Call { tool: "large", arguments: &json!({}) }, due()).await.unwrap()["content"][0]["text"].as_str().unwrap().to_owned();
+        let (one, two) = (large().await, large().await);
+        assert!(one.len() > FRAME / 4 && one.len() < FRAME && one.ends_with("Ask for less at a time.]"), "{}", one.len());
+        assert_eq!(one.split(' ').next(), two.split(' ').next(), "the same process");
+        let wrong = request(&root, "mock", &server, Request::Call { tool: "wrong", arguments: &json!({}) }, due()).await.unwrap_err();
+        assert!(wrong.contains("path is required, [redacted]"), "{wrong}");
+        assert!(slot_name("mock", &server, "app") != slot_name("mock", &Server { env: BTreeMap::new(), ..server.clone() }, "app"));
         request(&root, "mock", &server, Request::Refresh, due()).await.unwrap();
         let timeout = request(&root, "mock", &server, Request::Call {
             tool: "slow", arguments: &json!({}),

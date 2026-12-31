@@ -42,6 +42,7 @@ pub(crate) const GEMINI_GAVE_UP: &str = "Gemini returned an error without an ans
 pub(crate) const USAGE_LIMIT: &str = "Gemini usage limit: ";
 
 pub(super) fn policy(p: Permission, tool: &str, args: &Value) -> Policy {
+    if tool == "look_again" { return if p == Permission::Plan { Policy::Deny } else { Policy::Allow }; }
     // Full access means everything; every other mode asks for each screenshot.
     if tool == "screenshot" { return if p == Permission::FullAccess { Policy::Allow } else { Policy::Ask }; }
     if tool == "run_action" { return action_policy(p, false); }
@@ -87,7 +88,7 @@ pub(super) fn action_policy(permission: Permission, granted: bool) -> Policy {
 pub(super) fn policy_with_rules(rules: &crate::permissions::Rules, mode: Permission, tool: &str, args: &Value) -> Policy {
     // An edit of several files that makes new ones is a write too, for the rules about either.
     let writes = tools::changes::makes_files(tool, args);
-    if let Some(pattern) = rules.deny(tool, args).or_else(|| if writes { rules.deny("write_file", args) } else { None }) {
+    if let Some(pattern) = rules.deny(tool, args) {
         return Policy::RuleDenied(pattern.to_owned());
     }
     let base = policy(mode, tool, args);
@@ -133,6 +134,7 @@ pub(super) fn policy_in_workspace(rules: &crate::permissions::Rules, mode: Permi
 
 pub(super) fn harness_refusal(tool: &str, args: &Value) -> Option<&'static str> {
     match tool {
+        "look_again" => Some("Only user chats can schedule another look."),
         "screenshot" => Some("The desktop is outside the run sandbox. Use project files as evidence."),
         "mcp_list_tools" | "mcp_call" => Some("Local MCP servers are outside the run sandbox. Use project tools or web_fetch."),
         "ask_user" | "step_for_you" | "exit_plan_mode" => Some("This run is unattended. State your assumption and continue."),
@@ -201,13 +203,18 @@ pub(super) fn prepare_admission(
     }
     let parent = r.worker.as_ref().map_or(&r.chat, |w| &w.parent);
     let local_action = tool == "run_action" && ask_here(parent, tool);
-    if crate::connected::has(parent) && (generation_kind(tool).is_some() || tool == "deep_research") {
-        return Err("Start media generation or deep research in Progravity.".into());
+    let makes = if tool == "deep_research" { Some("research") } else { generation_kind(tool) };
+    if crate::connected::has(parent) && makes.is_some_and(|kind| r.confirmed_media.as_deref() != Some(kind) && !crate::vision::awaiting_generation(r.turn, &r.chat, tool, args)) {
+        return Err("In this app the user starts pictures, videos, music and deep research themselves, with /imagine, /video, /music or /deepresearch, because they cost much of the usage. Say so, and go on without it.".into());
     }
     let mut policy = run_policy(r, tool, args);
     policy_refusal(r, &policy, tool, false)?;
-    if tool == "exec_command" && r.tools.iter().take(r.trace.recovered_steps).any(|event|
-        event["name"] == tool && event["args"]["cmd"].as_str().map(str::trim) == args["cmd"].as_str().map(str::trim))
+    // Only a blind repeat: once something else has been done since the recovery, the same command checks that.
+    let (before, since) = r.tools.split_at(r.trace.recovered_steps.min(r.tools.len()));
+    let same = |event: &Value| event["name"] == tool && event["args"]["cmd"].as_str().map(str::trim) == args["cmd"].as_str().map(str::trim)
+        && ["workdir", "context_folder"].iter().all(|k| event["args"][k] == args[k]);
+    if tool == "exec_command" && before.iter().any(same)
+        && !since.iter().any(|e| e["ok"] == true && e["name"].as_str().is_some_and(|n| n != "update_plan" && !tools::read_only(n)))
     {
         return Err("This command already completed before recovery. Use its recorded result.".into());
     }
@@ -223,13 +230,14 @@ pub(super) fn prepare_admission(
         } else {
             policy = Policy::Ask;
         }
-    }
+    } else if tool == "deep_research" { r.confirmed_media = None; }
     let mut admit = Admit { harness: r.harness, project: r.project.clone(), deadline: arrived + ANSWER_WINDOW,
                             dest: dest.clone(), permission_version: r.permission_version, approved: false, collect_only, action: None, replaces: None };
     if tool == "run_action" {
         let name = args["name"].as_str().filter(|_| args.as_object().is_some_and(|o| o.len() == 1))
             .ok_or("Supply only the project action name.")?;
         let action = crate::actions::prepare(r.project_id.clone(), &r.project, name)?;
+        policy_refusal(r, &run_policy(r, tool, action.preview()), tool, false)?;
         let approval = if r.permission == Permission::FullAccess { crate::actions::Approval::FullAccess }
             else if action.granted() { crate::actions::Approval::Granted }
             else { crate::actions::Approval::Once(r.permission_version) };

@@ -146,7 +146,7 @@ pub(crate) fn always_on(files: &Files) -> usize {
         };
         if path.starts_with(".agents/rules/")
             && path.ends_with(".md")
-            && header.list("paths").is_none()
+            && header.list("paths") == Ok(None)
         {
             bytes += body.len();
         }

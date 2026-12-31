@@ -11,7 +11,7 @@ let chats: { id: string; project: string; title: string; updated: number; interr
 let saved: object[] = [];
 // While set, state reads wait for it (to finish a refresh late).
 let hold: Promise<void> | null = null;
-let runningNow: { chat: string; turn: number } | null = null;
+let runningNow: { chat: string; turn: number }[] = [];
 let openAsks: unknown[] = [];
 let holdChat: Promise<unknown> | null = null;
 let contextTokens = 15_000;
@@ -401,17 +401,6 @@ it('keeps the saved model and the menu when the model list cannot be read or com
   expect(calls.get('models_get')).toBe(reads + 1);
 });
 
-it('pauses a goal whose waiting message is removed from the queue', async () => {
-  const { useApp } = store;
-  const goal = { id: 'g', chat: 'c', project: 'p', objective: 'x', maxTurns: 5, status: 'active', turnsUsed: 1, history: [], pendingQueueId: 'q7' };
-  useApp.setState({ goals: { c: goal } as never });
-  emit('chat-withdrawn', { id: 'q6' }); // another message of the chat
-  expect(useApp.getState().goals.c.status).toBe('active');
-  emit('chat-withdrawn', { id: 'q7' });
-  expect(useApp.getState().goals.c).toMatchObject({ status: 'paused', pendingQueueId: null, pauseReason: 'Paused because its next message was removed from the queue.' });
-  store.dismissGoal('c');
-});
-
 it('attaches dropped files up to ten, sends their ids, and keeps them until a send succeeds', async () => {
   const { useApp } = store;
   const file = (i: number) => ({ id: `f${i}`, name: `n${i}.txt`, size: 1, image: false });
@@ -501,9 +490,12 @@ it('keeps newer input and check events when an older thread read finishes', asyn
   emit('chat-input', { input });
   const check = { name: 'test', state: 'refused', why: 'Project input changed: package.json', fingerprint: 'shown' };
   emit('chat-check', { reply: 'reply', check });
-  finish({ messages: [{ id: 'reply', role: 'gemini', auto_check: { name: 'test', state: 'running' } }], input: null });
-  await opened;
+  // What the events said meanwhile is read again, so the older answer cannot undo it.
   holdChat = null;
+  saved = [{ id: 'reply', role: 'gemini', auto_check: check }];
+  finish({ messages: [{ id: 'reply', role: 'gemini', auto_check: { name: 'test', state: 'running' } }], input: null });
+  await opened; await flush();
+  saved = [];
   expect(store.useApp.getState().input).toEqual(input);
   expect(store.useApp.getState().messages[0].auto_check).toEqual(check);
 });
@@ -1092,33 +1084,43 @@ it('stages/unstages files and hunks, refreshes open diffs, and commits staged-on
   expect(await commitStaged).toBe(true);
 });
 
-it('opens Goal setup via /goal, starts a budgeted goal turn, and pauses if user stops the turn', async () => {
+it('starts a goal with /goal, keeps the form when it could not start, and shows what the core says of it', async () => {
   const { useApp } = store;
-  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, draft: '/goal Fix lint warnings', goals: {}, goalSetup: null });
+  const goal = { objective: 'Fix lint warnings', most: 3, used: 0, check: 'test', state: 'active' as const, why: '', claim: false, steps: [] };
+  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, sending: false, draft: '/goal Fix lint warnings', goals: {}, goalSetup: null });
   await store.send();
   expect(useApp.getState().goalSetup).toEqual({ chat: 'c', project: 'p', objective: 'Fix lint warnings' });
   expect(useApp.getState().draft).toBe('');
 
-  const starting = store.startGoal({ objective: 'Fix lint warnings', maxTurns: 3, requiredCheck: null });
-  expect((args.get('chat_send') as { text: string }).text).toContain('Goal mode (turn 1 of 3)');
-  pending.chat_send.resolve({ chat: 'c', turn: 91 });
-  await starting;
-  expect(useApp.getState().goals.c?.status).toBe('active');
-  expect(useApp.getState().goals.c?.turnsUsed).toBe(1);
+  // The form opened with the message in the box: that stays until the goal has started.
+  store.cancelGoalSetup();
+  useApp.setState({ draft: 'Fix lint warnings' });
+  store.openGoalSetup('Fix lint warnings');
+  store.editGoalSetup({ check: 'test' });
+  const wish = { objective: 'Fix lint warnings', most: 3, check: 'test', reviewed: 'shown' };
+  const refused = store.startGoal(wish);
+  expect(args.get('goal_start')).toMatchObject({ chat: 'c', project: 'p', goal: wish, permission: 'ask' });
+  pending.goal_start.reject('The action changed again. Review it in Settings, Actions.');
+  await refused;
+  expect(useApp.getState()).toMatchObject({ goals: {}, sending: false, draft: 'Fix lint warnings', goalSetup: { check: 'test' }, notice: expect.stringContaining('changed again') });
+  const accepted = store.startGoal(wish);
+  pending.goal_start.resolve({ chat: 'c', turn: 91 });
+  await accepted;
+  expect(useApp.getState()).toMatchObject({ goalSetup: null, draft: '', running: 'c' });
 
-  // Stopping the running turn pauses the active goal immediately.
-  useApp.setState({ running: 'c', turn: 91 });
-  await store.send();
-  expect(useApp.getState().goals.c?.status).toBe('paused');
-  expect(useApp.getState().goals.c?.pauseReason).toContain('stopped');
+  emit('goal', { chat: 'c', goal });
+  expect(useApp.getState().goals.c).toEqual(goal);
+  const paused = store.changeGoal('c', 'pause');
+  expect(args.get('goal_change')).toEqual({ chat: 'c', to: 'pause' });
+  pending.goal_change.reject('This chat has no goal.');
+  await paused;
+  expect(useApp.getState().notice).toBe('This chat has no goal.');
+  emit('goal', { chat: 'c', goal: null });
+  expect(useApp.getState().goals).toEqual({});
 
-  // A new goal in the same chat replaces the earlier one instead of looking superseded.
-  useApp.setState({ running: null, turn: null, chat: 'c' });
-  const again = store.startGoal({ objective: 'Fix the docs', maxTurns: 2, requiredCheck: null });
-  pending.chat_send.resolve({ chat: 'c', turn: 92 });
-  await again;
-  expect(useApp.getState().goals.c).toMatchObject({ objective: 'Fix the docs', status: 'active', turnsUsed: 1 });
-  useApp.setState({ running: null, turn: null, chat: null, archived: [{ ...chats[0], id: 'c', project: 'p', archived: true }] });
+  // It goes with its chat.
+  emit('goal', { chat: 'c', goal });
+  useApp.setState({ running: null, turn: null, live: null, chat: null, archived: [{ ...chats[0], id: 'c', project: 'p', archived: true }] });
   const denied = store.deleteChat('c');
   pending.chat_delete.reject('busy');
   await denied;
@@ -1128,78 +1130,6 @@ it('opens Goal setup via /goal, starts a budgeted goal turn, and pauses if user 
   await removing;
   expect(useApp.getState().goals.c).toBeUndefined();
   expect(useApp.getState().archived).toEqual([]);
-});
-
-it('a goal starts only with the check that its form showed', async () => {
-  const { useApp } = store;
-  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, goals: {}, goalSetup: { chat: 'c', project: 'p', objective: 'Fix it', requiredCheck: 'test' } });
-  args.delete('chat_send');
-  const spec = { objective: 'Fix it', maxTurns: 3, requiredCheck: 'test', reviewed: 'shown' };
-  const refused = store.startGoal(spec);
-  expect(args.get('goal_check_allow')).toEqual({ project: 'p', chat: 'c', name: 'test', fingerprint: 'shown' });
-  pending.goal_check_allow.reject('The action changed again. Review it in Settings, Actions.');
-  await refused;
-  expect(args.has('chat_send')).toBe(false);
-  expect(useApp.getState()).toMatchObject({ goals: {}, goalSetup: { requiredCheck: 'test' }, notice: expect.stringContaining('changed again') });
-  const accepted = store.startGoal(spec);
-  pending.goal_check_allow.resolve(undefined);
-  await flush();
-  expect(args.has('chat_send')).toBe(true);
-  pending.chat_send.resolve({ chat: 'c', turn: 93 });
-  await accepted;
-  expect(useApp.getState().goals.c).toMatchObject({ requiredCheck: 'test', appChecks: true, status: 'active' });
-});
-
-it('a goal\'s next step waits for the chat\'s subagents, a goal the user starts or resumes does not', async () => {
-  const { useApp } = store;
-  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, sending: false, goals: {}, goalSetup: null });
-  const starting = store.startGoal({ objective: 'Fix lint warnings', maxTurns: 3, requiredCheck: null });
-  expect(args.get('chat_send')).not.toHaveProperty('afterAgents');
-  pending.chat_send.resolve({ chat: 'c', turn: 95, reply: 'g95' });
-  await starting;
-  const before = saved;
-  saved = [{ role: 'user', text: 'x' }, { role: 'gemini', id: 'g95', blocks: [{ t: 'p', c: [{ s: 'Two subagents are on it.' }] }], receipt: { mode: 'ask', input_sha256: 'a', delivery: 'delivered', attempts: [] } }] as never;
-  // The mock core answers every read with "idle".
-  const connected = useApp.subscribe(s => { if (s.conn !== 'connected') useApp.setState({ conn: 'connected' }); });
-  emit('chat', { turn: 95, done: true });
-  for (let i = 0; i < 20 && !(args.get('chat_send') as { text: string }).text.includes('turn 2 of 3'); i++) await flush();
-  connected();
-  expect(args.get('chat_send')).toMatchObject({ chat: 'c', afterAgents: true });
-  pending.chat_send.resolve({ chat: 'c', queued: 'q2' });
-  await flush();
-  saved = before;
-  store.dismissGoal('c');
-  useApp.setState({ running: null, turn: null, live: null, goals: {} });
-});
-
-it('a goal that could not start keeps its form, the message and the earlier goal', async () => {
-  const { useApp } = store;
-  useApp.setState({ project: 'p', chat: 'c', conn: 'connected', running: null, turn: null, sending: false, draft: 'Fix every lint warning', goals: {}, goalSetup: null, notice: '' });
-  const first = store.startGoal({ objective: 'An earlier goal', maxTurns: 2, requiredCheck: null });
-  pending.chat_send.resolve({ chat: 'c', turn: 93, reply: 'r93' });
-  await first;
-  emit('chat', { turn: 93, done: true });
-  await flush();
-  store.pauseGoal('c');
-  useApp.setState({ conn: 'connected' }); // the refresh after a reply reads the fake core's
-  store.openGoalSetup('Fix every lint warning');
-  store.editGoalSetup({ objective: 'Fix every lint warning in src' });
-  const refused = store.startGoal({ objective: 'Fix every lint warning in src', maxTurns: 3, requiredCheck: null });
-  pending.chat_send.reject('The queue is full.');
-  await refused;
-  expect(useApp.getState().notice).toBe('The queue is full.');
-  expect(useApp.getState().goalSetup?.objective).toBe('Fix every lint warning in src');
-  expect(useApp.getState().draft).toBe('Fix every lint warning');
-  expect(useApp.getState().goals.c).toMatchObject({ objective: 'An earlier goal', status: 'paused' });
-
-  const accepted = store.startGoal({ objective: 'Fix every lint warning in src', maxTurns: 3, requiredCheck: null });
-  pending.chat_send.resolve({ chat: 'c', turn: 94, reply: 'r94' });
-  await accepted;
-  expect(useApp.getState().goalSetup).toBeNull();
-  // The message the form was opened with became the goal; anything else typed meanwhile would stay.
-  expect(useApp.getState().draft).toBe('');
-  expect(useApp.getState().goals.c).toMatchObject({ objective: 'Fix every lint warning in src', status: 'active' });
-  useApp.setState({ running: null, turn: null, live: null, goals: {} });
 });
 
 it('creates, routes workspace calls for, hands off, and removes per-chat Git worktrees', async () => {
@@ -1336,21 +1266,6 @@ it('guards Git mutations, terminal opens, media confirmation, queue edits, goals
   await store.editQueued('q1', '/video bypass', 'c');
   expect(calls.get('chat_queue_edit') ?? 0).toBe(editsBefore);
 
-  // Pausing a goal cancels its unclaimed backend queued prompt.
-  useApp.setState({
-    goals: {
-      c: {
-        id: 'g1', chat: 'c', project: 'p', objective: 'Test', maxTurns: 3, requiredCheck: null, perm: 'ask',
-        pendingQueueId: 'q-goal-1', activeTurn: null, expectedReplyId: null, activeTurnStartedAt: null,
-        status: 'active', turnsUsed: 1, startedAt: 1, updatedAt: 1, pauseReason: null, completionSummary: null, history: [],
-      },
-    },
-  });
-  store.pauseGoal('c');
-  expect(args.get('chat_queue_edit')).toEqual({ chat: 'c', id: 'q-goal-1', text: null });
-  expect(useApp.getState().goals.c?.pendingQueueId).toBeNull();
-  expect(useApp.getState().goals.c?.status).toBe('paused');
-
   // Review inside a worktree routes chat_send into the worktree chat (not chat: null).
   await flush();
   useApp.setState({
@@ -1456,7 +1371,7 @@ it('handles permission rules, /rewind, inline ! shell commands, hooks, MCP refre
     chat: 'c',
     entry: { id: 'b1', command: 'git status', exit_code: 0, output: 'clean\n', truncated: false, duration_ms: 20, time: 1, included: true },
   });
-  await runningBang;
+  await runningBang; await flush();
   expect(calls.get('chat_send') ?? 0).toBe(sendsBefore);
   expect(useApp.getState().draft).toBe('');
 
@@ -1701,16 +1616,16 @@ it('shows the approval a running reply waits for after the window was reloaded',
   openAsks = [{ chat: 'c', turn: 5500, ask: { id: 3, kind: 'call', tool: 'exec_command', args: { cmd: 'npm test' }, left_ms: 60_000 } }];
   useApp.setState({ project: 'p', chat: 'c', chats, running: null, turn: null, live: null, sending: false, messages: [], asks: {} });
   // Nothing comes from a reply that waits: the state itself says that one runs.
-  runningNow = { chat: 'c', turn: 5500 };
+  runningNow = [{ chat: 'c', turn: 5500 }];
   await store.refresh(); await flush(); await flush();
   expect(useApp.getState()).toMatchObject({ running: 'c', turn: 5500, asks: {}, live: { ask: { id: 3, tool: 'exec_command' }, blocks: [{ t: 'p' }] } });
   // A message on its way brings its own turn.
-  runningNow = { chat: 'c', turn: 5501 };
+  runningNow = [{ chat: 'c', turn: 5501 }];
   useApp.setState({ running: null, turn: null, live: null, draft: 'Next', conn: 'connected' });
   const sent = store.send();
   await store.refresh(); await flush();
   expect(useApp.getState().live).toBeNull();
-  runningNow = null; openAsks = [];
+  runningNow = []; openAsks = [];
   pending.chat_send.resolve({ chat: 'c', turn: 5501, reply: 'r' });
   await sent; await flush();
   expect(useApp.getState().turn).toBe(5501);
@@ -1746,37 +1661,6 @@ it('a goal being set up stays with the chat it was opened in', () => {
   useApp.setState({ chat: 'a' });
   expect(store.goalCard(useApp.getState())?.objective).toBe('Make the tests pass');
   store.cancelGoalSetup();
-});
-
-it('a goal does not go back to the looser mode after the user made the chat stricter', async () => {
-  const { useApp } = store;
-  chats = [{ id: 'c', project: 'p', title: 't', updated: 0, permission: 'full_access' }];
-  useApp.setState({ project: 'p', chat: 'c', chats, archived: [], conn: 'connected', running: null, turn: null, live: null, sending: false, switching: false, goals: {}, goalSetup: null });
-  const connected = useApp.subscribe(s => { if (s.conn !== 'connected') useApp.setState({ conn: 'connected' }); });
-  const starting = store.startGoal({ objective: 'Fix lint warnings', maxTurns: 5, requiredCheck: null });
-  expect(args.get('chat_send')).toMatchObject({ permission: 'full_access' });
-  pending.chat_send.resolve({ chat: 'c', turn: 6001, reply: 'h1' });
-  await starting;
-  // While the first reply works, the user takes Full access away.
-  const switching = store.setPerm('ask');
-  pending.chat_set_permission.resolve(null);
-  await switching;
-  chats = chats.map(c => ({ ...c, permission: 'ask' as const })); // as the core saved it
-  expect(box()).toBe('ask');
-  const before = saved;
-  saved = [{ role: 'user', text: 'x' }, { role: 'gemini', id: 'h1', blocks: [{ t: 'p', c: [{ s: 'GOAL_CONTINUE: the rest' }] }], receipt: { mode: 'ask', input_sha256: 'a', delivery: 'delivered', attempts: [] } }] as never;
-  emit('chat', { turn: 6001, done: true });
-  for (let i = 0; i < 30 && !(args.get('chat_send') as { text: string }).text.includes('turn 2 of 5'); i++) await flush();
-  const next = args.get('chat_send') as { text: string; permission: Perm };
-  pending.chat_send.resolve({ chat: 'c', turn: 6002, reply: 'h2' });
-  await flush(); await flush();
-  const shown = box();
-  connected();
-  saved = before;
-  store.dismissGoal('c');
-  useApp.setState({ running: null, turn: null, turnPerm: null, live: null, goals: {} });
-  expect(next.text).toContain('turn 2 of 5');
-  expect([next.permission, shown]).toEqual(['ask', 'ask']);
 });
 
 it('many changes to the list of chats read it again a few times, not twice for each', async () => {

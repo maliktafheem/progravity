@@ -124,7 +124,7 @@ function Included({ status }: { status: AgentFilesStatus | null }) {
               {f.included ? <Check size={14} className="shrink-0 text-ok" aria-hidden="true" /> : <span className="size-3.5 shrink-0" />}
               <Tip label={f.path}><span className="min-w-0 truncate font-mono text-[12.5px]">{f.path}</span></Tip>
               <span className="shrink-0 text-xs text-muted">{f.scope === 'global' ? 'every project' : 'this project'}</span>
-              <span className="ml-auto shrink-0 text-xs text-muted tabular-nums">{f.included ? fileSize(f.bytes) : 'not sent'}</span>
+              <span className="ml-auto shrink-0 text-xs text-muted tabular-nums">{!f.included ? 'not sent' : f.partly ? `${fileSize(f.bytes)}, only the newest notes go along` : fileSize(f.bytes)}</span>
             </li>
           ))}
         </ul>

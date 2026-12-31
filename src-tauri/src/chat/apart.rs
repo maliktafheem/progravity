@@ -309,7 +309,7 @@ pub(super) async fn come_back(app: &AppHandle, chat: &str, reply: &str, ended_we
     let Some(copy) = store::own_copy(chat).filter(|_| !goes_on) else { return false };
     // Its answer stands there already.
     let (blocks, segments) = store::read_chat(chat, |c| c.messages.last().map(|m| (m.blocks.clone(), json!(m.segments)))).flatten().unwrap_or_default();
-    let _ = app.emit("chat", json!({ "chat": chat, "turn": turn, "done": false, "blocks": blocks, "segments": segments, "status": "Bringing its changes into the project…" }));
+    let _ = app.emit("chat", json!({ "chat": chat, "turn": turn, "done": false, "blocks": blocks, "segments": segments, "wait": true, "status": "Bringing its changes into the project…" }));
     let (why, again) = match bring(chat, reply, &copy, &asked).await {
         Ok(None) => { crate::git::emit_chat(app, chat); return false; }
         Ok(Some(open)) => (open.why, ended_well && goes_back(chat, &open.said, asked)),

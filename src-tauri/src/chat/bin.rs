@@ -639,11 +639,11 @@ mod tests {
                 "config": { "mode": null, "level": null }, "kind": "plan", "plan": "1. Go" } })).unwrap();
             Ok(())
         }).unwrap();
-        assert!(store::has_uncertain_delivery());
+        assert!(store::has_uncertain_delivery(&id));
         store::bin_chat(&id).unwrap();
-        assert!(!store::has_uncertain_delivery(), "a deleted chat holds nothing up");
+        assert!(!store::has_uncertain_delivery(&id), "a deleted chat holds nothing up");
         restore(std::slice::from_ref(&id)).unwrap();
-        assert!(!store::has_uncertain_delivery());
+        assert!(!store::has_uncertain_delivery(&id));
         let chat = store::chat(&id).unwrap();
         let message = chat.messages.last().unwrap();
         assert_eq!(message.error.as_deref(), Some("Gemini's answer to this message never came back."));

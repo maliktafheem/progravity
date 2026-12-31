@@ -135,8 +135,6 @@ async fn a_chat_goes_on_with_its_open_plan_while_making_progress() {
     };
     let sim = Sim::install(vec![full(1, "5e1f0010", "pending"), full(10, "5e1f0011", "pending"), full(100, "5e1f0020", "completed")]);
     let id = scene.send(None, "Sum up the notes", Permission::AcceptEdits).await.id;
-    // More of them than wakes go out in a row for background work.
-    wake::count_for_test(&id, 5);
     until("its plan is complete", || store::chat(&id).unwrap().messages.len() == 6 && idle()).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     let chat = store::chat(&id).unwrap();
@@ -150,16 +148,17 @@ async fn a_chat_goes_on_with_its_open_plan_while_making_progress() {
     let short = [plan("in_progress", "pending"), read(120), read(121)];
     sim.push(steps(&scene, 0, CONV, "5e1f0021", &short, "All done."));
     sim.push(steps(&scene, 0, CONV, "5e1f0023", &short, "Continue."));
+    sim.push(steps(&scene, 0, CONV, "5e1f0024", &short, "Continue."));
+    sim.push(steps(&scene, 0, CONV, "5e1f0025", &short, "Continue."));
     scene.send(Some(&id), "And now?", Permission::AcceptEdits).await;
-    until("one short follow-up ends without new work", || sim.sends().len() >= 5 && idle() && told().len() >= 2).await;
-    assert_eq!(sim.sends().len(), 5);
-    assert_eq!(wake::state(&id)["pending"], false);
-    assert_eq!(told(), ["Gemini finished."; 2]);
+    until("a short follow-up", || sim.sends().len() >= 5).await;
+    until("the open plan waits", || wake::state(&id)["held"] == "row").await;
+    assert_eq!(sim.sends().len(), 7);
 
     // The rest of the plan waits for the user: this reply is the last one for now.
     let _off = crate::api::test_settings(|s| s.wake_chats = false);
     sim.push(full(130, "5e1f0022", "pending"));
     scene.send(Some(&id), "Write it", Permission::AcceptEdits).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!((sim.sends().len(), told().len()), (6, 3));
+    assert_eq!(sim.sends().len(), 8);
 }

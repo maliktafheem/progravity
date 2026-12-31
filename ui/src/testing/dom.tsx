@@ -21,6 +21,8 @@ function install() {
   g.Highlight ??= class { priority = 0; constructor(..._r: unknown[]) {} };
   g.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
   g.IntersectionObserver ??= class { observe() {} unobserve() {} disconnect() {} };
+  // A formula is MathML, whose elements have no style in jsdom.
+  if (!('style' in Element.prototype)) Object.defineProperty(Element.prototype, 'style', { get(this: { drawn?: object }) { return this.drawn ??= {}; } });
   Element.prototype.scrollIntoView ??= function () {};
   Range.prototype.getBoundingClientRect ??= () => new DOMRect();
 }
@@ -37,8 +39,9 @@ export async function renderApp(search: string, opts: { width?: number; ask?: bo
   await tauri.connect();
   // A test's own answers (or refusals, by throwing) in place of the mock's.
   const answers = new Map<string, (args: never) => unknown>();
+  const { asSent } = await import('../mock');
   const { invoke } = tauri.bridge;
-  tauri.bridge.invoke = (async (cmd: never, args: never) => { const own = answers.get(cmd); return own ? own(args) : invoke(cmd, args); }) as typeof invoke;
+  tauri.bridge.invoke = (async (cmd: never, args: never) => { const own = answers.get(cmd); return own ? asSent(await own(args)) : invoke(cmd, args); }) as typeof invoke;
   const heard = new Map<string, ((p: never) => void)[]>();
   const { listen } = tauri.bridge;
   tauri.bridge.listen = ((event: string, handle: (p: never) => void) => { heard.set(event, [...(heard.get(event) ?? []), handle]); return listen(event as never, handle); }) as typeof listen;
@@ -61,7 +64,7 @@ export async function renderApp(search: string, opts: { width?: number; ask?: bo
     await settle(1000);
   }
   return { store, core: (cmd: string, answer: (args: never) => unknown) => { answers.set(cmd, answer); },
-    emit: (event: string, payload: unknown) => act(async () => { heard.get(event)?.forEach(h => h(payload as never)); }),
+    emit: (event: string, payload: unknown) => act(async () => { heard.get(event)?.forEach(h => h(asSent(payload) as never)); }),
     unmount: () => act(() => root.unmount()) };
 }
 

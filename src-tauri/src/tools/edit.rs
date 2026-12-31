@@ -94,13 +94,24 @@ fn not_found(text: &str, old: &str) -> String {
     let Some((at, why)) = nearest(&lines, &wanted) else {
         return "old_string was not found. Read the file again and copy the text exactly.".into();
     };
-    let end = lines.len().min(at + wanted.len().clamp(1, SHOWN));
+    let differing = wanted.iter().enumerate().position(|(i, line)| lines.get(at + i) != Some(line)).unwrap_or(0);
+    let row = at + differing;
+    let requested = wanted[differing];
+    let actual = lines.get(row).copied().unwrap_or_default();
+    let common = requested.bytes().zip(actual.bytes()).take_while(|(a,b)| a == b).count();
+    let start = requested.floor_char_boundary(common.saturating_sub(80));
+    let excerpt = |line: &str, from: usize| {
+        let end = line.floor_char_boundary(line.len().min(from + 300));
+        format!("{}{}{}", if from > 0 { "…" } else { "" }, &line[from..end], if end < line.len() { "…" } else { "" })
+    };
+    let asked = excerpt(requested, start);
+    let end = lines.len().min(at + wanted.len()).min(at + differing.saturating_sub(2) + SHOWN);
+    let at = at + differing.saturating_sub(2).min(end - at);
     let shown: Vec<String> = lines[at..end].iter().enumerate().map(|(i, line)| {
-        let cut = line.floor_char_boundary(line.len().min(300));
-        format!("{}: {}{}", at + i + 1, &line[..cut], if cut < line.len() { "…" } else { "" })
+        format!("{}: {}", at + i + 1, excerpt(line, if at + i == row { start } else { 0 }))
     }).collect();
     let place = if end - at == 1 { format!("line {end}") } else { format!("lines {} to {end}", at + 1) };
-    format!("old_string was not found. {why} {place}:\n{}\nCopy the text exactly, without the line numbers.", shown.join("\n"))
+    format!("old_string was not found. Asked for: {asked}\n{why} {place}:\n{}\nCopy the text exactly, without the line numbers.", shown.join("\n"))
 }
 
 /// The first of the file's lines closest to `wanted`, and how they differ.
@@ -176,12 +187,15 @@ mod tests {
         let text = "use a;\n\nfn main() {\n    let total = sum(1, 2);\n    println!(\"{total}\");\n}\n";
         let miss = |old: &str| edit(text, old, "x", false).unwrap_err();
         assert_eq!(miss("fn main() {\n  let total = sum(1, 2);"),
-            "old_string was not found. Only spaces or tabs differ on lines 3 to 4:\n3: fn main() {\n4:     let total = sum(1, 2);\nCopy the text exactly, without the line numbers.");
+            "old_string was not found. Asked for:   let total = sum(1, 2);\nOnly spaces or tabs differ on lines 3 to 4:\n3: fn main() {\n4:     let total = sum(1, 2);\nCopy the text exactly, without the line numbers.");
         assert!(miss("let Total = sum(1, 2);").contains("Only capital letters differ on line 4:\n4:     let total"));
         assert!(miss("fn main() {\n    let total = sum(1, 3);\n    println!(\"{total}\");").contains("The nearest text is on lines 3 to 5:"));
         assert!(miss("let total = sum(3, 4) * 2;").contains("The nearest text is on line 4:"));
         assert_eq!(miss("struct Nothing;"), "old_string was not found. Read the file again and copy the text exactly.");
         assert_eq!(miss("\n\n\n"), "old_string was not found. Read the file again and copy the text exactly.");
+        let prefix = "猫 fish ".repeat(150);
+        let miss = edit(&format!("{prefix}orange"), &format!("{prefix}apple"), "x", false).unwrap_err();
+        assert!(miss.contains("orange") && miss.contains("apple"));
         assert!(edit("", "a", "b", false).is_err());
     }
 

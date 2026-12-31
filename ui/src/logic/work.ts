@@ -100,7 +100,7 @@ export function queueMove(items: QueueKey[], key: QueueKey, dir: -1 | 1, own = f
 /** How many waiting messages of a chat can go as one: the first of the user's own in a row for one model and mode.
  *  The app joins the same ones (`joinable` in chat/interaction.rs). */
 export function joinable(queue: Queued[]): number {
-  const own = (q: Queued) => q.kind === 'message' && !q.background && !q.alone && !q.confirmed_media;
+  const own = (q: Queued) => q.kind === 'message' && !q.background && !q.confirmed_media;
   const same = (a: Queued, b: Queued) => own(a) && own(b) && a.account === b.account
     && a.config.mode === b.config.mode && a.config.level === b.config.level && a.config.permission === b.config.permission;
   const start = queue.findIndex((q, i) => i + 1 < queue.length && same(q, queue[i + 1]));

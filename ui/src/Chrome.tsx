@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } fro
 import { Menu } from '@base-ui/react/menu';
 import { Copy, ExternalLink, PanelLeft } from 'lucide-react';
 import { bridge, type ContextMenu as MenuRequest } from './tauri';
-import { COMPACT_QUERY, openLink, toggleSidebar, useApp } from './store';
+import { COMPACT_QUERY, copyText, openLink, toggleSidebar, useApp } from './store';
 import { cx, IconButton, Mark } from './ui';
 
 const COMPACT = window.matchMedia(COMPACT_QUERY);
@@ -148,7 +148,7 @@ export function menuRows(req: MenuRequest, pick: (command: number | null) => voi
   const link = req.link;
   if (link && /^https?:/i.test(link)) {
     rows.push({ key: 'open-link', label: 'Open link', icon: <ExternalLink size={14} />, run: () => { pick(null); openLink(link); } });
-    rows.push({ key: 'copy-link', label: 'Copy link', icon: <Copy size={14} />, run: () => { pick(null); void navigator.clipboard.writeText(link); } });
+    rows.push({ key: 'copy-link', label: 'Copy link', icon: <Copy size={14} />, run: () => { pick(null); void copyText(link); } });
   }
   if (spell?.words.length) {
     sep();

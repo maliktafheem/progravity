@@ -3,7 +3,7 @@
 // Google sign-in and worktrees are never removed from here.
 import { useEffect, useState } from 'react';
 import { FolderOpen, RefreshCw } from 'lucide-react';
-import { fileSize, storageRows } from './logic';
+import { fileSize, findChat, storageRows } from './logic';
 import { cleanStorage, clearUndoHistory, loadStorage, openDataFolder, useApp } from './store';
 import { DeletedChats } from './Bin';
 import { ExportImport } from './Portable';
@@ -11,7 +11,8 @@ import { Group, Row } from './settingsUi';
 import { Button, IconButton } from './ui';
 
 export function StorageSettings() {
-  const report = useApp(s => s.storage);
+  const report = useApp(s => s.storage), projects = useApp(s => s.projects);
+  const titleOf = (id: string) => findChat(useApp.getState(), id)?.title;
   const [busy, setBusy] = useState(false);
   const [confirmUndo, setConfirmUndo] = useState(false);
   useEffect(() => { void loadStorage(); }, []);
@@ -37,6 +38,20 @@ export function StorageSettings() {
           </div>
         ))}
       </Group>
+      {!!report?.folders?.length && (
+        <Group title="Copies and worktrees" note="Folders that chats work in beside your project. Remove one from its chat.">
+          {report.folders.map(f => (
+            <div key={f.path} data-managed-folder className="flex items-baseline gap-6 px-4 py-2.5 text-sm">
+              <div className="min-w-0 flex-1">
+                <p className="truncate">{f.kind === 'copies' ? 'Copy' : 'Worktree'} of {projects.find(p => p.id === f.project)?.name ?? 'a removed project'}{f.chat ? (titleOf(f.chat) ? `, for “${titleOf(f.chat)}”` : '') : ', from a deleted chat'}</p>
+                <p className="break-all font-mono text-[12.5px] text-muted">{f.path}</p>
+              </div>
+              <span className="shrink-0 text-muted">{f.changed == null ? '' : f.changed ? 'has changes' : 'no changes'}</span>
+              <span className="shrink-0 tabular-nums text-text-2">{fileSize(f.bytes)}</span>
+            </div>
+          ))}
+        </Group>
+      )}
       <Group title="Free up space">
         <Row label="Remove leftovers"
           text={`What chats and projects that are gone for good left behind. Nothing you can still open is removed.${report && report.leftovers > 0 ? ` Results of removed projects take ${fileSize(report.leftovers)}.` : ''}`}>

@@ -17,8 +17,6 @@ static AWAKE: AtomicBool = AtomicBool::new(false);
 
 /// How often it looks whether such work still runs.
 const EVERY: Duration = Duration::from_secs(10);
-/// The longest it stays awake without a reply, whatever still runs.
-const MOST: Duration = Duration::from_secs(12 * 60 * 60);
 
 pub fn set_running(app: &AppHandle, running: bool) {
     if RUNNING.swap(running, Relaxed) == running { return; }
@@ -58,7 +56,7 @@ pub fn refresh(app: &AppHandle) {
 
 /// Whether work without a reply keeps the computer awake after this time. `minutes`: at most this long, None: until it ends.
 fn holds(alone: Option<Duration>, minutes: Option<u32>) -> bool {
-    alone.is_some_and(|alone| alone < minutes.map_or(MOST, |m| Duration::from_secs(u64::from(m) * 60)))
+    alone.is_some_and(|alone| minutes.is_none_or(|m| alone < Duration::from_secs(u64::from(m) * 60)))
 }
 
 pub fn exit() {
@@ -135,7 +133,7 @@ mod limits {
         assert!(!holds(None, None) && !holds(None, Some(60)), "nothing began");
         assert!(!holds(after(0), Some(0)), "switched off");
         assert_eq!([14, 15, 90].map(|m| holds(after(m), Some(15))), [true, false, false]);
-        assert_eq!([90, 719, 720].map(|m| holds(after(m), None)), [true, true, false]);
+        assert!(holds(after(23 * 60), None));
     }
 }
 

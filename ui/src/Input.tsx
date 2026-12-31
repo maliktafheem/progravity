@@ -6,14 +6,13 @@ import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { ArrowDown, ArrowUp, Check, Clock, ChevronDown, ChevronRight, Copy, CornerDownRight, FileText, Image as ImageIcon, Layers, MessageSquareText, Pencil, Play, RotateCcw, Send, Square, X } from 'lucide-react';
 import type { InputRequest, Perm, PlanEdit, Queued, Question, QuestionAnswer, StepRequest, ToolEvent } from './tauri';
-import { afterLimit, appendDraft, hasUsage, heldText, joinable, PERM_ICON, PERMS, planSteps, queueMove, researchPlan, showUnseen, typesText, type QueueKey, type ResearchStep } from './logic';
-import { answerQuestion, decideAgents, decidePlan, decideStep, dismissRequest, editQueued, joinQueued, keep, moveQueued, openFile, researchCancel, researchChange, researchStart, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
-import { waitText } from './beside';
+import { afterLimit, appendDraft, hasUsage, waitText, joinable, PERM_ICON, PERMS, planSteps, queueMove, clock, researchPlan, showUnseen, typesText, type QueueKey, type ResearchStep } from './logic';
+import { answerQuestion, copyText, decideAgents, decidePlan, decideStep, dismissRequest, editQueued, joinQueued, keep, keepQueuedEdit, moveQueued, openFile, researchCancel, researchChange, researchStart, resumeQueue, setDraft, steerQueued, takeMedia, useApp } from './store';
 import { PauseAction, usePause } from './QueuePause';
 import { BarRow, Button, cx, focusLost, IconButton, keepFocus, onTabKeys, StatusMark, Tip, useKept } from './ui';
 
 /** `code` spans of a plan step, the rest as text. */
-function StepText({ text }: { text: string }) {
+export function StepText({ text }: { text: string }) {
   return text.split(/(`[^`]+`)/).map((part, i) =>
     part.length > 2 && part.startsWith('`') && part.endsWith('`') ? <code key={i} className="rounded bg-fill px-1 py-px font-mono text-[12.5px]">{part.slice(1, -1)}</code> : <span key={i}>{part}</span>);
 }
@@ -175,7 +174,7 @@ function QuestionCard({ req }: { req: Extract<InputRequest, { kind: 'question' }
           <Button variant="you" disabled={!ready(drafts[at])} onClick={next}>Next</Button>
         )}
         <Button variant="ghost" disabled={busy} onClick={() => void dismissRequest(req.id)}>Skip</Button>
-        <span className="ml-auto text-sm text-muted">{WAITS}</span>
+        <span className="ml-auto text-sm text-muted">{req.away_at ? `At ${clock(req.away_at)} the recommended choice counts` : WAITS}</span>
       </div>
     </Need>
   );
@@ -366,7 +365,7 @@ export function StepCard({ req }: { req: StepRequest }) {
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const { command, workdir, expected_files: files } = req.step;
-  const copy = () => navigator.clipboard.writeText(command).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
+  const copy = () => copyText(command).then(ok => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1200); } });
   const decide = async (d: 'done' | 'skip') => { setBusy(true); try { await decideStep(req.id, d); } finally { setBusy(false); } };
   if (req.staged != null) {
     return <Need sent label="Your step" title="Answer sent"><p className="text-text-2">Gemini is receiving your answer.</p></Need>;
@@ -595,6 +594,10 @@ function QueuedRow({ q, first, canEdit, running, chat, mover }: { q: Queued; fir
   // The app's own message about background work: the user can move or remove it, not reword it.
   const news = q.background?.wake?.map(n => n.text).join(' ');
   const row = useRef<HTMLLIElement>(null);
+  // The message can go out while it is being changed: what was written then goes to the message box.
+  const edit = useRef<string | null>(null);
+  edit.current = editing && text.trim() !== q.text.trim() ? text : null;
+  useEffect(() => () => { if (edit.current != null) keepQueuedEdit(chat, q.id, edit.current); }, [chat, q.id]);
   // Saving or cancelling the edit gives focus back to the row's Edit button.
   const done = (save: boolean) => {
     if (save) void editQueued(q.id, text.trim());
@@ -643,15 +646,15 @@ function QueuedRow({ q, first, canEdit, running, chat, mover }: { q: Queued; fir
 
 /** Messages waiting for Gemini, above the message box: steering first (they go in sooner), then the queue. */
 export function QueueList() {
-  const { input, running, chat, held, waits } = useApp(useShallow(s => ({ input: s.input, running: s.running, chat: s.chat, held: s.queue?.held_until ?? null, waits: s.running && !s.queue?.holds ? null : waitText(s.queue, s.chat) })));
+  const { input, running, chat, waits } = useApp(useShallow(s => ({ input: s.input, running: s.running, chat: s.chat, waits: waitText(s.queue, s.chat) })));
   const mover = useQueueMove(true);
-  const paused = usePause(input?.paused);
+  const paused = usePause(input?.paused ?? null);
   // The reply that goes on after the usage limit says so itself (Thread.tsx), as long as nothing else waits here.
   if (!input || !chat || (input.queue.every(q => afterLimit(q) && !paused) && !input.steering.length)) return null;
   const here = running != null && running === chat, together = joinable(input.queue);
   return (
     <section aria-label="Waiting messages" className="border-t border-line first:border-t-0">
-      {(held || waits) && !paused && input.queue.length > 0 && <BarRow data-held mark={<Clock size={14} />}>{held ? heldText(held) : waits}.</BarRow>}
+      {waits && !paused && input.queue.length > 0 && <BarRow data-held mark={<Clock size={14} />}>{waits}.</BarRow>}
       {paused && <BarRow mark={<StatusMark status="hold" />} actions={<PauseAction pause={paused} />}>Waiting messages are paused. {paused.why}</BarRow>}
       <ul className="border-t border-line first:border-t-0">
         {input.steering.map(q => <QueuedRow key={q.id} q={q} canEdit={false} running={here} chat={chat} mover={mover} />)}

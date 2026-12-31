@@ -1,8 +1,7 @@
 // Core Zustand store, state types, and layout/panel/view helpers.
 import { create } from 'zustand';
-import { bridge, type PullStanding, type Aside, type FileShown, type AgentInfo, type Ask, type Attachment, type BangEntry, type CoreSettings, type CheckResult, type CheckState, type CheckSummary, type Block, type ChatSummary, type CommandOutput, type QueueSnapshot, type RemovedFile, type CommandSummary, type Context, type Accounts, type LimitOffer, type GitDiffScope, type GitScope, type GitStatus, type HookRunEvent, type HooksStatus, type Input, type LocalBridgeStatus, type McpServersStatus, type PermissionRulesSnapshot, type PromptInfo, type QuitWork, type Schedule, type StorageReport, type StartupState, type Message, type Modes, type Perm, type Project, type Pulls, type RelayInfo, type TerminalSnapshot, type Theme, type ToolEvent, type UpdateStatus, type Usage, type HarnessResult, type HarnessRun, type Wakes, type Detached } from '../tauri';
+import { bridge, type Goal, type Standing, type PullStanding, type Aside, type FileShown, type AgentInfo, type Ask, type Attachment, type BangEntry, type CoreSettings, type CheckResult, type CheckState, type CheckSummary, type Block, type ChatSummary, type CommandOutput, type QueueSnapshot, type RemovedFile, type CommandSummary, type Context, type Accounts, type LimitOffer, type GitDiffScope, type GitScope, type GitStatus, type HookRunEvent, type HooksStatus, type Input, type LocalBridgeStatus, type McpServersStatus, type PermissionRulesSnapshot, type PromptInfo, type QuitWork, type Schedule, type StorageReport, type StartupState, type Message, type Modes, type Perm, type Project, type Pulls, type RelayInfo, type TerminalSnapshot, type Theme, type ToolEvent, type UpdateStatus, type Usage, type HarnessResult, type HarnessRun, type Wakes, type Detached } from '../tauri';
 import { columnWidth, type Column, findChat, isNewChatPerm, type NewChatPerm, PLAIN, type DiffComment, type ModeChoice } from '../logic';
-import { hydrateGoals, type GoalRun } from '../goal';
 import { type Kept } from '../drafts';
 import { unfold, type Pastes } from '../pastes';
 import { prefs } from '../theme';
@@ -78,6 +77,7 @@ export interface State {
   relayNotice: RelayInfo['relayNotice'];
   tokenKept: boolean;
   signIn: boolean;
+  relayNotes: RelayInfo['relayNotes'] | null;
   /** Harness² shows only in developer mode (PROGRAVITY_DEVELOPER=1): it is the team's tool, not a user feature. */
   developer: boolean;
   project: string | null;
@@ -169,6 +169,8 @@ export interface State {
   asides: Record<string, { list: Aside[]; at: number } | undefined>;
   /** Messages waiting across all chats, in the order they run, and why the queue is paused (queue_list). */
   queue: QueueSnapshot | null;
+  /** Where each chat stands that is not at rest. */
+  stands: Record<string, Standing>;
   /** Commands Gemini ran in the open chat, running ones first (command_list). */
   commands: CommandSummary[];
   /** Chats where Gemini can still go on by itself after background work, or whose result waits for the user. */
@@ -240,11 +242,11 @@ export interface State {
   /** Explicit /imagine or /video confirmation awaiting user sign-off after viewing quota. */
   pendingMediaGen: { kind: MediaKind; prompt: string; chat: string | null; project: string; rawDraft: string; files: Attachment[] } | null;
   /** Inline Goal mode setup card (null when closed). */
-  goalSetup: { chat: string | null; project: string | null; objective: string; maxTurns?: number; requiredCheck?: string;
+  goalSetup: { chat: string | null; project: string | null; objective: string; most?: number; check?: string;
     /** The message the card was opened with: it leaves the message box once the goal has started. */
     from?: string } | null;
-  /** Persisted receipt-backed Goal runs, keyed by chat ID. */
-  goals: Record<string, GoalRun>;
+  /** The goals of the chats that were opened, or whose goal changed. */
+  goals: Record<string, Goal>;
   /** Chats whose old conversation Gemini is writing its handoff notes in, with that background turn
    *  (chat/snapshot.rs). One per chat; the main and the extra page can each run one. */
   snapshots: Record<string, number>;
@@ -281,6 +283,8 @@ panelOpen: boolean;
   keys: boolean;
   /** Quit was chosen while this still runs: the question is on screen. */
   quitAsked: QuitWork | null;
+  /** By chat: what could get in the way of its long command. */
+  longRun: Record<string, string>;
   /** The command palette (Ctrl+K) is open. */
   palette: boolean;
   /** Work folds default to expanded across the thread (Ctrl+O). */
@@ -317,6 +321,8 @@ panelOpen: boolean;
   mcpStatus: McpServersStatus | null;
   /** In-app scheduled automations. */
   schedules: Schedule[] | null;
+  /** When the user last looked at them (ms). */
+  schedulesSeen: number;
   /** Owner-only local agent bridge status. */
   bridgeStatus: LocalBridgeStatus | null;
   /** The open project's Harness² runs, newest first. */
@@ -336,7 +342,7 @@ const savedTheme = prefs.get<Theme>('progravity.theme', 'system');
 const savedNew = prefs.get<NewChatMode>('progravity.newChatMode', 'last');
 
 export const useApp = create<State>(() => ({
-  projects: [], chats: [], conn: '', relay: null, relayNotice: null, tokenKept: false, signIn: false, developer: false,
+  projects: [], chats: [], conn: '', relay: null, relayNotice: null, tokenKept: false, signIn: false, relayNotes: null, developer: false,
   project: prefs.get<string | null>('progravity.project', null), chat: prefs.get<string | null>('progravity.chat', null),
   messages: [], messagesOf: null, earlier: 0, context: null, running: null, turn: null, turnPerm: null, live: null, others: {}, asks: {}, allowed: [], sending: false, switching: false,
   modes: null, modesFailed: false, choice: prefs.get<ModeChoice>('progravity.mode', {}), perm: null, lastPerm: isNewChatPerm(savedPerm) ? savedPerm : 'ask',
@@ -346,21 +352,21 @@ export const useApp = create<State>(() => ({
   enterSends: prefs.get<boolean>('progravity.enterSends', true) !== false,
   newChatMode: isNewChatPerm(savedNew) ? savedNew : 'last',
   relayBusy: false, relayStatus: '', relaySigning: false, core: null, coreError: '', restartNote: '', subagentNote: '',
-  agents: [], panelAgent: null, agentChat: null, asides: {}, queue: null, commands: [], wakes: {}, panelCommand: null, input: null, checkpoints: [], removed: [],
+  agents: [], panelAgent: null, agentChat: null, asides: {}, queue: null, stands: {}, commands: [], wakes: {}, panelCommand: null, input: null, checkpoints: [], removed: [],
   pulls: null, pullsError: '', standings: {}, github: prefs.get<boolean>('progravity.github', false), prBusy: '',
   git: null, gitError: '', gitSuggest: '', gitBusy: '', panelDiff: null, panelFile: null, mentions: [], prompts: null, styles: null, checks: null,
   checkBaselines: prefs.get<Record<string, Record<string, CheckState>>>('progravity.checkBaselines', {}), reviewBusy: false, panelCheck: null,
   startup: null, launched: false, firstRun: false, relinking: prefs.get<boolean>('progravity.relinking', false), held: [],
   accounts: null, accountBusy: '', accountNote: '', compactNotes: null, detached: null, forkPreamble: null, handoffDialog: null, worktreeDialog: null, worktreeBusy: false, pendingMediaGen: null,
-  goalSetup: null, goals: hydrateGoals(prefs.get<Record<string, GoalRun>>('progravity.goals', {})),
+  goalSetup: null, goals: {},
   snapshots: {}, archived: null,
   sidebar: prefs.get<boolean>('progravity.sidebar', true) !== false,
   widths: savedWidths(), panelOpen: false, panelTab: 'overview', changesOf: { scope: 'uncommitted', reply: null }, panelChoice: prefs.get<Record<string, boolean>>('progravity.panelChoice', {}), navOpen: false,
-  zoom: ZOOMS.includes(savedZoom) ? savedZoom : 1, find: null, foundAt: null, keys: false, quitAsked: null,
+  zoom: ZOOMS.includes(savedZoom) ? savedZoom : 1, find: null, foundAt: null, keys: false, quitAsked: null, longRun: {},
   palette: false, expandedWork: prefs.get<boolean>('progravity.expandedWork', false) === true, undoToast: null, picked: [], pickFrom: null, interruptedHidden: false, storage: null,
   terminalOpen: false, terminals: {},
   rewindDialog: null, rewindFrom: null, pendingBangs: [], bangBusy: false, hookRuns: {},
-  permissionRules: null, hooksStatus: null, mcpStatus: null, schedules: null, bridgeStatus: null,
+  permissionRules: null, hooksStatus: null, mcpStatus: null, schedules: null, schedulesSeen: prefs.get('progravity.schedulesSeen', 0), bridgeStatus: null,
   harnessRuns: [], harnessDialog: null, panelHarness: null,
   update: null, updateNote: '', whatsNew: prefs.get<{ version: string; notes: string } | null>('progravity.whatsNew', null),
 }));
@@ -371,6 +377,13 @@ const err = (e: unknown) => String(e);
 
 export { get, set, err };
 
+/** What a chat is called when it is named somewhere else: a main chat goes by its project's name. */
+export function chatPlace(s: State, id: string): string {
+  const c = findChat(s, id), p = s.projects.find(p => p.id === c?.project);
+  return (p?.main_chat === id ? p.name : c?.title) || 'Untitled chat';
+}
+/** Copies `text`; a refusal shows, and the answer says whether it worked. */
+export const copyText = (text: string) => navigator.clipboard.writeText(text).then(() => true, () => { showNotice('Could not copy.'); return false; });
 export const showNotice = (text: string, ok = false) => set({ notice: text, noticeOk: ok, noticeIn: get().view, sendError: false });
 /** The chat comes back on screen: what Settings had to say was read there. */
 export const toChat = (s = get()): Partial<State> => ({ view: 'chat', ...(s.view === 'settings' && s.noticeIn === 'settings' ? { notice: '' } : {}) });
@@ -472,7 +485,7 @@ export function showGemini() {
 /** The button beside a connection problem (`connView`). */
 export const helpConnection = (action: string) => (action === 'Open Settings' ? openSettings('connection') : showGemini());
 
-export const openLink = (url: string) => void bridge.invoke('open_link', { url });
+export const openLink = (url: string) => void bridge.invoke('open_link', { url }).catch(e => showNotice(err(e)));
 
 export async function refreshUsage() {
   const usage = await bridge.invoke('usage_get').catch(() => null);

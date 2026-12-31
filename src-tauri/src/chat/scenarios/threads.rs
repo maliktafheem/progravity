@@ -27,7 +27,7 @@ async fn subagents_that_end_close_together_report_in_one_message() {
     assert!(agents_note(&prompt).is_empty() && prompt.contains("(From the app, not from the user"), "{prompt}");
     // It is said once.
     d.sim.push(answer(CONV, "Yes."));
-    d.message(Some(&d.chat), "Sure?", Permission::Auto, false);
+    d.message(Some(&d.chat), "Sure?", Permission::Auto);
     d.replied(6).await;
     let prompt = d.sim.sends().last().unwrap().prompt.clone();
     assert!(!prompt.contains("Subagent agent-") && agents_note(&prompt).is_empty(), "{prompt}");
@@ -61,7 +61,7 @@ async fn an_answer_that_gemini_waited_for_is_not_reported_again() {
     events.extend(tool_call(&mut down, &base, 0, &title, "wait_agent", json!({ "timeout_ms": 5000 })));
     events.push(down.chunk(&[base.text("It says One.").token("t2").done()]));
     d.sim.push(Reply::Stream(events));
-    d.message(Some(&d.chat), "What does it say?", Permission::Auto, false);
+    d.message(Some(&d.chat), "What does it say?", Permission::Auto);
     until("the reply runs", || d.sim.waiting_at("main")).await;
     d.sim.open("main");
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -99,7 +99,7 @@ async fn gemini_names_a_subagent_and_need_not_wait_for_it() {
     let told = sim.sends()[2].prompt.clone();
     assert!(told.contains("Subagent agent-1 (Fix checkout) finished\nRecorded by the app: ") && told.contains("\nIts answer:\nThe cart asked"), "{told}");
     assert_eq!(chat.messages[3].receipt.as_ref().unwrap().mode, Permission::Auto);
-    let shown = agents::agents_list(id.clone());
+    let shown = agents::listed(&id);
     assert_eq!((&shown[0]["name"], &shown[0]["status"]), (&json!("Fix checkout"), &json!("done")));
     dispatcher.abort();
     agents::test_clear();
@@ -123,7 +123,7 @@ async fn an_interrupted_subagent_goes_on_in_its_own_chat() {
     agents::test_interrupt(&d.jobs[0]);
     until("it stopped", idle).await;
     until("Google stopped it", || d.sim.aborted().len() == 1).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    until("its stop is recorded", || !agents::test_job(&d.jobs[0]).unwrap().error.unwrap_or_default().starts_with("The app closed")).await;
     let job = agents::test_job(&d.jobs[0]).unwrap();
     // The app was killed before Google said that it stopped.
     crate::gemini::hollow::forget_stopped();
@@ -203,7 +203,7 @@ async fn one_starts_after_the_other_and_knows_its_answer() {
     assert!(sim.calls()[2].1.to_string().contains("No subagent agent-7 in this chat."), "{}", sim.calls()[2].1);
     until("the first one works", || sim.waiting_at("one")).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let shown = agents::agents_list(id.clone());
+    let shown = agents::listed(&id);
     assert_eq!((&shown[1]["status"], &shown[1]["waiting"]), (&json!("queued"), &json!("Starts after Fix the cart.")), "a page is free, and still it waits");
     sim.open("one");
     until("the chat was told", || store::chat(&id).is_some_and(|c| c.messages.len() == 4 && c.messages[3].done.is_some()) && idle()).await;
@@ -212,7 +212,7 @@ async fn one_starts_after_the_other_and_knows_its_answer() {
     assert_eq!(store::chat(&id).unwrap().messages[2].wake.len(), 2, "one message brings both");
     assert!(shown[1]["looked"].is_null());
     agents::test_look(&id, "agent-2");
-    assert_eq!(agents::agents_list(id.clone())[1]["looked"], true);
+    assert_eq!(agents::listed(&id)[1]["looked"], true);
     dispatcher.abort();
     agents::test_clear();
 }
@@ -233,7 +233,7 @@ async fn one_does_not_start_without_the_work_it_builds_on() {
     d.sim.push(gated(ONE, REPLY2, "one", "One."));
     agents::test_go_on(&d.chat, "agent-1").unwrap();
     until("the first one works again", || d.sim.waiting_at("one")).await;
-    agents::agents_cancel(d.chat.clone(), Some("agent-1".into())).unwrap();
+    agents::stop(&d.chat, Some("agent-1")).unwrap();
     until("it is off too", || agents::test_job(&second).unwrap().status == Status::Cancelled).await;
     assert_eq!(agents::test_job(&second).unwrap().error.as_deref(), Some("It was to start after First task, which was stopped."));
     d.end().await;
@@ -258,7 +258,7 @@ async fn a_pause_comes_after_the_step_and_all_go_on_together() {
     let later = agents::test_add(&d.jobs[0], "agent-2", "Second task");
     agents::wake();
     until("the queued one waits", || agents::test_waiting(&later).is_some_and(|w| w == "Paused.")).await;
-    assert_eq!(agents::agents_list(d.chat.clone())[0]["paused"], true);
+    assert_eq!(agents::listed(&d.chat)[0]["paused"], true);
     assert_eq!(d.status(0), Status::Running, "its step still runs");
     d.sim.open("next");
     until("it stopped before the next one", || idle() && d.status(0) != Status::Running).await;
@@ -335,7 +335,7 @@ async fn a_proposed_list_starts_only_what_the_user_kept() {
     let request = || store::chat(&id).unwrap().input.shown()["request"].clone();
     let shown = request();
     assert_eq!((&shown["kind"], &shown["agents"][2]["after"], shown["agents"].as_array().unwrap().len()), (&json!("agents"), &json!([0, 1]), 3));
-    assert!(store::chat(&id).unwrap().input.waits() && agents::agents_list(id.clone()) == json!([]), "nothing runs before");
+    assert!(store::chat(&id).unwrap().input.waits() && agents::listed(&id) == json!([]), "nothing runs before");
     // Saved and read again it is the same list.
     let saved: interaction::Input = serde_json::from_value(json!(store::chat(&id).unwrap().input)).unwrap();
     assert_eq!(saved.shown()["request"], shown);
@@ -354,7 +354,7 @@ async fn a_proposed_list_starts_only_what_the_user_kept() {
     let step = store::chat(&id).unwrap().messages[1].tools[3].clone();
     assert_eq!(step["summary"], "agent-1, agent-2 started");
     until("the chat was told", || store::chat(&id).is_some_and(|c| c.messages.len() == 6 && c.messages[5].done.is_some()) && idle()).await;
-    let jobs = agents::agents_list(id.clone());
+    let jobs = agents::listed(&id);
     assert_eq!([&jobs[0]["name"], &jobs[1]["name"]], ["Fix the cart", "Test the cart"]);
     let sends = sim.sends();
     assert!(sends[3].prompt.contains("Fix the cart:\nThe cart adds up."), "the second knows the first: {}", sends[3].prompt);
@@ -380,7 +380,7 @@ async fn a_proposed_list_can_be_turned_down() {
     let chat = store::chat(&id).unwrap();
     assert_eq!((chat.messages[1].tools[0]["summary"].as_str(), chat.input.waits()), (Some("Not started"), false));
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!((sim.sends().len(), agents::agents_list(id.clone())), (1, json!([])));
+    assert_eq!((sim.sends().len(), agents::listed(&id)), (1, json!([])));
     scene.send(Some(&id), "I do it myself.", Permission::Ask).await;
     let prompt = sim.sends()[1].prompt.clone();
     assert!(prompt.contains("The user did not start the subagents you proposed.") && !prompt.contains("still waits for the user's Start"), "{prompt}");
@@ -388,7 +388,7 @@ async fn a_proposed_list_can_be_turned_down() {
 
 /// The usage limit cuts a subagent off at work: it goes on after the reset in its own chat, and its chat hears only
 /// of the end. Not with the switch off.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_subagent_the_limit_cut_off_goes_on_after_the_reset() {
     let work = |scene: &Scene| {
         let title = entry_title(scene, 1);
@@ -399,8 +399,7 @@ async fn a_subagent_the_limit_cut_off_goes_on_after_the_reset() {
         vec![Reply::Stream(events)]
     };
     let d = Delegated::new(Permission::Auto, work).await;
-    interaction::TEST_RESET_MARGIN.store(200, Ordering::Relaxed);
-    let reset = store::now() + 1_200;
+    let reset = store::now() + 300_000;
     d.sim.set_usage(sim::usage(100, Some(reset)));
     d.sim.open("one");
     until("it waits for the reset", || d.status(0) == Status::Queued && idle()).await;
@@ -408,14 +407,18 @@ async fn a_subagent_the_limit_cut_off_goes_on_after_the_reset() {
     let own = agents::test_job(&d.jobs[0]).unwrap().chat.unwrap();
     d.sim.push(answer(ONE, "The notes say first line."));
     d.sim.push(answer(CONV, "It is done."));
+    reset_known().await;
     d.sim.set_usage(sim::usage(3, None));
+    tokio::time::pause();
+    d.sim.pause_wall_time();
+    tokio::time::advance(Duration::from_secs(365)).await;
+    tokio::time::resume();
     let chat = d.replied(4).await;
-    interaction::TEST_RESET_MARGIN.store(interaction::RESET_MARGIN_MS, Ordering::Relaxed);
     assert!(news(&chat, 2).len() == 1 && news(&chat, 2)[0].starts_with("First task is done after"), "{:?}", news(&chat, 2));
     let go_on = &d.sim.sends()[2];
     assert!(go_on.prompt.contains("Go on with your task from where it stopped."), "{}", go_on.prompt);
     let child = store::chat(&own).unwrap();
-    assert!(child.messages.len() == 4 && child.messages[2].time.unwrap() >= reset + 200, "in its own chat, not before the reset");
+    assert!(child.messages.len() == 4 && child.messages[2].time.unwrap() >= reset + interaction::RESET_MARGIN_MS, "in its own chat, not before the reset");
     d.end().await;
 
     // The user takes another account instead of waiting: it goes on there at once, with what it had.
@@ -426,6 +429,7 @@ async fn a_subagent_the_limit_cut_off_goes_on_after_the_reset() {
     until("it waits for the reset", || d.status(0) == Status::Queued && idle()).await;
     d.sim.push(answer("5c0ffeea", "The notes say first line."));
     d.sim.push(answer("5c0ffeeb", "It is done."));
+    reset_known().await;
     d.sim.set_usage(sim::usage(3, None));
     crate::accounts::test_take_second(&accounts);
     let _relay = crate::server::test_relay(d.scene.app.state::<crate::server::Shared>().inner(), 1); // it has its own
@@ -473,7 +477,7 @@ async fn all_subagents_and_the_chat_look_at_pictures_at_once() {
     attach::init(std::path::PathBuf::from(crate::test_dir::home()).join("sim-attachments"));
     std::fs::write(d.scene.root.join("shot.png"), b"\x89PNG\r\n\x1a\nnot really").unwrap();
     d.sim.push(looks(&d.scene, 0, CONV, "main"));
-    d.message(Some(&d.chat), "Look too", Permission::Auto, false);
+    d.message(Some(&d.chat), "Look too", Permission::Auto);
     until("the chat's reply runs beside them", || d.sim.waiting_at("main")).await;
     for _ in 0..4 { d.sim.push(gated("5c0ffef0", REPLY, "look", "A red square.")); }
     let before = d.sim.sends().len();
@@ -489,5 +493,26 @@ async fn all_subagents_and_the_chat_look_at_pictures_at_once() {
     let asked: std::collections::BTreeSet<_> = d.sim.sends()[before..].iter().map(|s| (s.prompt.clone(), s.tool_mentions)).collect();
     assert!(asked.len() == 4 && asked.iter().all(|(prompt, tools)| prompt.starts_with("What does") && *tools == 0), "{asked:?}");
     assert!(!beside::running());
+    d.end().await;
+}
+
+/// The page of a subagent goes away while nobody knows whether its message arrived: nothing is sent again, and the chat
+/// hears of it as of any failure. One that comes after it does not start, holds nothing up, and is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_page_is_reported_and_the_one_behind_it_holds_nothing() {
+    let d = Delegated::new(Permission::Auto, |_| vec![Reply::Stream(vec![Ev::Gate("one")])]).await;
+    let second = agents::test_after(&d.jobs[0], "agent-2", "Second task");
+    until("it waits", || agents::test_waiting(&second).is_some_and(|w| w == "Starts after First task.")).await;
+    assert!(crate::shell::background_chats().contains(&d.chat));
+    d.sim.push(answer(CONV, "The first one failed."));
+    interrupt_page(Page::from_entry(1));
+    let chat = d.replied(4).await;
+    let prompt = d.sim.sends().last().unwrap().prompt.clone();
+    assert!(prompt.contains("Subagent agent-1 (First task) failed: ") && prompt.contains("do not start: agent-2 (Second task)."), "{prompt}");
+    assert_eq!((news(&chat, 2).len(), d.sim.sends().len(), d.status(0)), (1, 3, Status::Failed), "told once, and nothing went out twice");
+    assert_eq!(agents::test_job(&second).unwrap().status, Status::Queued);
+    assert!(!crate::shell::background_chats().contains(&d.chat) && !wake::follows(&d.chat, true), "nobody waits for it");
+    let note = agents::note_for(&d.chat, false).0.unwrap();
+    assert!(note.contains("agent-2 does not start") && !note.contains("They work on"), "{note}");
     d.end().await;
 }

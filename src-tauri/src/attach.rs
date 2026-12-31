@@ -39,7 +39,7 @@ pub struct Attachment {
 }
 
 /// Private on-disk queue data. The UI sees only attachment names.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QueuedFile {
     path: PathBuf,
     pasted: bool,

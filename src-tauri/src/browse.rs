@@ -158,7 +158,7 @@ fn list(path: &Path, files: bool) -> std::io::Result<Listing> {
                 continue;
             }
             if attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-                && (!dir || crate::tools::check_link(&child.path(), &meta).is_err())
+                && crate::tools::check_link(&child.path(), &meta).is_err()
             {
                 continue;
             }

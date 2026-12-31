@@ -181,10 +181,18 @@ async fn a_repository_without_a_commit_can_have_copies_too() {
 async fn only_copies_that_no_chat_has_are_swept_away() {
     let p = Project::new().await;
     let (kept, lost) = (p.copy("kept").await, p.copy("lost").await);
+    let orphan = p.data.path().join("copies/project/orphan");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("kept"), "new work").unwrap();
+    let dirty = p.copy("dirty").await;
+    write(&dirty, "a.txt", "do not lose me");
     fs::create_dir_all(p.data.path().join("copies/removedproject/old")).unwrap();
     let projects = [("project".to_owned(), p.dir().to_owned())];
     sweep(p.data.path(), &projects, &BTreeSet::from([PathBuf::from(&kept.root)])).await;
     assert!(Path::new(&kept.root).exists() && !Path::new(&lost.root).exists());
+    assert_eq!(text(&dirty,"a.txt"),"do not lose me");
+    assert!(orphan.join("kept").exists());
+    p.remove(&dirty).await;
     assert!(!p.data.path().join("copies/removedproject").exists());
     assert_eq!(fixture(p.dir(), &["worktree", "list"]).await.lines().count(), 2);
     p.remove(&kept).await;
@@ -198,4 +206,29 @@ fn a_file_keeps_its_line_ends() {
     assert_eq!(ends(Some("a\r\nb\n"), "a\nc\n"), "a\nc\n", "a mixed file is left to Git");
     assert_eq!(ends(None, "a\nb\n"), "a\nb\n");
     assert_eq!(ends(Some("a"), "a\nb\n"), "a\nb\n");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn remove_retries_a_copy_git_forgot_while_a_file_was_open() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let p = Project::new().await;
+    let copy = p.copy("held").await;
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(Path::new(&copy.path).join("a.txt")).unwrap();
+    let close = tokio::spawn(async move { tokio::time::sleep(Duration::from_millis(700)).await; drop(held); });
+    p.remove(&copy).await;
+    close.await.unwrap();
+    assert!(!Path::new(&copy.root).exists());
+}
+
+#[test]
+fn only_old_private_stages_go() {
+    let dir = crate::test_dir::test_dir();
+    for name in ["index", "progravity-index-123456789012", "progravity-index-other"] {
+        let f = fs::File::create_new(dir.path().join(name)).unwrap();
+        f.set_modified(std::time::SystemTime::now() - Duration::from_secs(90000)).unwrap();
+    }
+    stale_stages(dir.path());
+    assert!(dir.path().join("index").exists() && dir.path().join("progravity-index-other").exists());
+    assert!(!dir.path().join("progravity-index-123456789012").exists());
 }

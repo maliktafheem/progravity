@@ -64,6 +64,8 @@ struct FileRef<'a> {
 #[derive(Deserialize)]
 pub(super) struct FileOf {
     #[serde(default)]
+    saved_by: Option<String>,
+    #[serde(default)]
     pub project: Option<Place>,
     pub chat: Chat,
 }
@@ -81,7 +83,13 @@ fn titled(title: &str) -> String {
 /// Save a chat in its file. The version it replaces stays as its last good copy. A failure leaves both as they
 /// were.
 pub(super) fn save(history: &Path, chat: &Chat, projects: &[Project]) -> Result<Stamp, String> {
-    encode(chat, projects).and_then(|bytes| replace(&file(history, &chat.id), &chat.id, &titled(&chat.title), &bytes))
+    let path = file(history, &chat.id);
+    let stamp = replace(&path, &chat.id, &titled(&chat.title), &encode(chat, projects)?)?;
+    // A crash here is safe: replay skips the steps already in the chat.
+    if let Err(e) = std::fs::remove_file(path.with_extension("running.jsonl")) {
+        if e.kind() != io::ErrorKind::NotFound { crate::log::add(format!("store: could not remove a saved step log ({})", e.kind())); }
+    }
+    Ok(stamp)
 }
 
 /// Save a chat that comes from outside the history, with a last good copy from the start: without one a damaged
@@ -106,7 +114,10 @@ fn replace(path: &Path, id: &str, name: &str, bytes: &[u8]) -> Result<Stamp, Str
         // Not as this process left it: new, removed, or changed by another program.
         None => match read_json::<FileOf>(path, name, u64::MAX, |f| f.chat.id == id)? {
             ReadJson::Missing => Target::New,
-            ReadJson::Good(_, _, file) => Target::Keeping(file, backup_path(path)),
+            ReadJson::Good(old, bytes, file) => {
+                preserve_newer(path, &old, &bytes)?;
+                Target::Keeping(file, backup_path(path))
+            }
             ReadJson::Corrupt(bad, file) => {
                 write_atomic_with(&set_aside_path(path), &bad, Target::New).map_err(failed)?;
                 Target::Existing(file)
@@ -161,11 +172,59 @@ pub(super) fn read(history: &Path, id: &str) -> Result<ReadFile, Trouble> {
     look(history, id)?.map_or_else(|| restore(history, id, &file(history, id)), Ok)
 }
 
+fn preserve_newer(path: &Path, old: &FileOf, bytes: &[u8]) -> Result<(), String> {
+    let Some(version) = &old.saved_by else { return Ok(()) };
+    let numbers = |v: &str| v.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>();
+    if version.len() > 32 || !version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        || !numbers(version).is_ok_and(|v| v > numbers(VERSION).unwrap()) { return Ok(()); }
+    let copy = path.with_extension(format!("json.before-{version}"));
+    if !copy.exists() {
+        write_atomic_with(&copy, bytes, Target::New).map_err(|e| save_error("The newer chat backup", e))?;
+    }
+    Ok(())
+}
+
+pub(super) fn replay(path: &Path, chat: &mut Chat) -> io::Result<()> {
+    use std::io::{BufRead, Read, Seek};
+    let log = path.with_extension("running.jsonl");
+    let log = log.parent().unwrap().canonicalize()?.join(log.file_name().unwrap());
+    let file = match crate::tools::open_verified(&log, std::fs::File::options().read(true)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    let mut input = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        input.read_until(b'\n', &mut line)?;
+        if !line.ends_with(b"\n") { return Ok(()); }
+        let Ok(step) = serde_json::from_slice::<Step>(&line) else { break };
+        let Ok(msg) = chat.reply(&step.reply) else { continue };
+        if msg.tools.len() > step.index { continue; }
+        if msg.tools.len() != step.index { break; }
+        let at = step.updated;
+        step.apply(msg);
+        chat.updated = chat.updated.max(at);
+    }
+    // Keep the original log in place until the good prefix has reached the chat file.
+    let bad = log.with_extension("jsonl.bad");
+    if !bad.try_exists()? {
+        let mut bytes = Vec::new();
+        input.rewind()?;
+        input.read_to_end(&mut bytes)?;
+        write_atomic_with(&bad, &bytes, Target::New)?;
+        crate::log::add("store: a damaged step log was set aside. Steps before the damage were recovered.".into());
+    }
+    Ok(())
+}
+
 /// Read a chat's file and change nothing. None: it is missing or damaged.
 pub(super) fn look(history: &Path, id: &str) -> Result<Option<ReadFile>, Trouble> {
     let path = file(history, id);
     match read_json::<FileOf>(&path, "Its file", u64::MAX, |f| f.chat.id == id).map_err(Trouble::Held)? {
-        ReadJson::Good(chat, bytes, file) => {
+        ReadJson::Good(mut chat, bytes, file) => {
+            preserve_newer(&path, &chat, &bytes).map_err(Trouble::Held)?;
+            replay(&path, &mut chat.chat).map_err(|e| Trouble::Held(unreadable("Its running reply", e)))?;
             let known = file.metadata().and_then(|m| Ok((Stamp::of(&m)?, Known::new(content_hash(&bytes), &file)?)));
             let (stamp, known) = known.map_err(|e| Trouble::Held(unreadable("Its file", e)))?;
             drop(file);
@@ -194,7 +253,7 @@ fn restore(history: &Path, id: &str, path: &Path) -> Result<ReadFile, Trouble> {
         // Every save after the first leaves a copy, so without one the file is as the move wrote it.
         ReadJson::Missing => {
             first = true;
-            moving::original(history, id).and_then(|chat| { let bytes = encode(&chat, &[]).ok()?; Some((FileOf { project: None, chat }, bytes)) })
+            moving::original(history, id).and_then(|chat| { let bytes = encode(&chat, &[]).ok()?; Some((FileOf { project: None, chat, saved_by: None }, bytes)) })
         }
         ReadJson::Corrupt(..) => None,
     };
@@ -218,7 +277,7 @@ fn restore(history: &Path, id: &str, path: &Path) -> Result<ReadFile, Trouble> {
 pub(super) fn erase(history: &Path, id: &str) -> Result<(), String> {
     let path = file(history, id);
     let mut io = JSON_IO.lock().unwrap();
-    for path in [backup_path(&path), path.clone()] {
+    for path in [path.with_extension("running.jsonl.bad"), path.with_extension("running.jsonl"), backup_path(&path), path.clone()] {
         match if refused(&path) { Err(io::ErrorKind::PermissionDenied.into()) } else { while_held(|| std::fs::remove_file(&path)) } {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("A chat's file could not be removed ({}). Close other apps that use it, then try again.", e.kind())),
             _ => {}
@@ -277,7 +336,7 @@ struct Index { version: String, rows: Vec<Row> }
 
 /// Schema tag for history/index.json: routine app version bumps keep the index valid instead of
 /// forcing a full re-read of every chat file on startup. Bump only when Row's persisted fields change.
-pub(super) const INDEX_SCHEMA: &str = "schema-1";
+pub(super) const INDEX_SCHEMA: &str = "schema-2";
 
 /// The rows as the index holds them. One made by an incompatible schema is rebuilt from chat files.
 fn index(history: &Path) -> Vec<Row> {
@@ -359,7 +418,7 @@ pub(super) fn open(root: &Path) -> Result<Found, String> {
     let mut to_read = vec![];
     for row in &mut rows {
         let file = files.get(&row.id).copied();
-        if file.is_none() || row.stamp != file || row.open { row.stamp = None; to_read.push(row.id.clone()); }
+        if file.is_none() || row.stamp != file || row.open || self::file(&history, &row.id).with_extension("running.jsonl").exists() { row.stamp = None; to_read.push(row.id.clone()); }
     }
     to_read.extend(files.keys().filter(|id| !seen.contains(*id)).cloned());
     to_read.sort_unstable();
@@ -368,11 +427,11 @@ pub(super) fn open(root: &Path) -> Result<Found, String> {
     let stale = !to_read.is_empty();
     let read = Mutex::new(Vec::with_capacity(to_read.len()));
     read_all(&history, to_read, |id, found| {
-        let found = found.map(|(FileOf { project, mut chat }, stamp, bytes)| {
+        let found = found.map(|(FileOf { project, mut chat, .. }, stamp, bytes)| {
             chat.upgrade();
             let open = chat.left_open();
             if open { chat.start_up(); }
-            let settled = open && encode(&chat, &[]).is_ok_and(|now| without_place(&now) != without_place(&bytes));
+            let settled = file(&history, &id).with_extension("running.jsonl").exists() || open && encode(&chat, &[]).is_ok_and(|now| without_place(&now) != without_place(&bytes));
             (Row { stamp: Some(stamp), ..Row::of(&chat) }, project, settled.then_some(chat))
         });
         read.lock().unwrap().push((id, found));

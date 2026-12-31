@@ -49,8 +49,12 @@ pub(crate) fn check(tool: &str, args: &Value) -> Result<(), String> {
     if tool == "edit_file" {
         return super::changes::asked(args).map(drop);
     }
-    if tool == "edit_many_files" {
-        return super::many_file_edits(args).map(drop);
+    if tool == "write_file" {
+        match (args.get("content"), args.get("write_id")) {
+            (None, None) => return Err("content is missing.".into()),
+            (Some(_), Some(_)) => return Err("Send either content or write_id.".into()),
+            _ => {}
+        }
     }
     let Some(schema) = schema(tool) else { return Ok(()) };
     let args = args.as_object().ok_or("The arguments must be an object.")?;

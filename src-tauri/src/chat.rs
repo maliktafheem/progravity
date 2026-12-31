@@ -20,19 +20,24 @@ mod thought;
 pub(crate) mod aside;
 pub(crate) mod search;
 mod reply_trace;
+pub(crate) mod report;
 mod snapshot;
 mod chosen;
 pub(crate) mod late;
 pub(crate) mod apart;
 mod made;
+pub(crate) mod goal;
 pub(crate) mod autocheck;
 pub(crate) mod beside;
 pub(crate) mod noticed;
 pub(crate) mod wake;
+pub(crate) mod journal;
 pub(crate) mod receipt;
+pub(crate) mod standing;
 #[cfg(test)]
 mod scenarios;
 mod policy;
+pub(crate) mod rounds;
 mod bang;
 mod retry;
 mod hollow_turn;
@@ -98,6 +103,7 @@ struct Run {
     main_told: Option<String>,
     /// The instructions and notes the conversation has once this turn is through (noticed.rs).
     context_told: Option<noticed::Known>,
+    rounds: rounds::Rounds,
 }
 
 /// A subagent turn belongs to a job of its parent chat.
@@ -272,7 +278,12 @@ pub async fn authorize_in(page: Page, dest: &mut Option<Dest>, denial_reason: &m
                 return Err(ASK_TIMEOUT.into());
             }
             if let Some(told) = late::again(r, tool, args) { return Err(told); }
-            let shown = admit.action.as_ref().map_or_else(|| args.clone(), |(action, _)| action.preview().clone());
+            let mut shown = admit.action.as_ref().map_or_else(|| args.clone(), |(action, _)| action.preview().clone());
+            if tool == "write_file" {
+                if let Some(id) = args["write_id"].as_str() {
+                    shown["content"] = tools::saved_text(&dest.chat, &dest.msg, id, args)?.into();
+                }
+            }
             let version = if tool == "write_file" { tools::pending_version(&r.chat, &r.project_id, &r.project, args) } else { None };
             admit.replaces = (tool == "write_file").then_some(version);
             r.asks.push(Ask { version, id, tool: tool.to_string(), args: shown, due: arrived + ask_window(), answer: tx });
@@ -310,7 +321,7 @@ pub async fn authorize_in(page: Page, dest: &mut Option<Dest>, denial_reason: &m
             Ok(Ok(decision)) => decision,
         };
         let r = g[page.i()].as_mut().filter(|r| r.turn == admit.dest.turn && r.sent.is_some_and(|start| arrived >= start) && !r.stop).ok_or(STOPPED)?;
-        let current = run_policy(r, tool, args);
+        let current = run_policy(r, tool, admit.action.as_ref().map_or(args, |(action, _)| action.preview()));
         policy_refusal(r, &current, tool, matches!(decision, Err(Refusal::User(Some(_)))))?;
         let (version, remember) = decision.map_err(|refusal| match refusal {
             Refusal::User(reason) => {
@@ -377,10 +388,10 @@ fn running_ask(runs: &[Option<Run>], shown: &Run) -> Option<Value> {
     own_ask(shown).or_else(|| workers_of(runs, &shown.chat).find_map(own_ask))
 }
 
-/// The user's reply that runs now, as `{chat, turn}`, for a window that was loaded in the middle of it.
-pub(crate) fn running_reply() -> Option<Value> {
-    RUN.lock().unwrap().iter().flatten().find(|r| r.worker.is_none() && !r.snapshot && !r.harness)
-        .map(|r| json!({ "chat": r.chat, "turn": r.turn }))
+/// The user's replies that run now, each as `{chat, turn}`, for a window that was loaded in the middle of them.
+pub(crate) fn running_replies() -> Vec<Value> {
+    RUN.lock().unwrap().iter().flatten().filter(|r| r.worker.is_none() && !r.snapshot && !r.harness)
+        .map(|r| json!({ "chat": r.chat, "turn": r.turn })).collect()
 }
 
 /// `ask`: None takes the card away.
@@ -529,7 +540,7 @@ pub async fn authorize_caller(
 }
 
 fn recheck_hook_admission(run: &mut Run, admit: &Admit, tool: &str, args: &Value) -> Result<(), String> {
-    let policy = run_policy(run, tool, args);
+    let policy = run_policy(run, tool, admit.action.as_ref().map_or(args, |(action, _)| action.preview()));
     policy_refusal(run, &policy, tool, false)?;
     if !admit.approved { crate::binding::check_mode(run.permission)?; }
     if run.permission_version != admit.permission_version {
@@ -567,6 +578,14 @@ pub async fn tool_event_caller(
     }
 }
 
+/// A reply that runs this long gets a spare entry beside it. Earlier, the spare connected while its message was still on
+/// the way, and Google read the spare's old tool list before it answered (26 of 81 messages, 2026-12-29 and 30).
+const SPARE_AFTER: Duration = Duration::from_secs(10);
+/// An entry nobody needs keeps its connection this long. Google reads the list of each connected one, so only the spare
+/// stays for longer: its list is then read with the others, and not in the middle of a message.
+const ENTRY_KEPT: Duration = Duration::from_secs(90);
+const SPARE_KEPT: Duration = Duration::from_secs(30 * 60);
+
 /// Keep one spare while a tool-capable reply runs. Take the locks in admission
 /// order so an idle check cannot retire a newly claimed entry.
 pub(crate) fn wanted_entries(conn: &crate::server::Shared) -> Vec<usize> {
@@ -583,11 +602,13 @@ fn free_entries(runs: &[Option<Run>], now: Instant) -> Vec<usize> {
 }
 
 fn wanted_for(runs: &[Option<Run>], g: &mut crate::server::Inner, free: &[usize], now: Instant) -> Vec<usize> {
-    if runs.iter().flatten().any(|r| !r.stop && !r.snapshot) { g.request_free(free); }
+    let long = |r: &Run| r.sent.is_some_and(|sent| now.saturating_duration_since(sent) >= SPARE_AFTER);
+    if runs.iter().flatten().any(|r| !r.stop && !r.snapshot && long(r)) { g.request_free(free); }
     g.hold(now);
+    let spare = g.live.iter().enumerate().skip(1).filter(|(i, _)| runs[*i].is_none()).filter_map(|(i, l)| Some((l.wanted?, i))).max().map(|(_, i)| i);
     g.live.iter_mut().enumerate().skip(1).filter_map(|(i, live)| {
         if runs[i].as_ref().is_some_and(|r| !r.snapshot) { live.wanted = Some(now); }
-        if now.saturating_duration_since(live.wanted?) >= Duration::from_secs(90) {
+        if now.saturating_duration_since(live.wanted?) >= if spare == Some(i) { SPARE_KEPT } else { ENTRY_KEPT } {
             live.wanted = None;
             // Admission must wait for the next socket, even if this one has yet to close.
             live.transport = Default::default();
@@ -786,6 +807,16 @@ pub fn schedule_sleep_on(app: &AppHandle, page: Page) {
     });
 }
 
+// A paused simulator keeps queue and worker replies on the same clock.
+pub(crate) fn spawn_turn(task: impl std::future::Future<Output = ()> + Send + 'static) {
+    #[cfg(test)]
+    if crate::gemini::sim::virtual_now().is_some() {
+        tokio::spawn(task);
+        return;
+    }
+    tauri::async_runtime::spawn(task);
+}
+
 /// The turns that run and how many steps each has: what the usage read before it does not have yet.
 type Mark = Vec<(u64, usize)>;
 fn usage_mark() -> Mark { RUN.lock().unwrap().iter().flatten().map(|r| (r.turn, r.tools.len())).collect() }
@@ -809,9 +840,9 @@ async fn follow_usage(app: &AppHandle, seen: bool) {
     read_usage(app, true).await;
 }
 
-async fn read_usage_hollow(app: &AppHandle) { read_usage(app, false).await; }
+pub(crate) async fn read_usage_hollow(app: &AppHandle) { read_usage(app, false).await; }
 
-/// `live`: one of many while Gemini works. One that fails says nothing, because the next one is close.
+/// `live`: one of many while Gemini works, shown only when it changed something.
 async fn read_usage(app: &AppHandle, live: bool) {
     let mut last = USAGE_READ.lock().await;
     // Post-turn reads outlive the running turn. Keep the profile through record_usage.
@@ -825,7 +856,6 @@ async fn read_usage(app: &AppHandle, live: bool) {
         }
         Err(e) => {
             log::add(format!("usage: {e}"));
-            if live { return; }
             let stale = {
                 let mut g = USAGE.lock().unwrap();
                 let mut next = match g.as_object() {
@@ -950,9 +980,20 @@ pub async fn tool_event(page: Page, dest: Option<Dest>, ev: Value, result: &mut 
     record_tool_event(dest, ev, result, steer_rpc_id, tokens, sent, None);
 }
 
+/// A call that may run starts now. Its step, which comes when it ends, has the same `call`.
+pub(crate) fn tool_started(dest: &Dest, name: &str, args: &Value) -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let call = NEXT.fetch_add(1, Ordering::Relaxed);
+    if let Some(app) = app().filter(|_| args.to_string().len() < 64 * 1024 && !interaction::TOOLS.contains(&name)) {
+        let _ = app.emit("chat-tool-started", json!({ "chat": dest.chat, "turn": dest.turn, "call": call, "name": name, "args": args }));
+    }
+    call
+}
+
 fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id: Option<&Value>, tokens: u64,
                      sent: Option<Instant>, anchor: Option<reply_trace::Anchor>) {
     tools::check_plan_event(&mut ev);
+    let started = ev.as_object_mut().and_then(|e| e.remove("call"));
     if dest.worker.is_none() { handoff::record(&mut ev, result); }
     let session = ev["args"]["session_id"].as_u64().filter(|_| ev["name"] == "write_stdin").and_then(|id| crate::shell::command_of(&dest.chat, u32::try_from(id).ok()?));
     let pulls = crate::git::prs::links::named(&ev, result, session.as_deref());
@@ -981,12 +1022,13 @@ fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id
     // The user may have taken back what they wrote to a subagent.
     let nothing = dest.worker.as_ref().is_some_and(|w| agents::words::unread(&w.job).is_empty());
     let steer = steer_rpc_id.filter(|_| !nothing && run.as_ref().is_some_and(|r| r.steering && !r.stop));
+    let mut flush = None;
     let saved = if let Some(id) = steer {
         interaction::record_tool(&dest, &mut ev, result, id, tokens, text.clone())
             // Not delivered, so the steering keeps waiting. The step itself is kept in memory.
             .or_else(|e| store::add_step(&dest.chat, &dest.msg, ev.clone(), tokens, text).and(Err(e)))
     } else {
-        store::add_step(&dest.chat, &dest.msg, ev.clone(), tokens, text)
+        store::prepare_step(&dest.chat, &dest.msg, ev.clone(), tokens, text).map(|pending| flush = pending)
     };
     if let Some(r) = run {
         if ev.get("steered").is_some() && saved.is_ok() { r.steering = false; }
@@ -997,12 +1039,14 @@ fn record_tool_event(dest: Dest, mut ev: Value, result: &mut Value, steer_rpc_id
     if let Some(app) = app() {
         // Publish the tool in trace order before a live split can refer to it.
         let mut payload = json!({ "chat": dest.chat, "turn": dest.turn, "tool": ev });
+        if let Some(call) = started { payload["call"] = call; }
         crate::research::expose(&mut payload["tool"]);
         if response { payload["tool"]["userResponse"] = result.clone(); }
         if let Some(segments) = segments { payload["segments"] = segments; }
         let _ = app.emit("chat-tool", payload);
     }
     drop(runs);
+    let saved = saved.and_then(|()| flush.map_or(Ok(()), store::Flush::finish));
     if let Some(w) = &dest.worker { agents::progress(&w.job, &ev); }
     if let Some(app) = app() {
         let _ = app.emit("context", json!({ "chat": dest.chat }));
@@ -1072,7 +1116,7 @@ pub struct Restart;
 pub(crate) fn check_relay_idle() -> Result<(), String> {
     let run = RUN.lock().unwrap();
     if run.iter().any(Option::is_some) || beside::running() || RESTARTING.load(Ordering::Relaxed) {
-        return Err("Wait for the running turns and looks to finish before setting up the relay.".into());
+        return Err("Wait until Gemini is done in every chat, or stop it, then set up the stable address.".into());
     }
     Ok(())
 }
@@ -1080,7 +1124,7 @@ pub(crate) fn check_relay_idle() -> Result<(), String> {
 pub fn reserve_account_change(continuing: Option<u64>) -> Result<Restart, String> {
     let run = RUN.lock().unwrap();
     if run.iter().flatten().any(|r| continuing != Some(r.turn) || r.stop || r.ever_sent || r.worker.is_some()) || beside::running() {
-        return Err("Wait for the running turns and looks to finish before switching accounts.".into());
+        return Err("Wait until Gemini is done in every chat, or stop it, then switch accounts.".into());
     }
     if crate::relay::setup_running() { return Err("Wait for the stable address setup to finish.".into()); }
     if continuing.is_some_and(|turn| !run.iter().flatten().any(|r| r.turn == turn)) {
@@ -1096,7 +1140,7 @@ pub fn reserve_restart() -> Result<Restart, String> {
 
 pub fn reserve_update() -> Result<Restart, String> {
     reserve_restart_when(|| {
-        !autocheck::chats().is_empty() || crate::shell::commands_running() || crate::relay::setup_running()
+        !autocheck::chats().is_empty() || crate::shell::blocks_update() || crate::terminal::any_command_running() || crate::relay::setup_running()
             || store::inspect_chats(|chats, _| chats.iter().any(|c| c.input.has_queue()))
     })
 }
@@ -1402,8 +1446,8 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
         preamble.push_str(&h.preamble);
         if let Some(list) = existing.as_ref().and_then(|c| crate::shell::still_running(&c.id)) { preamble.push_str(&list); }
     }
-    // A recovery summary can omit the tail of a partial reply and individual tool results.
-    if let Some(note) = existing.as_ref().filter(|_| handoff.as_ref().is_none_or(|h| h.reason == handoff::Reason::Recovery))
+    // A summary can omit the tail of a partial reply and individual tool results.
+    if let Some(note) = existing.as_ref().filter(|_| handoff.is_none() || resume_workers)
         .and_then(|c| handoff::cut_off(c, &root)) {
         if !preamble.is_empty() && !preamble.ends_with("\n\n") { preamble.push_str("\n\n"); }
         preamble.push_str(&note);
@@ -1448,7 +1492,7 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
                              mentions: mentions.clone(), instructions: included, handoff, bang_context: bangs, wake, said: t.chat.is_some() && t.worker.as_ref().is_some_and(|w| w.said > 0), ..Default::default() },
             store::Message { id: msg.clone(), role: "gemini".into(), mode: Some(label), tokens: Some(0),
                              account_note: hooks_note.map(Into::into), receipt: Some(receipt), apart, ..Default::default() },
-        ], (queued, &account)).map_err(|e| format!("Your message was not sent: chats could not be saved ({e})."))
+        ], (queued, &account, Some(&json!({ "mode": t.mode, "level": t.level })))).map_err(|e| format!("Your message was not sent: chats could not be saved ({e})."))
             .and_then(|id| match t.worker.as_ref().and_then(|w| w.copy.as_ref()).filter(|_| existing.is_none()) {
                 Some(copy) => agents::copy::hand_over(&id, copy).inspect_err(|_| { let _ = store::delete_chat(&id); }).map(|()| id),
                 None => Ok(id),
@@ -1464,11 +1508,12 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     // Written between the choice of this job and now.
     let steering = t.worker.as_ref().is_some_and(|w| !agents::words::unread(&w.job).is_empty());
     if !harness && t.worker.is_none() { hold_subagents(g, &id, t.permission); }
+    attention_changed(app);
     g[page.i()] = Some(Run { harness, snapshot: false, confirmed_media: t.confirmed_media, turn, project_id: p.id.clone(), project: root, chat: id.clone(), msg: msg.clone(), tools: vec![], trace: Default::default(), stop: false, page_failed: false, generated: vec![],
                     queued_id: queued.map(str::to_owned),
                     sent: None, folder: Default::default(), permission: t.permission, permission_version: 0, blocked: false,
                     asks: vec![], results: vec![], choice: choice.clone(), seen: None, ever_sent: false, worker: t.worker,
-                    gate: None, card_error: None, question_keys: Default::default(), has_input: store::chat(&id).is_some_and(|c| c.input.has_pending()), steering, main_told, context_told });
+                    gate: None, card_error: None, question_keys: Default::default(), has_input: store::chat(&id).is_some_and(|c| c.input.has_pending()), steering, main_told, context_told, rounds: Default::default() });
     crate::server::DEMAND.notify_one();
     crate::awake::set_running(app, true);
     autocheck::cancel(&id);
@@ -1477,30 +1522,33 @@ fn start_turn_with_mentions(app: &AppHandle, t: NewTurn, pick: Pick, g: &mut [Op
     for &turn in &alone { emit_approval(detached_ask(&id, turn, None)); }
     if !alone.is_empty() { show_ask_in(g, page); }
     if switched { let _ = app.emit("context", json!({ "chat": id })); }
+    interaction::wake_queue(); // The list of open tasks has it from now on.
     Ok(Started { chat: id, turn, page, msg, text: t.text, preamble, files, mentions, choice, continued: t.resend.is_some(), resume_workers, outgoing, engine: None })
 }
 
 /// An interrupted subagent can go on in its chat: Gemini has the conversation, and no message of it is unclear.
 pub(crate) fn can_go_on(chat: &store::Chat) -> bool { chat.has_conversation() && receipt::unresolved(chat).is_none() }
 
-/// The chat whose subagents are all that runs, and the mode they work in. Its next message may start on
-/// the main page beside them, as they ran beside the reply that started them. None when nothing runs, or
-/// anything else does.
-fn only_subagents(runs: &[Option<Run>]) -> Option<(&str, Permission)> {
-    let mut all = runs.iter().flatten().map(|r| r.worker.as_ref().map(|w| (w.parent.as_str(), r.permission)));
-    let first = all.next()??;
-    all.all(|other| other.is_some_and(|(parent, _)| parent == first.0)).then_some(first)
+/// `f` with the reply that runs in `chat`, its turn and message, while none can start or end.
+#[cfg(windows)]
+pub(crate) fn beside_runs<T>(chat: &str, f: impl FnOnce(Option<(u64, String)>) -> T) -> T {
+    let runs = RUN.lock().unwrap();
+    f(runs.iter().flatten().find(|r| r.chat == chat && r.worker.is_none()).map(|r| (r.turn, r.msg.clone())))
 }
 
 fn active_chats(runs: &[Option<Run>]) -> Vec<String> {
     runs.iter().flatten().flat_map(|r| std::iter::once(r.chat.clone()).chain(r.worker.as_ref().map(|w| w.parent.clone()))).collect()
 }
 
-fn background_busy(runs: &[Option<Run>], chat: &str) -> bool {
-    let matches = |run: &Run| run.chat == chat || run.worker.as_ref().is_some_and(|worker| worker.parent == chat);
+/// `alone`: its subagents count too. A message of the user goes out beside them.
+fn background_busy(runs: &[Option<Run>], chat: &str, alone: bool) -> bool {
+    let matches = |run: &Run| run.chat == chat || alone && run.worker.as_ref().is_some_and(|worker| worker.parent == chat);
     runs.iter().flatten().any(matches)
         || store::chat(chat).is_some_and(|chat| chat.input.has_pending())
 }
+
+/// A program's message to a chat whose last task has not ended yet.
+pub(crate) const TASK_OPEN: &str = "Another task is still open in this chat.";
 
 pub(crate) fn enqueue_background<T>(
     app: &AppHandle, turn: NewTurn, title: Option<&str>, fresh: Option<&str>, previous: Option<&str>,
@@ -1514,14 +1562,14 @@ pub(crate) fn enqueue_background<T>(
         return Err("Choose a chat in the selected project.".into());
     }
     if matches!(origin, interaction::BackgroundOrigin::Bridge)
-        && turn.chat.as_deref().is_some_and(|id| crate::connected::shown(id) || background_busy(&*runs, id) || late::unfinished(id)) {
-        return Err("Another task is still open in this chat.".into());
+        && turn.chat.as_deref().is_some_and(|id| crate::connected::shown(id) || background_busy(&*runs, id, false) || late::unfinished(id)) {
+        return Err(TASK_OPEN.into());
     }
-    if previous.is_some_and(|chat| background_busy(&*runs, chat)) {
+    if previous.is_some_and(|chat| background_busy(&*runs, chat, true)) {
         return Err("The previous scheduled run is still active or queued.".into());
     }
     let new = turn.chat.is_none();
-    let queued = interaction::enqueue_with_title(app, turn, vec![], &mut runs, (title, fresh), Some(origin), false)?;
+    let queued = interaction::enqueue_with_title(app, turn, vec![], &mut runs, (title, fresh), Some(origin))?;
     let result = accepted(&queued);
     if result.is_err() && new {
         if let Some(chat) = queued["chat"].as_str() {
@@ -1535,20 +1583,24 @@ pub(crate) fn enqueue_background<T>(
 #[tauri::command(async)]
 pub fn chat_compact(app: AppHandle, webview: tauri::Webview, chat: String, notes: Option<String>) -> Result<(), String> {
     attach::main_only(&webview)?;
-    let notes = notes.unwrap_or_default();
+    compact(&app, &chat, notes.unwrap_or_default())
+}
+
+/// The next message starts a new conversation with a summary of this one.
+pub(crate) fn compact(app: &AppHandle, chat: &str, notes: String) -> Result<(), String> {
     if notes.len() > handoff::NOTES_BYTES { return Err("Handoff notes can be at most 8,000 bytes.".into()); }
     let runs = RUN.lock().unwrap();
-    store::update_chat_atomic(&chat, |c| {
+    store::update_chat_atomic(chat, |c| {
         if c.parent.is_some() || c.harness_run.is_some() { return Err("Context handoff is available for regular chats only.".into()); }
         c.compact_notes = Some(notes);
         if c.compact_snapshot.is_none() { c.snapshot_attempted = None; }
         Ok(())
     })?;
     if !runs.iter().flatten().any(|r| r.chat == chat) && crate::api::settings().compact_snapshot {
-        let page = store::chat(&chat).and_then(|c| c.last_page)
+        let page = store::chat(chat).and_then(|c| c.last_page)
             .filter(|&i| i < app.state::<crate::server::Shared>().lock().unwrap().live.len()).map_or(Page::MAIN, Page::from_entry);
         let guard = engine_lock(page).try_lock().ok();
-        tauri::async_runtime::spawn(snapshot::manual(app, chat, page, guard));
+        tauri::async_runtime::spawn(snapshot::manual(app.clone(), chat.to_owned(), page, guard));
     }
     Ok(())
 }
@@ -1625,8 +1677,7 @@ pub(crate) fn fork_at(saved: &store::Chat, preamble: String, title: Option<Strin
 #[expect(clippy::too_many_arguments, reason = "the named arguments are the existing flat Tauri IPC contract")]
 pub async fn chat_send(app: AppHandle, webview: tauri::Webview, chat: Option<String>, project: String, text: String,
                        mode: Option<String>, level: Option<String>, permission: Permission,
-                       files: Option<Vec<String>>, mentions: Option<Vec<String>>, confirmed_media: Option<String>,
-                       after_agents: Option<bool>) -> Result<Value, String> {
+                       files: Option<Vec<String>>, mentions: Option<Vec<String>>, confirmed_media: Option<String>) -> Result<Value, String> {
     attach::main_only(&webview)?;
     ready()?;
     let files = files.unwrap_or_default();
@@ -1635,7 +1686,7 @@ pub async fn chat_send(app: AppHandle, webview: tauri::Webview, chat: Option<Str
         return Err("Write a message first.".into());
     }
     let t = NewTurn { chat, project, text, files, media: vec![], mode, level, permission, worker: None, confirmed_media, resend: None };
-    send_or_queue(&app, t, mentions, after_agents.unwrap_or(false))
+    send_or_queue(&app, t, mentions)
 }
 
 /// The user is typing a message. Google reads our tool lists meanwhile, so the message does not wait for that.
@@ -1647,7 +1698,8 @@ pub async fn chat_typing(app: AppHandle, webview: tauri::Webview, mode: Option<S
     if interaction::holding() || !hollow::tools_stale(&app) { return Ok(()); }
     let catalog = hollow::models(&app).await?;
     let (hex, mode, think) = crate::gemini::protocol::resolve_model_choice(&catalog, mode.as_deref(), level.as_deref())?;
-    hollow::freshen_tools(&app, (&hex, mode, think)).await
+    // The message itself reads again what was missed.
+    hollow::freshen_tools(&app, (&hex, mode, think)).await.map(drop)
 }
 
 /// A new chat from the message box that opens over any program (ask.rs). It goes through the queue, so it starts as a
@@ -1661,7 +1713,7 @@ pub(crate) fn ask_anywhere(app: &AppHandle, project: String, text: String, mode:
     let (queued, busy) = {
         let mut runs = RUN.lock().unwrap();
         let busy = runs.iter().flatten().next().is_some() || interaction::has_queue() || interaction::holding();
-        (interaction::enqueue_send(app, t, vec![], &mut runs, false)?, busy)
+        (interaction::enqueue_send(app, t, vec![], &mut runs)?, busy)
     };
     let chat = queued["chat"].as_str().unwrap_or_default();
     if let Some(c) = store::chat(chat) { let _ = app.emit_to("main", "chat-organized", c.summary()); }
@@ -1670,35 +1722,27 @@ pub(crate) fn ask_anywhere(app: &AppHandle, project: String, text: String, mode:
     Ok(json!({ "chat": chat, "waits": busy, "tells": tells }))
 }
 
-/// The mode for a message that was given `mode` earlier: never looser than what the user chose for the chat since.
-fn held_to_chat(chat: Option<&str>, mode: Permission) -> Permission {
-    chat.and_then(|id| store::read_chat(id, |c| c.held(mode))).unwrap_or(mode)
-}
-
-/// Preserve order within one chat. A goal also waits for its workers.
-fn send_or_queue(app: &AppHandle, mut t: NewTurn, mentions: Vec<String>, alone: bool) -> Result<Value, String> {
+/// Preserve order within one chat.
+fn send_or_queue(app: &AppHandle, t: NewTurn, mentions: Vec<String>) -> Result<Value, String> {
     let started = {
         let mut runs = RUN.lock().unwrap();
-        // The user may have made the chat stricter since the goal began.
-        if alone { t.permission = held_to_chat(t.chat.as_deref(), t.permission); }
         let queue = interaction::has_queue() || interaction::holding()
-            || runs.iter().flatten().any(|r| t.chat.as_ref() == Some(&r.chat)
-                || alone && t.chat.as_deref() == Some(apart::family(r)));
-        if queue { return interaction::enqueue_send(app, t, mentions, &mut runs, alone); }
+            || runs.iter().flatten().any(|r| t.chat.as_ref() == Some(&r.chat));
+        if queue { return interaction::enqueue_send(app, t, mentions, &mut runs); }
         let main = if runs[0].is_none() {
             let Ok(guard) = engine_lock(Page::MAIN).try_lock() else {
-                return interaction::enqueue_send(app, t, mentions, &mut runs, alone);
+                return interaction::enqueue_send(app, t, mentions, &mut runs);
             };
             Some(guard)
         } else { None };
         match start_turn_with_mentions(app, t.clone(), Pick::User, &mut runs, None, mentions.clone()) {
             Ok(mut started) => {
                 started.engine = main.map(|guard| Engine::new(Page::MAIN, guard));
-                if !alone { wake::user_wrote(&started.chat, started.turn); }
+                wake::user_wrote(&started.chat, started.turn);
                 crate::connected::sent_here(&started.chat);
                 started
             }
-            Err(Refused::Wait(_)) => return interaction::enqueue_send(app, t, mentions, &mut runs, alone),
+            Err(Refused::Wait(_)) => return interaction::enqueue_send(app, t, mentions, &mut runs),
             Err(Refused::Fail(e)) => return Err(e),
         }
     };
@@ -1784,9 +1828,10 @@ pub async fn chat_check_delivery(app: AppHandle, webview: tauri::Webview, chat: 
 pub(crate) fn clear_way(app: &AppHandle, chat: Option<&str>) -> Result<(), String> {
     let runs = RUN.lock().unwrap();
     interaction::drop_unseen();
-    let open = store::inspect_chats(|chats, _| chats.iter().filter_map(|c| Some((c.id.clone(), c.unresolved.clone()?, c.title.clone()))).collect::<Vec<_>>());
-    for (id, reply, title) in open {
-        if chat != Some(id.as_str()) || !crate::connected::has(&id) {
+    let open = store::inspect_chats(|chats, _| chats.iter().filter(|c| chat == Some(c.id.as_str()))
+        .find_map(|c| Some((c.id.clone(), c.unresolved.clone()?, c.title.clone()))));
+    if let Some((id, reply, title)) = open {
+        if !crate::connected::has(&id) {
             return Err(format!("Progravity does not know whether a message in “{title}” arrived. Answer that in its window, then send this again."));
         }
         store::update_chat_atomic(&id, |c| receipt::mark_delivered(c, &reply))?;
@@ -1835,7 +1880,6 @@ pub(crate) struct Work {
 pub(crate) fn pulls_of(step: &Value) -> Vec<crate::git::prs::links::Link> { serde_json::from_value(step["pulls"].clone()).unwrap_or_default() }
 
 pub(crate) fn work(messages: &[store::Message]) -> Work {
-    let last = messages.last().map_or(0, |m| m.tools.len());
     let steps: Vec<&Value> = messages.iter().flat_map(|m| &m.tools).collect();
     let ran = |t: &&&Value| t["ok"] == true;
     let planned = |t: &&Value| t["ok"] == true && t["name"] == "update_plan" && t["args"]["plan"].as_array().is_some_and(|p| !p.is_empty());
@@ -1843,7 +1887,6 @@ pub(crate) fn work(messages: &[store::Message]) -> Work {
     let since: Vec<&Value> = messages.iter().rposition(|m| m.said).map_or(vec![], |at| messages[at..].iter().flat_map(|m| &m.tools).collect());
     let outdated = since.iter().any(|t| t["ok"] == true && t["name"] != "update_plan") && !since.iter().any(planned);
     let plan = steps.iter().rev().filter(|_| !outdated).find(|t| planned(t)).and_then(|t| t["args"]["plan"].as_array());
-    let (earlier, own) = steps.split_at(steps.len() - last);
     let mut pulls = vec![];
     for link in steps.iter().flat_map(|t| pulls_of(t)) { if !pulls.contains(&link) { pulls.push(link); } }
     let mut files: Vec<String> = vec![];
@@ -1876,13 +1919,8 @@ pub(crate) fn work(messages: &[store::Message]) -> Work {
     Work {
         open: plan.map(|p| p.iter().filter(|s| s["status"] != "completed").count()),
         total: plan.map_or(0, Vec::len),
-        // An edit is saved without its text, a command may re-run tests after an edit,
-        // and a look at a running command always reads the same.
-        new: own.iter().filter(ran).any(|t| match t["name"].as_str() {
-            Some("update_plan") | None => false,
-            Some("edit_file" | "edit_many_files" | "write_file" | "delete_file" | "move_file" | "write_stdin" | "exec_command" | "run_action") => true,
-            Some(_) => !earlier.iter().any(|e| e["name"] == t["name"] && e["args"] == t["args"]),
-        }),
+        // A look at a running command always reads the same, and ends with it.
+        new: wake::plan_progress(messages) || messages.last().is_some_and(|m| m.tools.iter().any(|t| t["ok"] == true && t["name"] == "write_stdin")),
         files,
         pulls,
         said: messages.iter().flat_map(|m| m.said.then_some(m.text.as_str()).into_iter()
@@ -1923,8 +1961,8 @@ async fn wait_for_entry(app: &AppHandle, page: Page) -> Result<(), String> {
     let state = app.state::<crate::server::Shared>();
     tokio::time::timeout(Duration::from_secs(120), async {
         loop {
-            if RUN.lock().unwrap()[page.i()].as_ref().is_some_and(|r| r.stop) { return Err("Stopped.".into()); }
-            if state.lock().unwrap().relay_ready(page.entry()) { return Ok(()); }
+            if RUN.lock().unwrap()[page.i()].as_ref().is_some_and(|r| r.stop) { return Err(STOPPED.into()); }
+            if state.lock().unwrap().connected(page.entry()) { return Ok(()); }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }).await.map_err(|_| format!("{} could not connect in 120 seconds. Check Settings, Connection.", crate::server::title(app, page.entry())))?
@@ -2076,7 +2114,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
             };
             log::add(format!("chat: Gemini did not answer, asking again in {} s ({}/{})", wait.as_secs(), n + 1, AGAIN.len()));
             let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": false, "blocks": [],
-                "status": format!("Gemini is taking longer than usual. Asking again in {}.", in_words(*wait)) }));
+                "wait": true, "status": format!("Gemini is taking longer than usual. Asking again in {}.", in_words(*wait)) }));
             let silent = result.is_err();
             if let Ok((blocks, _)) = &result {
                 let replaced = count_reply(blocks).await;
@@ -2109,7 +2147,9 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
                 }
             }
             // Subagents or looks at work keep the page as it is.
-            if page.is_main() && alone(turn_id) { refresh_idle_host(&app).await; }
+            if page.is_main() && alone(turn_id) {
+                tokio::select! { biased; _ = wait_for_stop(turn_id) => {} _ = refresh_idle_host(&app) => {} }
+            }
             // Something else came up meanwhile, which the rest of the loop looks at.
             if !unanswered(&result, turn_id) { continue; }
             let results = {
@@ -2139,10 +2179,12 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
             break;
         }
         let misnamed = !blocked && misspelled(blocks, used, &text, &results);
-        if !misnamed && !should_retry(blocks, used, blocked, gemini_url, &results) {
+        let rule = if misnamed { Some("misspelled") } else { should_retry(blocks, used, blocked, gemini_url, &results, &text) };
+        let Some(rule) = rule else {
             if gave_up { note = Some(GEMINI_GAVE_UP.into()); }
             break;
-        }
+        };
+        log::add(format!("chat: the reply is not taken (rule {rule}, tools used: {used}, retry {attempt})"));
         let max_retries = retry_limit(gave_up, used);
         if attempt > max_retries {
             if gave_up {
@@ -2175,7 +2217,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
             log::add(format!("chat: {why}, giving them back ({attempt}/{max_retries})"));
             let status = if gave_up { "Gemini failed after its tool calls ran" } else { "Gemini missed its tool results" };
             let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": false, "blocks": [],
-                "status": format!("{status}. Giving them to it ({attempt} of {max_retries})") }));
+                "wait": true, "status": format!("{status}. Giving them to it ({attempt} of {max_retries})") }));
             let recovery = {
                 let runs = RUN.lock().unwrap();
                 let Some(run) = runs[slot].as_ref().filter(|r| r.turn == turn_id) else { break };
@@ -2189,7 +2231,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         log::add(format!("chat: {why}, asking again ({attempt}/{max_retries})"));
         let status = if gave_up { "Gemini answered with an error" } else { "Gemini answered without using the project" };
         let _ = app.emit("chat", json!({ "chat": chat_id, "turn": turn_id, "done": false, "blocks": [],
-            "status": format!("{status}. Asking again ({attempt} of {max_retries})") }));
+            "wait": true, "status": format!("{status}. Asking again ({attempt} of {max_retries})") }));
         if let Some(r) = RUN.lock().unwrap()[slot].as_mut() { r.tools.clear(); r.results.clear(); }
         let works = if misnamed { "The tools work. That call failed only because its name was misspelled. " } else { "" };
         result = match &url {
@@ -2198,7 +2240,20 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
                 turn_hollow(&app, page, &chat_id, None, &sent, uploads, choice.as_ref(), &mut news, true).await
             }
             Some(u) => {
-                (sent, sent_files) = (format!("{works}Use the {} tools to answer my previous message.", crate::server::title(&app, page.entry())), &[]);
+                // Gemini holds on to what it said last: after a reply without tools it kept answering that the chat
+                // was "locked at 0 remaining tool calls", in both retries (live 2026-12-30). So the second one goes
+                // to a new conversation with a summary, if this chat can have one.
+                let moved = (attempt > 1 && !misnamed && RUN.lock().unwrap()[slot].as_ref().is_some_and(|r| r.worker.is_none()))
+                    .then(|| prepare_fresh_retry(&app, &chat_id, &msg, None).ok()).flatten();
+                if let Some(preamble) = moved {
+                    (sent, sent_files, url) = (turn_prompt(preamble, &text, note_sent.as_deref(), &mentions), uploads, None);
+                    let _ = app.emit("context", json!({ "chat": chat_id }));
+                    if let Some(told) = news.as_mut() { told.untold(); }
+                    result = turn_hollow(&app, page, &chat_id, None, &sent, uploads, choice.as_ref(), &mut news, true).await;
+                    continue;
+                }
+                let title = crate::server::title(&app, page.entry());
+                (sent, sent_files) = (format!("{works}The {title} tools are connected now, and you have a new set of tool rounds. Use the tools for this request of mine:\n\n{text}"), &[]);
                 turn_hollow(&app, page, &chat_id, Some(u.clone()), &sent, &[], choice.as_ref(), &mut news, true).await
             }
         };
@@ -2224,9 +2279,10 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         }
     };
     // Stop closes admission immediately. Already admitted calls still own their trace.
-    while IN_FLIGHT[slot].load(Ordering::SeqCst) > 0 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    // Each has an answer to give within ANSWER_WINDOW, so one that takes longer must not hold the chat for ever.
+    if tokio::time::timeout(ANSWER_WINDOW + Duration::from_secs(35), async {
+        while IN_FLIGHT[slot].load(Ordering::SeqCst) > 0 { tokio::time::sleep(Duration::from_millis(25)).await; }
+    }).await.is_err() { log::add(format!("chat: {} still has a tool call at work, the reply ends without it", page.label())); }
     if error.is_none() {
         if let Err(reason) = crate::vision::finish_generations(turn_id, &chat_id, &mut blocks).await {
             error = Some(reason);
@@ -2236,13 +2292,13 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     // prompts. A reply that failed before any send adds nothing; a partial one is in Gemini's chat.
     // Hollow turns save auto-generated titles directly from TurnFrame.chat_title inside turn_hollow.
     let sidebar_title: Option<Value> = None;
-    let reply_tokens = count_reply(&blocks).await;
     let crashed = page.failed() || RUN.lock().unwrap()[slot].as_ref().is_some_and(|r| r.page_failed);
     if crashed { error = Some(gemini::PAGE_FAILED.into()); }
     let (trace, steps, main_told, context_told) = RUN.lock().unwrap()[slot].as_mut().map_or_else(
         || (reply_trace::Trace::default(), vec![], None, None),
         |r| (std::mem::take(&mut r.trace), r.tools.clone(), r.main_told.clone(), r.context_told.take()),
     );
+    let reply_tokens = count_reply(&trace.whole(&blocks)).await;
     // A known error paragraph is not partial work. Keep the error and receipt, but offer
     // the original request again instead of asking Gemini to continue an empty answer.
     let retry_prompt = error_only && steps.is_empty() && !crashed;
@@ -2316,8 +2372,17 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         log::add(format!("hollow: drive_turn finishing stopped turn {turn_id}"));
     }
     if error.is_some() && saved.is_ok() && !harness { tauri::async_runtime::spawn(keep_stopped(chat_id.clone(), msg.clone(), page.entry())); }
-    let broke_off = !crashed && saved.is_ok() && error.as_deref().is_some_and(gemini::hollow::broke_off);
-    if limited { wake::after_limit(&chat_id); } else if broke_off { wake::after_cut(&chat_id, !steps.is_empty() || blocks.as_array().is_some_and(|b| !b.is_empty())); } else if error.is_none() && saved.is_ok() { wake::after_reply(&chat_id); }
+    let broke_off = saved.is_ok() && (crashed || error.as_deref().is_some_and(gemini::hollow::broke_off));
+    // A message that the limit held back keeps its files until it goes out.
+    let unsent = delivery == Some(receipt::Delivery::NotSent);
+    let keeps = limited && wake::after_limit(&chat_id, if unsent { &files } else { &[] }) && unsent;
+    let done = error.is_none() && saved.is_ok();
+    match (limited, broke_off) {
+        (true, _) => {}
+        (_, true) => wake::after_cut(&chat_id, !steps.is_empty() || blocks.as_array().is_some_and(|b| !b.is_empty())),
+        _ => if done { wake::after_reply(&chat_id); },
+    }
+    if saved.is_ok() && !harness { goal::replied(&chat_id, &msg, error.as_deref(), &blocks); }
     // Its work is not done and the next reply goes out by itself: nothing has finished yet, nor failed.
     let goes_on = (error.is_none() || broke_off) && saved.is_ok() && wake::goes_on(&app, &chat_id);
     let goes_on = goes_on || !harness && !crashed && apart::come_back(&app, &chat_id, &msg, error.is_none() && saved.is_ok(), goes_on).await;
@@ -2358,7 +2423,7 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
         if waits { tokio::spawn(close); None } else { Some(close) }
     };
     if let Some(close) = close { close.await; }
-    attach::release(&files);
+    if !keeps { attach::release(&files); }
     let snapshot = (!harness && !crashed && saved.is_ok() && written.is_ok() && ended.as_ref().is_some_and(|r| !r.stopped && r.worker.is_none()))
         .then(|| snapshot::reserve(&app, page, &chat_id, choice.clone())).flatten();
     let ran_snapshot = snapshot.is_some();
@@ -2398,16 +2463,10 @@ async fn drive_turn(app: AppHandle, started: Started, note: Option<String>) {
     }
 }
 
-/// Loads the hidden page again before a message goes out once more. Only a stream or a step at work keeps it. The stop
-/// of the silent reply itself takes about 4.4 seconds, so asking for a quiet second kept the page before most tries
-/// that came 5 seconds later. In the logs of 2026-12-27 and 28, a try after a reload was answered 5 times of 6, one
-/// on the kept page 2 times of 4.
+/// Loads the hidden page again before a message goes out once more. In the logs of 2026-12-28 to 30 a try on a page
+/// loaded anew was answered 15 times of 15, one on the old page 0 times of 4.
 async fn refresh_idle_host(app: &AppHandle) {
-    match gemini::hollow::sleep_if_idle(app, 0).await {
-        Ok(true) => gemini::hollow::append_hollow_log("recovery host refreshed"),
-        Ok(false) => gemini::hollow::append_hollow_log("recovery host retained"),
-        Err(_) => log::add("chat: could not refresh the idle host".into()),
-    }
+    if gemini::hollow::renew(app).await.is_err() { log::add("chat: could not refresh the idle host".into()); }
 }
 
 /// Write down that Google has stopped the cut-off reply `msg`. Forgotten at a restart, it made the next message move to
@@ -2425,6 +2484,12 @@ async fn keep_stopped(chat: String, msg: String, entry: usize) {
 /// How long Gemini may take to start its reply. Since the tool lists are read before the message goes out, the slowest
 /// of 94 replies began after 27 seconds.
 const FIRST_CONTENT_SECS: u64 = 90;
+
+/// How long Google may stay quiet after it has taken a message. In 413 replies of 2026-12-28 to 30, the first sign of the
+/// model came 5 seconds after that in the middle, 19 at the 99th percentile and 48 at most. The 15 that never came were
+/// quiet from there on, and Google's own history did not know them. Only for the first try: when all of Google is slow,
+/// the next ones get the whole time.
+const QUIET_SECS: u64 = 35;
 
 /// The waits before a message goes out again that Google took and left without an answer, or answered with one of its
 /// error texts. Both can go on for a quarter of an hour, and come and go: silence, two errors, silence, an error, an
@@ -2527,10 +2592,7 @@ fn prepare_fresh_retry(app: &AppHandle, chat: &str, reply: &str, note: Option<&s
         }
         if let Some(list) = running.filter(|_| handoff.is_some()) { preamble.push_str(&list); }
         if let Some(url) = c.url.take() { c.previous_urls.push(url); }
-        c.hollow_token = None;
-        c.hollow_reply_id = None;
-        c.hollow_turn_index = 0;
-        c.turn_choice = None;
+        c.starts_over();
         c.account_id = account;
         c.compact_notes = None;
         c.fork_preamble = None;
@@ -2582,6 +2644,7 @@ async fn finish_run(page: Page, failed: bool, goes_on: bool) -> Option<FinishedR
     crate::server::DEMAND.notify_one();
     agents::wake();
     let harness = r.harness;
+    if !harness && !r.snapshot && r.worker.is_none() && !r.stop { crate::shell::keep_turn(r.turn); }
     crate::shell::turn_ended(r.turn, &interaction::Config::from(&r));
     crate::vision::turn_ended(r.turn);
     log::record(log::Event::Turn { mode: r.permission, main: page.is_main(), failed });
@@ -2664,6 +2727,8 @@ impl Drop for WorkspaceMutation {
 }
 
 fn finished_notice(app: &AppHandle, chat: &str, reply: &str) {
+    // Not before its goal is met, or rests.
+    if goal::works(chat) { return; }
     crate::notifications::show_finished(app, chat, || store::glance(chat, |c| c.messages.iter()
         .find(|m| m.id == reply).map(search::answer_lines)).flatten().unwrap_or_default());
 }
@@ -2734,32 +2799,36 @@ pub fn organize_archive(id: &str, archived: bool) -> Result<Value, String> {
     Ok(summary)
 }
 
+/// A chat in the tray's menu.
 #[derive(PartialEq, serde::Serialize)]
-pub struct WaitingChat {
+pub struct StandingChat {
     pub chat: String,
     pub title: String,
+    #[serde(flatten)]
+    pub standing: standing::Standing,
 }
 
 fn waiting_input(stopped: bool, call: bool, account: bool) -> bool {
     !stopped && (call || account)
 }
 
-pub fn waiting_chats() -> Vec<WaitingChat> {
-    let runs = RUN.lock().unwrap();
-    let account = crate::accounts::pending_limit_turn();
-    let now = Instant::now();
-    let late = late::chats();
-    let live: std::collections::HashSet<&str> = late.iter().map(String::as_str).chain(runs.iter().flatten().filter(|r| waiting_input(
-        r.stop, r.asks.iter().any(|a| now < a.due),
-        Some(r.turn) == account,
-    )).map(|r| r.worker.as_ref().map_or(r.chat.as_str(), |w| w.parent.as_str()))).collect();
+/// The chats that are not at rest, those the user is needed in first, then the newest first.
+pub fn standing_chats() -> Vec<StandingChat> {
+    let mut all = standing::all();
     store::inspect_chats(|chats, _| {
-        let mut waiting: Vec<_> = chats.iter().filter(|c| c.parent.is_none() && c.harness_run.is_none() && (c.input.waits() || wake::waits(&c.id) || live.contains(c.id.as_str()))).collect();
-        waiting.sort_by_key(|c| (std::cmp::Reverse(c.updated), &c.id));
-        waiting.into_iter().map(|c| WaitingChat { chat: c.id.clone(), title: c.title.clone() }).collect()
+        let mut standing: Vec<_> = chats.iter().filter_map(|c| Some((all.remove(&c.id)?, c))).collect();
+        standing.sort_by_key(|(s, c)| (s.is as u8, std::cmp::Reverse(c.updated), c.id.clone()));
+        standing.into_iter().map(|(standing, c)| StandingChat { chat: c.id.clone(), title: c.title.clone(), standing }).collect()
     })
 }
 
+/// Tests only: the chats that need the user.
+#[cfg(test)]
+pub(crate) fn waiting_chats() -> Vec<StandingChat> {
+    standing_chats().into_iter().filter(|c| matches!(c.standing.is, standing::Is::You | standing::Is::Paused)).collect()
+}
+
+/// Where a chat stands may have changed (chat/standing.rs).
 pub fn attention_changed(app: &AppHandle) {
     crate::tray::wake(app);
 }
@@ -2800,15 +2869,17 @@ static ONE_ONLY: Mutex<std::collections::BTreeSet<u64>> = Mutex::new(std::collec
 fn stopped_alone(turn: u64) -> bool { ONE_ONLY.lock().unwrap().contains(&turn) }
 
 /// `pressed`: the user stopped it in the other app. Otherwise the app's request is gone (its program closed, or it
-/// stopped waiting), and what Gemini left running goes on.
+/// stopped waiting), and what Gemini left running goes on. Returns the words of a Steer that Gemini has not read: they
+/// go with the user's next message there.
 #[cfg(windows)]
-pub(crate) fn stop_bridge_turn(chat: &str, task: &str, pressed: bool) -> Result<(), String> {
+pub(crate) fn stop_bridge_turn(chat: &str, task: &str, pressed: bool) -> Result<Vec<String>, String> {
     let mut runs = RUN.lock().unwrap();
     if !crate::connected::owns(chat, task) { return Err("That task ended.".into()); }
-    let Some(turn) = crate::connected::turn(chat) else { return interaction::remove_bridge_queue_item(chat, task) };
+    let Some(turn) = crate::connected::turn(chat) else { return interaction::remove_bridge_queue_item(chat, task).map(|()| vec![]) };
+    let mut unread = vec![];
     let app = crate::connected::has(chat);
     if let Some(run) = runs.iter_mut().flatten().find(|r| r.chat == chat && r.turn == turn && !r.harness && r.worker.is_none()) {
-        if run.stop { return Ok(()); }
+        if run.stop { return Ok(unread); }
         if app { ONE_ONLY.lock().unwrap().insert(run.turn); }
         end_run(run, app);
         STOP_SIGNAL.notify_waiters();
@@ -2823,14 +2894,15 @@ pub(crate) fn stop_bridge_turn(chat: &str, task: &str, pressed: bool) -> Result<
     if app {
         crate::connected::stopped(chat, task);
         interaction::cancel_continuation(chat)?;
+        if pressed { unread = interaction::take_back(chat, &crate::connected::steers(chat))?; }
         // Kept here, not in the app's program, which may close before the time is up.
         let (chat, task) = (chat.to_owned(), task.to_owned());
         if pressed { tauri::async_runtime::spawn(async move {
             tokio::time::sleep(APP_STOP_GRACE).await;
-            let _ = stop_left_work(&chat, &task);
+            let _ = stop_left_work(&chat, Some(&task));
         }); }
     }
-    Ok(())
+    Ok(unread)
 }
 
 /// T3 Code sends what the user writes during a reply as a Stop and then that message. A Stop with no message within
@@ -2842,11 +2914,27 @@ const APP_STOP_GRACE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 
 /// background ends, also what a message before a steer started. Nothing when the app sent something since, or the
 /// user went on here.
 #[cfg(windows)]
-pub(crate) fn stop_left_work(chat: &str, task: &str) -> Result<(), String> {
-    let _runs = RUN.lock().unwrap();
-    if !crate::connected::ends_left_work(chat, task) { return Err("The chat went on since.".into()); }
-    wake::stopped(chat);
-    late::stopped(chat, 0);
+pub(crate) fn stop_left_work(chat: &str, task: Option<&str>) -> Result<(), String> {
+    {
+        let mut runs = RUN.lock().unwrap();
+        if let Some(task) = task {
+            if !crate::connected::ends_left_work(chat, task) { return Err("The chat went on since.".into()); }
+        } else {
+            // Stop while reconnecting. The old pipe is gone and the task may already have resumed.
+            if crate::connected::shown(chat) || !wake::shown_again(chat) { return Err("Nothing of this chat goes on.".into()); }
+            if let Some(run) = runs.iter_mut().flatten().find(|r| r.chat == chat && r.worker.is_none()) {
+                end_run(run, true);
+                refresh_awake(&runs);
+                show_asks(&*runs);
+            }
+            if let Err(e) = interaction::cancel_continuation(chat) { log::add(format!("chat: could not withdraw continuation ({e})")); }
+            interaction::wake_queue();
+        }
+        wake::stopped(chat);
+        late::stopped(chat, 0);
+    }
+    // Progravity's own window lists them with a Stop of their own. The other app has none.
+    if let Err(e) = agents::stop(chat, None) { log::add(format!("agents: a Stop from another app left one ({e})")); }
     let id = chat.to_owned();
     tauri::async_runtime::spawn(async move { crate::shell::stop_background(&id, 0) });
     Ok(())
@@ -2862,12 +2950,14 @@ fn refresh_awake(runs: &[Option<Run>; PAGES]) {
     }
 }
 
-/// Cancel pending approvals and commands while preserving already admitted tool results.
+/// Cancel pending approvals. The page does not own the user's commands.
 pub(crate) fn interrupt_page(page: Page) {
     let mut runs = RUN.lock().unwrap();
     if let Some(run) = runs[page.i()].as_mut().filter(|run| !run.stop) {
         run.page_failed = true;
-        cancel_run(run, false);
+        let keep = !run.harness && run.worker.is_none() && !run.snapshot;
+        if keep { crate::shell::keep_turn(run.turn); }
+        cancel_run(run, keep);
     }
     refresh_awake(&runs);
     show_ask_in(&*runs, page);
@@ -2930,11 +3020,11 @@ pub(crate) fn turn_active(turn: u64) -> bool {
 }
 
 /// Keep admission and registration in the same critical section as Stop.
-pub(crate) fn with_shell_admission<T>(turn: u64, start: impl FnOnce(bool) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_shell_admission<T>(turn: u64, start: impl FnOnce(bool, Option<interaction::Config>) -> Result<T, String>) -> Result<T, String> {
     let runs = RUN.lock().unwrap();
     let run = runs.iter().flatten()
         .find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
-    start(run.harness)
+    start(run.harness, (!run.harness && run.worker.is_none() && !run.snapshot).then(|| interaction::Config::from(run)))
 }
 
 pub(crate) fn command_completions(turn: u64, direct: Option<&str>) -> Option<crate::shell::Completions> {
@@ -2957,6 +3047,14 @@ pub(crate) fn with_action_admission<T>(
     };
     if !allowed { return Err("The mode changed before the action started. Call run_action again.".into()); }
     start()
+}
+
+/// A reply runs that has this entry's tools.
+pub(crate) fn entry_runs(i: usize) -> bool { RUN.lock().unwrap().get(i).is_some_and(Option::is_some) }
+
+/// The work of a turn, which Stop ends at once.
+async fn or_stopped<T>(turn: u64, work: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
+    tokio::select! { biased; _ = wait_for_stop(turn) => Err(STOPPED.into()), done = work => done }
 }
 
 pub async fn wait_for_stop(turn: u64) {
@@ -3216,7 +3314,8 @@ pub(crate) async fn bridge_steer(chat: &str, task: &str, text: &str) -> Result<S
     let turn = {
         let runs = RUN.lock().unwrap();
         if !crate::connected::owns(chat, task) || !crate::connected::has(chat) { return Err("The task ended.".into()); }
-        let turn = crate::connected::turn(chat).ok_or("The reply ended.")?;
+        // The message itself still waits: Gemini reads both together.
+        let Some(turn) = crate::connected::turn(chat) else { return interaction::add_to_bridge_message(chat, task, text).map(|()| task.to_owned()) };
         runs.iter().flatten().find(|r| r.chat == chat && r.turn == turn && r.worker.is_none() && !r.stop).ok_or("The reply ended.")?;
         turn
     };

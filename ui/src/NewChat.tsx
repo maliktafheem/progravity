@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { BookOpen, Bug, ChevronDown, CircleX, Copy, FileCode, FileSearch2, FileText, Folder, FolderPlus, GitBranch, History, Image, MessageSquare, Telescope, Zap, type LucideIcon } from 'lucide-react';
-import { bridge } from './tauri';
+import { bridge, type ChatSummary } from './tauri';
 import { fileCount, latestPlan, newChatSuggestions, otherChats, PLAIN, planLine, waitingChats, withSuggestion, type OtherChat, type Suggestion } from './logic';
 import { addProject, boxPerm, jumpToChat, keepPaused, moveNewChat, openSettings, openWorktreeCreate, prefs, reviewChanges, selectChat, setDraft, useApp } from './store';
 import { Choice, Composer } from './Composer';
@@ -71,9 +71,12 @@ function Place() {
   );
 }
 
-const OTHER_ACTION = { you: 'Answer', bad: 'Continue', hold: 'Open', work: 'Open', new: 'Read', todo: 'Open' } as const;
+const OTHER_ACTION = { you: 'Open', bad: 'Continue', hold: 'Open', work: 'Open', new: 'Read', todo: 'Open' } as const;
 /** So many of the other chats show; the sidebar has them all. */
 const MOST_OTHERS = 4;
+
+/** Only a reply that the app's end cut off goes on from here; one that failed says why in its chat. */
+const action = (status: OtherChat['status'], chat: ChatSummary) => (status === 'bad' && !chat.interrupted ? 'Open' : OTHER_ACTION[status]);
 
 /** What goes on in the other chats, so that a start of the app begins with what needs the user. */
 function OtherChats({ list }: { list: OtherChat[] }) {
@@ -88,9 +91,9 @@ function OtherChats({ list }: { list: OtherChat[] }) {
             <span className="flex min-w-0 flex-[1_1_240px] flex-wrap items-baseline gap-x-3">
               <span className="max-w-full truncate font-medium">{chat.title || 'Untitled chat'}</span><span className="min-w-0 truncate text-text-2">{line}</span>
             </span>
-            {status === 'bad' && held.some(h => h.chat === chat.id) ? <span className="text-xs text-muted">Goes on once Gemini is ready</span> : <>
-              {status === 'bad' && <Button variant="ghost" className="btn-sm" aria-label={`Leave it: ${chat.title}`} onClick={() => void keepPaused([chat.id])}>Leave it</Button>}
-              <Button variant={status === 'you' ? 'you' : 'secondary'} className="btn-sm" aria-label={`${OTHER_ACTION[status]}: ${chat.title}`} onClick={() => void (status === 'bad' ? resume(chat.id) : jumpToChat(chat))}>{OTHER_ACTION[status]}</Button>
+            {chat.interrupted && status === 'bad' && held.some(h => h.chat === chat.id) ? <span className="text-xs text-muted">Goes on once Gemini is ready</span> : <>
+              {chat.interrupted && status === 'bad' && <Button variant="ghost" className="btn-sm" aria-label={`Leave it: ${chat.title}`} onClick={() => void keepPaused([chat.id])}>Leave it</Button>}
+              <Button variant={status === 'you' ? 'you' : 'secondary'} className="btn-sm" aria-label={`${action(status, chat)}: ${chat.title}`} onClick={() => void (chat.interrupted && status === 'bad' ? resume(chat.id) : jumpToChat(chat))}>{action(status, chat)}</Button>
             </>}
           </li>
         ))}
@@ -139,11 +142,11 @@ export function NewChat() {
   }, [project, plain]);
   const suggestions = useMemo(() => newChatSuggestions({ uncommitted, failedCheck, noAgents, lastChat, now: Date.now(), plain }),
     [uncommitted, failedCheck, noAgents, lastChat, plain]);
-  const { chats, running, asks, queue, chat, atWork, liveWaiting, liveStep } = useApp(useShallow(s => ({
+  const { chats, running, asks, stands, chat, atWork, liveWaiting, liveStep } = useApp(useShallow(s => ({
     chats: s.chats,
     running: s.running,
     asks: s.asks,
-    queue: s.queue,
+    stands: s.stands,
     chat: s.chat,
     atWork: s.others,
     liveWaiting: !!(s.live?.ask || (s.live?.offer && !s.live.offer.automatic && !s.live.offer.answered)),
@@ -155,7 +158,7 @@ export function NewChat() {
     running,
     others: atWork,
     step: id => (id === running ? liveStep : planLine(latestPlan([], atWork[id]?.live?.tools))),
-    queue,
+    stands,
     open: chat,
     now: Date.now(),
   });

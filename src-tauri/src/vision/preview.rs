@@ -78,7 +78,7 @@ pub fn format(bytes: &[u8]) -> Option<&'static str> {
 
 /// The kept file of `"<chat>/<id>"`: a preview or generated image (.jpg), or a generated video (.mp4)
 /// or track (.mp3).
-fn kept(image: &str) -> Option<PathBuf> {
+pub(crate) fn kept(image: &str) -> Option<PathBuf> {
     let (chat, id) = image.split_once('/').filter(|(c, i)| plain_id(c) && plain_id(i))?;
     // Also where it was kept before the chats had files of their own.
     let folders = [dir().ok()?, crate::store::data_dir().ok()?.join("looks")];

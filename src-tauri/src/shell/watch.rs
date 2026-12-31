@@ -35,6 +35,9 @@ pub(crate) struct Asked {
 }
 
 impl Asked {
+    pub(super) fn pattern(&self) -> String {
+        self.shown.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(&self.shown).to_owned()
+    }
     /// None without a `watch`, or with an empty one, which ends a watch.
     pub(crate) fn of(args: &Value) -> Result<Option<Self>, String> {
         let Some(text) = args["watch"].as_str().map(str::trim).filter(|text| !text.is_empty()) else { return Ok(None) };
@@ -59,7 +62,10 @@ impl Asked {
         }))
     }
 
-    pub(super) fn note(&self) -> String { format!("for {} for {} min", self.shown, self.minutes) }
+    pub(super) fn note(&self, server: bool) -> String {
+        if server { format!("for {} for {} min", self.shown, self.minutes) }
+        else { format!("for {} until the command ends", self.shown) }
+    }
 }
 
 /// Matching lines, with where each ends in the command's output.
@@ -113,6 +119,8 @@ pub(super) struct Told {
 
 impl Told {
     pub(super) fn is_over(&self) -> bool { self.over.is_some() }
+
+    pub(super) fn empty_expiry(&self) -> bool { matches!(self.over, Some(Over::Time)) && self.found.count() == 0 }
 
     pub(super) fn join(&mut self, later: Self) {
         self.found.join(later.found);
@@ -192,6 +200,11 @@ impl Watch {
 
     pub(super) fn shown(&self) -> &str { &self.asked.shown }
 
+    pub(super) fn resume(&mut self, gap: Duration) {
+        self.since += gap;
+        self.until += gap.as_millis() as u64;
+    }
+
     /// New output, which ends at `total` of the whole.
     pub(super) fn read(&mut self, bytes: &[u8], total: u64, now: Instant) {
         let mut end = total - bytes.len() as u64;
@@ -230,8 +243,8 @@ impl Watch {
     }
 
     /// What is to be told now. The watch is over when that says so.
-    pub(super) fn due(&mut self, now: Instant) -> Option<Told> {
-        let over = if self.flooded { Some(Over::Flood) } else { (now >= self.since + Duration::from_secs(self.asked.minutes * 60)).then_some(Over::Time) };
+    pub(super) fn due(&mut self, now: Instant, server: bool) -> Option<Told> {
+        let over = if self.flooded { Some(Over::Flood) } else { (server && now >= self.since + Duration::from_secs(self.asked.minutes * 60)).then_some(Over::Time) };
         (over.is_some() || self.first.is_some_and(|at| now >= at + BATCH)).then(|| self.tell(over))
     }
 
@@ -271,8 +284,8 @@ mod tests {
             total += chunk.len() as u64;
             watch.read(chunk.as_bytes(), total, now);
         }
-        assert!(watch.flooded || watch.due(now).is_none(), "close lines wait for each other");
-        watch.due(now + BATCH)
+        assert!(watch.flooded || watch.due(now, true).is_none(), "close lines wait for each other");
+        watch.due(now + BATCH, true)
     }
 
     #[test]
@@ -303,7 +316,7 @@ mod tests {
         assert_eq!(told.news("npm run dev"), News { text: "npm run dev: 2 lines matched \"error\".".into(), output: told.lines(), ask: String::new(), ..Default::default() });
         let text = told.text(7, "npm run dev");
         assert!(text.starts_with("Command 7 (npm run dev) printed 2 lines that match \"error\":\nERROR one\n") && text.contains("stays watched"), "{text}");
-        assert!(w.due(Instant::now() + BATCH).is_none(), "told once");
+        assert!(w.due(Instant::now() + BATCH, true).is_none(), "told once");
         // The last line of a command needs no line end.
         let end = w.end(200);
         assert_eq!((end.lines().as_str(), end.sum().as_str()), ("error, not fini", "3 lines matched \"error\"."));
@@ -337,17 +350,18 @@ mod tests {
         let mut w = watch("e");
         w.read(b"one e\ntwo e\n", 12, Instant::now());
         w.read_to(6);
-        assert_eq!(w.due(Instant::now() + BATCH).unwrap().lines(), "two e");
+        assert_eq!(w.due(Instant::now() + BATCH, true).unwrap().lines(), "two e");
         w.read(b"three e\n", 20, Instant::now());
         w.read_to(20);
-        assert!(w.due(Instant::now() + BATCH).is_none());
+        assert!(w.due(Instant::now() + BATCH, true).is_none());
     }
 
     #[test]
     fn its_time_and_too_many_lines_end_a_watch() {
         let mut w = watch("e");
         w.expire();
-        let over = w.due(Instant::now()).unwrap();
+        assert!(w.due(Instant::now(), false).is_none());
+        let over = w.due(Instant::now(), true).unwrap();
         assert!(over.is_over() && over.news("npm run dev").text == "The watch of npm run dev ended after 10 min. No line matched \"e\".");
         assert!(over.text(3, "npm run dev").contains("ended after its 10 min. No line matched \"e\". The command goes on."), "{}", over.text(3, "x"));
         let slow = "e\n".repeat(FLOOD as usize);

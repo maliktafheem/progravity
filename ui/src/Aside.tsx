@@ -2,7 +2,7 @@
 // Neither the question nor the answer becomes part of the chat.
 import { useEffect, useState } from 'react';
 import { ArrowUp, Check, ChevronLeft, ChevronRight, Copy, CornerDownLeft, MessageCircleQuestion, X } from 'lucide-react';
-import { askAside, closeAside, setDraft, showAside, stopAside, useApp } from './store';
+import { askAside, closeAside, copyText, setDraft, showAside, stopAside, useApp } from './store';
 import { blocksMarkdown } from './logic';
 import { Blocks } from './Thread';
 import { Button, FIELD, IconButton, StatusMark, cx } from './ui';
@@ -19,7 +19,7 @@ export function AsideCard() {
   if (!chat || !shown) return null;
   const asking = shown.list.some(a => a.state === 'asking');
   const ask = async () => { if (next.trim() && await askAside(next)) setNext(''); };
-  const copy = () => navigator.clipboard.writeText(blocksMarkdown(aside!.blocks)).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
+  const copy = () => copyText(blocksMarkdown(aside!.blocks)).then(ok => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1200); } });
   /** Into the message box, where the user can write what should come of it. */
   const use = () => {
     const quote = `From a side question, “${aside!.question}”:\n${blocksMarkdown(aside!.blocks).split('\n').map(l => (l ? `> ${l}` : '>')).join('\n')}\n\n`;

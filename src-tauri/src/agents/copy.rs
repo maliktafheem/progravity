@@ -91,6 +91,8 @@ pub(super) fn tidy() {
 /// When the app starts: copies that no chat has.
 pub(crate) async fn sweep() {
     let Ok(data) = store::folder() else { return };
+    // An unreadable chat may own any of the folders, even its project may be unknown.
+    if store::inspect_chats(|chats, _| chats.iter().any(|c| c.unread_file.is_some() && c.worktree.is_none())) { return; }
     let used = store::copies(|_, _, _| true).into_iter().map(|(_, copy)| PathBuf::from(copy.root)).collect();
     let projects: Vec<_> = store::projects().into_iter().map(|p| (p.id, PathBuf::from(p.path))).collect();
     copies::sweep(&data, &projects, &used).await;

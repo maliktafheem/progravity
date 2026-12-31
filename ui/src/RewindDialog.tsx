@@ -1,6 +1,6 @@
 // Go back to an earlier point of a chat (Esc twice, /rewind, a reply's button or the search): tools/checkpoints.rs.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { bridge, type RewindMode, type RewindPreview, type RewindResult } from './tauri';
+import { bridge, type Commands, type RewindMode, type RewindPreview, type RewindResult } from './tauri';
 import { filesText, findChat, moment, tabKey, upper } from './logic';
 import { closeRewindDialog, runRewind, useApp } from './store';
 import { Button, cx, Segmented, Sheet, StatusMark, type Status } from './ui';
@@ -25,6 +25,48 @@ export function rewindText(mode: RewindMode, gone: number, files: number): strin
   if (mode === 'conversation_only') return `${chat}. Your files stay as they are.`;
   if (mode === 'code_only') return `${back[0].toUpperCase()}${back.slice(1)}. The chat stays as it is.`;
   return `${chat}, and ${back}.`;
+}
+
+type Restored = Commands['restore_reply_files'][1];
+
+/** The folder as it was before a reply's first command (git/restore.rs): what differs now, then all of it put back
+ *  at once. Going back itself only knows the files that Gemini edited. */
+function RestorePoint({ chat, reply, off }: { chat: string; reply: string; off: boolean }) {
+  const [seen, setSeen] = useState<Restored | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => { setSeen(null); setError(''); }, [chat, reply]);
+  const run = async (f: () => Promise<Restored | null>) => {
+    setBusy(true); setError('');
+    try { setSeen(await f()); } catch (e) { setError(String(e)); } finally { setBusy(false); }
+  };
+  const look = () => bridge.invoke('restore_reply_files', { chat, reply });
+  const put = (preview: string) => bridge.invoke('restore_reply_files', { chat, reply, confirm: preview });
+  const undo = async (from: string) => {
+    const back = await bridge.invoke('restore_reply_files', { chat, reply, undo: from });
+    await bridge.invoke('restore_reply_files', { chat, reply, undo: from, confirm: back.preview });
+    return null;
+  };
+  const n = seen?.files.length ?? 0;
+  return (
+    <div data-restore-point className="flex flex-col gap-2 rounded-lg border border-line px-3 py-2.5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <p role="status" className="min-w-0 flex-[1_1_18rem] text-text-2">
+          {!seen ? 'Gemini also ran commands after this point. What they changed stays, unless you put it back here.'
+            : seen.applied ? `${filesText(n)} ${n === 1 ? 'is' : 'are'} as before Gemini’s first command.`
+            : n ? `${filesText(n)} ${n === 1 ? 'differs' : 'differ'} from before Gemini’s first command. Changes you made yourself are among them.` : 'Nothing in the folder differs from before Gemini’s first command.'}
+        </p>
+        {!seen && <Button className="btn-sm" disabled={busy || off} onClick={() => void run(look)}>{busy ? 'Comparing…' : 'See what changed'}</Button>}
+        {seen && !seen.applied && n > 0 && <Button className="btn-sm" disabled={busy || off} onClick={() => void run(() => put(seen.preview))}>{busy ? 'Putting back…' : 'Put them back'}</Button>}
+        {seen?.applied && <Button className="btn-sm" disabled={busy || off} onClick={() => void run(() => undo(seen.preview))}>Undo</Button>}
+      </div>
+      {seen && !seen.applied && n > 0 && <ul aria-label="Files that differ" tabIndex={0} className="max-h-24 overflow-y-auto font-mono text-[12.5px] text-text-2">
+        {seen.files.map(f => <li key={f} className="truncate">{f}</li>)}
+      </ul>}
+      {seen && !seen.applied && seen.skipped.length > 0 && <p className="text-muted">Not kept, so not put back: {seen.skipped.slice(0, 6).join(', ')}{seen.skipped.length > 6 ? ` and ${seen.skipped.length - 6} more` : ''}.</p>}
+      {error && <p role="alert" className="text-bad">{error}</p>}
+    </div>
+  );
 }
 
 export function RewindDialog() {
@@ -83,14 +125,10 @@ export function RewindDialog() {
   const turns = useMemo(() => preview?.turns ?? [], [preview]);
   const selectedIdx = useMemo(() => turns.findIndex(t => t.reply_id === selectedReply), [turns, selectedReply]);
 
-  const affectedFiles = useMemo(() => {
-    if (selectedIdx < 0) return [] as string[];
-    const start = inclusive ? selectedIdx + 1 : selectedIdx;
-    const set = new Set<string>();
-    for (let i = start; i < turns.length; i++) {
-      for (const f of turns[i].checkpoint_files) set.add(f);
-    }
-    return Array.from(set).sort();
+  const { affectedFiles, lost, point } = useMemo(() => {
+    const after = selectedIdx < 0 ? [] : turns.slice(inclusive ? selectedIdx + 1 : selectedIdx);
+    const all = (f: (t: (typeof turns)[number]) => string[]) => [...new Set(after.flatMap(f))].sort();
+    return { affectedFiles: all(t => t.checkpoint_files), lost: all(t => t.unrestorable ?? []), point: after.find(t => t.restore_point)?.reply_id };
   }, [turns, selectedIdx, inclusive]);
 
   // The chosen turn is in view, also the one chosen when the list opens (the last), and has the focus
@@ -188,7 +226,12 @@ export function RewindDialog() {
               </ul>
               <p className="mt-1 text-muted">If one of them changed since, nothing is touched and you are asked first.</p>
             </>}
+            {files && lost.length > 0 && (
+              <p data-rewind-lost className="mt-2 flex items-start gap-2.5 text-text"><StatusMark status="you" className="mt-px" />
+                <span className="min-w-0 break-words">{lost.length === 1 ? 'One file Gemini changed stays' : `${lost.length} files Gemini changed stay`} as {lost.length === 1 ? 'it is' : 'they are'}, because the earlier text is not kept: <span className="font-mono text-[12.5px]">{lost.slice(0, 6).join(', ')}{lost.length > 6 ? ` and ${lost.length - 6} more` : ''}</span></span></p>
+            )}
           </div>
+          {files && point && chatId && <RestorePoint chat={chatId} reply={point} off={busy || preview.running} />}
         </div>
       )}
       {(error || (result && !result.ok)) && (

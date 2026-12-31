@@ -17,6 +17,12 @@ const strangerSlots = 4;
 const strangerReads = 2;
 const uploadDeadline = 15000; // matches the app's BODY_TIMEOUT
 const formDeadline = 5000;
+// Cloudflare closes a connection now and then, and the app is back about two seconds later. A call the app has
+// already taken waits so long for its answer over the next connection, and an accepted call that comes meanwhile
+// waits so long for that connection. Nothing is sent to the app twice.
+const bridge = 10000;
+const arrival = 5000;
+const BYE = 'bye'; // the app closes this connection on purpose
 const TOO_SLOW = Symbol('too slow');
 // Failed sign-ins per client address (CF-Connecting-IP): more than `failLimit` in a minute gets 429
 // until the minute ends. Kept in this Durable Object's memory: every request reaches the one
@@ -86,6 +92,10 @@ export class Relay extends DurableObject {
     this.asking = new Map(); // hash of a credential the app is being asked about -> its answer
     this.uploadDeadline = uploadDeadline;
     this.formDeadline = formDeadline;
+    this.bridge = bridge;
+    this.arrival = arrival;
+    this.lost = 0; // when the app's connection broke off, 0 while it stands or after a goodbye
+    this.returned = new Set(); // calls that wait for the next connection
     this.failures = new Map(); // client address -> { start, count }, oldest first
     this.accepted = new Set(); // hashes of accepted Authorization headers, oldest first
     this.now = () => Date.now();
@@ -106,15 +116,17 @@ export class Relay extends DurableObject {
       if (!this.env.SECRET || !equal(authorization || '', `Bearer ${this.env.SECRET}`)) {
         return this.limited(address) || this.failed(address, new Response('Forbidden.', { status: 403 }));
       }
-      // One app at a time: a new connection replaces the old one. Drop in-flight requests first
-      // so replaced sockets never strand callers for 120 s.
-      for (const old of this.ctx.getWebSockets()) {
-        this.drop(old);
-        old.close(1000, 'replaced');
-      }
+      // One app at a time: a new connection replaces the old one and gives the answers still open.
+      const old = this.ctx.getWebSockets();
       const { 0: client, 1: server } = new WebSocketPair();
+      const conn = crypto.randomUUID();
       this.ctx.acceptWebSocket(server);
-      server.serializeAttachment({ conn: crypto.randomUUID() });
+      server.serializeAttachment({ conn });
+      for (const w of this.waiting.values()) w.conn = conn;
+      for (const ws of old) ws.close(1000, 'replaced');
+      this.lost = 0;
+      for (const go of this.returned) go(server);
+      this.returned.clear();
       return new Response(null, {
         status: 101, webSocket: client, headers: { 'X-Progravity-Relay-Version': this.env.RELAY_VERSION },
       });
@@ -122,13 +134,14 @@ export class Relay extends DurableObject {
     // Only the MCP handler validates the forwarded bearer credential.
     const mcp = url.pathname === '/mcp' && req.method === 'POST';
     const credential = mcp && authorization ? await digest(authorization) : null;
-    const ws = this.ctx.getWebSockets().find(w => w.readyState === WebSocket.OPEN);
+    let ws = this.socket();
     if (!this.accepted.size) for (const hash of ws?.deserializeAttachment()?.accepted ?? []) this.accepted.add(hash);
     let known = !!credential && this.accepted.has(credential);
     if (!known) {
       const limited = this.limited(address);
       if (limited) return limited;
     }
+    if (!ws && known) ws = await this.next();
     if (!ws) return new Response('Progravity is not running.', { status: 503 });
     const reader = req.body?.getReader();
     const call = { ws, address, method: req.method, path: target, headers: forwarded(req.headers) };
@@ -200,7 +213,10 @@ export class Relay extends DurableObject {
       }
       // Never replay a write, command or token exchange.
       try {
+        // The body can have taken longer than the connection lasted.
+        if (ws.readyState !== WebSocket.OPEN) ws = this.socket() ?? ws;
         if (ws.readyState === WebSocket.OPEN) {
+          this.waiting.get(id).conn = ws.deserializeAttachment().conn;
           ws.send(JSON.stringify({ id, method, path, headers, body }));
           return await answer;
         }
@@ -280,6 +296,7 @@ export class Relay extends DurableObject {
   }
 
   webSocketMessage(ws, msg) {
+    if (msg === BYE) { this.left = ws.deserializeAttachment()?.conn; return; }
     let m;
     try { m = JSON.parse(msg); } catch { return; }
     // Unknown, already answered, or sent to another connection: dropped.
@@ -291,10 +308,28 @@ export class Relay extends DurableObject {
   webSocketClose(ws) { this.drop(ws); }
   webSocketError(ws) { this.drop(ws); }
 
+  socket() { return this.ctx.getWebSockets().find(w => w.readyState === WebSocket.OPEN); }
+
+  // The app's next connection, when the last one broke off a moment ago.
+  next() {
+    const left = this.lost + this.arrival - this.now();
+    if (!this.lost || left <= 0 || this.returned.size >= slots) return;
+    return new Promise(resolve => {
+      const go = ws => { clearTimeout(timer); resolve(ws); };
+      const timer = setTimeout(() => { this.returned.delete(go); resolve(); }, left);
+      this.returned.add(go);
+    });
+  }
+
   drop(ws) {
     const conn = ws.deserializeAttachment()?.conn;
-    for (const [id, w] of this.waiting) {
-      if (w.conn === conn) this.finish(id, { status: 502, body: 'The app disconnected.' });
-    }
+    const end = () => {
+      for (const [id, w] of this.waiting) {
+        if (w.conn === conn) this.finish(id, { status: 502, body: 'The app disconnected.' });
+      }
+    };
+    if (this.left === conn) return end();
+    if (!this.socket()) this.lost = this.now();
+    if ([...this.waiting.values()].some(w => w.conn === conn)) setTimeout(end, this.bridge);
   }
 }

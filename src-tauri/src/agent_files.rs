@@ -301,24 +301,24 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The fields of a skill, rule, command or agent. One that cannot be read says so when it is asked for: files made for
+/// other agents have fields this app knows nothing about.
 #[derive(Default)]
 pub struct Header {
-    fields: BTreeMap<String, Vec<String>>,
+    fields: BTreeMap<String, Result<Vec<String>, String>>,
 }
 
 impl Header {
     pub fn scalar(&self, key: &str) -> Result<Option<&str>, String> {
-        self.fields
-            .get(key)
-            .map(|v| match v.as_slice() {
-                [value] if !value.is_empty() => Ok(value.as_str()),
-                _ => Err(format!("Frontmatter {key} needs one nonempty value.")),
-            })
-            .transpose()
+        match self.list(key)? {
+            None => Ok(None),
+            Some([value]) if !value.is_empty() => Ok(Some(value)),
+            Some(_) => Err(format!("Frontmatter {key} needs one nonempty value.")),
+        }
     }
 
-    pub fn list(&self, key: &str) -> Option<&[String]> {
-        self.fields.get(key).map(Vec::as_slice)
+    pub fn list(&self, key: &str) -> Result<Option<&[String]>, String> {
+        self.fields.get(key).map(|v| v.as_deref().map_err(Clone::clone)).transpose()
     }
 
     pub fn required(&self, key: &str) -> Result<&str, String> {
@@ -341,63 +341,70 @@ fn scalar(raw: &str) -> Result<String, String> {
     Ok(raw.to_owned())
 }
 
+/// The part of YAML such headers use: text on one line or several, `>` and `|` blocks, and lists.
 pub fn frontmatter(text: &str) -> Result<(Header, &str), String> {
+    const FORM: &str = "Frontmatter needs key: value lines.";
     let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next().filter(|first| first.trim_end() == "---") else {
         return Ok((Header::default(), text));
     };
     let mut body = first.len();
-    let mut fields: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut list_key = None;
+    // Each field with the lines that belong to it: indented ones, and list items, which may stand at the edge.
+    let mut fields: Vec<(&str, &str, Vec<&str>)> = vec![];
     for line in lines {
         body += line.len();
-        let line = line.trim();
+        let line = line.trim_end();
         if line == "---" {
-            return Ok((Header { fields }, &text[body..]));
-        }
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("- ") {
-            let key = list_key
-                .as_ref()
-                .ok_or("Frontmatter list needs a field name.")?;
-            fields.get_mut(key).unwrap().push(scalar(value.trim())?);
-            continue;
-        }
-        let (key, value) = line
-            .split_once(':')
-            .ok_or("Frontmatter needs key: value lines.")?;
-        if !key.bytes().all(|c| c.is_ascii_lowercase() || c == b'-') || key.is_empty() {
-            return Err("Invalid frontmatter key.".into());
-        }
-        let value = value.trim();
-        let is_list = matches!(key, "paths" | "tools");
-        let values = if value.is_empty() {
-            list_key = is_list.then(|| key.to_owned());
-            vec![]
-        } else {
-            list_key = None;
-            if is_list {
-                let value = value
-                    .strip_prefix('[')
-                    .and_then(|v| v.strip_suffix(']'))
-                    .ok_or("Frontmatter paths and tools must be lists.")?;
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .map(scalar)
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                vec![scalar(value)?]
+            let mut header = Header::default();
+            for (key, value, more) in fields {
+                if header.fields.insert(key.to_owned(), field(key, value, &more)).is_some() {
+                    return Err("Frontmatter contains a duplicate key.".into());
+                }
             }
-        };
-        if fields.insert(key.to_owned(), values).is_some() {
-            return Err("Frontmatter contains a duplicate key.".into());
+            return Ok((header, &text[body..]));
         }
+        if line.starts_with('#') { continue; }
+        if line.is_empty() || line.starts_with([' ', '\t']) || line == "-" || line.starts_with("- ") {
+            match fields.last_mut() {
+                Some((.., more)) => more.push(line),
+                None if line.is_empty() => {}
+                None => return Err(FORM.into()),
+            }
+            continue;
+        }
+        let (key, value) = line.split_once(':').filter(|(key, _)| !key.trim().is_empty()).ok_or(FORM)?;
+        fields.push((key.trim(), value.trim(), vec![]));
     }
     Err("Frontmatter needs a closing --- line.".into())
+}
+
+fn field(key: &str, value: &str, more: &[&str]) -> Result<Vec<String>, String> {
+    if value.strip_prefix(['>', '|']).is_some_and(|form| form.chars().all(|c| matches!(c, '+' | '-' | '0'..='9'))) {
+        let depth = more.iter().find(|l| !l.is_empty()).map_or(0, |l| l.len() - l.trim_start().len());
+        let mut text = String::new();
+        for line in more {
+            let line = line.get(depth..).unwrap_or_else(|| line.trim_start());
+            if value.starts_with('|') || line.is_empty() { text.push_str(line); text.push('\n'); }
+            else { if !text.is_empty() && !text.ends_with('\n') { text.push(' '); } text.push_str(line); }
+        }
+        return Ok(vec![text.trim().to_owned()]);
+    }
+    let more: Vec<&str> = more.iter().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+    if value.is_empty() && more.iter().all(|l| l.starts_with("- ")) { return more.iter().map(|l| scalar(l[2..].trim())).collect(); }
+    let text = [&[value], &more[..]].concat().join(" ").trim().to_owned();
+    if !matches!(key, "paths" | "tools") { return Ok(vec![scalar(&text)?]); }
+    let wrong = || format!("Frontmatter {key} must be a list.");
+    if value.is_empty() { return Err(wrong()); }
+    let text = match text.strip_prefix('[') {
+        Some(list) => list.strip_suffix(']').ok_or_else(wrong)?.to_owned(),
+        // One quoted text can hold several too.
+        None if text.starts_with(['"', '\'']) && text.matches(&text[..1]).count() == 2 => scalar(&text)?,
+        None => text,
+    };
+    // The commas of `*.{ts,tsx}` are its own.
+    let mut depth = 0;
+    text.split(|c| { match c { '{' => depth += 1, '}' => depth -= 1, _ => {} } c == ',' && depth == 0 })
+        .map(str::trim).filter(|v| !v.is_empty()).map(scalar).collect()
 }
 
 pub fn atomic(path: &Path, text: &str, limit: usize) -> Result<(), String> {
@@ -846,6 +853,31 @@ pub(crate) mod tests {
         delete(&path).unwrap();
         delete(&path).unwrap();
         assert!(home.read(rel, LIMIT, false).unwrap().is_none());
+    }
+
+    /// Skills made for other agents, by what one in five of them had (2026-12-30).
+    #[test]
+    fn headers_of_other_agents_are_read() {
+        let read = |fields: &str| frontmatter(&format!("---\nname: check\n{fields}\n---\nBody")).map(|(h, body)| { assert_eq!(body, "Body"); h });
+        for (fields, says) in [
+            ("description: >-\n  Checks the\n  work.\n\n  Always.\nlicense: MIT", "Checks the work.\nAlways."),
+            ("description: |\n  One\n    two", "One\n  two"),
+            ("description: Checks the\n  work.\nallowed-tools:\n  - Read\n  - Bash(git:*)", "Checks the work."),
+            ("description: \"Checks: the work.\"\nuserInvocable: true\nrun_as: me\nmetadata:\n  author: a\n  tags: [x, \"y\n# note\nhooks:\n- matcher: x\n  run: y", "Checks: the work."),
+        ] {
+            assert_eq!(read(fields).unwrap().required("description").unwrap(), says, "{fields}");
+        }
+        let list = |fields: &str, key: &str| read(fields).unwrap().list(key).map(|l| l.map(<[_]>::to_vec));
+        let some = |items: &[&str]| Ok(Some(items.iter().map(|s| (*s).to_owned()).collect()));
+        for tools in ["tools: read_file, glob", "tools: [read_file, 'glob']", "tools:\n- read_file\n- glob", "tools: \"read_file, glob\"", "tools:\n  # two\n  - read_file\n  - \"glob\""] {
+            assert_eq!(list(tools, "tools"), some(&["read_file", "glob"]), "{tools}");
+        }
+        assert_eq!(list("paths: src/**/*.{ts,tsx}, docs/**", "paths"), some(&["src/**/*.{ts,tsx}", "docs/**"]));
+        assert_eq!((list("tools:", "tools"), list("a: b", "tools")), (some(&[]), Ok(None)));
+        // What says which tools an agent may use must be readable.
+        for tools in ["tools: [read_file", "tools:\n  read_file: true", "tools: [\"read_file]"] { assert!(list(tools, "tools").is_err(), "{tools}"); }
+        assert!(read("description: 'open").unwrap().required("description").is_err());
+        assert!(read("no field").is_err() && frontmatter("---\nname: x\n").is_err() && read("name: y").is_err());
     }
 
     #[test]

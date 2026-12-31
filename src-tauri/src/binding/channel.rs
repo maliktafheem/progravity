@@ -17,7 +17,10 @@ pub(crate) struct Record<'a> {
     pub counter: u64,
     pub conversation: &'a str,
     pub reply: &'a str,
+    /// A call that comes now, through this entry.
     pub entry: Option<usize>,
+    /// The result of a call through this entry is back at Gemini.
+    pub delivered: Option<usize>,
 }
 
 /// WebChannel sends JSON arrays, optionally preceded by a decimal length and newline.
@@ -143,19 +146,20 @@ fn record<'a>(bytes: &'a [u8], position: (u64, usize), titles: &[String]) -> Opt
         return None;
     }
     let reply = wire_id(inner_reply, b"r_")?;
-    let entry = message(detail, &[7, 2]).and_then(|tool| announced_entry(tool, titles));
+    let told = |status| message(detail, &[7, 2]).and_then(|tool| announced_entry(tool, status, titles));
     Some(Record {
         position,
         counter,
         conversation,
         reply,
-        entry,
+        entry: told(1),
+        delivered: told(4),
     })
 }
 
 #[cfg(test)]
-fn announced_entry(tool: &[u8], titles: &[String]) -> Option<usize> {
-    if !matches!(field(tool, 3)?, Wire::Number(1)) {
+fn announced_entry(tool: &[u8], status: u64, titles: &[String]) -> Option<usize> {
+    if !matches!(field(tool, 3)?, Wire::Number(n) if n == status) {
         return None;
     }
     let connector = message(tool, &[1])?.strip_prefix(CONNECTOR_PREFIX)?;
@@ -340,6 +344,11 @@ pub(super) mod tests {
         STANDARD.encode(packet(c, r, r, extra, counter))
     }
 
+    /// The result of a call through `entry` is back.
+    pub fn result(c: &str, r: &str, entry: usize, counter: u8) -> String {
+        STANDARD.encode(packet(c, r, r, part(7, &part(2, &tool(entry, 4))), counter))
+    }
+
     #[test]
     fn decodes_split_frames_and_multiple_messages_in_order() {
         let json = serde_json::json!([
@@ -418,12 +427,12 @@ pub(super) mod tests {
         let old_call = titled_tool(&legacy, 1);
         let new_call = titled_tool(&new, 1);
         let mut titles = vec![crate::server::name(0), legacy];
-        assert_eq!(announced_entry(&old_call, &titles), Some(1));
-        assert_eq!(announced_entry(&new_call, &titles), None);
+        assert_eq!(announced_entry(&old_call, 1, &titles), Some(1));
+        assert_eq!(announced_entry(&new_call, 1, &titles), None);
         titles[1] = new.clone();
-        assert_eq!(announced_entry(&old_call, &titles), None);
-        assert_eq!(announced_entry(&new_call, &titles), Some(1));
+        assert_eq!(announced_entry(&old_call, 1, &titles), None);
+        assert_eq!(announced_entry(&new_call, 1, &titles), Some(1));
         titles[0] = new;
-        assert_eq!(announced_entry(&new_call, &titles), None);
+        assert_eq!(announced_entry(&new_call, 1, &titles), None);
     }
 }

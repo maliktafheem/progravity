@@ -67,6 +67,12 @@ pub struct Row {
     /// How the last reply ended, when it ended in an error (chat/wake.rs asks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) broke: Option<Broke>,
+    /// The other app that its last message came from (`Chat::app`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) app: Option<String>,
+    /// Its goal is at work (chat/goal.rs).
+    #[serde(default)]
+    pub(crate) aims: bool,
     /// The model and level of its last message (`Chat::turn_choice`): what a reply that starts by itself goes with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) choice: Option<Value>,
@@ -111,7 +117,7 @@ impl Row {
             input: c.input.clone(), unread: c.unread(), messages: c.messages.len(), recall_archived: c.recall_archived,
             broke: c.messages.iter().rfind(|m| m.role == "gemini").and_then(|m| m.error.as_deref())
                 .map(|e| if e == crate::chat::STOPPED { Broke::Stopped } else { Broke::Failed }),
-            choice: c.turn_choice.clone(),
+            app: c.app.clone(), aims: c.aim.as_ref().is_some_and(|g| g.state == crate::chat::goal::State::Active), choice: c.turn_choice.clone(),
             unresolved: receipt::unresolved(c).filter(|_| c.parent.is_none() && c.harness_run.is_none()).map(str::to_owned), research, tried, open: c.left_open(), busy: c.cut_off_reply().is_some() || c.left_open(), stamp: None, here: false, unread_file: None,
             interrupted: c.interrupted_reply().map(str::to_owned),
         }
@@ -154,9 +160,9 @@ impl Row {
         ChatSummary {
             id: self.id.clone(), project: self.project.clone(), title: self.title.clone(), updated: self.updated,
             account_id: self.account_id.clone(), pinned: self.pinned, archived: self.archived,
-            waiting: self.input.waits() || crate::chat::wake::waits(&self.id), unread: self.unread, worktree: self.worktree.clone().filter(|w| !w.is_copy()),
+            waiting: self.input.waits(), unread: self.unread, worktree: self.worktree.clone().filter(|w| !w.is_copy()),
             copy: super::copy_of(self).map(|copy| super::CopyOf { settles: copy.clashed.clone(), why: crate::chat::apart::why(&self.id) }),
-            interrupted: self.interrupted.is_some(), permission: self.permission, style: self.style.clone(), unread_file: self.unread_file.clone(),
+            interrupted: self.interrupted.is_some(), permission: self.permission, style: self.style.clone(), app: self.app.clone(), unread_file: self.unread_file.clone(),
         }
     }
 }

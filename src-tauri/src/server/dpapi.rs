@@ -153,6 +153,6 @@ mod imp {
     }
 }
 
-pub(super) fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
+pub(crate) fn crypt(bytes: &[u8], encrypt: bool) -> Result<Vec<u8>, String> {
     imp::crypt(bytes, encrypt)
 }

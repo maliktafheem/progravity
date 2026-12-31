@@ -191,6 +191,12 @@ describe('what Gemini is thinking', () => {
     // A step: the thought before it is past.
     await emit('chat-tool', { chat: 'c1', turn: 1, tool: { name: 'read_file', ok: true, args: { path: 'a.ts' }, summary: '3 lines' } });
     expect(now()).toBe('Thinking');
+    // A step that runs is named until it ends.
+    await settle(1100);
+    await emit('chat-tool-started', { chat: 'c1', turn: 1, call: 1, name: 'exec_command', args: { cmd: 'npm test' } });
+    expect(now()).toBe('WorkingRun npm test');
+    await emit('chat-tool', { chat: 'c1', turn: 1, call: 1, tool: { name: 'exec_command', ok: true, args: { cmd: 'npm test' }, summary: 'exit 0' } });
+    expect(now()).toBe('Thinking');
     // Gemini writes: the text takes the line's place.
     await emit('chat', { ...say, blocks: text, status: 'Writing', thought: null });
     expect(now()).toBeNull();

@@ -27,7 +27,7 @@ fn parse_segments(command: &str, strict: bool) -> Option<Vec<Vec<String>>> {
     let mut body_has_command = false;
     let mut chars = command.chars();
     while let Some(c) = chars.next() {
-        if matches!(c, '‘' | '’' | '“' | '”') {
+        if matches!(c, '\u{2013}'..='\u{2015}' | '\u{2018}'..='\u{201e}') {
             return None;
         }
         if let Some(end) = quote {
@@ -134,10 +134,33 @@ pub(crate) fn shell_wrapper(name: &str) -> bool {
         | "%" | "foreach" | "env" | "sudo" | "doas" | "runas" | "npx" | "pnpx" | "bunx" | "eval" | "parallel")
 }
 
+/// Only a literal invocation with a known read-only verb. No shell syntax, paths, expansions or nested wrappers.
+pub(crate) fn plain_inner(words: &[String]) -> Option<&[String]> {
+    let (head, args) = words.split_first()?;
+    if head.contains(['/', '\\', ':']) { return None; }
+    let inner = match executable_name(head).as_str() {
+        "cmd" if args.first()?.eq_ignore_ascii_case("/c") => &args[1..],
+        "powershell" | "pwsh" => {
+            let args = if args.first()?.eq_ignore_ascii_case("-noprofile") { &args[1..] } else { args };
+            let (flag, rest) = args.split_first()?;
+            if !matches!(flag.to_ascii_lowercase().as_str(), "-command" | "-c") { return None; }
+            rest
+        }
+        "wsl" => args,
+        _ => return None,
+    };
+    match inner {
+        [program, verb] if program == "git" && matches!(verb.as_str(), "status" | "--version" | "ls-files") => Some(inner),
+        [program, verb] if matches!(program.as_str(), "cargo" | "node" | "python") && verb == "--version" => Some(inner),
+        _ => None,
+    }
+}
+
 pub(crate) fn segment_needs_approval(words: &[String]) -> bool {
     let Some((head, args)) = words.split_first() else { return false };
     let name = executable_name(head);
-    if shell_wrapper(&name) || args.iter().any(|arg| arg == "--%") { return true; }
+    if shell_wrapper(&name) { return plain_inner(words).is_none_or(segment_needs_approval); }
+    if args.iter().any(|arg| arg == "--%") { return true; }
     if words.iter().any(|arg| owner_path(arg)) { return true; }
     if super::asks::also_asks(words) { return true; }
     // `nohup rm x`, `CI=1 git push`: what counts is the command that starts.
@@ -165,6 +188,7 @@ pub(crate) fn segment_needs_approval(words: &[String]) -> bool {
         | "yum"
         | "msiexec" => true,
         "git" => git_needs_approval(args),
+        "npm" if args.iter().any(|arg| matches!(arg.to_ascii_lowercase().as_str(), "rm" | "un" | "unlink" | "r")) => true,
         "winget" if args.iter().any(|arg| arg.eq_ignore_ascii_case("import")) => true,
         "winget" | "choco" | "chocolatey" | "scoop" | "npm" | "pnpm" | "yarn" | "bun" | "pip"
         | "pip3" | "pipx" | "uv" | "cargo" | "dotnet" | "brew" => args.iter().any(|arg| {
@@ -306,6 +330,12 @@ fn git_needs_approval(args: &[String]) -> bool {
     let Some((verb, args)) = args.split_first() else {
         return false;
     };
+    if args.iter().take_while(|a| *a != "--").any(|a| {
+        let flag = a.split('=').next().unwrap_or("");
+        flag.starts_with("--") && flag.len() > 2 && ["--output", "--upload-pack", "--open-files-in-pager"]
+            .iter().any(|name| name.starts_with(flag))
+            || verb == "grep" && a.starts_with('-') && !a.starts_with("--") && a.contains('O')
+    }) { return true; }
     match verb.as_str() {
         "reset" => has_git_flag(args, &["--hard", "--merge", "--keep"]),
         "branch" => {

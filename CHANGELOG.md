@@ -2,6 +2,51 @@
 
 What changed for people who use Progravity. Each version's section is what `scripts/release.mjs` checks for before a release.
 
+## 1.6.0
+
+- **"I hit my tool-call limit" no longer happens after a short connection drop.** When Progravity's connection to Google dropped for a moment while Google read its tools, the message went out without them, and Gemini said it had run out of tool calls until Progravity was restarted. Now the message waits for the connection and has Google read the tools again.
+- **When Google takes a message and never answers it,** Progravity notices after about 35 seconds instead of 90 and asks again, always from a freshly loaded page. This happened to about one message in twenty, always shortly after Google had read Progravity's tools.
+- **A reply that is still thinking is left alone.** Progravity used to cut it after 90 seconds without a word and ask again. It now gets four minutes.
+- **The first command after an update is no longer refused.** When Google asked for permission during a reply, which it does after an update or an account change, Progravity could take a real call for a repeated one. Gemini then said "tool error" and gave up on the step.
+- **Every line Gemini writes stands before its own step.** After a permission from Google, the earlier lines of the reply disappeared and the rest stood above all steps, so it looked as if Gemini had talked first and worked later. Now each line keeps its place, here and in T3 Code.
+- **The top of a chat names the app that works in it,** such as T3 Code.
+- **After an account switch or on a slow connection,** a message waits until Google really has the tools, so Gemini no longer answers that they aren't connected.
+- **When Gemini says its tools aren't connected,** Progravity asks again by itself, and that message tells Gemini that the tools work now.
+- **In T3 Code, a finished task no longer shows its whole answer twice.** When Gemini answered before closing its plan, Progravity asked it to go on, and it wrote the full answer again. In another app it now adds only what is new.
+- **Progravity's commands work in T3 Code and other apps.** Type `/` for `/usage`, `/compact`, `/btw`, `/goal`, `/style`, `/imagine`, `/video`, `/music`, `/deepresearch` and your saved commands, and `$` for your project's skills. `/usage` shows how much of Gemini's limit is gone and when it resets, without using any. Pictures, videos, music and research ask you first, every time.
+- **T3 Code shows what Gemini is doing.** A step appears when it starts, with Gemini's thoughts beside it, the context ring moves while it works, and pictures show in the reply. You're told when the account changes, when little usage is left, and when a chat works in a copy of the folder.
+- **Stop ends everything.** A program from the Microsoft Store, such as its PowerShell 7, went on after Stop and after its time limit. And when you pressed Stop in T3 Code right after writing to a working Gemini, T3 Code showed a stopped task while Gemini and its subagents went on. Now all of it stops, and what Gemini had not read yet goes along with your next message.
+- **What you write in T3 Code no longer gets lost.** A message sent before Gemini began goes together with the one before it, pictures included. One sent while a stopped reply still ends waits for it. A question that was open when you wrote is asked again.
+- **A chat that works in its own copy of the folder** can be used from T3 Code again.
+- **Subagents in T3 Code.** You can write while they work. Stop ends them as well. Each one's row says what it does, why it waits or why it failed. If some did not finish, your next message asks whether they should.
+- **No subagent is forgotten.** One whose Gemini page crashed is reported as failed and can go on. One that waits for a failed one no longer holds back the others' results.
+- **Memory.** The newest notes always reach Gemini, also when your instructions are long. Settings opens long memory files too.
+- **Skills and instructions made for other agents** are read as they are. Progravity refused about one skill in five because of how its header was written. Instructions of a folder are given again when a file changed or a conversation starts over.
+- **MCP servers.** A server that answers with a lot of text, such as a browser tool, is no longer ended with all it had open: Gemini gets the answer cut, with a note. Gemini also reads the server's own reason when a call is refused. Servers started with `npx` work, and so do servers that only know the newest MCP version.
+- **Pasting several lines into the terminal chat** is one message now.
+- **Work goes on after a crash, an update or a restart of Windows.** A reply that was cut off goes on from its recorded steps, and so do subagents and the messages that waited. In T3 Code the same request stays open meanwhile. What you stopped, and everything open when you quit, still waits for you. Gemini is told which command was at work when the app closed, so it checks before it starts that one again.
+- **Long commands no longer depend on the app.** A command in the background goes on when Gemini's page crashes, when Progravity crashes and during an update. Progravity finds it again at its next start, with its output and how it ended. When you quit, Progravity asks whether to stop it or leave it running.
+- **Long commands end well.** Time in which the computer slept doesn't count. Gemini can give a command more time, and gets a word before the time is up. A command can bring a clean-up line that also runs after Stop, for example to release a graphics card. The chat shows the last line a command printed.
+- **Gemini can look again by itself.** For something that takes a while, it sets the time of its next look, and the chat shows when and why. A command that says nothing for long gets a look too, three at most.
+- **Before a long run,** the message box names what could cut it short: little usage left, standby, a mode that will ask you.
+- **Work goes on while it gets somewhere.** The fixed number of automatic continuations is gone. Progravity stops after three replies in a row without a new step, and says so.
+- **Long tasks need fewer messages.** Google ends a reply after eleven rounds of steps without telling Gemini. Progravity now tells it when two are left. Finished work ends in the same reply instead of a second one that repeated the whole answer, which saves usage. The limit never ends a task: Progravity goes on by itself until the plan is complete, and now also when Gemini wrote no plan.
+- **Faster with several chats or subagents.** While two or more worked, every step waited 2.5 seconds to be sure which chat it belonged to. Measured on 100 steps, half a second is enough. An unclear step still waits, and is refused if it stays unclear.
+- **Goals go on without the window,** also after a restart, and from T3 Code with `/goal`. Before a goal counts as met, a second look has to prove it.
+- **Undo reaches what commands changed.** Progravity keeps the files of a Git project before a command runs. When you go back in a chat, you see which files return and which can't.
+- **Long files in parts.** Gemini writes a long file in pieces, so a dropped connection costs one piece and not the file. An edit that doesn't fit names every place that missed, with the lines that differ.
+- **One honest state for every chat.** The sidebar, the start page, the tray and other apps say the same: it works, it waits and for what, it needs you, or it failed. After a night the start page lists what happened in each chat.
+- **One unclear message holds up only its own chat.** Before, all chats waited until you said whether it had arrived.
+- **What you write or pick while an answer is on its way stays.** News of other chats that came in the same moment got lost before.
+- **Safer approvals.** Three quote characters could hide a second command from the approval card and from your Deny rules. A Deny rule now also holds for every other tool that does the same. A permission card of another app in your Google account gets a no.
+- **Copies and worktrees** are listed under Settings, Storage. One that couldn't be deleted goes at the next try.
+- **An idle thread in T3 Code no longer ends Progravity.** When T3 Code had started Progravity, it also ended it, about ten minutes after that thread's last reply, with the commands of every chat. Windows now starts Progravity on its own.
+- **Updates work while T3 Code is open.** This update refreshes the tools linked to Gemini once for each Google account, so its first message may take about a minute longer.
+- **Subagents go on right after the reset,** also when the computer slept through it. They could wait up to half an hour longer.
+- **A message sent when the usage is used up is no longer forgotten.** Progravity held it back until the reset, and then only told Gemini to go on. Now your words and your files go along.
+- **A short report after long tasks.** When a task took more than half an hour, the last answer is followed by what happened: how it ended, commands that still fail, files changed, checks, subagents, and how long it waited and for what. It comes from Progravity's own records and costs no usage. T3 Code shows it too.
+- **Answers while you are away.** A new switch in Settings, off at first: a question that gets no answer for ten minutes takes the choice Gemini recommends, and the work goes on. The question shows the time, and Gemini says in its answer what was decided that way. Permissions, plans and questions without a recommended choice always wait for you.
+
 ## 1.5.4
 
 - **Writing in T3 Code while Gemini works now steers the reply,** as in Progravity's own window. T3 Code sends your words as a Stop followed by your message, and Progravity used to stop the reply and start a new one. Now the reply goes on, and your words reach Gemini with the result of its next step. When no step is left, they go out right after the reply, in the same turn in T3 Code. A message with files still starts a reply of its own.

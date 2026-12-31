@@ -58,6 +58,8 @@ export function buildReviewPrompt(
     return `- ${d.name}: ${d.state}${note}`;
   });
 
+  // Longer than any run of backticks in the diff, so nothing in it closes the block.
+  const fence = '`'.repeat(Math.max(3, ...[...(bundle.diff ?? '').matchAll(/`+/g)].map(m => m[0].length + 1)));
   const parts: string[] = [
     `Review my ${scopeLabel} in read-only mode. Do not modify any files or run mutating commands.`,
     'Focus on real bugs, security/safety flaws, regressions, missing edge cases, and test gaps. Skip minor style nits.',
@@ -77,9 +79,9 @@ export function buildReviewPrompt(
   parts.push(
     '',
     'Frozen diff:',
-    '```diff',
+    `${fence}diff`,
     bundle.diff || '(No text diff available.)',
-    '```',
+    fence,
   );
   if (bundle.truncated) {
     parts.push('Note: the diff above was truncated to 24 KiB to fit the message queue budget; use read_file if you need more context on a changed file.');

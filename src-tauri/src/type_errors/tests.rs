@@ -127,6 +127,9 @@ async fn a_server_tells_what_an_edit_broke() {
         // The next edit starts it again.
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(look(edit(None, "BAD")).await.unwrap().1, 0, "{how}");
+        write(&root, "a.ts", "fixed outside");
+        look(Edit { path: write(&root, "b.ts", "fine"), kind:"typescript", before:None, after:"fine".into(), chat:"c".into() }).await.unwrap();
+        assert!(slot.client.lock().await.as_ref().unwrap().docs.iter().all(|d| !d.path.ends_with("a.ts")));
         stop(&slot);
     }
     tokio::time::sleep(Duration::from_millis(300)).await;

@@ -9,7 +9,7 @@ const MAX_TRANSCRIPT: usize = 512 * 1024;
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Key {
     Char(char), Left, Right, Up, Down, Home, End, PageUp, PageDown,
-    Backspace, Delete, Enter, Cancel, Escape, Resize(u16, u16),
+    Backspace, Delete, Enter, Cancel, Escape, Paste(bool), Resize(u16, u16),
 }
 
 impl Key {
@@ -37,6 +37,8 @@ impl Key {
             "[3~" => Some(Self::Delete),
             "[5~" => Some(Self::PageUp),
             "[6~" => Some(Self::PageDown),
+            "[200~" => Some(Self::Paste(true)),
+            "[201~" => Some(Self::Paste(false)),
             _ => {
                 let (rows, cols) = input.strip_prefix("[8;")?.strip_suffix('t')?.split_once(';')?;
                 Some(Self::Resize(cols.parse().ok()?, rows.parse().ok()?))
@@ -117,6 +119,8 @@ pub(super) struct State {
     history_index: Option<usize>,
     draft: String,
     scroll: usize,
+    /// The terminal pastes: a line end is part of the text, and no letter answers a question.
+    pasting: bool,
 }
 
 impl Default for State {
@@ -125,7 +129,7 @@ impl Default for State {
             connection: "Connecting".into(), project: "Choose /projects".into(), title: "New chat".into(),
             mode: "plan".into(), model: "Default".into(), active: false, approval: None, reply: String::new(),
             viewport: (80, 24), entries: VecDeque::new(), entry_bytes: 0, input: Vec::new(), input_bytes: 0, cursor: 0,
-            history: VecDeque::new(), history_index: None, draft: String::new(), scroll: 0,
+            history: VecDeque::new(), history_index: None, draft: String::new(), scroll: 0, pasting: false,
         }
     }
 }
@@ -177,8 +181,9 @@ impl State {
     }
 
     pub(super) fn key(&mut self, key: Key) -> Option<Action> {
-        match key {
-            Key::Char(ch @ ('a' | 'd')) if self.input.is_empty() && self.approval.is_some() => {
+        match if self.pasting && key == Key::Enter { Key::Char('\n') } else { key } {
+            Key::Paste(on) => self.pasting = on,
+            Key::Char(ch @ ('a' | 'd')) if !self.pasting && self.input.is_empty() && self.approval.is_some() => {
                 return self.approval.as_ref().map(|(id, _)| Action::Approve(*id, ch == 'a'));
             }
             Key::Char(ch) => {
@@ -288,7 +293,7 @@ impl State {
             start -= 1;
             left = next;
         }
-        let input: String = self.input[start..].iter().collect();
+        let input: String = self.input[start..].iter().map(|c| if *c == '\n' { '↵' } else { *c }).collect();
         if rows > 1 { screen.push_str(prefix); screen.push_str(&take_cells(&input, room)); }
         let row = (body_rows + 3).min(usize::from(rows)).max(1);
         let col = (prefix.len() + left + 1).min(usize::from(cols));
@@ -371,6 +376,14 @@ mod tests {
         assert_eq!(state.key(Key::Cancel), Some(Action::Stop));
         state.finish_turn();
         assert_eq!(state.key(Key::Cancel), Some(Action::Quit));
+    }
+
+    #[test]
+    fn a_paste_of_several_lines_is_one_message() {
+        let (mut decoder, mut state) = (Decoder::default(), State::default());
+        state.approval = Some((9, "write_file".into()));
+        let sent: Vec<_> = "\x1b[200~a one\rtwo\x1b[201~\r".chars().filter_map(|c| decoder.push(c)).filter_map(|key| state.key(key)).collect();
+        assert_eq!(sent, [Action::Send("a one\ntwo".into())]);
     }
 
     #[test]

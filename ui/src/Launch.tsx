@@ -5,7 +5,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { useEffect, useState } from 'react';
 import { Check, ChevronRight, Copy } from 'lucide-react';
 import { bridge, type StartupState, type StartupStep, type StartupStepId } from './tauri';
-import { cancelHeld, helpConnection, openSettings, showGemini, showNotice, useApp } from './store';
+import { cancelHeld, copyText, helpConnection, openSettings, showGemini, showNotice, useApp } from './store';
 import { Start, StartTitle } from './Start';
 import { useCompact } from './Chrome';
 import { CONN_MARK, connView } from './logic';
@@ -50,13 +50,20 @@ function StepAction({ step, action, compact }: { step: StartupStepId; action: Fa
   );
 }
 
+/** The one button beside a connection problem: the failed step's own, or where the user can look. */
+export function ConnHelp({ cv }: { cv: ReturnType<typeof connView> }) {
+  const failed = useApp(s => s.startup?.steps.find(x => x.status === 'failed'));
+  if (failed?.status === 'failed' && cv.state === 'bad') return <StepAction step={failed.id} action={failed.action} compact />;
+  return cv.action && <Button className="btn-sm" onClick={() => helpConnection(cv.action!)}>{cv.action}</Button>;
+}
+
 /** Report a problem (R8): the local report in full, to read before copying. Nothing is uploaded. */
 export function ReportProblem() {
   const [report, setReport] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const show = () => { setError(''); bridge.invoke('diagnostic_report', {}).then(setReport, e => setError(String(e))); };
-  const copy = () => { if (report) void navigator.clipboard.writeText(report).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }); };
+  const copy = () => { if (report) void copyText(report).then(ok => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1500); } }); };
   if (report == null) {
     return (
       <div className="flex flex-col items-start gap-1">
@@ -206,12 +213,12 @@ export function StartupLine() {
   const now = startup && !startup.ready ? startup.steps.find(s => s.status !== 'done') : undefined;
   const cv = connView(conn);
   if (!now && !held && cv.state === 'ok') return null;
-  const help = !now && cv.action;
+  const help = !now && !!cv.action;
   return (
     <BarRow role="status" mark={<StatusMark status={now ? STEP_MARK[now.status] : cv.state === 'ok' ? 'hold' : CONN_MARK[cv.state]} />}
       actions={(now?.status === 'failed' || help || held > 0) && <>
         {now?.status === 'failed' && <StepAction step={now.id} action={now.action} compact />}
-        {help && <Button className="btn-sm" onClick={() => helpConnection(help)}>{help}</Button>}
+        {help && <ConnHelp cv={cv} />}
         {held > 0 && <Button variant="ghost" className="btn-sm" onClick={cancelHeld}>{held > 1 ? 'Take them back' : 'Take it back'}</Button>}
       </>}>
       {now ? (now.status === 'running' && now.detail ? now.detail : STEP_LABEL[now.id].doing + (now.status === 'failed' && now.detail ? `: ${now.detail}` : '')) : cv.state === 'ok' ? 'Waiting for Gemini to connect' : cv.text}

@@ -3,6 +3,7 @@ mod guard;
 pub(crate) mod prs;
 mod worktrees;
 pub(crate) mod copies;
+pub(crate) mod restore;
 pub(crate) use worktrees::emit_chat;
 #[cfg(harness)]
 pub(crate) mod run_snapshot;
@@ -72,13 +73,14 @@ struct Output {
     stderr: Vec<u8>,
 }
 
-async fn capture(mut stream: impl AsyncReadExt + Unpin, limit: usize, result: &mut Vec<u8>) -> std::io::Result<()> {
+async fn capture(mut stream: impl AsyncReadExt + Unpin, limit: usize, result: &mut Vec<u8>, progress: Option<&Notify>) -> std::io::Result<()> {
     let mut buffer = vec![0; 8192];
     loop {
         let read = stream.read(&mut buffer).await?;
         if read == 0 {
             return Ok(());
         }
+        if let Some(progress) = progress { progress.notify_one(); }
         // Keep one extra byte to detect truncation. Drain the rest so Git can exit.
         result.extend_from_slice(&buffer[..read.min(limit + 1 - result.len())]);
     }
@@ -174,9 +176,9 @@ async fn run(root: &Path, args: &[&str], read_only: bool, limit: usize) -> Resul
 /// wait for a signing key.
 fn time_limit(operation: &str) -> Duration {
     Duration::from_secs(match operation {
-        "commit" => 600,
-        "push" | "worktree" | "merge" | "merge-tree" | "apply" | "add" => 120,
-        _ => 10,
+        "commit" | "add" | "push" => 600,
+        "worktree" | "merge" | "merge-tree" | "apply" => 120,
+        _ => 60,
     })
 }
 
@@ -221,6 +223,17 @@ async fn execute_program(
     limit: usize,
     input: Option<&[u8]>,
 ) -> Result<Output, Failed> {
+    let push = args.first() == Some(&"push");
+    let lock = if matches!(args.first(), Some(&"add" | &"commit" | &"reset" | &"apply" | &"merge"))
+        && !command.as_std().get_envs().any(|(name, value)| name == "GIT_INDEX_FILE" && value.is_some()) {
+        let root = command.as_std().get_args().nth(1).map(PathBuf::from);
+        command.args(["-c", "core.lockfilePid=true"]);
+        if let Some(root) = root {
+            let dir = Box::pin(worktrees::git_dir(&root, "--absolute-git-dir")).await.ok();
+            dir.filter(|d| matches!(d.join("index.lock").try_exists(), Ok(false)) && matches!(d.join("index~pid.lock").try_exists(), Ok(false)))
+        } else { None }
+    } else { None };
+    let started = std::time::SystemTime::now();
     command.args(args);
     if input.is_some() {
         command.stdin(Stdio::piped());
@@ -230,11 +243,13 @@ async fn execute_program(
     let (out, err) = (child.stdout.take().expect("piped stdout"), child.stderr.take().expect("piped stderr"));
     let stdin = child.stdin.take();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let done = timeout(time, async {
+    let pulse = Notify::new();
+    let progress = push.then_some(&pulse);
+    let work = async {
         let mut streams = std::pin::pin!(async {
             tokio::try_join!(
-                capture(out, limit, &mut stdout),
-                capture(err, OUTPUT_LIMIT, &mut stderr),
+                capture(out, limit, &mut stdout, progress),
+                capture(err, OUTPUT_LIMIT, &mut stderr, progress),
                 async move {
                     if let (Some(input), Some(mut stdin)) = (input, stdin) {
                         match stdin.write_all(input).await {
@@ -255,9 +270,37 @@ async fn execute_program(
                 status
             }
         }
-    })
-    .await;
-    let status = done.map_err(|_| Failed::Time)?.map_err(Failed::Read)?;
+    };
+    let status = {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                result = &mut work => break Some(result),
+                () = pulse.notified(), if push => continue,
+                () = tokio::time::sleep(time) => break None,
+            }
+        }
+    };
+    let Some(status) = status else {
+        let owned = lock.and_then(|dir| {
+            let pid = dir.join("index~pid.lock");
+            let lock = dir.join("index.lock");
+            let owner = std::fs::read_to_string(&pid).ok()?;
+            let created = lock.symlink_metadata().ok()?.created().ok()?;
+            (created >= started && tree.contains(owner.trim().strip_prefix("pid ")?.parse().ok()?)).then_some((lock,pid,owner,created))
+        });
+        drop(tree);
+        let _ = child.wait().await;
+        if let Some((lock, pid, owner, created)) = owned {
+            if std::fs::read_to_string(&pid).ok() == Some(owner)
+                && lock.symlink_metadata().and_then(|m| m.created()).ok() == Some(created) {
+                let _ = std::fs::remove_file(pid);
+                let _ = std::fs::remove_file(lock);
+            }
+        }
+        return Err(Failed::Time);
+    };
+    let status = status.map_err(Failed::Read)?;
     tree.finished();
     Ok(Output {
         status,
@@ -1417,6 +1460,7 @@ async fn push_locked(root: &Path, approved: Option<&prs::Local>) -> Result<Push,
     let (remote, destination) = tracking.split_once('\0').ok_or(FORMAT_ERROR)?;
     let mut args = vec![
         "push",
+        "--progress",
         "--no-mirror",
         "--no-follow-tags",
         "--recurse-submodules=no",
@@ -1821,7 +1865,8 @@ pub async fn git_worktree_remove(
     let _lock = mutation()?;
     let owner = worktrees::owner(&chat)?;
     let _idle = crate::chat::reserve_workspace(&owner.project, Some(&chat))?;
-    let checkout = worktrees::attached(&owner).await?;
+    let checkout = worktrees::locate(&crate::files::project_root(&owner.project)?, &store::data_dir()?,
+        &owner.project, &chat, owner.worktree.as_ref().unwrap(), true).await?;
     let force = force.unwrap_or(false);
     checkout.check_removal(force).await?;
     let branch = if force { worktrees::BranchCleanup::Force } else { worktrees::BranchCleanup::Merged };
@@ -1830,11 +1875,18 @@ pub async fn git_worktree_remove(
     result
 }
 
+pub(crate) async fn managed_changes(root: &Path, copy: bool) -> Result<bool, String> {
+    if !crate::tools::entry_metadata(&root.join(".git"))?.is_file() { return Err(FORMAT_ERROR.into()); }
+    if copy { return copies::dirty(root).await; }
+    let status = Guarded::new(root).await?.read(&["status","--porcelain","--ignored","--untracked-files=normal"]).await?;
+    Ok(!status.stdout.is_empty())
+}
+
 pub(crate) async fn prepare_chat_deletion(project: &str, chats: Vec<(String, store::ChatWorktree)>) -> Result<Vec<worktrees::Checkout>, String> {
     let mut checkouts = Vec::new();
     for (chat, worktree) in chats {
         let project_dir = crate::files::project_root(project)?;
-        let checkout = worktrees::locate(&project_dir, &store::data_dir()?, project, &chat, &worktree).await?;
+        let checkout = worktrees::locate(&project_dir, &store::data_dir()?, project, &chat, &worktree, true).await?;
         checkout.check_clean_for_delete().await?;
         checkouts.push(checkout);
     }
@@ -1948,7 +2000,7 @@ mod tests {
     async fn open_worktree(repo: &Path, data: &Path, prefix: &str) -> worktrees::Checkout {
         let project = repo.join(prefix).canonicalize().unwrap();
         let (_, metadata) = worktrees::create(&project, data, "Project1", "Chat1", "progravity/test").await.unwrap();
-        worktrees::locate(&project, data, "Project1", "Chat1", &metadata).await.unwrap()
+        worktrees::locate(&project, data, "Project1", "Chat1", &metadata, false).await.unwrap()
     }
 
     #[tokio::test]
@@ -2333,7 +2385,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_slow_hook_gets_minutes_and_ends_with_its_commit() {
-        assert!(time_limit("commit") >= Duration::from_secs(300) && time_limit("status") <= Duration::from_secs(10));
+        assert!(time_limit("commit") >= Duration::from_secs(300) && time_limit("status") >= Duration::from_secs(60) && time_limit("add") == time_limit("commit"));
         let _serial = TEST_MUTATION.lock().await;
         let repo = Scratch::new();
         repo.init().await;
@@ -2382,6 +2434,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_timed_out_add_releases_only_its_own_lock() {
+        let repo = Scratch::new();
+        repo.init().await;
+        repo.write(".gitattributes", "slow filter=stall\n");
+        repo.write("slow", "text");
+        fixture(&repo.0, &["config", "filter.stall.clean", "touch started; sleep 30; cat"]).await;
+        let result = execute_within(Duration::from_secs(3), git_command(&repo.0,false), &["add","slow"],OUTPUT_LIMIT,None).await;
+        assert!(repo.0.join("started").exists() && result.is_err());
+        assert!(!repo.0.join(".git/index.lock").exists());
+        fixture(&repo.0, &["add",".gitattributes"]).await;
+    }
+
+    #[tokio::test]
     async fn commit_runs_hooks_and_push_uses_the_exact_upstream() {
         let _serial = TEST_MUTATION.lock().await;
         let repo = Scratch::new();
@@ -2423,6 +2488,9 @@ mod tests {
             &["remote", "add", "origin", remote.0.to_str().unwrap()],
         )
         .await;
+        repo.hook("pre-push", "for i in 1 2 3 4; do echo $i >&2; sleep 1; done\n");
+        execute_within(Duration::from_secs(3), git_command(&repo.0,false), &["push","--progress","--dry-run","origin","main"],OUTPUT_LIMIT,None).await.unwrap().check("push").unwrap();
+        fs::remove_file(repo.0.join(".git/hooks/pre-push")).unwrap();
         assert!(!push_seen(&repo.0).await.unwrap().output.is_empty());
         assert_eq!(
             fixture(&remote.0, &["rev-parse", "refs/heads/main"]).await,

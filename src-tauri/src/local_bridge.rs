@@ -8,6 +8,8 @@ use std::{io, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicUsize, Or
 use tauri::{AppHandle, Emitter, Listener, Webview};
 use tokio::{io::{AsyncWrite, BufReader}, net::windows::named_pipe::NamedPipeServer, sync::{mpsc, Semaphore}, task::{JoinHandle, JoinSet}, time::timeout};
 
+mod commands;
+
 /// One message holds one connection until its reply is done, and other apps queue several.
 const CLIENT_LIMIT: usize = 32;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -201,7 +203,7 @@ where
             send(&mut writer, &Frame::Error { id: request.id, error: invalid("Attach files on this connection first.") }).await?;
             continue;
         }
-        if request.method == "chat_send" && request.params["app"].is_string() {
+        if request.method == "command" || request.method == "chat_send" && request.params["app"].is_string() {
             // Control requests use a second connection. A closed pipe cancels this request,
             // even before a folder, sign-in or queue acknowledgement reaches the client.
             tokio::select! {
@@ -261,6 +263,10 @@ pub(crate) fn plain_folder(requested: &str) -> Option<String> {
     crate::tools::check_project_root(&canonical).ok()?;
     Some(crate::browse::display_path(&canonical))
 }
+
+/// The user chose a folder of its own for the chat (a worktree). A copy that the app made for work beside another chat
+/// comes back by itself, so such a chat stays open to other apps.
+fn apart(chat: &store::Chat) -> bool { chat.worktree.as_ref().is_some_and(|w| !w.is_copy()) }
 
 fn chat_details(id: &str) -> Result<store::Chat, Error> {
     store::owner_chat(id).filter(|c| c.parent.is_none()).ok_or_else(|| invalid("Choose an existing chat."))
@@ -325,6 +331,7 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
             if params["paths"] == true { project["path"] = json!(p.path); }
             project
         }).collect::<Vec<_>>())),
+        "commands_list" => Ok(commands::list(&params)),
         "project_resolve" => Ok(json!({"id": registered(&store::projects(), field(&params, "project")?)?.id})),
         "chats_list" => {
             let projects = store::projects();
@@ -334,7 +341,7 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
         "chat_get" => {
             let chat = chat_details(field(&params, "chat")?)?;
             if let Some(cwd) = params.get("cwd") {
-                if registered(&store::projects(), cwd.as_str().unwrap_or_default())?.id != chat.project || chat.worktree.is_some() {
+                if registered(&store::projects(), cwd.as_str().unwrap_or_default())?.id != chat.project || apart(&chat) {
                     return Err(invalid("Open this session in its own project folder."));
                 }
             }
@@ -351,8 +358,8 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
         }
         "chat_stop" => {
             let chat = chat_details(field(&params, "chat")?)?;
-            chat::stop_bridge_turn(&chat.id, field(&params, "task")?, true).map_err(|_| busy("That turn is no longer active."))?;
-            Ok(json!({}))
+            let unread = chat::stop_bridge_turn(&chat.id, field(&params, "task")?, true).map_err(|_| busy("That turn is no longer active."))?;
+            Ok(json!({"unread": unread}))
         }
         "chat_approve" => {
             #[derive(Deserialize)]
@@ -395,9 +402,15 @@ fn call(app: Option<&AppHandle>, method: &str, params: Value) -> Result<Value, E
             crate::accounts::answer_limit(app, params["turn"].as_u64().unwrap_or_default(), params["accept"] == true).map_err(|e| Error::new("gone", e))?;
             Ok(json!({}))
         }
+        // Stopped there while Progravity was starting again.
+        "chat_leave" => {
+            let chat = chat_details(field(&params, "chat")?)?.id;
+            chat::stop_left_work(&chat, None).map_err(|e| Error::new("gone", e))?;
+            Ok(json!({}))
+        }
         "folder_answer" => {
-            if connected::answer_folder(field(&params, "id")?, params["allow"] == true) { Ok(json!({})) }
-            else { Err(Error::new("gone", "Nobody waits for that folder any more.")) }
+            if connected::answer(field(&params, "id")?, params["allow"] == true) { Ok(json!({})) }
+            else { Err(Error::new("gone", "Nobody waits for that answer any more.")) }
         }
         _ => Err(invalid("Unknown local bridge method.")),
     }
@@ -491,12 +504,23 @@ struct TurnInput {
     /// The id that a new chat gets, because the app already calls it by that.
     #[serde(default)]
     new_chat: Option<String>,
+    /// Progravity ended by itself in the middle of this app's task: show what goes on there now, and send nothing.
+    #[serde(default)]
+    attach: bool,
     /// From `file_add`.
     #[serde(default)]
     files: Vec<String>,
     /// Tools that the app offers, as MCP servers.
     #[serde(default)]
     tools: std::collections::BTreeMap<String, Value>,
+    /// From a command (`commands.rs`): the goal that this message starts, what the user said yes to making, and the
+    /// answer style of a new chat.
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    makes: Option<String>,
+    #[serde(default)]
+    style: Option<String>,
 }
 
 fn permission(requested: Option<chat::Permission>, allow_full_access: bool) -> Result<chat::Permission, Error> {
@@ -520,6 +544,8 @@ async fn handle(app: AppHandle, request: Request, mut writer: Writer) -> io::Res
         change_mode(request.params, full_access).await
     } else if request.method == "chat_steer" {
         steer(request.params).await
+    } else if request.method == "command" {
+        commands::run(&app, request.params).await
     } else if request.method == "chat_plan" {
         decide_plan(request.params, full_access).await
     } else {
@@ -575,7 +601,7 @@ async fn decide_plan(params: Value, full_access: bool) -> Result<Value, Error> {
     Ok(json!({}))
 }
 
-const EVENTS: [&str; 9] = ["chat-started", "chat", "chat-tool", "chat-approval", "chat-input", "chat-withdrawn", "chat-tool-updated", "agent", "account-limit"];
+const EVENTS: [&str; 11] = ["chat-started", "chat", "chat-tool-started", "chat-tool", "chat-approval", "chat-input", "chat-withdrawn", "chat-tool-updated", "agent", "account-limit", "account-continued"];
 
 struct Stream {
     app: AppHandle,
@@ -624,22 +650,37 @@ async fn send_event(writer: &mut Writer, id: &str, event: &str, data: Value) -> 
         .map_err(|_| Error::new("internal", "Could not send the local bridge event."))
 }
 
-/// Asks the user in their app whether it may work in a new folder. The question goes away with the app.
-async fn folder(path: &str, id: &str, writer: &mut Writer) -> Result<store::Project, Error> {
-    let mut ask = connected::FolderAsk::new();
-    send_event(writer, id, "folder", json!({"id": ask.id, "path": path})).await?;
+/// Asks the user in their app before the message goes out. The question goes away with the app.
+async fn agreed(event: &str, mut data: Value, id: &str, writer: &mut Writer) -> Result<bool, Error> {
+    let mut ask = connected::Ask::new();
+    data["id"] = json!(ask.id);
+    send_event(writer, id, event, data).await?;
     let mut beat = tokio::time::interval(BEAT);
     loop {
         tokio::select! {
             biased;
-            allowed = &mut ask.answer => {
-                if allowed != Ok(true) { return Err(Error::new("folder", "You did not allow this folder, so Gemini did not start.")); }
-                if plain_folder(path).as_deref() != Some(path) { return Err(invalid("The folder changed while you were asked.")); }
-                return connected::add_folder(path).map_err(|e| Error::new("folder", e));
-            }
+            yes = &mut ask.answer => return Ok(yes == Ok(true)),
             _ = beat.tick() => send_event(writer, id, "beat", Value::Null).await?,
         }
     }
+}
+
+/// Whether Gemini may work in a new folder.
+async fn folder(path: &str, id: &str, writer: &mut Writer) -> Result<store::Project, Error> {
+    if !agreed("folder", json!({"path": path}), id, writer).await? { return Err(Error::new("folder", "You did not allow this folder, so Gemini did not start.")); }
+    if plain_folder(path).as_deref() != Some(path) { return Err(invalid("The folder changed while you were asked.")); }
+    connected::add_folder(path).map_err(|e| Error::new("folder", e))
+}
+
+/// Subagents of the chat that stopped, or whose changes are not in the project: only the user lets them go on, and the
+/// app they sit in has no button for it.
+async fn unfinished(chat: &str, root: &Path, id: &str, writer: &mut Writer) -> Result<(), Error> {
+    let (handles, lines): (Vec<_>, Vec<_>) = crate::agents::unfinished(chat).into_iter().unzip();
+    if handles.is_empty() { return Ok(()); }
+    let yes = agreed("unfinished", json!({"body": scrub(&lines.join("\n"), root, 4096)}), id, writer).await?;
+    let trouble = crate::agents::settle_unfinished(chat, &handles, yes).await;
+    if !trouble.is_empty() { send_event(writer, id, "note", json!({"title":"Subagents", "text":scrub(&trouble.join(" "), root, 2048)})).await?; }
+    Ok(())
 }
 
 /// Waits until Gemini can take a message: Progravity may have started just now for this app. Only the user can sign
@@ -673,6 +714,7 @@ fn open_window(app: &AppHandle, waits: &Value, opened: bool) -> bool {
 
 async fn stream_request(app: &AppHandle, id: &str, params: Value, full_access: bool, writer: &mut Writer) -> Result<Value, Error> {
     let input: TurnInput = parameters(params)?;
+    if input.attach { return attach(app, id, input, writer).await; }
     let permission = permission(input.mode, full_access)?;
     if input.prompt.trim().is_empty() && input.files.is_empty() { return Err(invalid("Provide a non-empty prompt.")); }
     chat::interaction::check_queued_text(&input.prompt).map_err(|_| invalid("Gemini makes pictures, videos, music and deep research only from Progravity's own window."))?;
@@ -692,7 +734,7 @@ async fn stream_request(app: &AppHandle, id: &str, params: Value, full_access: b
     };
     if let Some(chat) = &input.chat {
         let c = chat_details(chat)?;
-        if c.project != project.id || c.archived || c.harness_run.is_some() || name.is_some() && c.worktree.is_some() {
+        if c.project != project.id || c.archived || c.harness_run.is_some() || name.is_some() && apart(&c) {
             return Err(invalid("Choose an open chat in its own project folder."));
         }
     }
@@ -703,32 +745,80 @@ async fn stream_request(app: &AppHandle, id: &str, params: Value, full_access: b
         chat::clear_way(app, input.chat.as_deref()).map_err(|e| busy(&e))?;
     }
     permission_allowed(permission)?;
-    let turn = chat::NewTurn { chat: input.chat, project: project.id.clone(), text: input.prompt, files: input.files, media: vec![],
-        mode: input.model, level: input.level, permission, worker: None, confirmed_media: None, resend: None };
+    if let Some(chat) = input.chat.as_deref().filter(|_| name.is_some()) { unfinished(chat, &root, id, writer).await?; }
+    let goal = input.goal.map(|objective| commands::goal(objective, permission)).transpose()?;
+    let text = goal.as_ref().map_or(input.prompt, chat::goal::Goal::first);
+    // Its first message was taken back before the app heard of the chat.
+    let chat = input.chat.or_else(|| input.new_chat.clone().filter(|id| store::read_chat(id, |c| c.project == project.id && c.messages.is_empty() && !c.input.has_other_work()) == Some(true)));
+    let before = chat.as_deref().filter(|_| name.is_some()).and_then(chat::wake::meanwhile);
+    let turn = chat::NewTurn { chat, project: project.id.clone(), text, files: input.files, media: vec![],
+        mode: input.model, level: input.level, permission, worker: None, confirmed_media: input.makes.filter(|_| name.is_some()), resend: None };
     let (mut state, mut stream, mut showing) = chat::enqueue_background(app, turn, None, input.new_chat.as_deref(), None, chat::interaction::BackgroundOrigin::Bridge, |state| {
         let chat = state["chat"].as_str().ok_or("The queued chat is unavailable.")?;
         let queued = state["queued"].as_str().ok_or("The queued item is unavailable.")?;
         if let Some(name) = &name { connected::sent_from(chat, name, input.app_decides); } else { connected::sent_here(chat); }
+        if let Some(style) = &input.style { crate::prompts::choose_style(app, chat, Some(style.clone()).filter(|s| !s.is_empty()))?; }
         Ok((state.clone(), Stream::new(app, chat), connected::Showing::chat(chat, queued, input.tools)))
     })
-        .map_err(|message| Error::new("busy", scrub(&message, &root, 512)))?;
+        // `open`: the app's message can wait for the end of the work before it.
+        .map_err(|message| Error::new(if message == chat::TASK_OPEN { "open" } else { "busy" }, scrub(&message, &root, 512)))?;
     showing.cancel_on_drop = name.is_some();
     let chat = state["chat"].as_str().ok_or_else(|| invalid("The queued chat is unavailable."))?.to_owned();
     let queued = state["queued"].as_str().ok_or_else(|| invalid("The queued item is unavailable."))?.to_owned();
-    if name.is_some() { state["root"] = json!(crate::browse::display_path(&root)); }
+    if name.is_some() {
+        state["root"] = json!(crate::browse::display_path(&root));
+        state["copy"] = json!(store::read_chat(&chat, |c| c.worktree.is_some()));
+    }
+    if let Some(goal) = goal { goal.begin(&chat, &project.id).map_err(|e| busy(&e))?; }
     send_event(writer, id, "queued", state).await?;
-    let mut turn = Turn { id, chat: &chat, root: &root, stays: name.is_some(), app, opened: false,
-        active: None, reply: String::new(), text: String::new(), asks: Default::default(), request: None };
+    if let Some(blocks) = &before { send_event(writer, id, "meanwhile", json!({"text":scrub(&crate::agents::blocks_markdown(blocks), &root, 64 * 1024)})).await?; }
+    let mut turn = Turn::new(app, id, &chat, &root, name.is_some());
     // A person who is asked something may be away for longer than any deadline.
     if name.is_some() {
-        let result = turn.follow(&mut stream, writer, &queued).await;
+        let result = turn.follow(&mut stream, writer, &queued, None).await;
         showing.cancel_on_drop = result.as_ref().is_err_and(|e| e.code == "internal");
         return result;
     }
-    match timeout(TURN_TIMEOUT, turn.follow(&mut stream, writer, &queued)).await {
+    match timeout(TURN_TIMEOUT, turn.follow(&mut stream, writer, &queued, None)).await {
         Ok(result) => result,
         Err(_) => Err(busy("The turn did not finish before the local bridge deadline.")),
     }
+}
+
+/// The app is back after Progravity ended by itself. The task goes on in this request, from what is on record.
+async fn attach(app: &AppHandle, id: &str, input: TurnInput, writer: &mut Writer) -> Result<Value, Error> {
+    let gone = || Error::new("gone", "Nothing of this chat goes on.");
+    let (Some(chat), Some(name)) = (input.chat.as_deref(), input.app.as_deref().map(connected::app_name)) else { return Err(invalid("Choose the chat that goes on.")) };
+    let saved = chat_details(chat)?;
+    if registered(&store::projects(), &input.project)?.id != saved.project || saved.archived || saved.harness_run.is_some() || apart(&saved) {
+        return Err(gone());
+    }
+    let root = crate::files::workspace_root(&saved.project, Some(chat)).map_err(|_| gone())?;
+    let before = chat::wake::meanwhile(chat);
+    let queued = store::new_id();
+    let (mut stream, mut showing, running) = chat::beside_runs(chat, |running| {
+        if connected::shown(chat) || !chat::wake::shown_again(chat) { return Err(gone()); }
+        connected::sent_from(chat, &name, input.app_decides);
+        let made = (Stream::new(app, chat), connected::Showing::chat(chat, &queued, input.tools), running);
+        connected::started(chat, made.2.as_ref().map_or(0, |(turn, _)| *turn));
+        Ok(made)
+    })?;
+    showing.cancel_on_drop = true;
+    send_event(writer, id, "queued", json!({"chat":chat, "queued":queued, "root":crate::browse::display_path(&root), "copy":saved.worktree.is_some()})).await?;
+    if let Some(blocks) = before { send_event(writer, id, "meanwhile", json!({"text":scrub(&crate::agents::blocks_markdown(&blocks), &root, 64 * 1024)})).await?; }
+    chat::interaction::wake_queue();
+    let mut turn = Turn::new(app, id, chat, &root, true);
+    let mut ended = Some((json!({"chat":chat, "text":""}), 0));
+    if let Some((run, reply)) = running {
+        (turn.active, turn.reply, ended) = (Some(run), reply, None);
+        turn.event(writer, "started", json!({"reply":turn.reply, "wake":true})).await?;
+    }
+    // A question from before is still open.
+    let shown = json!(saved.input.shown());
+    turn.request(writer, if shown["request"].is_null() { &shown["step_request"] } else { &shown["request"] }).await?;
+    let result = turn.follow(&mut stream, writer, &queued, ended).await;
+    showing.cancel_on_drop = result.as_ref().is_err_and(|e| e.code == "internal");
+    result
 }
 
 /// One request of a program, from its message to the end of the reply. For another app (`stays`), to the end of the
@@ -748,20 +838,42 @@ struct Turn<'a> {
     asks: std::collections::BTreeMap<u64, u64>,
     /// The question or plan that is open.
     request: Option<String>,
+    /// What Gemini thinks, as it was told last.
+    thought: Value,
+    /// When the app was told last how full the conversation is.
+    counted: Option<tokio::time::Instant>,
+    since: u64,
 }
 
-/// So long an app's request stays open for a command that Gemini left running. Its end reaches the chat later as well.
-impl Turn<'_> {
+impl<'a> Turn<'a> {
+    fn new(app: &'a AppHandle, id: &'a str, chat: &'a str, root: &'a Path, stays: bool) -> Self {
+        Turn { id, chat, root, stays, app, opened: false, active: None, reply: String::new(), text: String::new(), asks: Default::default(),
+            request: None, thought: Value::Null, counted: None, since: store::now() }
+    }
+
     async fn event(&self, writer: &mut Writer, event: &str, mut data: Value) -> Result<(), Error> {
         data["chat"] = json!(self.chat);
         data["turn"] = json!(self.active);
         send_event(writer, self.id, event, data).await
     }
 
-    async fn follow(&mut self, stream: &mut Stream, writer: &mut Writer, queued: &str) -> Result<Value, Error> {
-        // The reply that ended while its task did not, and how often nothing more was in sight. A command that still
-        // runs keeps the request open until it ends: its own time limit bounds the wait, and a server does not count.
-        let mut ended: Option<(Value, u8)> = None;
+    /// Something the app itself has to say, beside Gemini's reply.
+    async fn note(&self, writer: &mut Writer, title: &str, text: &str) -> Result<(), Error> {
+        self.event(writer, "note", json!({"title":title, "text":scrub(text, self.root, 2048)})).await
+    }
+
+    /// How full the conversation is while Gemini works, every few seconds at most, and whether the usage is nearly gone.
+    async fn count(&mut self, writer: &mut Writer) -> Result<(), Error> {
+        if !self.stays || self.counted.is_some_and(|at| at.elapsed() < COUNTED) { return Ok(()); }
+        self.counted = Some(tokio::time::Instant::now());
+        if let Some(context) = store::read_chat(self.chat, context) { self.event(writer, "context", context).await?; }
+        if let Some(text) = commands::little_left(self.chat) { self.note(writer, "Little usage left", &text).await?; }
+        Ok(())
+    }
+
+    /// `ended`: the reply that ended while its task did not, and how often nothing more was in sight. A command that
+    /// still runs keeps the request open until it ends: its own time limit bounds the wait, and a server does not count.
+    async fn follow(&mut self, stream: &mut Stream, writer: &mut Writer, queued: &str, mut ended: Option<(Value, u8)>) -> Result<Value, Error> {
         let mut beat = tokio::time::interval(if cfg!(test) { Duration::from_millis(100) } else { Duration::from_secs(1) });
         beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut said = tokio::time::Instant::now();
@@ -773,8 +885,9 @@ impl Turn<'_> {
                 _ = beat.tick(), if self.stays => {
                     if said.elapsed() >= BEAT {
                         said = tokio::time::Instant::now();
-                        let waits = if self.active.is_none() { chat::interaction::waits_for(self.app, self.chat) }
-                            else if ended.is_some() && self.goes_on() { left(self.chat) } else { Value::Null };
+                        let mut waits = if self.active.is_none() { chat::interaction::waits_for(self.app, self.chat) } else { Value::Null };
+                        // Back after a restart it has no turn yet, and what goes on needs no free place.
+                        if ended.is_some() && (waits.is_null() || waits["chat"].is_string()) && self.goes_on() { waits = left(self.chat); }
                         self.opened = open_window(self.app, &waits, self.opened);
                         send_event(writer, self.id, "beat", json!({"waits":scrub_value(&waits, self.root, 200)})).await?;
                     }
@@ -800,6 +913,8 @@ impl Turn<'_> {
                     self.text.clear();
                     self.event(writer, "started", json!({"reply":self.reply, "wake":!ours,
                         "mode":payload["permission"], "model":payload["mode"], "level":payload["level"]})).await?;
+                    if self.stays && self.fresh() { self.event(writer, "compacted", json!({})).await?; }
+                    self.count(writer).await?;
                 }
                 "chat-withdrawn" if self.active.is_none() && payload["id"].as_str() == Some(queued) => {
                     return Err(busy("The queued turn was removed before it started."));
@@ -820,20 +935,39 @@ impl Turn<'_> {
                 "agent" if self.stays && self.active.is_some() => {
                     let agent = &payload["agent"];
                     self.event(writer, "agent", json!({"handle":agent["handle"], "name":scrub_value(&agent["name"], self.root, 200), "status":agent["status"],
-                        "task":scrub_value(&agent["task"], self.root, 400), "steps":agent["steps"]})).await?;
+                        "task":scrub_value(&agent["task"], self.root, 400), "steps":agent["steps"], "paused":agent["paused"],
+                        "says":scrub_value([&agent["error"], &agent["waiting"], &agent["recent_steps"].as_array().and_then(|s| s.last()).cloned().unwrap_or_default()].into_iter().find(|v| v.is_string()).unwrap_or(&Value::Null), self.root, 400)})).await?;
                 }
                 "account-limit" if self.stays && self.active.is_some() && payload["automatic"] != true => {
                     self.event(writer, "account", json!({"from":safe_title(payload["fromLabel"].as_str().unwrap_or_default()), "to":safe_title(payload["toLabel"].as_str().unwrap_or_default()), "reset":payload["reset"]})).await?;
                 }
+                "account-continued" if self.stays && self.active.is_some() => {
+                    self.note(writer, "Another Google account", payload["note"].as_str().unwrap_or_default()).await?;
+                }
                 // A step that waited for the user has run, or was refused.
-                "chat-tool-updated" if self.active.is_some() => self.tool(writer, &payload["tool"]).await?,
-                "chat-tool" if self.active.is_some() && turn == self.active => self.tool(writer, &payload["tool"]).await?,
+                "chat-tool-updated" if self.active.is_some() => self.tool(writer, &payload["tool"], &Value::Null).await?,
+                "chat-tool-started" if self.stays && self.active.is_some() && turn == self.active => {
+                    self.event(writer, "tool_started", json!({"call":payload["call"], "name":safe_title(payload["name"].as_str().unwrap_or("tool")),
+                        "args":scrub_value(&payload["args"], self.root, 64 * 1024)})).await?;
+                }
+                "chat-tool" if self.active.is_some() && turn == self.active => {
+                    self.tool(writer, &payload["tool"], &payload["call"]).await?;
+                    self.count(writer).await?;
+                }
+                // Before Gemini answers: a file goes up, or a message that got no answer waits for its next try.
+                "chat" if self.active.is_some() && turn == self.active && payload["wait"] == true => {
+                    if self.stays { self.event(writer, "beat", json!({"waits":{"status":scrub_value(&payload["status"], self.root, 400)}})).await?; }
+                }
                 "chat" if self.active.is_some() && turn == self.active => {
                     let done = payload["done"].as_bool().unwrap_or(false);
                     let saved = done.then(|| store::chat(self.chat).and_then(|c| c.messages.into_iter().find(|m| m.id == self.reply))).flatten();
                     let blocks = saved.as_ref().map_or(&payload["blocks"], |message| &message.blocks);
                     // Without the line end: a program compares it with what it has, and it moves as the text grows.
-                    let text = scrub(&crate::agents::blocks_markdown(blocks), self.root, 128 * 1024).trim_end().to_owned();
+                    let text = self.words(blocks);
+                    if self.stays && payload["thought"] != self.thought {
+                        self.thought = payload["thought"].clone();
+                        if self.thought.is_string() { self.event(writer, "thought", json!({"text":scrub_value(&self.thought, self.root, 1024)})).await?; }
+                    }
                     if !text.is_empty() && self.text != text {
                         self.text = text;
                         self.event(writer, "text", json!({"text":self.text})).await?;
@@ -860,6 +994,29 @@ impl Turn<'_> {
         }
     }
 
+    /// A block list as the app shows it. Its pictures are files of Progravity, which an app on this computer can open.
+    fn words(&self, blocks: &Value) -> String {
+        let mut pictures = vec![];
+        let shown: Value = blocks.as_array().into_iter().flatten().map(|block| {
+            let Some(file) = Some(block).filter(|b| self.stays && b["t"] == "img").and_then(|b| crate::vision::preview::kept(b["id"].as_str()?)) else { return block.clone() };
+            pictures.push(picture(block["alt"].as_str().unwrap_or("Picture"), &file));
+            json!({"t":"p", "c":[{"s":format!("\u{e000}{}\u{e001}", pictures.len() - 1)}]})
+        }).collect();
+        // The path is put in afterwards: a line with a path of this computer is hidden.
+        let mut text = scrub(&crate::agents::blocks_markdown(&shown), self.root, 128 * 1024);
+        for (i, picture) in pictures.iter().enumerate() { text = text.replace(&format!("\u{e000}{i}\u{e001}"), picture); }
+        // Without the line end: a program compares it with what it has, and it moves as the text grows.
+        text.trim_end().to_owned()
+    }
+
+    /// The reply goes on from a summary, because the conversation was full, the account changed or Gemini lost it.
+    fn fresh(&self) -> bool {
+        store::read_chat(self.chat, |c| {
+            let at = c.messages.iter().rposition(|m| m.id == self.reply)?;
+            c.messages[at.saturating_sub(1)].handoff.as_ref().map(|h| !matches!(h.reason, chat::handoff::Reason::Compact))
+        }).flatten() == Some(true)
+    }
+
     /// More of this task comes: the user is asked, or news of it starts the next reply, also when Gemini
     /// only left a command running.
     fn goes_on(&self) -> bool {
@@ -870,7 +1027,15 @@ impl Turn<'_> {
     }
 
     async fn done(&self, writer: &mut Writer, mut result: Value) -> Result<Value, Error> {
+        let report = self.stays.then(|| chat::report::of_chat(self.chat)).flatten().map(|r| scrub(&r.markdown(), self.root, 4096));
+        if let Some(reason) = report.or_else(|| chat::wake::wait_reason(self.chat)) {
+            result["text"] = json!(format!("{}\n\n{reason}", self.text));
+            self.event(writer, "text", json!({"text": result["text"], "whole":true})).await?;
+        }
         if let Some(chat) = store::chat(self.chat).filter(|_| self.stays) {
+            if let Some(goal) = chat.aim.as_ref().filter(|g| g.state != chat::goal::State::Active && g.updated >= self.since) {
+                self.note(writer, match goal.state { chat::goal::State::Met => "The goal is met", _ => "The goal rests" }, &goal.why).await?;
+            }
             result["title"] = json!(safe_title(&chat.title));
             result["context"] = context(&chat);
         }
@@ -919,8 +1084,10 @@ impl Turn<'_> {
         let Some(id) = id.filter(|_| !known) else { return Ok(()) };
         let tool = ask["tool"].as_str().unwrap_or("tool");
         let mut hidden = false;
-        let diff = if self.stays && ask["worker"].is_null() {
-            crate::tools::changes::preview(self.root, tool, &ask["args"]).into_iter()
+        // A subagent may work in a copy of its own.
+        let own = ask["worker"].as_str().map(|handle| crate::agents::folder(self.chat, handle));
+        let diff = if let Some(root) = own.as_ref().map_or(Some(self.root), Option::as_deref).filter(|_| self.stays) {
+            crate::tools::changes::preview(root, tool, &ask["args"]).into_iter()
                 .map(|mut d| {
                     for key in ["oldText", "newText"] {
                         let shown = scrub_value(&d[key], self.root, 256 * 1024);
@@ -940,11 +1107,25 @@ impl Turn<'_> {
         self.event(writer, "approval", json!({"ask":ask, "id":id})).await
     }
 
-    async fn tool(&self, writer: &mut Writer, tool: &Value) -> Result<(), Error> {
+    async fn tool(&self, writer: &mut Writer, tool: &Value, call: &Value) -> Result<(), Error> {
+        // What it made, as the user would see it in this window.
+        let pictures: Vec<_> = tool["images"].as_array().into_iter().flatten()
+            .filter(|_| self.stays && tool["ok"] == true && tool["name"].as_str().is_some_and(|name| name.starts_with("generate_")))
+            .filter_map(|id| Some(picture("What Gemini made", &crate::vision::preview::kept(id.as_str()?)?))).collect();
         let part = |value: &Value| scrub_value(value, self.root, 64 * 1024);
-        self.event(writer, "tool", json!({"name":safe_title(tool["name"].as_str().unwrap_or("tool")), "ok":tool["ok"].as_bool(),
+        self.event(writer, "tool", json!({"call":call, "pictures":pictures, "name":safe_title(tool["name"].as_str().unwrap_or("tool")), "ok":tool["ok"].as_bool(),
             "args":part(&tool["args"]), "summary":part(&tool["summary"]), "detail":part(&tool["detail"]), "files":part(&tool["files"]), "waits":tool["waits"].is_string()})).await
     }
+}
+
+/// How often an app hears how full the conversation is while Gemini works.
+const COUNTED: Duration = Duration::from_secs(5);
+
+/// A file of this computer as Markdown shows it.
+fn picture(alt: &str, file: &Path) -> String {
+    let alt: String = alt.chars().filter(|c| !matches!(c, '[' | ']' | '\n' | '\r')).collect();
+    let shown = if file.extension().is_some_and(|e| e == "jpg") { "!" } else { "" };
+    format!("{shown}[{alt}](<{}>)", crate::browse::display_path(file).replace('\\', "/"))
 }
 
 /// Tests only: a program that is connected, with the whole bridge behind it.
@@ -974,9 +1155,18 @@ impl TestClient {
 
     /// The next event that says something, or how the request ended (`result`, or `failed` with its code and message).
     pub async fn next(&mut self) -> (String, Value) {
-        let due = tokio::time::Instant::now() + Duration::from_secs(20);
+        let (mut due, began) = (tokio::time::Instant::now() + Duration::from_secs(20), std::time::Instant::now());
         loop {
-            let line = tokio::time::timeout_at(due, wire::read(&mut self.pipe)).await.expect("nothing more came").unwrap().expect("the bridge hung up");
+            let mut read = std::pin::pin!(wire::read(&mut self.pipe));
+            // A paused clock jumps while the pipe, which is real, is still on its way: real time has to pass as well.
+            let line = loop {
+                match tokio::time::timeout_at(due, &mut read).await {
+                    Ok(line) => break line.unwrap().expect("the bridge hung up"),
+                    Err(_) => assert!(began.elapsed() < Duration::from_secs(20), "nothing more came"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                due += Duration::from_millis(5);
+            };
             match wire::parse::<Frame>(&line).unwrap() {
                 Frame::Event { event, data, .. } if event == "beat" && data["waits"].is_null() => {}
                 Frame::Event { event, data, .. } => return (event, data),

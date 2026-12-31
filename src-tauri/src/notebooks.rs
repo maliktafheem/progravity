@@ -62,6 +62,8 @@ enum Pause { Notebooks, All }
 static HELD: Mutex<Option<HashMap<String, (Instant, Pause)>>> = Mutex::new(None);
 /// Conversations Gemini would not move in this run (a deleted failed attempt, say): not retried.
 static FAILED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+/// Conversations that Gemini refused to delete once in this run. The second time they join [`FAILED`].
+static REFUSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// Scenario tests count every engine step; only the notebook tests turn the sync on.
 #[cfg(test)]
 pub(crate) static TEST_ON: AtomicBool = AtomicBool::new(false);
@@ -214,8 +216,10 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
     if saved.delete.get(&account).is_some_and(|v| !v.is_empty()) {
         saved = reconcile(&path, &account)?;
     }
+    let mut stays = None;
     for url in saved.delete.get(&account).cloned().unwrap_or_default() {
-        if !url.starts_with("/app/") {
+        if failed(&url) { continue; }
+        if !url.strip_prefix("/app/").is_some_and(crate::binding::channel::is_hex_id) {
             let _ = update(&path, |s| { s.delete.get_mut(&account).map(|set| set.remove(&url)); });
             continue;
         }
@@ -225,11 +229,19 @@ async fn sync(app: &AppHandle) -> Result<(), String> {
             hollow::delete_conversation(app, &url).await
         };
         if let Err(e) = deleted {
-            hold(&account, Pause::All);
-            return Err(format!("a deleted chat's Gemini conversation stays for now ({e})"));
+            // One that Gemini never lets go must not keep the others, or the notebooks, waiting for ever.
+            if !REFUSED.lock().unwrap().get_or_insert_default().insert(url.clone()) {
+                FAILED.lock().unwrap().get_or_insert_default().insert(url);
+            } else if stays.replace(e).is_some() { break; }
+            tokio::time::sleep(GAP).await;
+            continue;
         }
         update(&path, |s| { s.delete.get_mut(&account).map(|set| set.remove(&url)); })?;
         tokio::time::sleep(GAP).await;
+    }
+    if let Some(e) = stays {
+        hold(&account, Pause::All);
+        return Err(format!("a deleted chat's Gemini conversation stays for now ({e})"));
     }
     if held(&account).is_some() { return Ok(()); }
     if let Some(pending) = saved.creating.get(&account) {

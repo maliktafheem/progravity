@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // The rewind and handoff dialogs in the mock: what they show first, and that typed text stays.
 import { afterEach, describe, expect, it } from 'vitest';
+import type { QuitWork } from './tauri';
 import { button, click, forget, press, renderApp, settle, type } from './testing/dom';
 
 let unmount: (() => void) | null = null;
@@ -51,6 +52,35 @@ describe('rewind', () => {
     await press('End');
     expect(chosen()).toBe(23);
   });
+
+  it('names what cannot go back, and puts back what commands changed', async () => {
+    const { core } = await open('?s=chat&rewind');
+    const point = () => dialog().querySelector('[data-restore-point]');
+    expect(dialog().querySelector('[data-rewind-lost]')).toBeNull();
+    await press('ArrowUp');
+    expect(dialog().querySelector('[data-rewind-lost]')!.textContent).toContain('src/old-format.ts');
+    const calls: unknown[] = [];
+    core('restore_reply_files', a => { calls.push(a); return { files: ['dist/a.js', 'b.lock'], skipped: ['.env'], preview: `p${calls.length}`, applied: !!(a as { confirm?: string }).confirm }; });
+    await click(button('See what changed'));
+    await settle();
+    expect(point()!.textContent).toContain('2 files differ from before');
+    expect(point()!.textContent).toContain('dist/a.js');
+    expect(point()!.textContent).toContain('Not kept, so not put back: .env.');
+    await click(button('Put them back'));
+    await settle();
+    expect(point()!.textContent).toContain('2 files are as before');
+    await click([...point()!.querySelectorAll('button')].find(b => b.textContent === 'Undo')!);
+    await settle(200);
+    expect(calls).toEqual([{ chat: 'c1', reply: 't22' }, { chat: 'c1', reply: 't22', confirm: 'p1' }, { chat: 'c1', reply: 't22', undo: 'p2' }, { chat: 'c1', reply: 't22', undo: 'p2', confirm: 'p3' }]);
+    core('restore_reply_files', () => { throw 'There is no restore point for this reply in this folder.'; });
+    await click(button('See what changed'));
+    await settle();
+    expect(point()!.querySelector('[role="alert"]')!.textContent).toContain('no restore point');
+    // Before the first of them there is nothing kept.
+    await press('Home');
+    await click([...dialog().querySelectorAll('[role="radio"]')].find(b => b.textContent === 'Chat only')!);
+    expect(point()).toBeNull();
+  });
 });
 
 describe('compact, and continue in a new chat', () => {
@@ -99,7 +129,7 @@ describe('compact, and continue in a new chat', () => {
 });
 
 describe('quit while something runs', () => {
-  const asked = async (work: { chats: number; commands: boolean }) => {
+  const asked = async (work: QuitWork) => {
     const r = await open('?s=chat');
     const answers: unknown[] = [];
     r.core('quit_answer', a => { answers.push(a); return null; });
@@ -117,7 +147,7 @@ describe('quit while something runs', () => {
     expect(document.getElementById(said!)?.textContent).toContain('2 chats');
     await press('Escape');
     await settle(300);
-    expect(answers).toEqual([{ quit: false }]);
+    expect(answers).toEqual([{ quit: false, leaveRunning: false }]);
     expect(dialog()).toBeNull();
   });
 
@@ -126,12 +156,22 @@ describe('quit while something runs', () => {
     expect(dialog().textContent).toContain('A command is still running. Quitting ends it.');
     await click(button('Quit anyway'));
     await settle();
-    expect(answers).toEqual([{ quit: true }]);
+    expect(answers).toEqual([{ quit: true, leaveRunning: false }]);
     expect(dialog()).not.toBeNull();
     core('quit_answer', () => { throw 'This command is not available in this window.'; });
     await click(button('Quit anyway'));
     await settle(300);
     expect(dialog()).toBeNull();
     expect(document.querySelector('[role="alert"]')?.textContent).toContain('not available');
+  });
+
+  it('offers to leave a command running that can go on without the app', async () => {
+    const { answers } = await asked({ chats: 0, commands: false, terminal: true, waiting: ['c2'], until: Date.now() + 60_000, runners: ['python train.py'] });
+    const text = dialog().textContent;
+    for (const part of ['A command in your terminal', 'A chat waits to go on by itself, when the usage limit resets', 'This command can go on without Progravity', 'python train.py']) expect(text).toContain(part);
+    expect(document.activeElement).toBe(button('Don’t quit'));
+    await click(button('Leave it running and quit'));
+    await settle();
+    expect(answers).toEqual([{ quit: true, leaveRunning: true }]);
   });
 });

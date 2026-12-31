@@ -100,6 +100,7 @@ pub(crate) struct Upload {
 
 #[derive(Default)]
 struct State {
+    command: Option<(String, std::path::PathBuf, u32)>,
     replies: VecDeque<Reply>,
     streams: HashMap<String, VecDeque<Ev>>,
     sends: Vec<Send>,
@@ -149,10 +150,38 @@ pub(crate) static SCENARIO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_n
 /// An installed simulator. Dropping it uninstalls it.
 pub(crate) struct Sim;
 
+// Only current-thread scenarios opt in. Other tests and real I/O keep wall time.
+thread_local! {
+    static CLOCK: std::cell::Cell<Option<(tokio::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
+}
+pub(crate) fn virtual_now() -> Option<u64> {
+    CLOCK.get().map(|(start, epoch)| epoch + start.elapsed().as_millis() as u64)
+}
+
+/// A background command with a known end, without an OS process on the paused clock.
+pub(crate) fn command(owner: &str, project: &std::path::Path, cmd: &str) -> Value {
+    let n = cmd.strip_prefix("echo night-").unwrap().parse::<u32>().unwrap();
+    with(|s| assert!(s.command.replace((owner.into(), project.into(), n)).is_none()));
+    json!({"running":true, "session_id":n, "background":"Runs in the background."})
+}
+
+fn command_ended(owner: &str, project: &std::path::Path, n: u32) {
+    let news = crate::chat::wake::News { text: format!("Command {n} finished."), ..Default::default() };
+    let mut config = crate::chat::interaction::Config::default();
+    config.permission = Some(crate::chat::Permission::FullAccess);
+    let after = tokio::time::Instant::now() + Duration::from_secs(3);
+    crate::shell::tell_after(owner, project, &format!("night-{n}"), format!("Command {n} ended [command-night-{n}]\nExit code 0."), Some(news), config, Some(after));
+}
+
 impl Sim {
+    pub(crate) fn pause_wall_time(&self) {
+        CLOCK.set(Some((tokio::time::Instant::now(), crate::store::now())));
+    }
     pub(crate) fn install(replies: Vec<Reply>) -> Sim {
         super::hollow::clear_caches();
         super::hollow::forget_stopped();
+        // A thread that a finished test left behind may have failed in here. That is not this test's.
+        SIM.clear_poison();
         *SIM.lock().unwrap() = Some(State { replies: replies.into(), ..Default::default() });
         Sim
     }
@@ -271,6 +300,7 @@ impl Sim {
 
 impl Drop for Sim {
     fn drop(&mut self) {
+        CLOCK.set(None);
         *SIM.lock().unwrap() = None;
         super::hollow::clear_caches();
     }
@@ -498,6 +528,7 @@ async fn drain(app: &AppHandle, id: &str) -> Result<Value, String> {
             Some(Some(Ev::Fail(class))) => return Err(super::hollow::StepThrew::new("drain_stream", &class).to_string()),
             Some(Some(Ev::Call { entry, tool, args })) => {
                 let result = call(app, entry, &tool, args.clone()).await;
+                if let Some((owner, project, n)) = with(|s| s.command.take()) { command_ended(&owner, &project, n); }
                 with(|s| s.calls.push((tool, result)));
             }
             Some(Some(Ev::Plan(entry))) => crate::chat::test_complete_plan(entry),

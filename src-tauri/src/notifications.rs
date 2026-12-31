@@ -286,7 +286,7 @@ pub fn show(app: &AppHandle, chat: &str, event: Event<'_>) { show_with(app, chat
 
 fn show_with(app: &AppHandle, chat: &str, event: Event<'_>, start: Option<String>) {
     // The app the user works in tells them about its chats.
-    if crate::store::chat_harness(chat).is_some() || crate::connected::tells_itself(chat) { return; }
+    if crate::store::chat_harness(chat).is_some() || crate::connected::tells_itself(chat) && !matches!(event, Event::Waits) { return; }
     #[cfg(test)]
     {
         SHOWN.lock().unwrap().push((chat.into(), body(event)));

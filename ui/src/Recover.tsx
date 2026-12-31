@@ -2,8 +2,9 @@
 // delivery is uncertain (Gemini may or may not have received it).
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { Check, Copy, RotateCcw, Send } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import type { Message, UndoFile } from './tauri';
-import { checkDelivery, markDelivered, resendMessage, restoreRemoved, undoEdits, useApp } from './store';
+import { checkDelivery, copyText, markDelivered, resendMessage, projectWorks, restoreRemoved, undoEdits, useApp, workingChats, worksIn } from './store';
 import { Button, cx, StatusMark, Trouble, type Status } from './ui';
 import { isUndone, perFile, slashes } from './logic';
 
@@ -60,8 +61,8 @@ export function useUndo(m: Message): { idle: boolean; opener: RefObject<HTMLButt
   const [phase, setPhase] = useState<'idle' | 'confirm' | 'force'>('idle');
   const [busy, setBusy] = useState(false);
   const [files, setFiles] = useState<Row[] | null>(null);
-  // The core refuses to undo while a reply runs (it could be editing the same files).
-  const blocked = useApp(s => !!s.running || s.sending);
+  // The core refuses to undo while a reply runs in the same project (it could be editing the same files).
+  const { blocked, here } = useApp(useShallow(s => ({ blocked: projectWorks(s) || s.sending, here: worksIn(s, s.chat) })));
   const opener = useRef<HTMLButtonElement>(null);
   const replace = useRef<HTMLButtonElement>(null);
   const result = useRef<HTMLElement>(null);
@@ -105,7 +106,7 @@ export function useUndo(m: Message): { idle: boolean; opener: RefObject<HTMLButt
         <div className="flex items-center gap-2">
           <Button variant="primary" autoFocus disabled={busy || blocked} onClick={() => void run()}><RotateCcw size={13} />Undo edits</Button>
           <Button variant="ghost" disabled={busy} onClick={cancel}>Keep the edits</Button>
-          {blocked && <span className="text-xs text-muted">Wait until Gemini finishes its reply.</span>}
+          {blocked && <span className="text-xs text-muted">{here ? 'Wait until Gemini finishes its reply.' : 'Wait until the other chat in this project is done.'}</span>}
         </div>
       </section>,
     );
@@ -148,7 +149,8 @@ export function useUndo(m: Message): { idle: boolean; opener: RefObject<HTMLButt
 
 /** The card on a reply whose message may or may not have reached Gemini. Nothing is sent again by itself. */
 export function DeliveryCard({ m, prompt, files }: { m: Message; prompt: string; files: number }) {
-  const blocked = useApp(s => !!s.running || s.sending);
+  // Looking in Gemini needs its page to itself; deciding here needs only this chat to be at rest.
+  const { blocked, others } = useApp(useShallow(s => ({ blocked: worksIn(s, s.chat) || s.sending, others: workingChats(s).some(id => id !== s.chat) })));
   const attached = useApp(s => s.attachments.length);
   const filesReady = files === 0 || attached === files;
   const [busy, setBusy] = useState(false);
@@ -167,7 +169,7 @@ export function DeliveryCard({ m, prompt, files }: { m: Message; prompt: string;
     if (shown != null) setNote(shown ? 'The conversation is open in the Gemini window. Look for your message and a reply to it.'
       : 'No conversation was recorded for this message, so the Gemini window shows your history. Look for the newest conversation.');
   });
-  const copy = () => navigator.clipboard.writeText(prompt).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); }, () => {});
+  const copy = () => copyText(prompt).then(ok => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1200); } });
   return (
     <Trouble status="you" label="Did this message arrive?" title="Did this message arrive?" safe="Nothing is sent again unless you say so."
       actions={confirm ? (
@@ -179,7 +181,7 @@ export function DeliveryCard({ m, prompt, files }: { m: Message; prompt: string;
         </div>
       ) : (
         <>
-          <Button variant="you" disabled={busy || blocked} onClick={() => void check()}>Check in Gemini</Button>
+          <Button variant="you" disabled={busy || blocked || others} onClick={() => void check()}>Check in Gemini</Button>
           <Button ref={again} disabled={busy || blocked} onClick={open}>Send again…</Button>
           <Button variant="ghost" disabled={busy || blocked} onClick={() => void act(() => markDelivered(reply))}>It arrived</Button>
           <Button variant="ghost" onClick={() => void copy()}>{copied ? <Check size={13} /> : <Copy size={13} />}{copied ? 'Copied' : 'Copy message'}</Button>
@@ -187,6 +189,7 @@ export function DeliveryCard({ m, prompt, files }: { m: Message; prompt: string;
       )}>
       <p>The connection dropped while it was sent, so Gemini may have it already. Look in the conversation before you send it again.</p>
       {files > 0 && <p>To send it again, first attach the same {files === 1 ? 'file' : `${files} files`} in the message box.</p>}
+      {others && !blocked && <p>Gemini works in another chat. You can look in the conversation once it is done there.</p>}
       {note && <p role="status" className="text-text">{note}</p>}
     </Trouble>
   );

@@ -1,7 +1,7 @@
 // A stand-in for the Rust core, used only by `npm run dev` outside the app (never in a build), to
 // render every state for design review: ?s=welcome|new|chat|live|ask|question|plan|queue|settings[&section=…]&theme=light|dark
 // ?harness=running|paused|failed|done|result|start: a Harness² run in the panel, its result, or the start dialog (&data=worst: long paths).
-import type { Aside, AppState, AgentInfo, Bridge, FileShown, Chat, ChatSummary, CheckResult, CoreSettings, OpenAsk, HarnessRun, HooksConfigView, Input, Modes, PermissionRulesSnapshot, ProjectAction, PromptInfo, Queued, ToolEvent, Perm, BinEntry, FoundMessage, FoundMessages, ImportCheck, ImportChoices, Imported, CommandSummary, PrCheck, PrComment, PrWatch, PullLink, PullStanding, Pulls, Wakes } from './tauri';
+import type { Aside, AppState, Standing, AgentInfo, Bridge, FileShown, Chat, ChatSummary, CheckResult, CoreSettings, OpenAsk, HarnessRun, HooksConfigView, Input, Modes, PermissionRulesSnapshot, ProjectAction, PromptInfo, Queued, ToolEvent, BinEntry, FoundMessage, FoundMessages, ImportCheck, ImportChoices, Imported, CommandSummary, PrCheck, PrComment, PrWatch, PullLink, PullStanding, Pulls, Wakes } from './tauri';
 import { COMMAND_ASKS, joinable, plainText, searchWords, stepArg, typedText } from './logic';
 
 const MIN = 60_000;
@@ -37,12 +37,20 @@ const projects = pick([
   { id: 'p1', name: 'benachrichtigungseinstellungen-migrationswerkzeug', path: 'C:\\Users\\Aleksandra Wiśniewska-Kowalczyk\\OneDrive - Northwind Industries Holdings\\Documents\\GitHub\\benachrichtigungseinstellungen-migrationswerkzeug' },
   { id: 'p2', name: 'jo', path: 'D:\\jo' },
 ]);
+// ?goal: the chat works toward a goal; &goal=paused|met|spent: it rests; &goal=claim: whether it is met is looked at.
+const goalState = params.get('goal') ?? '';
+const MOCK_GOAL = {
+  objective: pick('The export command has --json, and every test passes', 'bartholomew.fitzgerald@northwind-industries-holdings.example.com gets every invoice exactly once, whatever the queue does, and the migration in src/features/notifications/settings/__tests__/ runs twice without a change'),
+  most: 5, used: goalState === 'spent' ? 5 : 2, check: params.has('nocheck') ? null : 'test', state: ['paused', 'met', 'spent'].includes(goalState) ? goalState : 'active', claim: goalState === 'claim',
+  why: ({ paused: 'You stopped it.', met: 'The check test passed. All 48 tests pass, and --json prints valid JSON.', spent: 'Used all its replies (5). The check test failed.' } as Record<string, string>)[goalState] ?? '',
+  steps: [{ reply: 'r1', said: 'Write the tests for --json.' }, { reply: 'r2', said: 'The new tests pass. The check test failed.' }],
+};
 // ?main: the first project has a main chat and a goal (&main=empty: nothing said in it yet, and no goal).
 if (params.has('main')) Object.assign(projects[0], { main_chat: params.get('main') === 'empty' ? 'c0' : 'c1', ...(params.get('main') !== 'empty' ? { goal: 'Get the shop ready for launch' } : {}) });
 // The built-in home of chats without a project (store.rs PLAIN), always there.
 const plainProject = { id: 'chats', name: 'Chats', path: 'C:\\Users\\dev\\.progravity\\chats', plain: true };
 const chats: ChatSummary[] = [
-  { id: 'c1', project: 'p1', title: pick('Add a --json flag to the export command', 'Fix bartholomew.fitzgerald@northwind-industries-holdings.example.com getting duplicate invoices after the Q3 migration'), updated: now - 3 * MIN, waiting: ['question', 'plan', 'step'].includes(scene) || params.has('list') },
+  { id: 'c1', project: 'p1', title: pick('Add a --json flag to the export command', 'Fix bartholomew.fitzgerald@northwind-industries-holdings.example.com getting duplicate invoices after the Q3 migration'), updated: now - 3 * MIN, waiting: ['question', 'away', 'plan', 'step'].includes(scene) || params.has('list') },
   { id: 'c2', project: 'p1', title: pick('Why does the date parser fail on 29 Feb?', 'Hi'), updated: now - 5 * 60 * MIN, interrupted: params.has('interrupted'), archived: params.has('archived') }, // ?chat=c2&archived: an archived chat, open
   { id: 'c3', project: 'p1', title: pick('Explain the tax rounding rules', '为什么二月二十九日的发票导出会失败'), updated: now - 2 * 24 * 60 * MIN, pinned: params.has('organize') },
   { id: 'c4', project: 'p2', title: pick('Make the gallery load lazily', '<script>alert(1)</script> shows up in the PDF preview'), updated: now - 9 * 24 * 60 * MIN, waiting: params.has('waiting'), interrupted: params.has('interrupted'), unread: params.has('unread') },
@@ -53,6 +61,8 @@ const chats: ChatSummary[] = [
 
 if (params.get('main')) chats.unshift({ id: 'c0', project: 'p1', title: 'Main chat', updated: now });
 else if (params.has('main')) chats[0].title = 'Main chat';
+// ?app: the open chat is one that T3 Code works in.
+if (params.has('app')) chats[0].app = 'T3 Code';
 
 // ?unreadable: the file of c3 is damaged, so the chat is listed and cannot be opened.
 if (params.has('unreadable')) Object.assign(chats[2], { unread_file: `The chat "${chats[2].title}" could not be read: its file is damaged, and there is no good copy of it. The file was left as it is: C:\\Users\\Sam\\.progravity\\history\\chats\\Qm7TxPz4LkVa.json` });
@@ -209,8 +219,7 @@ const modes: Modes = {
 };
 
 // Design review of the activity panel's subagents (?agents): one per state that reads differently. With
-// ?stopped the chat's own reply was stopped while they go on, and a message goes out beside them;
-// &beside=auto: they work in that mode, so a message in another one waits for them.
+// ?stopped the chat's own reply was stopped while they go on, and a message goes out beside them.
 const agents: AgentInfo[] = [
   { handle: 'agent-1', status: 'done', name: 'Test coverage', task: 'Check which tests cover the CSV writer', steps: 5, ms: 252_000, model: 'Neon High', chat: 'a1', result: 'Only export.test.ts covers it; the JSON path has no test yet.' },
   { handle: 'agent-2', status: 'running', name: 'Callers of formatRow', task: 'Find other callers of formatRow', steps: 3, model: 'Neon High', chat: 'a2', recent_steps: ['read_file src/report.ts: 88 lines'] },
@@ -256,6 +265,10 @@ const inputs: Record<string, Input> = {
       { label: 'In a new test/export-json.test.ts', description: 'You denied this file once; it would ask again.' },
     ] },
     { header: 'Formats', question: 'Which other formats should the export take?', multiSelect: true, options: [{ label: 'NDJSON' }, { label: 'YAML' }, { label: 'None for now' }] },
+  ] } },
+  // Away answers are on: every question has a choice Gemini recommends.
+  away: { queue: [], steering: [], paused: null, request: { id: 'q2', reply: 'r1', config, kind: 'question', away_at: new Date(2026, 11, 31, 14, 32).getTime(), questions: [
+    { header: 'Database', question: 'Which database should the app use?', options: [{ label: 'SQLite (Recommended)', description: 'One file, nothing to install.' }, { label: 'Postgres' }] },
   ] } },
   plan: { queue: [], steering: [], paused: null, request: { id: 'p1', reply: 'r1', config, kind: 'plan',
     plan: ['Read `src/commands/export.ts` and `test/export.test.ts`.', 'Add a `--json` option that writes the rows as indented JSON.',
@@ -373,6 +386,23 @@ let stopSignIn = () => {};
 const otherApps = { enabled: params.has('connected'), allow_full_access: false, ask_here: false, running: params.has('connected'), pipe_name: '\\\\.\\pipe\\progravity-bridge-mock',
   connected_clients: params.has('connected') ? 1 : 0, program: 'C:\\Users\\sam\\AppData\\Local\\Progravity\\progravity-cli.exe' };
 
+const resets = () => new Date(new Date().setHours(18, 40, 0, 0)).getTime();
+/** ?upnext: messages wait in some chats. &stands: other chats in each of the ways a chat can stand. */
+const stands = (): Record<string, Standing> => {
+  const how = params.get('upnext'), all: Record<string, Standing> = {};
+  if (how != null) for (const id of ['c1', 'c4', 'c3']) all[id] = how === 'paused' ? { is: 'paused', why: 'A message waits here until you press Continue' }
+    : how === 'held' ? { is: 'waits', why: 'A message goes out when the usage limit resets', until: resets() } : { is: 'waits', why: 'A message goes out when Gemini is free' };
+  if (params.has('stands')) Object.assign(all, {
+    c2: { is: 'you', why: 'Gemini made no progress in its last replies. Continue lets it go on' }, c3: { is: 'works', why: 'A command runs: python train.py --epochs 40 --out runs/ranking' },
+    c4: { is: 'failed', why: 'Gemini stopped before it was done' }, c5: { is: 'waits', why: 'Goes on when the usage limit resets', until: resets() },
+  } satisfies Record<string, Standing>);
+  for (const c of chats) if (c.waiting) all[c.id] = { is: 'you', why: 'Waits for your answer' };
+  return all;
+};
+
+/** As the real core's answers arrive: a copy, without what is undefined, and null for nothing. */
+export const asSent = (v: unknown) => (v === undefined ? null : JSON.parse(JSON.stringify(v)));
+
 export async function mockBridge(): Promise<Bridge> {
   const state: AppState = {
     projects: scene === 'welcome' ? [plainProject] : [...projects, plainProject],
@@ -381,6 +411,8 @@ export async function mockBridge(): Promise<Bridge> {
     relay: params.has('norelay') || params.has('cloudflare') ? null : 'https://progravity-relay.example.workers.dev',
     relayNotice: null,
     tokenKept: true, signIn: params.has('signin'),
+    // &elsewhere, &nametaken, &allowance: what Settings, Connection says about the relay.
+    relayNotes: { elsewhere: params.has('elsewhere'), nameTaken: params.has('nametaken'), allowance: params.has('allowance') ? 84 : null },
     // UI scenes show Harness²; ?dev=0 shows the app as users see it.
     developer: params.get('dev') !== '0',
   };
@@ -428,7 +460,6 @@ if (background != null) {
 }
 
 // ?limit: the usage limit cut the last reply off, and it goes on at 18:40.
-const resets = () => new Date(new Date().setHours(18, 40, 0, 0)).getTime();
 if (params.has('limit') && scene === 'chat') {
   messages.c1 = [...messages.c1, { role: 'user', text: 'Now do the same for the import command, with tests.' },
     { id: 'rz', role: 'gemini', mode: '4 Hydrogen Low · Ask first', time: now - 9 * MIN, done: now - 6 * MIN, tools: tools.slice(0, 3), blocks: [], error: "Gemini usage limit: You've reached your usage limit. Limit resets at 6:40 PM." }];
@@ -540,7 +571,7 @@ if (params.has('watch')) messages.c1 = [...messages.c1, { role: 'user', text: 'S
 // ?commands: the chat's commands in the panel (&cmd=<id> opens one with its output).
 const SEC = 1000;
 const commandList: CommandSummary[] = [
-  ...(background != null && background !== 'queued' ? [{ id: 15, command: 'npm run build', folder: 'C:\\Users\\dev\\code\\invoice-cli', started_at: now - 4 * MIN, ended_at: null, exit_code: null, stopped: false, expires_at: now + 56 * MIN, stop_reason: null, output_bytes: 5_120, background: true }] : []),
+  ...(background != null && background !== 'queued' ? [{ id: 15, command: 'npm run build', folder: 'C:\\Users\\dev\\code\\invoice-cli', started_at: now - 4 * MIN, ended_at: null, exit_code: null, stopped: false, expires_at: now + 56 * MIN, stop_reason: null, output_bytes: 5_120, background: true, last_line: 'transforming (412) src/report/table.tsx' }] : []),
   ...(params.has('watch') ? [{ id: 16, command: 'npm run dev -- --port 5180', folder: 'C:\\Users\\dev\\code\\invoice-cli', started_at: now - 12 * MIN, ended_at: null, exit_code: null, stopped: false, expires_at: null, stop_reason: null, output_bytes: 9_300,
     watch: { text: pick('"error"', '/(?:unhandled|uncaught) (?:exception|rejection).*Benachrichtigungseinstellungen(?:Migration|Import)?/i'), until: now + 6 * MIN } }] : []),
   { id: 14, command: 'npm run dev -- --port 5180', folder: 'C:\\Users\\dev\\code\\invoice-cli', started_at: now - 95 * SEC, ended_at: null, exit_code: null, stopped: false, expires_at: null, stop_reason: null, output_bytes: 2_400 },
@@ -644,7 +675,6 @@ const bigFolder = params.has('big') ? [{ path: 'data/fixtures/', status: '?', ad
 let endCommit: ((why: string) => void) | null = null;
 const handlers: Record<string, (args: never) => unknown> = {
   actions_list: ({ project }: { project: string }) => projectActions.get(project) ?? [],
-  checks_running: () => [],
   checks_list: ({ project }: { project: string }) => (params.has('checks') && project === 'p1' ? mockChecks.map(({ tested: _t, output_tail: _o, error: _e, ...c }) => c) : []),
   check_get: ({ id }: { id: string }) => {
     const c = mockChecks.find(c => c.id === id);
@@ -706,10 +736,11 @@ const handlers: Record<string, (args: never) => unknown> = {
     return removedFile.path;
   },
   chat_check_delivery: () => false,
-    state_get: () => ({ ...state, chats: state.chats.filter(c => !c.archived) }),
+    state_get: () => ({ ...state, chats: state.chats.filter(c => !c.archived), stands: stands() }),
     // &signin: a version that can offer the sign-in with Cloudflare.
     relay_sign_in: () => new Promise<void>((_, no) => { stopSignIn = () => no('The Cloudflare sign-in was cancelled.'); }),
     relay_sign_in_cancel: () => stopSignIn(),
+    relay_link_again: () => { emit('relay-info', { relay: state.relay, relayNotice: null, tokenKept: state.tokenKept, relayNotes: { elsewhere: false, nameTaken: false, allowance: null } }); },
     relay_forget_token: () => {
       state.tokenKept = false;
       emit('relay-info', { relay: state.relay, relayNotice: state.relayNotice, tokenKept: false });
@@ -721,7 +752,16 @@ const handlers: Record<string, (args: never) => unknown> = {
         emit('chat-organized', viewed);
       }
     },
+    // ?report: the open chat's task took a night.
+    chat_report: () => (params.has('report') ? { took: '7 h 40 min', lines: [
+      'It is finished. 14 replies.', 'You were away, so the recommended choice counted: SQLite (Recommended).',
+      '31 commands. The last run failed: `npm run lint -- --max-warnings 0` (exit 1).',
+      'In the background: python train.py --epochs 40 ended after 2 h 5 min, exit code 0.',
+      '14 files changed: `src/commands/export.ts`, `test/export.test.ts`, `README.md` and 11 more.', 'The check `test` passed.',
+      'It waited 3 h 10 min for the usage limit and 2 h 5 min for commands and subagents.', 'Gemini broke off 2 times, and the work went on by itself.',
+    ] } : null),
     chat_get: ({ id }: { id: string }) => unreadable(id) ?? ({ ...(chats.find(c => c.id === id) ?? { id, project: 'p1', title: id, updated: now }), messages: messages[id] ?? [], ...(id === 'c1' && OLDER ? { recall_archived: OLDER } : {}), input: id === 'c1' ? inputs[scene] : undefined, ...(id === 'c1' && (params.has('asks') || params.has('late')) ? { asks: detachedAsks } : {}),
+      ...(id === 'c1' && params.has('goal') ? { aim: MOCK_GOAL } : {}),
       ...(id === 'c1' && params.has('limit') ? { wakes: { chat: 'c1', pending: true, held: null, row: 5, limit: true } } : {}),
       ...(id === 'c1' && background ? { wakes: { chat: 'c1', pending: true, held: background === 'queued' ? null : background as Wakes['held'], row: 5 } } : {}) }),
     chat_earlier: ({ before = OLDER, after = 0 }: { before?: number; after?: number }) => {
@@ -762,7 +802,9 @@ const handlers: Record<string, (args: never) => unknown> = {
     chat_choose_permission: ({ chat, permission }: { chat: string; permission: ChatSummary['permission'] }) => { const c = chats.find(c => c.id === chat); if (c) { c.permission = permission; emit('chat-organized', c); } return c; },
     chat_archive: ({ id, archived }: { id: string; archived: boolean }) => { const c = chats.find(c => c.id === id); if (c) { c.archived = archived; emit('chat-organized', c); } return c; },
     // ?scene=settings&section=storage
-    storage_report: () => ({ total: 412_000_000 + 9_400_000 + 6_100_000 + 2_300_000 + 880_000 + 41_000, partial: false, leftovers: 120_000, parts: [
+    storage_report: () => ({ folders: params.has('copies') ? [
+      { kind: 'copies', project: 'p1', chat: 'c1', path: 'C:\\Users\\dev\\.progravity\\copies\\p1\\c1', bytes: 48_200_000, changed: true },
+      { kind: 'worktrees', project: 'p1', chat: null, path: 'C:\\Users\\dev\\.progravity\\worktrees\\p1\\export-json', bytes: 212_000_000, changed: false }] : [], total: 412_000_000 + 9_400_000 + 6_100_000 + 2_300_000 + 880_000 + 41_000, partial: false, leftovers: 120_000, parts: [
       { id: 'chats', bytes: 9_400_000, files: 214 }, { id: 'bin', bytes: binned.reduce((n, e) => n + e.bytes, 0), files: binned.length * 4 }, { id: 'browser', bytes: 412_000_000, files: 3810 }, { id: 'undo', bytes: 6_100_000, files: 96 },
       { id: 'checks', bytes: 880_000, files: 7 }, { id: 'looks', bytes: 2_300_000, files: 31 }, { id: 'attachments', bytes: 0, files: 0 },
       { id: 'worktrees', bytes: 0, files: 0 }, { id: 'harness', bytes: 0, files: 0 }, { id: 'other', bytes: 41_000, files: 12 }] }),
@@ -837,12 +879,11 @@ const handlers: Record<string, (args: never) => unknown> = {
       const items = upnext ?? (open.input?.queue ?? []).map(q => ({ id: q.id, chat: open.chat ?? 'c1', title: 'Export command', project: 'p1', kind: q.kind,
         preview: q.text, position: 0, config, attachment_names: q.files ?? [] }));
       return {
-        ...(params.has('agents') && !open.running ? { agents: { chat: 'c1', permission: (params.get('beside') ?? 'ask') as Perm } } : {}),
         paused: params.get('upnext') === 'paused' ? 'The app restarted. Press Continue to send what waits.' : null,
-        held_until: params.get('upnext') === 'held' || params.has('limit') ? resets() : null,
+        held: params.get('upnext') === 'held' || params.has('limit'), held_until: params.get('upnext') === 'held' || params.has('limit') ? resets() : null,
         items: items.map((q, i) => ({ ...q, position: i + 1 })),
-        // &two: several chats may work at once; &two=held says what holds up the message that waits here.
-        ...(params.has('two') ? { holds: params.get('two') === 'held' ? { c1: 'Works in its own copy, because "Fix the login" is changing auth.rs.' } : {} } : {}),
+        // &two=held says what holds up the message that waits here.
+        holds: (params.get('two') === 'held' ? { c1: 'Works in its own copy, because "Fix the login" is changing auth.rs.' } : {}) as Record<string, string>,
       };
     },
     chat_queue_join: () => {
@@ -871,7 +912,7 @@ const handlers: Record<string, (args: never) => unknown> = {
       if (shortcut === 'Ctrl+Alt+G') throw 'Another program uses this combination. Choose another one.';
       return (askShortcut = { on, shortcut, problem: null });
     },
-    tray_waiting: () => chats.filter(chat => chat.waiting).map(chat => ({ chat: chat.id, title: chat.title })),
+    tray_chats: () => Object.entries(stands()).map(([chat, at]) => ({ chat, title: chats.find(c => c.id === chat)?.title ?? '', ...at })),
   // ?update: a newer version waits; ?update=failed: the last check failed; ?update=busy: Restart is refused.
   update_status: () => params.get('update') === 'failed' ? { state: 'failed', reason: 'offline' }
     : params.has('update') ? { state: 'available', version: '1.2.0', notes: 'A small version about long tasks.\n\n### Better\n\n- **Commands** that outlive their turn now stop by themselves.', date: '2026-12-12T09:00:00Z' }
@@ -923,7 +964,8 @@ const handlers: Record<string, (args: never) => unknown> = {
       p.goal = goal.trim() || undefined;
       return { ...p };
     },
-    goal_check_allow: () => {},
+    goal_start: ({ chat }: { chat: string | null }) => ({ chat: chat ?? 'c1', turn: 9, reply: 'r9' }),
+    goal_change: () => {},
     // ?types: this project's languages; &types=none: it has none.
     type_errors_state: () => (params.get('types') === 'none' ? [] : [
       { name: 'TypeScript', state: params.get('types') === 'changed' ? 'changed' : 'found', program: 'node_modules/@typescript/typescript-win32-x64/lib/tsc.exe', get: '' },
@@ -934,7 +976,6 @@ const handlers: Record<string, (args: never) => unknown> = {
       p.type_errors = on ? {} : undefined;
       return { ...p };
     },
-    chat_goal_check: () => ({ state: 'passed', why: '', output: '', recall: '' }),
     project_auto_check: ({ project, name }: { project: string; name: string | null }) => {
       const p = state.projects.find(x => x.id === project)!;
       p.auto_check = name ?? undefined;
@@ -968,7 +1009,9 @@ const handlers: Record<string, (args: never) => unknown> = {
     chat_rewind_preview: () => ({ running: false, turns: !params.has('rewind') ? [] : Array.from({ length: 24 }, (_, i) => ({
       index: i, reply_id: `t${i}`, time: now - (24 - i) * 14 * 60 * MIN, has_checkpoint: i % 3 === 2,
       user_preview: ['Add a --json flag to the export command', 'Now cover it with a test', 'Rename formatRow and update its callers'][i % 3],
-      checkpoint_files: i % 3 === 2 ? ['src/commands/export.ts', `src/report-${i}.ts`] : [] })) }),
+      checkpoint_files: i % 3 === 2 ? ['src/commands/export.ts', `src/report-${i}.ts`] : [],
+      unrestorable: i === 22 ? ['src/old-format.ts'] : [], restore_point: i >= 22 })) }),
+    restore_reply_files: ({ confirm }: { confirm?: string }) => ({ files: ['dist/invoice.js', 'package-lock.json', 'src/commands/export.ts'], skipped: ['.env', 'node_modules'], preview: 'p1', applied: !!confirm }),
     chat_rewind: () => ({ ok: true, applied: true, files: [], rolled_back_replies: 0, new_chat: null, message: null }),
     hooks_status: () => ({
       global_path: 'C:\\Users\\dev\\.progravity\\hooks.json',
@@ -1290,7 +1333,14 @@ const handlers: Record<string, (args: never) => unknown> = {
   if (params.has('palette')) setTimeout(() => { store.setPalette(true); setTimeout(() => type(document.querySelector('[role="dialog"] input'), params.get('palette')!), 100); }, 500);
   if (params.has('openfound')) setTimeout(() => document.querySelector<HTMLElement>('[data-palette-id^="found-"]')?.click(), 1200);
   // ?quit[=chat|command]: Quit was chosen while 2 chats and a command (or one of them) still run.
-  if (params.has('quit')) setTimeout(() => emit('quit-asked', { chats: params.get('quit') === 'command' ? 0 : params.get('quit') === 'chat' ? 1 : 2, commands: params.get('quit') !== 'chat' }), 900);
+  if (params.has('quit')) setTimeout(() => emit('quit-asked', { chats: params.get('quit') === 'command' ? 0 : params.get('quit') === 'chat' ? 1 : 2, commands: params.get('quit') !== 'chat',
+    // ?quit=runner: commands that can go on, one in the terminal, and a chat that waits for the reset
+    ...(params.get('quit') === 'runner' ? { chats: 0, commands: false, terminal: true, waiting: ['c2'], until: Date.now() + 70 * 60_000, runners: ['python train.py --epochs 40 --data ./data/images'] } : {}) }), 900);
+  // ?look: Gemini set itself a next look, and the long command could be cut short.
+  if (params.has('look')) setTimeout(() => {
+    emit('chat-wake', { chat: 'c1', pending: true, held: null, row: 3, look: { at: Date.now() + 25 * 60_000, reason: 'The training writes its first result after about 20 minutes.' } });
+    emit('long-run-check', { chat: 'c1', text: 'A long run starts. What could cut it short: the usage limit is near, it runs on battery.' });
+  }, 900);
   if (params.has('rewind')) setTimeout(() => store.openRewindDialog('c1'), 900);
   // ?handoff=compact|fork: Compact this chat, or Continue in a new chat.
   if (params.has('handoff')) setTimeout(() => store.openHandoffDialog('c1', params.get('handoff') === 'fork' ? 'fork' : 'compact'), 900);
@@ -1358,7 +1408,7 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
     }, 300);
   }
   const listeners = new Map<string, ((p: unknown) => void)[]>();
-  const emit = (event: string, payload: unknown) => listeners.get(event)?.forEach(h => h(payload));
+  const emit = (event: string, payload: unknown) => listeners.get(event)?.forEach(h => h(asSent(payload)));
   // ?two: Gemini works in c4, a chat of another project, at the same time (&two=asks: it waits for an approval there).
   const startSecond = () => {
     messages.c4 = [{ role: 'user', text: 'Load the pictures when they come into view' }, { id: 'r40', role: 'gemini', blocks: [], time: Date.now() }];
@@ -1387,7 +1437,10 @@ if (params.get('draft')) setTimeout(() => { store.setDraft(params.get('draft')!)
     ] : [{ id: 9, name: 'back', label: 'Back', enabled: false, separator: false }, { id: 10, name: 'copyLinkLocation', label: 'Copy link', enabled: true, separator: false }],
   }), 900);
   return {
-    invoke: (async (cmd: string, args?: object) => (handlers[cmd] ? handlers[cmd](args as never) : undefined)) as Bridge['invoke'],
+    invoke: (async (cmd: string, args?: object) => {
+      if (!handlers[cmd]) throw `The mock has no ${cmd}.`;
+      return asSent(await handlers[cmd](args as never));
+    }) as Bridge['invoke'],
     listen: (event: string, handle: (p: never) => void) => {
       if (event === 'chat-started' && params.has('two') && !listeners.has(event)) setTimeout(startSecond, 500);
       listeners.set(event, [...(listeners.get(event) ?? []), handle as (p: unknown) => void]);

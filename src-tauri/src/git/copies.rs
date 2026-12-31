@@ -36,6 +36,8 @@ pub enum State {
     Kept { why: Option<String> },
     /// There could be no copy.
     Shared { why: String },
+    #[serde(other)]
+    Unknown,
 }
 
 /// How the two sides of a clash are called in the file.
@@ -47,7 +49,7 @@ const BASE: &str = "refs/worktree/progravity-base";
 static MAKING: Mutex<()> = Mutex::const_new(());
 
 /// Git for a copy's own work: no hook runs, and what it commits is only for its own comparisons.
-fn git(root: &Path, index: Option<&Path>) -> Command {
+pub(super) fn git(root: &Path, index: Option<&Path>) -> Command {
     let mut command = git_command(root, false);
     let hooks = if cfg!(windows) { "core.hooksPath=NUL" } else { "core.hooksPath=/dev/null" };
     for setting in [hooks, "submodule.recurse=false", "core.safecrlf=false", "core.longpaths=true", "advice.addEmbeddedRepo=false", "commit.gpgSign=false", "merge.conflictStyle=merge"] { command.args(["-c", setting]); }
@@ -249,7 +251,7 @@ async fn link(from: &Path, to: &Path) -> Result<(), String> {
 async fn link(from: &Path, to: &Path) -> Result<(), String> { std::os::unix::fs::symlink(from, to).map_err(|e| e.to_string()) }
 
 /// Take every link out of `root`, wherever it leads. Deleting a folder through one would delete what it leads to.
-fn unlink(root: &Path) -> std::io::Result<()> {
+pub(super) fn unlink(root: &Path) -> std::io::Result<()> {
     let mut folders = vec![root.to_owned()];
     while let Some(folder) = folders.pop() {
         for entry in fs::read_dir(&folder)? {
@@ -472,8 +474,37 @@ pub(crate) async fn changed(copy: &ChatWorktree) -> Result<bool, String> {
     Ok(differs.iter().any(|d| d.plain()))
 }
 
+/// A crash can leave a private comparison index or merge stage in the Git directory.
+fn stale_stages(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name.strip_prefix("progravity-index-").or_else(|| name.strip_prefix("progravity-stage-")) else { continue };
+        if id.len() != 12 || !id.bytes().all(|c| c.is_ascii_alphanumeric()) { continue; }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else { continue };
+        if crate::tools::check_link(&path, &meta).is_err()
+            || !meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age.as_secs() > 86400) { continue; }
+        if meta.is_file() && name.starts_with("progravity-index-") { let _ = fs::remove_file(path); }
+        else if meta.is_dir() && name.starts_with("progravity-stage-") { let _ = fs::remove_dir_all(path); }
+    }
+}
+
+/// A copy without a readable base might hold the only copy of an edit.
+pub(crate) async fn dirty(root: &Path) -> Result<bool, String> {
+    let base = read(root, &["rev-parse", "--verify", BASE]).await?;
+    let base = object_id(line(&base)?)?;
+    let files = read(root, &["ls-files", "--others", "--exclude-standard", "-z"]).await?;
+    if !files.stdout.is_empty() { return Ok(true); }
+    let result = Guarded::new(root).await?.run(&["diff", "--quiet", "--no-ext-diff", "--no-textconv", base, "--"], METADATA_LIMIT).await?;
+    match result.status.code() { Some(0) => Ok(false), Some(1) => Ok(true), _ => Err(FORMAT_ERROR.into()) }
+}
+
 /// Delete the copies that no chat has: the app was closed before they were used, or before they were gone.
 pub(crate) async fn sweep(data: &Path, projects: &[(String, PathBuf)], used: &BTreeSet<PathBuf>) {
+    for (_, project) in projects {
+        if let Ok(dir) = git_dir(project, "--absolute-git-dir").await { stale_stages(&dir); }
+    }
     let folders = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
     for project in folders(&data.join(FOLDER)) {
         if plain_dir(&project) != Ok(true) { continue; }
@@ -483,6 +514,9 @@ pub(crate) async fn sweep(data: &Path, projects: &[(String, PathBuf)], used: &BT
             let name = copy.file_name().and_then(|n| n.to_str()).unwrap_or_default();
             let Ok(root) = managed_path(data, FOLDER, &id, name, false) else { continue };
             if used.contains(&root) || used.contains(&copy) { continue; }
+            if root.join(".git").exists() {
+                if dirty(&root).await != Ok(false) { continue; }
+            } else if !fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none()) { continue; }
             if let Err(e) = remove(main.as_deref(), &root).await { crate::log::add(format!("copies: an unused one was not removed ({e})")); }
         }
         let _ = fs::remove_dir(&project);

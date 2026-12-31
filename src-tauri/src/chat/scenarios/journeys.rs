@@ -25,7 +25,7 @@ fn texts(chat: &store::Chat) -> Vec<&str> { chat.messages.iter().filter(|m| m.ro
 fn steps(m: &Message) -> Vec<(&str, bool)> { m.tools.iter().map(|t| (t["name"].as_str().unwrap(), t["ok"] == true)).collect() }
 
 /// The app ends as in a crash, at this moment: what is on the disk is all that the next start has.
-fn crash(scene: &Scene, turn: u64, to: &str) -> std::path::PathBuf {
+pub(super) fn crash(scene: &Scene, turn: u64, to: &str) -> std::path::PathBuf {
     let saved = store::copy_for_test(&scene._dir.path().join("chats.json"), &scene._dir.path().join(to));
     chat_stop(Some(turn));
     saved
@@ -74,6 +74,7 @@ async fn a_long_task_survives_the_limit_stop_and_a_crash() {
     sim.open("limit");
     turn.await.unwrap();
     assert!(interaction::holding() && queued(&id).0.len() == 2 && paused(&id).is_none());
+    reset_known().await;
     sim.set_usage(sim::usage(5, None));
     until("both went, and the second works", || sim.waiting_at("stop")).await;
     assert_eq!(read(&scene, "notes.txt"), "the parser and its tests\n");
@@ -124,7 +125,7 @@ async fn a_long_task_survives_the_limit_stop_and_a_crash() {
     store::close();
     store::load(saved).unwrap();
     assert_eq!(whole(store::chat(&id).unwrap()), before, "the next start shows the same chat");
-    assert!(!store::has_uncertain_delivery() && listed_interrupted().is_empty());
+    assert!(!store::has_uncertain_delivery(&id) && listed_interrupted().is_empty());
     assert_eq!(search::places("changelog"), [(id.clone(), 13)]);
     // The first reply's edit was changed since: Undo says so and takes nothing away.
     let files = crate::tools::checkpoints::undo_edits(id.clone(), first, None).await.unwrap();

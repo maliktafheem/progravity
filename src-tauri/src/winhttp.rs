@@ -199,7 +199,8 @@ impl HttpPage {
             let chunk = self.completed().await?;
             if chunk.is_empty() { return Ok(body); }
             if body.len() + chunk.len() > limit {
-                return Err(format!("The page exceeds the {} MiB download limit.", limit / (1024 * 1024)));
+                body.extend_from_slice(&chunk[..limit - body.len()]);
+                return Ok(body);
             }
             body.extend_from_slice(&chunk);
         }
@@ -364,6 +365,11 @@ fn close_kind(code: u16) -> &'static str {
 impl WebSocket {
     /// Open `wss://host/path`. Err carries the HTTP status when the server refused the upgrade.
     pub fn connect(host: &str, path: &str, headers: &str) -> Result<WebSocket, String> {
+        #[cfg(test)]
+        if let Some(port) = host.strip_prefix("127.0.0.1:").and_then(|p| p.parse::<u16>().ok()) {
+            let handles = open_request("GET", "127.0.0.1", path, port, WINHTTP_OPEN_REQUEST_FLAGS(0), WINHTTP_FLAG_ASYNC)?;
+            return Self::upgrade(handles, headers);
+        }
         let handles = open_request("GET", host, path, 443, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_ASYNC)?;
         Self::upgrade(handles, headers)
     }
@@ -629,7 +635,8 @@ mod unix_imp {
             let mut out = Vec::new();
             while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
                 if out.len() + chunk.len() > limit {
-                    return Err(format!("The page exceeds the {} MiB download limit.", limit / (1024 * 1024)));
+                    out.extend_from_slice(&chunk[..limit - out.len()]);
+                    break;
                 }
                 out.extend_from_slice(&chunk);
             }

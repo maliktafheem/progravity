@@ -16,8 +16,11 @@ use std::{
 
 const LEAD: Duration = Duration::from_secs(25);
 pub(crate) const LAG: Duration = Duration::from_millis(2500);
+/// While several turns run, a call that its own turn announced still waits this long, in case another turn's
+/// announcement comes late. None did: 100 calls of Neon and Helium, two and three chats at once, were all announced
+/// before they came, the closest by 403 ms (live 2026-12-31). Whatever is unclear by then has the whole lag.
+const LATE: Duration = Duration::from_millis(500);
 const MAX_ANNOUNCEMENTS: usize = 1024;
-const MAX_SEEN_ANNOUNCEMENTS: usize = 4096;
 /// How long an entry takes no call after a turn on it ended before its reply finished, with an
 /// announced call that never arrived. Gemini sets no known limit on how late such a call can
 /// come; this is a trial bound to measure live, with a call held across Stop.
@@ -52,17 +55,19 @@ struct Attempt {
     last_position: Option<(u64, usize)>,
     last_counter: Option<u64>,
     announcements: VecDeque<Announcement>,
-    /// (position, counter, entry) of every announcement this attempt counted, in any reply. A
-    /// confirmed card's new reply first replays the turn's earlier frames with the same position
-    /// and counter (seen live 2026-12-12); those are not new calls.
-    seen: Vec<((u64, usize), u64, usize)>,
+    /// For the log: calls announced, and those of them that were earlier steps told again after a card.
+    announced: usize,
+    replayed: usize,
     gap: bool,
 }
 
 struct Announcement {
     at: Instant,
     entry: usize,
+    /// Its call came, or it stands for none.
     spent: bool,
+    /// Gemini has its result.
+    over: bool,
 }
 
 static SLOTS: Mutex<[Slot; PAGES]> = Mutex::new(
@@ -392,6 +397,7 @@ impl Slot {
             attempt.earlier.push(current);
             attempt.last_position = None;
             attempt.last_counter = None;
+            attempt.announcements.iter_mut().for_each(|a| a.over = true);
         }
         attempt
             .conversation
@@ -410,20 +416,22 @@ impl Slot {
         }
         attempt.last_position = Some(record.position);
         attempt.last_counter = Some(record.counter);
+        // A card's new reply first tells the turn's earlier calls again, each with its result right behind it and
+        // under numbers of its own (seen live 2026-12-31). No call can come for what has a result already: those
+        // are no new calls, and the next real one keeps its announcement.
+        if let Some(entry) = record.delivered {
+            let mut open = attempt.announcements.iter_mut().filter(|a| a.entry == entry && !a.over).collect::<Vec<_>>();
+            open.sort_by_key(|a| !a.spent);
+            if let Some(a) = open.into_iter().next() {
+                attempt.replayed += usize::from(!a.spent);
+                (a.spent, a.over) = (true, true);
+            }
+        }
         let Some(entry) = record.entry else { return };
-        let key = (record.position, record.counter, entry);
-        if attempt.seen.contains(&key) {
-            return;
-        }
-        if attempt.seen.len() == MAX_SEEN_ANNOUNCEMENTS {
-            // A replay of a forgotten announcement could count again.
-            attempt.gap = true;
-            attempt.seen.remove(0);
-        }
-        attempt.seen.push(key);
+        attempt.announced += 1;
         attempt
             .announcements
-            .retain(|a| at.saturating_duration_since(a.at) <= LEAD + LAG);
+            .retain(|a| at.saturating_duration_since(a.at) <= LEAD + LAG || a.spent && !a.over);
         if attempt.announcements.len() == MAX_ANNOUNCEMENTS {
             if let Some(evicted) = attempt.announcements.pop_front() {
                 if !evicted.spent {
@@ -435,6 +443,7 @@ impl Slot {
             at,
             entry,
             spent: false,
+            over: false,
         });
         ANNOUNCED.notify_waiters();
     }
@@ -632,17 +641,18 @@ async fn lookup(
         return refused(Refusal::NoOwner);
     }
     let until = arrived + LAG;
-    // With more than one turn running, a foreign announcement can trail the call by up to the
-    // lag window. Wait it out, so it is seen before anything is decided.
-    if pages.len() + hollow_ids.len() > 1 {
-        tokio::time::sleep_until(until.into()).await;
+    // With more than one turn running, a foreign announcement could trail the call. It has to be seen
+    // before anything is decided.
+    let overlap = pages.len() + hollow_ids.len() > 1;
+    if overlap {
+        tokio::time::sleep_until((arrived + LATE).into()).await;
     }
     loop {
         let woken = ANNOUNCED.notified();
         tokio::pin!(woken);
         woken.as_mut().enable();
         let now = Instant::now();
-        let result = {
+        let (result, heard) = {
             let mut page_slots = SLOTS.lock().unwrap();
             let mut hollow = HOLLOW_SLOTS.lock().unwrap();
             let owed_until = OWED.lock().unwrap()[entry].map(|d| d.until);
@@ -659,9 +669,20 @@ async fn lookup(
                 }
             }
             let missing = cands.len() < pages.len() + hollow_ids.len();
-            select(&mut cands, missing, owed_until, entry, arrived, now, claim)
+            let result = select(&mut cands, missing, owed_until, entry, arrived, now, claim);
+            // For the log: what the entry's own turn announced, as numbers only.
+            let heard = result.is_err().then(|| cands.iter().filter(|c| c.slot.entry == Some(entry)).filter_map(|c| c.slot.attempt.as_ref())
+                .map(|a| format!("announced={} unspent={} replayed={} replies={} last_ms={:?}", a.announced, a.announcements.iter().filter(|a| !a.spent).count(), a.replayed,
+                    a.earlier.len() + 1, a.announcements.back().map(|a| arrived.saturating_duration_since(a.at).as_millis()))).collect::<Vec<_>>().join(" | "));
+            (result, heard.unwrap_or_default())
         };
-        if result == Err(Refusal::NoEvidence) && now < until {
+        // Another turn may only be starting (`Gap`, `NoOwner`). A foreign announcement is final.
+        let unclear = match result {
+            Err(Refusal::NoEvidence) => true,
+            Err(Refusal::Foreign(_)) | Ok(_) => false,
+            Err(_) => overlap,
+        };
+        if unclear && now < until {
             tokio::select! {
                 _ = &mut woken => {}
                 _ = tokio::time::sleep_until(until.into()) => {}
@@ -686,6 +707,7 @@ async fn lookup(
             }
             Err(refusal) => {
                 log::add(format!("binding: refused {name} after {waited} ms ({refusal:?})"));
+                crate::gemini::hollow::append_hollow_log(&format!("call refused tool={name} waited_ms={waited} ({refusal:?}) {heard}"));
                 refused(refusal)
             }
         };
@@ -827,24 +849,34 @@ mod tests {
     #[test]
     fn a_confirmed_card_continues_on_a_new_reply_and_stream() {
         // The live sequence of 2026-12-03: read_file announced on the first reply's stream; after
-        // the edit_file card was allowed, a new reply's stream restarted at counter 2. The probe
-        // of 2026-12-12 showed what the restart carries: the earlier call's announcement again,
-        // at the same position and counter, then the new call's own.
+        // the edit_file card was allowed, a new reply's stream restarted at counter 2. The restart
+        // carries the earlier calls again, each with its result, at the same numbers (2026-12-12) or
+        // at others (2026-12-31, where the new call had the number of an earlier one).
         let at = Instant::now();
         let mut slots = slots(at);
         let feed = |slot: &mut Slot, seq: u64, c: &str, r: &str, entry: Option<usize>, counter: u8| {
             let frame = serde_json::json!([[seq, [fixture(c, r, entry, counter)]]]).to_string();
             Decoder::default().feed(frame.as_bytes(), |rec| slot.record(at, rec)).unwrap();
         };
+        let result = |slot: &mut Slot, seq: u64, r: &str, counter: u8| {
+            let frame = serde_json::json!([[seq, [channel::tests::result("abcd", r, 0, counter)]]]).to_string();
+            Decoder::default().feed(frame.as_bytes(), |rec| slot.record(at, rec)).unwrap();
+        };
         feed(&mut slots[0], 4, "abcd", "1111", None, 2);
-        feed(&mut slots[0], 5, "abcd", "1111", Some(0), 3);
+        // Two calls at once, and the result of one before the call of the other: that one still counts.
+        feed(&mut slots[0], 7, "abcd", "1111", Some(0), 5);
+        feed(&mut slots[0], 8, "abcd", "1111", Some(0), 6);
         assert_eq!(take(&mut slots, &[Page::MAIN], 0, at), Caller::Page(Page::MAIN), "first call");
-        feed(&mut slots[0], 10, "abcd", "1111", None, 8);
-        feed(&mut slots[0], 4, "abcd", "2222", None, 2);
-        feed(&mut slots[0], 5, "abcd", "2222", Some(0), 3);
-        assert_eq!(take(&mut slots, &[Page::MAIN], 0, at), Caller::Nobody, "the replayed announcement is no new call");
+        result(&mut slots[0], 9, "1111", 7);
+        assert_eq!(take(&mut slots, &[Page::MAIN], 0, at), Caller::Page(Page::MAIN), "second call");
+        result(&mut slots[0], 10, "1111", 8);
+        for (seq, counter) in [(3, 1), (5, 3)] {
+            feed(&mut slots[0], seq, "abcd", "2222", Some(0), counter);
+            result(&mut slots[0], seq + 1, "2222", counter + 1);
+        }
+        assert_eq!(take(&mut slots, &[Page::MAIN], 0, at), Caller::Nobody, "a call told again is no new call");
         feed(&mut slots[0], 7, "abcd", "2222", Some(0), 5);
-        assert_eq!(take(&mut slots, &[Page::MAIN], 0, at), Caller::Page(Page::MAIN), "call after the card");
+        assert_eq!(take(&mut slots, &[Page::MAIN], 0, at), Caller::Page(Page::MAIN), "the call after the card, at the number of the first one");
         assert!(slots[0].attempt.as_ref().unwrap().announcements.iter().all(|a| a.spent),
             "nothing is left unspent, so a Stop now owes nothing");
         feed(&mut slots[0], 11, "abcd", "1111", Some(0), 9);
@@ -1023,7 +1055,7 @@ mod tests {
         // Entry index 3 ("Progravity 4") is used by no other test, so the global owed state
         // is this test's alone.
         let start = Instant::now();
-        let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "cccc", reply, entry: Some(3) };
+        let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "cccc", reply, entry: Some(3), delivered: None };
         let finished = HollowCapture::open(7001, Some(3));
         finished.begin(start, None);
         finished.record(start, start, rec("5555"));
@@ -1059,7 +1091,7 @@ mod tests {
     #[tokio::test]
     async fn once_google_has_stopped_a_reply_its_entry_soon_takes_calls_again() {
         let _entries = crate::gemini::sim::SCENARIO.lock().await;
-        let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "eeee", reply, entry: Some(1) };
+        let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "eeee", reply, entry: Some(1), delivered: None };
         let rest = || (OWED.lock().unwrap()[1].map(|d| d.until), ENDED.lock().unwrap()[1].unwrap().rests);
         let soon = |until: Option<Instant>| until.is_some_and(|until| until <= Instant::now() + STOPPED_SETTLES);
         // Google's word comes after the turn ended here, and before.
@@ -1145,15 +1177,18 @@ mod tests {
         done.close(true);
         assert_eq!(rank_for_new_turn(&[2], Instant::now()), Ok(vec![2]), "a finished reply settles it at once");
 
-        // One call is one announcement, and the consent card's replay is no new one
-        // (live 2026-12-12): a Stop after the call owes nothing, but the page still rests.
-        let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "dddd", reply, entry: Some(2) };
+        // One call is one announcement, and one told again after a card, with its result, is no new one
+        // (live 2026-12-31): a Stop after the call owes nothing, but the page still rests.
+        let rec = |reply| channel::Record { position: (1, 0), counter: 1, conversation: "dddd", reply, entry: Some(2), delivered: None };
         let card = HollowCapture::open(7103, Some(2));
         let sent = Instant::now();
         card.begin(sent, None);
         card.record(sent, sent, rec("8888"));
         assert_eq!(caller_with_hollow(2, Instant::now(), Vec::new(), vec![7103]).await.caller, Caller::Hollow(7103));
+        let result = |reply| channel::Record { position: (2, 0), counter: 2, conversation: "dddd", reply, entry: None, delivered: Some(2) };
+        card.record(sent, Instant::now(), result("8888"));
         card.record(sent, Instant::now(), rec("9999"));
+        card.record(sent, Instant::now(), result("9999"));
         assert_eq!(
             caller_with_hollow(2, Instant::now(), Vec::new(), vec![7103]).await.caller,
             Caller::Nobody,
@@ -1182,12 +1217,12 @@ mod tests {
         page_cap.record(
             start,
             start,
-            channel::Record { position: (1, 0), counter: 1, conversation: "aaaa", reply: "1111", entry: Some(2) },
+            channel::Record { position: (1, 0), counter: 1, conversation: "aaaa", reply: "1111", entry: Some(2), delivered: None },
         );
         hollow_cap.record(
             start,
             start,
-            channel::Record { position: (1, 0), counter: 1, conversation: "bbbb", reply: "2222", entry: Some(1) },
+            channel::Record { position: (1, 0), counter: 1, conversation: "bbbb", reply: "2222", entry: Some(1), delivered: None },
         );
 
         assert_eq!(
@@ -1206,5 +1241,36 @@ mod tests {
 
         hollow_cap.close(true);
         page_cap.close();
+    }
+
+    #[tokio::test]
+    async fn a_call_waits_shortly_for_another_turn_and_long_for_its_own() {
+        let _entries = crate::gemini::sim::SCENARIO.lock().await;
+        let start = Instant::now();
+        let (own, other) = (HollowCapture::open(43, Some(1)), HollowCapture::open(44, Some(2)));
+        own.begin(start, None);
+        other.begin(start, None);
+        let says = |capture: &HollowCapture, n: u64, conversation, reply| {
+            capture.record(start, Instant::now(), channel::Record { position: (n, 0), counter: n, conversation, reply, entry: Some(1), delivered: None });
+        };
+        let call = || async { let at = Instant::now(); (caller_with_hollow(1, at, vec![], vec![43, 44]).await, at.elapsed()) };
+        let later = |ms| tokio::time::sleep(Duration::from_millis(ms));
+
+        says(&own, 1, "aaab", "1112");
+        let (found, waited) = call().await;
+        assert_eq!(found.caller, Caller::Hollow(43));
+        assert!(waited >= LATE && waited < LATE * 3, "{waited:?}");
+
+        // Its own announcement comes late: the call waits for it.
+        let ((found, waited), ()) = tokio::join!(call(), async { later(1_200).await; says(&own, 2, "aaab", "1112"); });
+        assert_eq!(found.caller, Caller::Hollow(43));
+        assert!(waited >= Duration::from_millis(1_150) && waited < LAG, "{waited:?}");
+
+        // The other turn's comes after the call: neither turn gets it.
+        says(&own, 3, "aaab", "1112");
+        let ((found, _), ()) = tokio::join!(call(), async { later(250).await; says(&other, 1, "bbbc", "2223"); });
+        assert_eq!(found.refusal, Some(Refusal::Foreign(Some(2))));
+        own.close(true);
+        other.close(true);
     }
 }

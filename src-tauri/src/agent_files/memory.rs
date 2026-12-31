@@ -27,16 +27,19 @@ pub(super) fn part(scope: Scope) -> &'static str {
     match scope { Scope::Global => "Global memory", Scope::Project => "Project memory" }
 }
 
-/// The last notes of a memory file, whole, as many as a new chat gets: new notes are added at the end.
-pub(super) fn newest(text: &str) -> &str {
+/// The last notes of a memory file, whole, as many as a new chat gets and `room` has: new notes are added at the end.
+pub(super) fn newest(text: &str, room: usize) -> &str {
+    let room = room.min(LIMIT);
     let mut from = text.len();
     let mut start = from;
     for line in text.split_inclusive('\n').rev().take(LINES) {
         from -= line.len();
-        if text.len() - from > LIMIT { break; }
+        if text.len() - from > room { break; }
         // The further lines of a note are indented.
         if from == 0 || !line.starts_with("  ") { start = from; }
     }
+    // One note that is longer than that: its end.
+    if start == text.len() { start = text.ceil_char_boundary(text.len().saturating_sub(room)); }
     &text[start..]
 }
 
@@ -50,7 +53,7 @@ pub fn memory_get(
     check_project(scope, project.as_deref())?;
     let home = Source::global()?;
     let file = file(scope, project.as_deref())?;
-    Ok(Editable::new(home.target(&file)?, home.read(&file, LIMIT, false)?))
+    Ok(Editable::new(home.target(&file)?, home.read(&file, FILE_LIMIT, false)?))
 }
 
 #[tauri::command]
@@ -68,7 +71,7 @@ pub fn memory_set(
 
 fn replace(home: &Source, path: &Path, text: &str, version: Option<&str>) -> Result<String, String> {
     let _guard = WRITES.lock().unwrap();
-    let now = version.map_or(Ok(None), |_| home.read(path, LIMIT, false))?;
+    let now = version.map_or(Ok(None), |_| home.read(path, FILE_LIMIT, false))?;
     save(&home.target(path)?, text, LIMIT, version, now)
 }
 
@@ -226,8 +229,10 @@ fn save_note(owner: &str, project: &str, args: &Value) -> Result<Value, String> 
     )?;
     crate::chat::noticed::wrote(owner, part(scope), &before, &saved);
     let mut result = json!({ "saved": true, "scope": scope, "bytes": saved.len(), "summary": "Memory saved" });
-    if newest(&saved).len() < saved.len() {
-        result["note"] = json!("This memory is longer than a new chat reads, so its oldest notes are left out there. Tell the user, who can shorten it in Settings.");
+    let cut = store::project(project).zip(crate::files::workspace_root(project, Some(owner)).ok())
+        .map_or_else(|| newest(&saved, LIMIT).len() < saved.len(), |(project, root)| context::cuts_memory(&root, &project, scope));
+    if cut {
+        result["note"] = json!("This memory is longer than what a new chat of this project has room for, so its oldest notes are left out there. Tell the user, who can shorten it in Settings.");
     }
     Ok(result)
 }
@@ -260,13 +265,13 @@ mod tests {
         );
         let full = "x\n".repeat(LIMIT / 2);
         atomic(&home.target(&rel).unwrap(), &full, LIMIT).unwrap();
-        assert_eq!(newest(&full).lines().count(), 200);
+        assert_eq!(newest(&full, LIMIT).lines().count(), 200);
         // A new note is read, and the first one shown is whole.
         let notes: String = (0..150).map(|n| format!("- note {n}\n  more\n")).collect();
-        assert_eq!(newest(&notes), &notes[notes.find("- note 50\n").unwrap()..]);
+        assert_eq!(newest(&notes, LIMIT), &notes[notes.find("- note 50\n").unwrap()..]);
         let notes = format!("{notes}- last\n");
-        assert_eq!(newest(&notes), &notes[notes.find("- note 51\n").unwrap()..]);
-        assert_eq!(newest("- one\n"), "- one\n");
+        assert_eq!(newest(&notes, LIMIT), &notes[notes.find("- note 51\n").unwrap()..]);
+        assert_eq!(newest("- one\n", LIMIT), "- one\n");
         assert!(append(&home, &rel, "overflow", "2026-12-05")
             .unwrap_err()
             .contains("full"));

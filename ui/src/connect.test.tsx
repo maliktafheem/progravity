@@ -27,6 +27,18 @@ describe('Settings, Connection', () => {
     return r;
   };
 
+  it('says when another computer has the account, and takes it back', async () => {
+    const { core } = await settings('?s=chat&elsewhere&allowance&nametaken');
+    expect(document.body.textContent).toContain('Another computer uses this Google account');
+    expect(document.body.textContent).toContain('about 84% of Cloudflare’s free daily allowance');
+    expect(document.body.textContent).toContain('it is not Progravity’s');
+    let asked = 0;
+    core('relay_link_again', () => { asked++; });
+    await click(button('Link again'));
+    expect(asked).toBe(1);
+    expect(document.body.textContent).toContain('links itself to Gemini again');
+  });
+
   it('sets up with one press, which says that it also turns the connection on', async () => {
     const copied: string[] = [];
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });

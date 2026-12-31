@@ -152,21 +152,34 @@ async fn click(engine: &Arc<Engine>, app: &AppHandle, v: &Value, (dx, dy): (f64,
 pub async fn signed_in(engine: &Arc<Engine>, app: &AppHandle) -> Result<(), Reason> {
     if !crate::accounts::needs_sign_in(app) {
         startup::work(app, Step::Engine, "Opening Gemini in the background", 5);
-        startup::begin_signin(app);
-        match gemini::hollow::sign_in_state(app).await {
-            Ok(gemini::hollow::SignInState::Ready) => {
+        let mut retry = startup::retries(app, Step::Engine);
+        let mut delay = 2;
+        let state = loop {
+            startup::begin_signin(app);
+            match gemini::hollow::sign_in_state(app).await {
+                Ok(state) => break state,
+                // No answer is no sign that the user has to sign in.
+                Err(e) => {
+                    log::add(format!("connect: hollow sign-in check failed ({e}); again in {delay} s"));
+                    startup::set(app, Step::Signin, Progress::Waiting);
+                    startup::fail(app, Step::Engine, Reason::NetworkUnavailable);
+                    status(app, "waiting for network");
+                    startup::pause(&mut retry, delay).await;
+                    delay = (delay * 2).min(60);
+                }
+            }
+        };
+        match state {
+            gemini::hollow::SignInState::Ready => {
                 startup::set(app, Step::Engine, Progress::Done);
                 startup::set(app, Step::Signin, Progress::Done);
                 return Ok(());
             }
-            Ok(gemini::hollow::SignInState::SetupNeeded) => {
+            gemini::hollow::SignInState::SetupNeeded => {
                 log::add("connect: signed in, but Gemini’s first-use steps are pending; opening its window".into());
             }
-            Ok(gemini::hollow::SignInState::SignedOut) => {
+            gemini::hollow::SignInState::SignedOut => {
                 log::add("connect: hollow sign-in check indicates sign-in is required; opening sign-in page".into());
-            }
-            Err(e) => {
-                log::add(format!("connect: hollow sign-in check failed ({e}); opening sign-in page"));
             }
         }
     }

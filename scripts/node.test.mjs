@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { link, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -480,9 +480,24 @@ const source = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 const smoke = () => source('./smoke.mjs').replace(/^import .*;$/gm, '');
 
 test('Rust totals exclude manual checks even when they share a module with normal tests', async () => {
-  const { testNames } = await import('./rust-tests.mjs');
+  const { failures, testNames, checkResult } = await import('./rust-tests.mjs');
+  assert.throws(() => checkResult([], ['chat::race']), /passed alone.*chat::race/);
+  assert.throws(() => checkResult(['chat::broken'], []), /chat::broken/);
+  checkResult([], []);
   const list = 'chat::normal: test\r\nchat::manual: test\r\n';
   assert.deepEqual(testNames(list, new Set(['chat::manual'])), ['chat::normal']);
+  assert.deepEqual(failures("thread 'chat::a' (12) panicked at src/x.rs:1:2:\r\ntimed out: one\r\nnote: more"), ['chat::a stopped at src/x.rs:1:2 timed out: one']);
+});
+
+test('the Rust runner removes fixtures left by a failing test process', async t => {
+  const { withTestTemp } = await import('./rust-tests.mjs');
+  let home;
+  await assert.rejects(withTestTemp(async env => {
+    home = await mkdtemp(join(env.TEMP, 'progravity-test-home-'));
+    assert.equal(env.TMPDIR, env.TMP);
+    throw new Error('worker failed');
+  }), /worker failed/);
+  assert.equal(existsSync(dirname(home)), false);
 });
 
 test('smoke counts a plan continuation without accepting an unrelated follow-up', () => {
@@ -553,6 +568,7 @@ test('hollow.js bootstrap decodes escaped WIZ tokens >1024 chars and keeps all s
     URLSearchParams,
     TextEncoder,
     TextDecoder,
+    AbortSignal,
     AbortController,
     btoa,
     atob,
@@ -584,7 +600,7 @@ test('hollow.js bootstraps again from a fresh /app when its page loaded signed o
     window: { WIZ_global_data: { d2zJAe: 'AIzaSyTestKey1234567890123456789012345', cfb2h: 'boq_test' } },
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
     document: { cookie: '' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout, clearTimeout,
     fetch: async url => {
       if (url !== '/app') throw new Error('unexpected fetch: ' + url);
@@ -606,7 +622,7 @@ test('a fresh hollow.js bootstrap replaces refused tokens and never returns to t
   const window = { WIZ_global_data: wiz('old') };
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window, document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, setTimeout,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortSignal, setTimeout,
     fetch: async () => ({ status: app.status, url: 'https://gemini.google.com/app', text: async () => `<script>${JSON.stringify(app.tokens)}</script>` }),
   });
   await step('bootstrap', {});
@@ -630,7 +646,7 @@ test('hollow.js bootstrap reports setupNeeded, as a boolean only, for an account
     window: {},
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
     document: { cookie },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout, clearTimeout,
     fetch: async u => {
       fetched.push(u);
@@ -683,6 +699,7 @@ test('hollow.js enforces narrow allowlists for batchexecute, delete_failed_chat,
     URLSearchParams,
     TextEncoder,
     TextDecoder,
+    AbortSignal,
     AbortController,
     btoa,
     atob,
@@ -706,7 +723,7 @@ test('hollow.js batchexecute returns nothing of a refused request but its status
   let status = 400;
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: { tokens: { SNlM0e: 'xsrf-old' }, streams: new Map() } }, document: { cookie: '' },
-    location: { origin: 'https://gemini.google.com' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, setTimeout,
+    location: { origin: 'https://gemini.google.com' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortSignal, setTimeout,
     fetch: async () => new Response(`)]}'\n[["er","xsrf-new-token"]]`, { status }),
   });
   for (status of [400, 403, 500]) assert.deepEqual({ ...await step('batchexecute', { rpcId: 'otAQ7b' }) }, { ok: false, status });
@@ -731,7 +748,7 @@ test('hollow.js fetch_video reads the turn, downloads a ready video in-page, and
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: { tokens: { SNlM0e: 'tok:1' }, streams: new Map(), reqId: 100000 } },
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
-    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout, clearTimeout,
     fetch: async (url, init) => {
       if (url.startsWith('https://gemini.google.com/_/BardChatUi/data/batchexecute')) {
         assert.ok(url.includes('rpcids=hNvQHb'));
@@ -796,7 +813,7 @@ test('hollow.js reads only the matching research plan and report and never retur
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: { tokens: { SNlM0e: 'token' }, streams: new Map(), reqId: 100000 } },
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
-    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout, clearTimeout,
     fetch: async () => ({ ok: true, status: 200, text: async () =>
       JSON.stringify([['wrb.fr', 'hNvQHb', fail ? null : JSON.stringify([turns]), null, null, [13, 'private error detail']]]) }),
   });
@@ -848,7 +865,7 @@ test('hollow.js list_chat_ids returns only chat ids, pinned and not, never title
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: { tokens: { SNlM0e: 'tok:1' }, streams: new Map(), reqId: 100000 } },
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
-    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout, clearTimeout,
     fetch: async (url, init) => {
       const rpc = new URL(url).searchParams.get('rpcids');
       const payload = JSON.parse(JSON.parse(new URLSearchParams(init.body).get('f.req'))[0][0][1]);
@@ -873,7 +890,7 @@ test('hollow.js notebook steps check arguments without exposing private names', 
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: { tokens: { SNlM0e: 'tok:1' }, streams: new Map(), reqId: 100000 } },
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
-    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    document: { cookie: '' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout, clearTimeout,
     fetch: async (url, init) => {
       const rpc = new URL(url).searchParams.get('rpcids');
       sent.push([rpc, JSON.parse(JSON.parse(new URLSearchParams(init.body).get('f.req'))[0][0][1])]);
@@ -959,6 +976,7 @@ test('hollow.js fetch_usage returns only parsed 5-hourly and weekly pools', asyn
     URLSearchParams,
     TextEncoder,
     TextDecoder,
+    AbortSignal,
     AbortController,
     btoa,
     atob,
@@ -1040,7 +1058,7 @@ test('hollow.js standalone BotGuard decodes Waa/Create challenge, passes JRb fla
     location: { origin: 'https://gemini.google.com', pathname: '/app' },
     document: doc,
     crypto: globalThis.crypto,
-    URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout, clearTimeout,
     fetch: async url => {
       assert.ok(url.includes('Waa/Create'));
       return { ok: true, status: 200, json: async () => [null, goodB64] };
@@ -1064,7 +1082,7 @@ test('hollow.js standalone BotGuard decodes Waa/Create challenge, passes JRb fla
       createElement: () => ({ remove() {} }),
     },
     crypto: globalThis.crypto,
-    URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout, clearTimeout,
     fetch: async () => ({ ok: true, status: 200, json: async () => [null, badB64] }),
   });
   const badBoot = await stepBad('bootstrap', {});
@@ -1091,7 +1109,7 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window,
     document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout: soon,
     fetch: async (url, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
@@ -1113,6 +1131,52 @@ test('hollow reconnects from the last complete sequence in a batch and drops par
   assert.equal(drained.reconnecting, false);
 });
 
+test('hollow keeps its patience with a busy Google apart from a lost network, and passes on a refused start', async () => {
+  const frame = items => { const body = JSON.stringify(items); return `${body.length}\n${body}`; };
+  let polls = 0;
+  let uplink = 200;
+  const window = { __pgHollow: { streams: new Map(), ...signedIn }, ...robotCheck };
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window, document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
+    setTimeout: soon,
+    fetch: async (url, opts) => {
+      if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
+      if (opts.method === 'POST') return { status: uplink };
+      if (++polls <= 9) throw new TypeError('temporary outage');
+      if (polls === 10) return { ok: false, status: 503 };
+      return new Response(frame([[1, ['close']]]));
+    },
+  });
+  const start = id => step('start_turn', { id, prompt: 'test', batchOfs01: true, managedReader: true });
+  assert.ok((await start('back')).ok);
+  await new Promise(resolve => setImmediate(resolve));
+  const drained = window.__pgHollow.drain('back');
+  assert.deepEqual([drained.error, polls], [null, 11]);
+  uplink = 401;
+  assert.equal((await start('refused')).status, 401, 'the core fetches fresh tokens for it');
+});
+
+test('hollow gives up a robot check that never answers, so the next message gets one', async () => {
+  let asked = 0;
+  const page = { tokens: { WAA: 1 }, streams: new Map() };
+  const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
+    window: { __pgHollow: page, WIZ_global_data: { d2zJAe: 'AIzaSyTestKey1234567890123456789012345', SNlM0e: 'xsrf' } },
+    location: { origin: 'https://gemini.google.com', pathname: '/app' }, document: { cookie: 'SAPISID=secret', querySelector: () => null },
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, clearTimeout,
+    // Every limit is over at once.
+    AbortSignal: { timeout: ms => { assert.ok(ms <= 60000); return AbortSignal.timeout(1); } },
+    fetch: (url, { signal }) => new Promise((_, reject) => {
+      assert.ok(url.includes('Waa/Create'));
+      asked++;
+      signal.addEventListener('abort', () => reject(signal.reason));
+    }),
+  });
+  assert.equal((await step('bootstrap', {})).bgStage, 'fetch_failed');
+  assert.equal((await step('bootstrap', {})).bgStage, 'fetch_failed');
+  assert.equal(asked, 2, 'the second does not wait on the first');
+});
+
 test('hollow strips WebChannel ["c", "<SID>"] handshake frames before crossing IPC', async () => {
   const streams = new Map();
   const frame = items => { const body = JSON.stringify(items); return `${body.length}\n${body}`; };
@@ -1122,7 +1186,7 @@ test('hollow strips WebChannel ["c", "<SID>"] handshake frames before crossing I
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window,
     document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout: soon,
     fetch: async (url, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => `["c","${secretSid}"]` };
@@ -1145,7 +1209,7 @@ test('hollow rejects malformed WebChannel frames without forwarding raw bytes ac
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window,
     document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout: soon,
     fetch: async (url, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
@@ -1167,7 +1231,7 @@ test('hollow reads a long reply to its end, through busy answers and more than 4
   const polls = [], handshakes = [], waits = [];
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: state, ...robotCheck }, document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout: (fn, ms) => { if (ms < 15000) waits.push(ms); soon(fn, ms); },
     fetch: async (url, opts) => {
       if (opts.body === 'count=0') {
@@ -1198,7 +1262,7 @@ test('hollow gives up a handshake that fails twice', async () => {
     let tries = 0;
     const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
       window: { __pgHollow: { streams: new Map(), ...signedIn }, ...robotCheck }, document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout: soon,
+      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout: soon,
       fetch: async () => { tries++; if (answer === 'throw') throw new TypeError('offline'); return { status: answer, headers: { get: () => null }, text: async () => '' }; },
     });
     if (answer === 'throw') await assert.rejects(step('start_turn', { id: 'a', prompt: 'test', batchOfs01: true }), /offline/);
@@ -1214,7 +1278,7 @@ test('hollow ends the stream on a frame over the core\'s 2 MiB limit instead of 
     const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
       window: { __pgHollow: { streams, ...signedIn }, ...robotCheck },
       document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
       setTimeout: soon,
       fetch: async (url, opts) => {
         if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
@@ -1239,7 +1303,7 @@ test('failed hollow starts release the downlink, successful starts keep it for d
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async () => '!mock' }) } },
     document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout: (fn, ms) => ms < 1000 ? setTimeout(fn, ms) : setTimeout(fn, ms).unref(),
     fetch: async (_, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' };
@@ -1273,7 +1337,7 @@ test('closing a hollow start before its prompt goes out stops the prompt and lea
     const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
       window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async () => { await at('token'); return '!mock'; } }) } },
       document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' },
-      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+      crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
       setTimeout: (fn, ms) => ms < 1000 ? setTimeout(fn, ms) : setTimeout(fn, ms).unref(),
       fetch: async (_, opts) => {
         if (opts.body === 'count=0') { await at('handshake'); return { status: 200, headers: { get: () => 'test' }, text: async () => '["c","test"]' }; }
@@ -1306,7 +1370,7 @@ test('hollow asks Google to read the tool lists without ever committing a prompt
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: state, default_BardChatUi: { stub: () => ({ snapshot: async q => { asked.push(q); return '!mock'; } }) } },
     document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob,
     setTimeout: (fn, ms) => ms < 1000 ? setTimeout(fn, ms) : setTimeout(fn, ms).unref(),
     fetch: async (_, opts) => {
       if (opts.body === 'count=0') return { status: 200, headers: { get: () => 'secret-gsid' }, text: async () => '["c","secret-sid"]' };
@@ -1332,7 +1396,7 @@ test('hollow stops one reply at Google by its ids and routing, and says only how
   let answer = [['wrb.fr', 'NkpXw', '[]', null, null, null, 'generic']];
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: { streams: new Map(), starts: new Map(), reqId: 1, tokens: { SNlM0e: 'secret', FdrFJe: 'sid' } } },
-    document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' }, URL, URLSearchParams, setTimeout,
+    document: { cookie: '' }, location: { origin: 'https://gemini.google.com', pathname: '/app' }, URL, URLSearchParams, AbortSignal, setTimeout,
     fetch: async (url, o) => { posts.push(new URLSearchParams(o.body).get('f.req')); return { ok: true, status: 200, text: async () => `)]}'\n\n12\n${JSON.stringify(answer)}\n` }; },
   });
   const args = { conversation: 'c_0123456789abcdef', reply: 'r_fedcba9876543210', routing: 'AbC-_=token' };
@@ -1381,7 +1445,7 @@ test('hollow.js errors leave the page only as allowlisted codes, never the text 
   const codeOf = (what, code) => {
     assert.ok(CODES.has(code), `${what}: ${code} is not an allowlisted code`);
   };
-  const base = { location: { origin: 'https://gemini.google.com', pathname: '/app' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, clearTimeout };
+  const base = { location: { origin: 'https://gemini.google.com', pathname: '/app' }, crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, clearTimeout };
   const page = (extra, fetch) => vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     ...base,
     setTimeout: (fn, ms) => ms < 1000 ? setTimeout(fn, ms) : setTimeout(fn, ms).unref(),
@@ -1464,7 +1528,7 @@ test('hollow.js sends an upload to Google part by part, in order, keeps no part,
   let granularity = '262144';
   const run = (fetch, st = state) => vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: st }, document: { cookie: 'SAPISID=secret' }, location: { origin: 'https://gemini.google.com' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, Blob, setTimeout, clearTimeout,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, Blob, setTimeout, clearTimeout,
     fetch,
   });
   const step = run(async (url, opts) => {
@@ -1578,7 +1642,7 @@ test('hollow.js sends an upload to Google part by part, in order, keeps no part,
   assert.equal(boot.stage, 'bootstrap_required');
   assert.equal(noTokens.uploads.size, 0);
 
-  // At most a few unfinished uploads are kept; the oldest goes first.
+  // At most a few unfinished uploads are kept; the oldest goes first. The core starts no more than these at once.
   for (const id of ['upload-p1', 'upload-p2', 'upload-p3', 'upload-p4', 'upload-p5']) await send(id, parts.slice(0, 1), 2, 4 * MiB + 1);
   assert.deepEqual([...state.uploads.keys()], ['upload-p2', 'upload-p3', 'upload-p4', 'upload-p5']);
 });
@@ -1606,7 +1670,7 @@ test('hollow.js sends the rest of a part again from where Google has it', async 
   const state = { tokens: { qKIAYe: 'push', Ylro7b: 'pctx' }, streams: new Map() };
   const step = vm.runInNewContext(source('../src-tauri/src/hollow.js'), {
     window: { __pgHollow: state }, document: { cookie: '' }, location: { origin: 'https://gemini.google.com' },
-    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, btoa, atob, setTimeout, fetch,
+    crypto: globalThis.crypto, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController, AbortSignal, btoa, atob, setTimeout, fetch,
   });
   const part = (id, index, resume) => step('upload_part', { uploadId: id, index, total: 3, size: file.length, resume,
     base64: file.subarray(index * PART, (index + 1) * PART).toString('base64'), ...(index ? {} : { filename: 'clip.mp4' }) });
@@ -1640,6 +1704,15 @@ test('hollow.js sends the rest of a part again from where Google has it', async 
   state.uploads.set('upload-hung', { total: 3, size: file.length, controller: new AbortController(), next: -1, touched: Date.now() });
   assert.ok((await part('upload-hung', 0, true)).ok);
   assert.deepEqual(commands, ['start', 'upload']);
+  state.uploads.clear();
+  // A part may run as long as a forgotten upload is kept, and still goes on. The forgotten one goes.
+  [faults, commands] = [[0, 0, 'drop'], []];
+  assert.ok((await part('upload-slow', 0)).ok);
+  assert.ok((await part('upload-slow', 1)).retry);
+  state.uploads.set('upload-left', { total: 3, size: file.length, controller: new AbortController(), next: 1, touched: 0 });
+  state.uploads.get('upload-slow').touched -= 121_000;
+  assert.ok((await part('upload-slow', 1, true)).ok);
+  assert.deepEqual([...state.uploads.keys()], ['upload-slow']);
   state.uploads.clear();
   // An upload Google no longer has open cannot go on.
   const lost = await upload('upload-lost', [0, 0, 'drop', 404]);
@@ -1983,13 +2056,10 @@ test('the README\'s build commands exist, and the installer one needs no updater
   assert.ok(named.includes('build:local') && named[0] === 'build:fast');
   // The updater key is only needed to sign updater files. Run through this system's shell as npm
   // does, so the quoting is checked on Windows too.
-  // The installer bundles progravity-cli.exe, so it is built first; the fast build has no part in that.
-  const cli = 'node scripts/build-cli.mjs && ';
-  for (const name of ['build', 'build:local']) assert.ok(scripts[name].startsWith(`${cli}tauri `), name);
-  assert.ok(!scripts['build:fast'].includes('build-cli'));
+  for (const name of ['build', 'build:local']) assert.ok(scripts[name].startsWith('tauri build '), name);
   const { execSync } = await import('node:child_process');
   const echo = `"${process.execPath}" -p "JSON.stringify(process.argv.slice(1))" --`;
-  const args = JSON.parse(execSync(scripts['build:local'].slice(cli.length).replace('tauri', echo), { encoding: 'utf8' }));
+  const args = JSON.parse(execSync(scripts['build:local'].replace('tauri', echo), { encoding: 'utf8' }));
   assert.deepEqual([args[0], args[1], JSON.parse(args[2])], ['build', '--config', { bundle: { createUpdaterArtifacts: false } }]);
 
   // The team's own tools, the default Cargo features, stay out of every build that is given out.
@@ -1997,6 +2067,73 @@ test('the README\'s build commands exist, and the installer one needs no updater
   for (const name of ['build', 'build:local', 'build:fast']) assert.match(scripts[name], / -- .*--no-default-features$/, name);
   const release = readFileSync(join(root, 'scripts/release.mjs'), 'utf8');
   assert.match(release, /build\.push\('--', '--no-default-features'\);\r?\n  execFileSync\(process\.execPath, build,/);
+});
+
+test('publishing needs successful CI on the build commit and exactly one bundled CLI', async () => {
+  const { checkCI, checkCli } = await import('./release.mjs');
+  const good = { head_sha: 'a', conclusion: 'success', event: 'push' };
+  checkCI([good], 'a');
+  const bad = { ...good, id: 7, conclusion: 'failure' };
+  const ran = () => [{ name: 'linux', steps: [{ conclusion: 'failure' }] }];
+  assert.throws(() => checkCI([bad], 'a', ran), /CI/);
+  assert.throws(() => checkCI([{ ...good, conclusion: null }], 'a', ran), /CI/);
+  assert.throws(() => checkCI([bad, { ...bad, id: 6 }], 'a', id => id === 7 ? [] : ran()), /CI/);
+  assert.match(checkCI([bad], 'a', () => [{ name: 'linux', steps: [] }]), /CI did not run/);
+  assert.match(checkCI([{ ...good, head_sha: 'b' }, { ...good, event: 'pull_request' }], 'a', ran), /CI did not run/);
+  const file = '  File /a "/oname=progravity-cli.exe" "C:\\release\\progravity-cli.exe"\r\n';
+  checkCli(file);
+  for (const text of ['', file + file, file.replace('release', 'assets')]) assert.throws(() => checkCli(text), /CLI/);
+});
+
+test('publish-public checks both identities and finds private content without echoing it', async t => {
+  const { checkIdentity, privateContent } = await import('./publish-public.mjs');
+  const { execFileSync } = await import('node:child_process');
+  const dir = await mkdtemp(join(tmpdir(), 'snapshot '));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  git('init', '-q');
+  git('config', 'user.name', 'Tester');
+  const privateMail = 'tester@' + 'private.dev';
+  git('config', 'user.email', privateMail);
+  assert.throws(() => checkIdentity(dir), e => e.message.includes('noreply') && !e.message.includes(privateMail));
+  git('config', 'user.email', 'tester@users.noreply.github.com');
+  checkIdentity(dir);
+  const key = 'ghp' + '_abcdefghijklm';
+  await writeFile(join(dir, 'source'), ['ok@example.com', key, privateMail, 'private phrase'].join('\n'));
+  git('add', 'source');
+  await writeFile(join(dir, 'source'), 'clean working copy');
+  assert.deepEqual(privateContent(dir, ['private phrase']), ['source:2', 'source:3', 'source:4']);
+});
+
+test('the documentation links, current release and named Rust tests match the checkout', async t => {
+  const root = join(import.meta.dirname, '..');
+  const read = path => readFileSync(resolve(root, path), 'utf8');
+  const { execFileSync } = await import('node:child_process');
+  const files = execFileSync('git', ['ls-files', '-z', '*.md', '*.rs'], { encoding: 'utf8', cwd: root }).split('\0').filter(Boolean);
+  const markdown = new Map(files.filter(f => f.endsWith('.md') && !f.startsWith('.claude/')).map(f => [resolve(root, f), read(f)]));
+  for (const [file, source] of markdown) {
+    const links = source.replace(/```[\s\S]*?```/g, '').matchAll(/\]\(([^#\s)]*)(?:#([^)]*))?\)/g);
+    for (const [, url, anchor] of links) {
+      if (/^\w+:/.test(url)) continue;
+      const target = url ? resolve(dirname(file), decodeURI(url)) : file;
+      assert.ok(existsSync(target), file + ' links to ' + url);
+      if (anchor && markdown.has(target)) {
+        const headings = markdown.get(target).split('\n').filter(line => /^#+ /.test(line));
+        assert.ok(headings.some(line => line.toLowerCase().replace(/[^\p{Letter}\p{Number} _-]/gu, '').trim().replaceAll(' ', '-') === decodeURI(anchor)),
+          file + ' links to ' + url + '#' + anchor);
+      }
+    }
+  }
+  const doc = name => markdown.get(resolve(root, 'docs', name + '.md'));
+  if (!doc('testing')) return t.diagnostic('Public snapshot has no internal test catalogue.');
+  const { version } = JSON.parse(read('package.json'));
+  for (const file of ['README', 'architecture', 'status']) {
+    assert.equal(doc(file).match(/\d+\.\d+\.\d+/)?.[0], version, file);
+  }
+  const functions = new Set(files.filter(f => f.endsWith('.rs')).flatMap(f => [...read(f).matchAll(/fn (\w+)\(/g)].map(m => m[1])));
+  for (const [, name] of doc('testing').matchAll(/`([a-z][a-z0-9]*(?:_[a-z0-9]+){3,})`/g)) {
+    assert.ok(functions.has(name), name);
+  }
 });
 
 test('publish-public refuses a different checkout, branch or local files before replacing anything', async () => {
@@ -2071,6 +2208,8 @@ test('the published files hold no private remark and name no private document', 
   const root = join(import.meta.dirname, '..');
   const paths = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(path => path && existsSync(join(root, path)));
   assert.deepEqual(privateRemarks(paths, path => readFileSync(join(root, path), 'utf8')), []);
+  const { privateContent } = await import('./publish-public.mjs');
+  assert.deepEqual(privateContent(root, []), []);
 });
 
 test('publish-public looks for this PC\'s user and home folder in every written form', async () => {
@@ -2110,7 +2249,7 @@ test('hollow steps and local bridge RPC contracts match across Rust, JS and CLI'
   assert.deepEqual(extraContracts(root), []);
   assert.deepEqual(
     hollowStepDifferences('run_step(app, "missing_step", json!({}))', "switch (step) { case 'ping': break; }"),
-    ['hollow step "missing_step" is called by hollow.rs, but hollow.js has no case for it'],
+    ['hollow step "missing_step" is called by the core, but hollow.js has no case for it'],
   );
   assert.deepEqual(
     bridgeMethodDifferences(['bridge.call("unknown_rpc", json!({}))'], 'match req.method.as_str() { "status" => {} }'),

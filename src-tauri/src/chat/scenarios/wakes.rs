@@ -68,7 +68,15 @@ impl Drop for Working {
 }
 
 pub(super) fn write_in(scene: &Scene, chat: Option<&str>, text: &str) -> Value {
-    send_or_queue(&scene.app, scene.turn(chat, text, Permission::FullAccess), vec![], false).unwrap()
+    send_or_queue(&scene.app, scene.turn(chat, text, Permission::FullAccess), vec![]).unwrap()
+}
+
+/// The whole queue is paused, with a message in it.
+fn pause_all(scene: &Scene) {
+    // The queue cannot send it before the pause.
+    let mut runs = RUN.lock().unwrap();
+    interaction::enqueue_send(&scene.app, scene.turn(None, "Later", Permission::Auto), vec![], &mut runs).unwrap();
+    store::pause_queue("The queue was stopped.").unwrap();
 }
 
 fn build(name: &'static str) -> (&'static str, Value) {
@@ -78,6 +86,92 @@ fn build(name: &'static str) -> (&'static str, Value) {
 fn said(m: &Message) -> Vec<&str> { m.wake.iter().map(|n| n.text.as_str()).collect() }
 /// How often a prompt brings the end of a command.
 fn ends(prompt: &str) -> usize { prompt.matches(" ended [command-").count() }
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_during_reconnect_ends_the_surviving_command() {
+    let w = Working::building(Permission::FullAccess).await;
+    crate::connected::sent_from(&w.id, "T3 Code", false);
+    wake::resume(&w.id, journal::Task::default());
+    assert!(crate::shell::running_for(&w.id));
+    stop_left_work(&w.id, None).unwrap();
+    crate::connected::sent_here(&w.id);
+    until("the surviving command stopped", || !crate::shell::running_for(&w.id)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_look_per_chat_and_stop_cancels_it() {
+    let look = |minutes| ("look_again", json!({"minutes":minutes,"reason":"check the build"}));
+    let w = Working::new(Permission::FullAccess, &[look(4), look(361), look(5), look(15)]).await;
+    for i in [0,1] { assert!(refusal(&w.sim.calls()[i].1).contains("5 to 360")); }
+    assert!(w.pending());
+    assert_eq!(wake::state(&w.id)["look"]["reason"], "check the build");
+    assert!(wake::state(&w.id)["look"]["at"].as_u64().unwrap() > store::now() + 800_000);
+    wake::stopped(&w.id);
+    assert!(!w.pending() && wake::state(&w.id)["look"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_input_closes_and_runtime_can_be_extended() {
+    let cmd = if cfg!(windows) { "[Console]::In.ReadToEnd()" } else { "cat" };
+    let w = Working::new(Permission::FullAccess, &[("exec_command", json!({"cmd":cmd,"background":true}))]).await;
+    let id = w.command()["id"].clone();
+    let title = entry_title(&w.scene, 0);
+    w.sim.push(calls_then(&title, &[("write_stdin", json!({"session_id":id,"expected_runtime_ms":100_000_000,"yield_ms":100}))], "Extended."));
+    w.write("Extend");
+    w.replied(4).await;
+    let summary = w.command();
+    assert_eq!(summary["expires_at"].as_u64().unwrap() - summary["started_at"].as_u64().unwrap(), 86_400_000);
+    w.sim.push(calls_then(&title, &[("write_stdin", json!({"session_id":id,"chars":"ok","close_input":true}))], "Done."));
+    w.write("Finish");
+    w.replied(6).await;
+    assert_eq!(w.result(2)["exit_code"], 0);
+    assert!(w.result(2)["output"].as_str().unwrap().contains("ok"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreground_command_outlives_its_reply_and_wakes_once() {
+    let w = Working::new(Permission::FullAccess, &[("exec_command", json!({
+        "cmd": until_told("go", "finished", 0), "yield_ms":100
+    }))]).await;
+    assert!(w.pending());
+    assert!(w.command()["expires_at"].as_u64().unwrap() >= store::now() + 3_500_000);
+    w.sim.push(answer(CONV, "Finished."));
+    w.tell("go");
+    w.replied(4).await;
+    assert_eq!(ends(&w.prompt(1)), 1);
+    w.quiet(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_crash_keeps_both_commands_and_reports_their_ends_once() {
+    let scene = Scene::new().await;
+    let _settings = crate::api::test_settings(|s| s.wake_chats = true);
+    let _runner = QueueRunner::start(&scene);
+    let mut d = Downlink::new();
+    let mut events = vec![d.chunk(&[frame().model(sim::MODEL)])];
+    for (i, name) in ["first", "second"].into_iter().enumerate() {
+        events.extend(tool_call(&mut d, &frame(), 0, &entry_title(&scene, 0), "exec_command",
+            json!({"cmd":until_told(name, name, 0),"background":i == 0,"yield_ms":100})));
+    }
+    events.push(Ev::Gate("crash"));
+    events.push(Ev::Fail(gemini::PAGE_FAILED.into()));
+    let sim = Sim::install(vec![Reply::Stream(events), answer(CONV, "Waiting."), answer(CONV, "First."), answer(CONV, "Second.")]);
+    let started = scene.start(None, "Build", Permission::FullAccess);
+    let id = started.chat.clone();
+    let turn = scene.spawn(started);
+    until("both commands started", || sim.waiting_at("crash")).await;
+    interrupt_page(Page::MAIN);
+    sim.open("crash");
+    turn.await.unwrap();
+    until("the reply resumed", || sim.sends().len() == 2 && idle()).await;
+    for (i, name) in ["first", "second"].into_iter().enumerate() {
+        std::fs::write(scene.root.join(name), "").unwrap();
+        until("the result arrived", || sim.sends().len() == i + 3 && idle()).await;
+        assert_eq!(ends(&sim.sends()[i + 2].prompt), 1);
+    }
+    assert!(!crate::shell::running_for(&id));
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_command_that_ends_after_the_reply_wakes_its_chat_once() {
@@ -229,19 +323,60 @@ async fn a_command_the_user_stopped_or_whose_wake_they_removed_wakes_nothing() {
     assert_eq!(ends(&w.prompt(2)), 2, "both go with the user's message: {}", w.prompt(2));
 }
 
+#[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn after_five_wakes_in_a_row_the_next_waits_for_continue() {
+#[ignore = "set PROGRAVITY_TEST_CLI to the freshly built CLI"]
+async fn runner_is_reattached_and_only_one_end_reaches_the_chat() {
+    let w = Working::building(Permission::FullAccess).await;
+    let id = w.command()["id"].clone();
+    // As when an installer closes the app.
+    crate::shell::shutdown_all();
+    crate::shell::reconnect_for_test(&w.id);
+    assert_eq!(w.command()["id"], id);
+    w.sim.push(answer(CONV, "Finished."));
+    w.tell("go");
+    let c = w.replied(4).await;
+    assert_eq!(ends(&w.prompt(1)), 1);
+    assert!(w.prompt(1).contains("Exit code 1.") && w.prompt(1).contains("2 tests failed"), "{}", w.prompt(1));
+    assert!(c.background.is_empty());
+    crate::shell::reconnect_for_test(&w.id);
+    w.quiet(2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_silent_checks_do_not_hold_the_command_result() {
+    let w = Working::building(Permission::FullAccess).await;
+    let session = w.command()["id"].clone();
+    let title = entry_title(&w.scene, 0);
+    w.sim.push(calls_then(&title, &[("write_stdin", json!({"session_id":session,"yield_ms":100}))], "Still going."));
+    w.write("Check it.");
+    w.replied(4).await;
+    for i in 1..=3 {
+        w.sim.push(calls_then(&title, &[("write_stdin", json!({"session_id":session,"yield_ms":100}))], "Waiting."));
+        crate::shell::remind_for_test(&w.id);
+        w.replied(4 + i * 2).await;
+    }
+    w.sim.push(answer(CONV, "Finished."));
+    w.tell("go");
+    until("the command result was decided", || w.held() == "row" || w.sim.sends().len() == 6).await;
+    assert_eq!(w.held(), Value::Null);
+    w.replied(12).await;
+    assert_eq!(ends(&w.prompt(5)), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_three_wakes_without_progress_the_next_waits_for_continue() {
     let w = Working::new(Permission::FullAccess, &[build("one"), build("two")]).await;
-    wake::count_for_test(&w.id, 4);
+    wake::count_for_test(&w.id, 2);
     w.sim.push(answer(CONV, "One failed."));
     w.tell("one");
     w.replied(4).await;
     w.tell("two");
     until("the next one is held", || w.held() == "row").await;
     w.quiet(2).await;
-    assert_eq!(wake::state(&w.id)["row"], 5);
+    assert_eq!(wake::state(&w.id)["row"], 3);
     assert!(waiting_chats().iter().any(|c| c.chat == w.id), "it waits for the user in the tray");
-    assert_eq!(store::chat(&w.id).unwrap().summary()["waiting"], true, "and in the sidebar");
+    assert_eq!(standing::all()[&w.id].is, standing::Is::You, "and in the sidebar");
     w.sim.push(answer(CONV, "Two failed."));
     wake::go_on(&w.id);
     w.replied(6).await;
@@ -249,7 +384,7 @@ async fn after_five_wakes_in_a_row_the_next_waits_for_continue() {
     assert!(!waiting_chats().iter().any(|c| c.chat == w.id));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn background_results_and_open_plans_use_the_limit_to_its_end_and_go_on_after_the_reset() {
     let w = Working::with(Permission::FullAccess, &[build("one")], true, true).await;
     let title = entry_title(&w.scene, 0);
@@ -262,13 +397,18 @@ async fn background_results_and_open_plans_use_the_limit_to_its_end_and_go_on_af
     until("the result and then the open plan went out", || w.sim.waiting_at("limit")).await;
     assert!(ends(&w.prompt(1)) == 1 && w.prompt(2).contains("your plan still has open steps"), "{}", w.prompt(2));
     // Now the limit is really reached.
-    let reset = store::now() + 2_000;
+    let reset = store::now() + 300_000;
     w.sim.set_usage(sim::usage(100, Some(reset)));
     w.sim.open("limit");
     until("the queue is held", || interaction::held_until() == Some(reset)).await;
     assert_eq!((w.held(), w.sim.sends().len()), (Value::Null, 3));
     w.sim.set_usage(sim::usage(3, None));
-    w.sim.push(answer(CONV, "Both are fixed."));
+    let plan = json!({ "plan": [{ "step": "Fix one", "status": "completed" }, { "step": "Fix two", "status": "completed" }] });
+    w.sim.push(calls_then(&title, &[("update_plan", plan)], "Both are fixed."));
+    tokio::time::pause();
+    w.sim.pause_wall_time();
+    tokio::time::advance(Duration::from_secs(301)).await;
+    tokio::time::resume();
     let chat = w.replied(8).await;
     assert!(chat.messages[6].time.unwrap() >= reset + 300 && w.prompt(3).contains("cut your last reply off"), "{}", w.prompt(3));
     w.quiet(4).await;
@@ -351,7 +491,7 @@ async fn a_restart_starts_nothing_and_tells_gemini_once_what_was_lost() {
     w.write("Go on");
     let chat = w.replied(4).await;
     let prompt = w.prompt(1);
-    assert_eq!(prompt.matches("did not finish because the app closed").count(), 1, "{prompt}");
+    assert_eq!(prompt.matches("no completion was recorded when the app closed").count(), 1, "{prompt}");
     assert_eq!(prompt.matches("ended before the app closed, exit code 1").count(), 1, "{prompt}");
     assert!(chat.background.is_empty());
     w.write("And now?");
@@ -478,7 +618,7 @@ impl Working {
 async fn close_lines_make_one_event_and_the_next_one_keeps_its_distance() {
     let w = Working::new(Permission::FullAccess, &[watched(json!({}))]).await;
     let told = w.result(0)["background"].as_str().unwrap().to_owned();
-    assert!(told.starts_with("It is watched for \"error\" for 10 min. End your reply now") && told.contains("the lines that match"), "{told}");
+    assert!(told.starts_with("It is watched for \"error\" until the command ends. End your reply now") && told.contains("the lines that match"), "{told}");
     let shown = w.command();
     assert!(shown["background"] == true && shown["watch"]["text"] == "\"error\"" && shown["watch"]["until"].as_u64().unwrap() > store::now() + 590_000, "{shown}");
     assert!(w.pending() && store::chat(&w.id).unwrap().background[0].what.ends_with("(watched for \"error\")"));
@@ -507,24 +647,22 @@ async fn close_lines_make_one_event_and_the_next_one_keeps_its_distance() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watch_ends_at_its_time_and_on_too_many_lines_while_the_command_goes_on() {
     let w = Working::new(Permission::FullAccess, &[watched(json!({ "keep_running": true, "watch_minutes": 5 }))]).await;
-    w.sim.push(answer(CONV, "Quiet so far."));
     crate::shell::expire_watches_for_test(&w.id);
-    let chat = w.replied(4).await;
-    assert_eq!(said(&chat.messages[2])[0].split(" ended ").nth(1), Some("after 5 min. No line matched \"error\"."));
-    assert!(w.prompt(1).contains("The command goes on. Set the watch again with write_stdin only if"), "{}", w.prompt(1));
+    until("the watch ended silently", || w.command()["watch"].is_null() && !w.pending()).await;
+    assert_eq!(w.sim.sends().len(), 1);
     assert!(w.command()["watch"].is_null() && w.command()["ended_at"].is_null() && !w.pending(), "a server that only stays up holds no goal");
-    assert!(!store::chat(&w.id).unwrap().background[0].what.contains("watched"));
+    until("the record says so", || !store::chat(&w.id).unwrap().background[0].what.contains("watched")).await;
 
     let id = w.command()["id"].clone();
     w.sim.push(calls_then(&entry_title(&w.scene, 0), &[("write_stdin", json!({ "session_id": id, "watch": "/^error \\d+$/" }))], "Watching."));
     w.write("Watch it again");
-    w.replied(6).await;
+    w.replied(4).await;
     assert!(w.result(1)["watch"].as_str().unwrap().starts_with("It is watched for /^error \\d+$/ for 10 min."), "{}", w.result(1));
     w.sim.push(answer(CONV, "That is every line."));
     w.log(&(0..300).map(|i| format!("error {i}\n")).collect::<String>());
-    let chat = w.replied(8).await;
-    assert!(said(&chat.messages[6])[0].ends_with(" ended because more than 200 lines matched /^error \\d+$/ within a minute."), "{:?}", said(&chat.messages[6]));
-    assert!(w.prompt(3).contains("error 19\n(181 more lines)"), "{}", w.prompt(3));
+    let chat = w.replied(6).await;
+    assert!(said(&chat.messages[4])[0].ends_with(" ended because more than 200 lines matched /^error \\d+$/ within a minute."), "{:?}", said(&chat.messages[4]));
+    assert!(w.prompt(2).contains("error 19\n(181 more lines)"), "{}", w.prompt(2));
     assert!(w.command()["watch"].is_null() && w.command()["ended_at"].is_null());
 }
 
@@ -625,8 +763,8 @@ async fn files_gemini_asked_to_see_do_not_count_as_the_users_word() {
     let w = Working::new(Permission::FullAccess, &[build("one"), build("two")]).await;
     attach::init(std::path::PathBuf::from(crate::test_dir::home()).join("sim-attachments"));
     std::fs::write(w.scene.root.join("shot.png"), [&b"\x89PNG\r\n\x1a\n"[..], &[0; 64]].concat()).unwrap();
-    wake::count_for_test(&w.id, 4);
-    // The fifth wake asks for a file with attach, which sends the next message by itself.
+    wake::count_for_test(&w.id, 2);
+    // The wake asks for a new file, which is progress, then sends the next message by itself.
     w.sim.push(calls_then(&entry_title(&w.scene, 0), &[("view_media", json!({ "path": "shot.png", "attach": true }))], "I need to see it."));
     w.sim.push(answer(CONV, "Seen."));
     w.tell("one");
@@ -635,7 +773,7 @@ async fn files_gemini_asked_to_see_do_not_count_as_the_users_word() {
     w.tell("two");
     until("the next one is held or goes", || w.held() == "row" || w.sim.sends().len() > 3).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!((w.sim.sends().len(), w.held()), (3, json!("row")), "five wakes in a row went out without a word of the user");
+    assert_eq!((w.sim.sends().len(), w.held()), (4, Value::Null));
 }
 
 /// ...nor move what Stop ends.
@@ -667,6 +805,7 @@ async fn a_result_that_met_the_limit_is_not_lost() {
     w.tell("go");
     let chat = w.replied(4).await;
     assert!(chat.messages[3].error.as_deref().unwrap().starts_with(USAGE_LIMIT));
+    reset_known().await;
     w.sim.set_usage(sim::usage(4, None));
     until("the hold is over", || !interaction::holding()).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -685,6 +824,7 @@ async fn a_result_that_met_the_limit_goes_along_after_the_reset() {
     w.tell("go");
     w.replied(4).await;
     w.sim.push(answer(CONV, "Two tests fail."));
+    reset_known().await;
     w.sim.set_usage(sim::usage(4, None));
     w.replied(6).await;
     let prompt = w.prompt(2);
@@ -738,6 +878,7 @@ async fn a_removed_worktree_does_not_leave_news_that_wakes_again_and_again() {
     let id = store::new_id();
     let root = scene._dir.path().join("worktrees").join(&scene.project).join(&id);
     std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join(".git"), "gitdir: fixture").unwrap();
     let root = root.canonicalize().unwrap();
     let path = root.to_str().unwrap().to_owned();
     store::create_worktree_chat(id.clone(), &scene.project, "Worktree", crate::accounts::DEFAULT,
@@ -816,11 +957,9 @@ async fn a_wake_goes_where_the_user_moves_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wake_behind_a_paused_queue_says_that_it_waits() {
     let w = Working::building(Permission::FullAccess).await;
-    w.sim.push(Reply::Stream(vec![Ev::Fail("the page dropped the stream".into())]));
-    let other = write_in(&w.scene, None, "Hello")["chat"].as_str().unwrap().to_owned();
-    until("the other message is unclear", || idle() && receipt::unresolved(&store::chat(&other).unwrap()).is_some()).await;
+    pause_all(&w.scene);
     w.tell("go");
-    w.quiet(2).await;
+    w.quiet(1).await;
     let state = wake::state(&w.id);
     assert_ne!(state["held"], Value::Null, "nothing goes on, and the window is not told: {state}");
 }
@@ -832,13 +971,29 @@ async fn continue_behind_a_paused_queue_still_says_that_it_waits() {
     wake::count_for_test(&w.id, 5);
     w.tell("go");
     until("it is held", || w.held() == "row").await;
-    w.sim.push(Reply::Stream(vec![Ev::Fail("the page dropped the stream".into())]));
-    let other = write_in(&w.scene, None, "Hello")["chat"].as_str().unwrap().to_owned();
-    until("the other message is unclear", || idle() && receipt::unresolved(&store::chat(&other).unwrap()).is_some()).await;
+    pause_all(&w.scene);
     wake::go_on(&w.id);
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(w.sim.sends().len(), 2, "nothing went out");
+    assert_eq!(w.sim.sends().len(), 1, "nothing went out");
     assert_ne!(w.held(), Value::Null, "Continue was pressed, nothing goes on, and the line is gone: {}", wake::state(&w.id));
+}
+
+/// A message that may have arrived or not holds its own chat, and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unclear_message_holds_only_its_own_chat() {
+    let w = Working::building(Permission::FullAccess).await;
+    w.sim.push(Reply::Stream(vec![Ev::Gate("lost"), Ev::Fail("the page dropped the stream".into())]));
+    let other = write_in(&w.scene, None, "Hello")["chat"].as_str().unwrap().to_owned();
+    until("the other message went out", || w.sim.sends().len() == 2).await;
+    write_in(&w.scene, Some(&other), "Are you there?");
+    w.sim.open("lost");
+    until("the other message is unclear", || idle() && receipt::unresolved(&store::chat(&other).unwrap()).is_some()).await;
+    assert_eq!(interaction::queue_snapshot()["unclear"], json!([other]));
+    w.sim.push(answer(CONV, "It failed."));
+    w.tell("go");
+    w.replied(4).await;
+    w.quiet(3).await;
+    assert_eq!((queued(&other).0, w.held()), (vec!["Are you there?".to_owned()], Value::Null));
 }
 
 /// "Fix failing checks" on a pull request: what failed there is news like a command's end, with the user's wish beside it.

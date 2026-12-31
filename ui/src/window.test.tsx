@@ -32,10 +32,11 @@ it('a chat without messages starts like a new chat, and moves on with its first 
   void store.selectChat('c5');
   await settle();
   // Not while it is still being read.
-  expect(document.querySelector('h1')).toBeNull();
+  const start = () => [...document.querySelectorAll('h1')].find(h => h.textContent === 'What should Gemini work on?');
+  expect(start()).toBeUndefined();
   answer();
   await settle();
-  expect(document.querySelector('h1')?.textContent).toBe('What should Gemini work on?');
+  expect(start()).toBeDefined();
   expect(document.querySelector('header')!.textContent).toContain('Fix the dark mode contrast');
   await type(document.querySelector<HTMLTextAreaElement>('#prompt')!, 'Start here');
   core('chat_get', () => ({ id: 'c5', messages }));
@@ -43,7 +44,7 @@ it('a chat without messages starts like a new chat, and moves on with its first 
   await click(button('Send'));
   await settle();
   expect(said).toMatchObject([{ chat: 'c5', text: 'Start here' }]);
-  expect(document.querySelector('h1')).toBeNull();
+  expect(start()).toBeUndefined();
   expect(document.querySelector('[data-live]')).not.toBeNull();
 });
 
@@ -125,18 +126,14 @@ it('a long list of chats draws the newest, the open one, and more on request', a
   expect([rows().length, new Set(rows()).size, more()]).toEqual([120, 120, null]);
 });
 
-it('a paused queue names the chat it waits for, and offers the way there', async () => {
+it('a paused queue offers Continue, and an unclear message holds only its own chat', async () => {
   const { store } = await open('?s=chat&upnext=paused');
   const line = () => [...document.querySelectorAll('span')].find(x => x.textContent?.startsWith('Paused.'))?.parentElement;
   expect(line()!.textContent).toContain('The app restarted.');
   expect(line()!.querySelector('button')!.textContent).toBe('Continue');
   const queue = store.useApp.getState().queue!;
-  store.useApp.setState({ queue: { ...queue, unclear: { chat: 'c2', title: 'Parser rewrite', project: 'p1' } } });
+  store.useApp.setState({ queue: { ...queue, paused: null, unclear: ['c2'] }, stands: { c2: { is: 'you', why: 'It is not clear whether your message reached Gemini' } } });
   await settle();
-  expect(line()!.textContent).toContain('It is not clear whether a message in "Parser rewrite" reached Gemini.');
-  await click(line()!.querySelector('button'));
-  await settle();
-  expect(store.useApp.getState().chat).toBe('c2');
-  // There, the card in the thread is the way on.
-  expect(line()?.querySelector('button') ?? null).toBeNull();
+  expect(line()).toBeUndefined();
+  expect(document.querySelector('nav [data-status="you"]')!.getAttribute('aria-label')).toBe('It is not clear whether your message reached Gemini');
 });

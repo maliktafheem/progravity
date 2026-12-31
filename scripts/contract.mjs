@@ -9,6 +9,7 @@ import { join } from 'node:path';
 const CORE_ONLY = new Map([
   ['attach_paste', 'takes raw bytes, so the bridge calls it by itself (`paste`)'],
   ['gemini_chats_delete_all', 'a developer tool with no button'],
+  ['chat-withdrawn', 'for the local bridge, which hears every event'],
 ]);
 
 /** Each character outside "text" with how many brackets are open after it. */
@@ -167,12 +168,12 @@ export function contract(root) {
 }
 
 /** Checks that every hollow engine step called from Rust has a matching case in hollow.js. */
-export function hollowStepDifferences(hollowRs, hollowJs) {
-  const called = new Set([...uncommented(hollowRs).matchAll(/run_step(?:_with_refresh)?\(\s*[^,]+,\s*"([a-z_]+)"/g)].map(m => m[1]));
+export function hollowStepDifferences(rust, hollowJs) {
+  const called = new Set([...uncommented(rust).matchAll(/run_step(?:_with_refresh)?\(\s*[^,]+,\s*"([a-z_]+)"/g)].map(m => m[1]));
   const handled = new Set([...uncommented(hollowJs).matchAll(/case\s+['"]([a-z_]+)['"]\s*:/g)].map(m => m[1]));
   const problems = [];
   for (const step of [...called].sort()) {
-    if (!handled.has(step)) problems.push(`hollow step "${step}" is called by hollow.rs, but hollow.js has no case for it`);
+    if (!handled.has(step)) problems.push(`hollow step "${step}" is called by the core, but hollow.js has no case for it`);
   }
   return problems;
 }
@@ -181,7 +182,7 @@ export function hollowStepDifferences(hollowRs, hollowJs) {
 export function bridgeMethodDifferences(cliSources, bridgeRs) {
   const called = new Set();
   for (const src of cliSources) {
-    for (const m of uncommented(src).matchAll(/(?:\.(?:call|send)|bridge_call)\(\s*"([a-z_]+)"/g)) called.add(m[1]);
+    for (const m of uncommented(src).matchAll(/(?<!\btx)(?:\.(?:call|send)|bridge_call)\(\s*"([a-z_]+)"/g)) called.add(m[1]);
   }
   const server = uncommented(bridgeRs);
   const handled = new Set([
@@ -204,7 +205,7 @@ export function extraContracts(root) {
   ];
   return [
     ...hollowStepDifferences(
-      readFileSync(join(src, 'gemini', 'hollow.rs'), 'utf8'),
+      read(src, name => name.endsWith('.rs')).join('\n'),
       readFileSync(join(src, 'hollow.js'), 'utf8'),
     ),
     ...bridgeMethodDifferences(cliSources, readFileSync(join(src, 'local_bridge.rs'), 'utf8')),

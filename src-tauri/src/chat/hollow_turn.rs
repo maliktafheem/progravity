@@ -155,7 +155,7 @@ pub(super) async fn turn_hollow(
     // Resolve model strictly from otAQ7b catalog (no silent fallbacks, no empty modelHexId).
     let mode_label = choice.and_then(|c| c["mode"].as_str());
     let level_label = choice.and_then(|c| c["level"].as_str());
-    let catalog = hollow::models(app).await.map_err(fail)?;
+    let catalog = or_stopped(turn_id, hollow::models(app)).await.map_err(fail)?;
     let (model_hex_id, model_mode, model_think) =
         crate::gemini::protocol::resolve_model_choice(&catalog, mode_label, level_label)
             .map_err(fail)?;
@@ -179,7 +179,10 @@ pub(super) async fn turn_hollow(
 
     // Resolve this slot's connected custom MCP app via cYRIkd.
     let entry_title = crate::server::title(app, page.entry());
-    let connector_pair = hollow::resolve_connector(app, &entry_title).await.map_err(fail)?;
+    let connector_pair = or_stopped(turn_id, hollow::resolve_connector(app, &entry_title)).await.map_err(fail)?;
+    if app.state::<crate::server::Shared>().lock().unwrap().other_connector(page.entry(), &connector_pair[0]) {
+        or_stopped(turn_id, hollow::check_connector(app, page.entry(), &connector_pair, (&model_hex_id, model_mode, model_think))).await.map_err(fail)?;
+    }
     journal.attempt.connector = Connector::Verified;
 
     // Upload attachments in-page via push.clients6.google.com/upload/.
@@ -218,7 +221,7 @@ pub(super) async fn turn_hollow(
                 // MB as the UI's `fileSize` writes them, so the line matches the file's chip.
                 let mb = |b: u64| { let v = b as f64 / 1048576.0; if v < 10.0 { format!("{v:.1}") } else { format!("{v:.0}") } };
                 let _ = app.emit("chat", json!({ "chat": chat, "turn": turn_id, "done": false, "blocks": [],
-                    "status": format!("Uploading {}: {} of {} MB", f.name, mb(sent), mb(size)) }));
+                    "wait": true, "status": format!("Uploading {}: {} of {} MB", f.name, mb(sent), mb(size)) }));
             };
             if hollow::upload_part_count(size) > 1 {
                 status(0);
@@ -242,10 +245,26 @@ pub(super) async fn turn_hollow(
     // The last thing before the message goes out, so that no upload or wait lets a list get old again. A reply that
     // was cut off before must not call tools into this one.
     let quiet = async { hollow::aborted(page.entry(), url.as_deref()).await; crate::binding::takes_calls(page.entry()).await };
+    // Sent while its entry is away, the message has no tools at Google, and Gemini answers that it has hit a limit
+    // (live 2026-12-30: the relay dropped while Google read the list). So it waits for the entry, and a list that
+    // Google could not read is asked for again.
+    let ready = async {
+        quiet.await;
+        for round in 1.. {
+            if !app.state::<crate::server::Shared>().lock().unwrap().connected(page.entry()) {
+                let _ = app.emit("chat", json!({ "chat": chat, "turn": turn_id, "done": false, "blocks": [],
+                    "wait": true, "status": format!("Waiting for {entry_title} to connect…") }));
+            }
+            wait_for_entry(app, page).await?;
+            let dropped = hollow::freshen_tools(app, (&model_hex_id, model_mode, model_think)).await?;
+            if !dropped.contains(&page.entry()) || round == 3 { break; }
+        }
+        wait_for_entry(app, page).await
+    };
     tokio::select! {
         biased;
         _ = wait_for_stop(turn_id) => return Err(fail(STOPPED.into())),
-        fresh = async { quiet.await; hollow::freshen_tools(app, (&model_hex_id, model_mode, model_think)).await } => fresh.map_err(fail)?,
+        ready = ready => ready.map_err(fail)?,
     }
     if let Some(prefix) = request_prefix {
         prompt_text = format!("({} {prefix} followed by a dash and a fresh number for each card.) {prompt_text}", crate::store::CARD_KEY_NOTE);
@@ -279,7 +298,10 @@ pub(super) async fn turn_hollow(
 
     #[cfg(harness)]
     if harness {
-        crate::harness::check_turn_usage(app, chat).await.map_err(fail)?;
+        if let Err(e) = crate::harness::check_turn_usage(app, chat).await {
+            journal.evidence(Evidence::NotSent);
+            return Err(fail(e));
+        }
     }
 
     let stream_id = hollow::next_stream_id();
@@ -288,17 +310,23 @@ pub(super) async fn turn_hollow(
     // sibling tool call can never observe stream_id without its capture slot (false Gap).
     let capture = HollowCapture::open(stream_id, Some(page.entry()));
     capture.begin(started, url.as_deref());
-    {
+    let first_try = {
         let mut g = RUN.lock().unwrap();
         let Some(r) = g[slot].as_mut().filter(|r| r.turn == turn_id && !r.stop) else {
+            drop(g);
             capture.close(true);
+            // Written down as on its way, but it never left.
+            journal.evidence(Evidence::NotSent);
             return Err(fail(STOPPED.into()));
         };
         r.sent = Some(started);
-        r.ever_sent = true;
         HOLLOW_PAGE_SLOT.lock().unwrap().insert(stream_id, page);
-    }
+        !std::mem::replace(&mut r.ever_sent, true)
+    };
+    tokio::spawn(async { tokio::time::sleep(SPARE_AFTER).await; crate::server::DEMAND.notify_one(); });
+    let soon = starts_soon(files.len(), full_prompt.len());
 
+    let connector_id = connector_pair[0].clone();
     let mut req = HollowTurnRequest {
         prompt: full_prompt.clone(),
         model_hex_id,
@@ -313,7 +341,8 @@ pub(super) async fn turn_hollow(
         temporary: false,
         attachments: hollow_attachments,
         timeout_secs: Some(240),
-        first_secs: starts_soon(files.len(), full_prompt.len()).then_some(FIRST_CONTENT_SECS),
+        first_secs: soon.then_some(FIRST_CONTENT_SECS),
+        quiet_secs: (soon && first_try).then_some(QUIET_SECS),
         // Normal follow-ups start a fresh response (prsid = ""); only consent-card hops set parent_response_id.
         parent_response_id: None,
         batch_ofs01: None,
@@ -332,6 +361,8 @@ pub(super) async fn turn_hollow(
     let mut best_reply_id: Option<String> = None;
     let mut best_model_name: Option<String> = None;
     let mut skills = false;
+    // What the user should know about their Google account's part in this reply.
+    let mut account_note: Option<String> = None;
     let mut best_token: Option<String> = None;
     let mut live_text = String::new();
     let mut live_blocks = json!([]);
@@ -363,7 +394,11 @@ pub(super) async fn turn_hollow(
         }
         final_turn_index = req.turn_index;
         let hop_stream_id = format!("h{}", hollow::next_stream_id());
-        thinking.over(); // after a card Gemini's new reply repeats its thoughts so far
+        thinking.over(); // after a card Gemini's new reply repeats its thoughts so far, but not what it said
+        if hop > 0 {
+            live_text.clear();
+            if let Some(r) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id) { r.trace.next_reply(); }
+        }
         let run_fut = hollow::run_stream(
             app,
             &hop_stream_id,
@@ -430,11 +465,11 @@ pub(super) async fn turn_hollow(
                         live_dirty = false;
                     }
                     // The text between steps goes in the fold as it streams, not only once the reply ends.
-                    let (segments, steps) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id).map_or((None, 0), |r| {
+                    let ((shown, segments), steps) = RUN.lock().unwrap()[slot].as_mut().filter(|r| r.turn == turn_id).map_or(((json!([]), None), 0), |r| {
                         if text_changed {
                             r.trace.set_live(&live_blocks);
                         }
-                        (r.trace.live(&live_blocks, 0), r.tools.len())
+                        (r.trace.live_text().unwrap_or((json!([]), None)), r.tools.len())
                     });
                     // Without new text Gemini thinks, also between two steps.
                     let writing = text_changed && live_blocks.as_array().is_some_and(|b| !b.is_empty());
@@ -460,7 +495,7 @@ pub(super) async fn turn_hollow(
                                 "chat": chat,
                                 "turn": turn_id,
                                 "done": false,
-                                "blocks": &live_blocks,
+                                "blocks": shown,
                                 "status": status,
                                 "segments": segments,
                                 "thought": thought,
@@ -571,9 +606,16 @@ pub(super) async fn turn_hollow(
                         // everything the same."). Allowed once, the call reaches that entry's server,
                         // which refuses it, runs nothing, and names this turn's connector
                         // (server.rs refusal_text), so Gemini calls again through it.
-                        hollow::append_hollow_log("card other_entry");
+                        // Any other app of the Google account has no such server: nobody here could check what
+                        // it does, so it gets a no, and the user reads why.
+                        let ours = crate::server::is_ours(app, &card.entry_title);
+                        hollow::append_hollow_log(if ours { "card other_entry" } else { "card foreign" });
+                        if !ours {
+                            account_note = Some(format!("Gemini wanted to use \u{201c}{}\u{201d}, another app connected to your Google account. Progravity said no, because it can only check its own tools.",
+                                card.entry_title.chars().take(80).collect::<String>()));
+                        }
                         cards_answered += 1;
-                        req.prompt = "Allow once".into();
+                        req.prompt = card_answer(ours, true, &card.options).into();
                         req.tool_mentions.clear();
                         req.attachments.clear();
                         req.conversation_id = Some(cid);
@@ -667,7 +709,10 @@ pub(super) async fn turn_hollow(
         }
         return Err((crate::gemini::blocks::markdown_to_blocks(&live_text), err));
     }
-    let mut res = last_res.ok_or_else(|| fail(if stopped_between { STOPPED } else { "Hollow turn produced no result." }.into()))?;
+    let Some(mut res) = last_res else {
+        journal.evidence(Evidence::NotSent);
+        return Err(fail(if stopped_between { STOPPED } else { "Hollow turn produced no result." }.into()));
+    };
     res.stopped |= stopped_between;
     // A previous card can have visible prose. It does not belong to this
     // reply and must not decide whether this hop's history can be checked.
@@ -705,6 +750,8 @@ pub(super) async fn turn_hollow(
     // As above: the chat's earlier conversation is no proof that this attempt arrived.
     let seen_conversation = best_conv_id.is_some() || res.conversation_id.is_some();
     let worked = tools_after_send();
+    // The app named in the message is the one that answers here.
+    if worked { app.state::<crate::server::Shared>().lock().unwrap().own_connector(page.entry(), &connector_id); }
     let has_delivery_proof = res.ok || !res.text.is_empty() || worked || seen_conversation;
     if res.uplink_sent {
         journal.attempt.conversation_path = (!conv_path.is_empty()).then_some(conv_path.clone());
@@ -750,8 +797,11 @@ pub(super) async fn turn_hollow(
         if let Some(got) = observed_model {
             if !got.to_lowercase().starts_with(&chosen_model_name.to_lowercase())
                 && !chosen_model_name.eq_ignore_ascii_case("Auto")
-                && !got.to_lowercase().contains("flash-lite")
             {
+                // Google's way of going on once the usage is used up.
+                if got.to_lowercase().contains("flash-lite") {
+                    account_note.get_or_insert(format!("Gemini answered this with {got}, not with {chosen_model_name}. It does that when the usage of an account is used up."));
+                }
                 // Only noted: one reply's model says nothing about the account's access (see
                 // `hollow::fetch_catalog`).
                 log::add(format!("chat: {chosen_model_name} chosen, Gemini answered with {got}"));
@@ -834,6 +884,9 @@ pub(super) async fn turn_hollow(
         if skills {
             if let Ok(reply) = c.reply(&msg) { reply.skills = true; }
         }
+        if let (Some(note), Ok(reply)) = (account_note, c.reply(&msg)) {
+            reply.account_note = Some(reply.account_note.take().map_or_else(|| note.clone(), |before| format!("{before} {note}")));
+        }
         if !web_turn.is_empty() {
             if let Ok(reply) = c.reply(&msg) {
                 reply.sources = web_turn.sources.clone();
@@ -852,9 +905,7 @@ pub(super) async fn turn_hollow(
 pub(super) fn keep_address(c: &mut store::Chat, path: &str, replace: bool) {
     if c.url.is_some() {
         if !replace || c.url.as_deref() == Some(path) { return; }
-        c.hollow_token = None;
-        c.hollow_reply_id = None;
-        c.hollow_turn_index = 0;
+        c.starts_over();
     }
     c.url = Some(path.into());
 }

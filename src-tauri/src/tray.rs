@@ -3,9 +3,10 @@ use tauri::{
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Webview, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
+use crate::chat::{standing::Is, StandingChat};
 
 pub fn allows(command: &str) -> bool {
-    matches!(command, "tray_action" | "tray_resize" | "tray_waiting")
+    matches!(command, "tray_action" | "tray_resize" | "tray_chats")
 }
 
 static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
@@ -44,12 +45,11 @@ fn quit(app: &AppHandle) {
     crate::quit::request(app);
 }
 
-fn tooltip(count: usize) -> String {
-    match count {
-        0 => "Progravity".into(),
-        1 => "Progravity: 1 chat waits for you".into(),
-        n => format!("Progravity: {n} chats wait for you"),
-    }
+fn tooltip(chats: &[StandingChat]) -> String {
+    let count = |is| chats.iter().filter(|c| c.standing.is == is).count();
+    let part = |n, one: &str, many: &str| match n { 0 => None, 1 => Some(format!("1 chat {one}")), n => Some(format!("{n} chats {many}")) };
+    let parts: Vec<_> = [part(count(Is::You), "waits for you", "wait for you"), part(count(Is::Failed), "failed", "failed"), part(count(Is::Works), "works", "work")].into_iter().flatten().collect();
+    if parts.is_empty() { "Progravity".into() } else { format!("Progravity: {}", parts.join(", ")) }
 }
 
 pub fn install(app: &AppHandle) -> tauri::Result<()> {
@@ -94,11 +94,12 @@ pub fn install(app: &AppHandle) -> tauri::Result<()> {
         }
         let mut previous = vec![];
         loop {
-            let waiting = crate::chat::waiting_chats();
-            if waiting != previous {
-                let _ = tray.set_tooltip(Some(tooltip(waiting.len())));
-                let _ = app.emit_to("tray", "tray-waiting-changed", ());
-                previous = waiting;
+            let chats = crate::chat::standing_chats();
+            if chats != previous {
+                let _ = tray.set_tooltip(Some(tooltip(&chats)));
+                let _ = app.emit_to("tray", "tray-chats-changed", ());
+                let _ = app.emit_to("main", "chat-stands", crate::chat::standing::all());
+                previous = chats;
             }
             CHANGED.notified().await;
         }
@@ -203,9 +204,9 @@ fn tray_window(webview: &Webview) -> Result<tauri::Window, String> {
 }
 
 #[tauri::command]
-pub fn tray_waiting(webview: Webview) -> Result<Vec<crate::chat::WaitingChat>, String> {
+pub fn tray_chats(webview: Webview) -> Result<Vec<StandingChat>, String> {
     tray_window(&webview)?;
-    Ok(crate::chat::waiting_chats())
+    Ok(crate::chat::standing_chats())
 }
 
 #[tauri::command]
@@ -217,8 +218,8 @@ pub fn tray_action(webview: Webview, action: String, chat: Option<String>) -> Re
             let _ = window.destroy();
         }
         "open-chat" => {
-            let chat = chat.filter(|id| crate::chat::waiting_chats().iter().any(|c| c.chat == *id))
-                .ok_or("That chat is no longer waiting.")?;
+            let chat = chat.filter(|id| crate::chat::standing_chats().iter().any(|c| c.chat == *id))
+                .ok_or("Nothing goes on in that chat any more.")?;
             crate::notifications::open_chat(webview.app_handle(), chat);
             let _ = window.destroy();
         }
@@ -248,7 +249,7 @@ pub fn tray_resize(webview: Webview, height: f64) -> Result<(), String> {
         let position = window.outer_position()?;
         let size = window.inner_size()?;
         let bottom = position.y + window.outer_size()?.height as i32;
-        let height = ((height.clamp(60.0, 400.0) * monitor.scale_factor()).round() as i32)
+        let height = ((height.clamp(60.0, 520.0) * monitor.scale_factor()).round() as i32)
             .min((bottom - area.position.y).max(1));
         window.set_size(tauri::PhysicalSize::new(size.width, height as u32))?;
         window.set_position(PhysicalPosition::new(position.x, bottom - height))
@@ -277,11 +278,14 @@ mod tests {
     fn tray_commands_and_waiting_tooltip() {
         assert!(super::allows("tray_action"));
         assert!(super::allows("tray_resize"));
-        assert!(super::allows("tray_waiting"));
+        assert!(super::allows("tray_chats"));
         assert!(!super::allows("project_add"));
         assert!(!super::allows("plugin:opener|open_url"));
-        assert_eq!(super::tooltip(0), "Progravity");
-        assert_eq!(super::tooltip(1), "Progravity: 1 chat waits for you");
-        assert_eq!(super::tooltip(3), "Progravity: 3 chats wait for you");
+        use super::{Is, StandingChat};
+        let chats = |all: &[Is]| all.iter().map(|&is| StandingChat { chat: String::new(), title: String::new(),
+            standing: crate::chat::standing::Standing { is, why: String::new(), until: None } }).collect::<Vec<_>>();
+        assert_eq!(super::tooltip(&[]), "Progravity");
+        assert_eq!(super::tooltip(&chats(&[Is::You, Is::Waits])), "Progravity: 1 chat waits for you");
+        assert_eq!(super::tooltip(&chats(&[Is::You, Is::You, Is::Failed, Is::Works])), "Progravity: 2 chats wait for you, 1 chat failed, 1 chat works");
     }
 }

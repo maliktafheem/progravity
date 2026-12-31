@@ -42,5 +42,14 @@ fn convert(ms: u64, local: bool) -> Option<u64> {
     u64::try_from(value).ok()?.checked_mul(1000)?.checked_add(ms % 1000)
 }
 
+/// A time as people here read it: "14:20", with the day when it is not today's.
+pub(crate) fn clock(ms: u64) -> Option<String> {
+    const DAY: u64 = 86_400_000;
+    let (at, now) = (to_local(ms)?, to_local(crate::store::now())?);
+    let time = format!("{:02}:{:02}", at % DAY / 3_600_000, at % 3_600_000 / 60_000);
+    // 1 January 1970 was a Thursday.
+    Some(if at / DAY == now / DAY { time } else { format!("{} {time}", ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][(at / DAY % 7) as usize]) })
+}
+
 pub(super) fn to_local(ms: u64) -> Option<u64> { convert(ms, true) }
 pub(super) fn to_utc(ms: u64) -> Option<u64> { convert(ms, false) }

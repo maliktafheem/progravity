@@ -116,9 +116,9 @@ fn app_commands_are_scoped_to_the_local_ui_surface() {
         assert!(!allows_app_command(label, "diagnostic_report", false));
         assert!(!allows_app_command(label, "diagnostic_report", true));
     }
-    assert!(allows_app_command("tray", "tray_waiting", true));
-    assert!(!allows_app_command("main", "tray_waiting", true));
-    assert!(!allows_app_command("tray", "tray_waiting", false));
+    assert!(allows_app_command("tray", "tray_chats", true));
+    assert!(!allows_app_command("main", "tray_chats", true));
+    assert!(!allows_app_command("tray", "tray_chats", false));
     for command in ["ask_state", "ask_send", "ask_open", "ask_resize", "ask_close"] {
         assert!(allows_app_command("ask", command, true) && !allows_app_command("ask", command, false));
         for label in ["main", "tray", "gemini", ""] { assert!(!allows_app_command(label, command, true), "{label} {command}"); }
@@ -147,7 +147,7 @@ fn main() {
         api::chat_get, api::chat_seen, chat::recall::chat_earlier, chat::aside::aside_ask, chat::aside::aside_list, chat::aside::aside_stop, chat::search::chat_find,
         api::chat_context,
         tools::checkpoints::chat_checkpoints, tools::checkpoints::chat_undo_edits, tools::checkpoints::checkpoints_clear,
-        tools::checkpoints::chat_rewind_preview, tools::checkpoints::chat_rewind,
+        git::restore::restore_reply_files, tools::checkpoints::chat_rewind_preview, tools::checkpoints::chat_rewind,
         tools::checkpoints::removed::chat_removed_list, tools::checkpoints::removed::chat_restore_removed,
         vision::preview::look_image,
         api::chat_delete,
@@ -159,9 +159,9 @@ fn main() {
         terminal::terminal_open, terminal::terminal_write, terminal::terminal_resize, terminal::terminal_clear, terminal::terminal_busy, terminal::terminal_close,
         actions::actions_list, actions::action_add, actions::action_edit,
         actions::action_delete, actions::action_revoke, actions::actions_suggest,
-        checks::checks_list, checks::check_get, checks::checks_running,
+        checks::checks_list, checks::check_get,
         api::project_add,
-        main_chat::project_main, main_chat::project_main_set, main_chat::project_goal, chat::autocheck::project_auto_check, chat::autocheck::chat_check_allow, chat::autocheck::chat_goal_check, chat::autocheck::goal_check_allow, type_errors::type_errors_state, type_errors::project_type_errors, agent_files::memory::memory_suggested,
+        main_chat::project_main, main_chat::project_main_set, main_chat::project_goal, chat::goal::goal_start, chat::goal::goal_change, chat::autocheck::project_auto_check, chat::autocheck::chat_check_allow, type_errors::type_errors_state, type_errors::project_type_errors, agent_files::memory::memory_suggested,
         api::project_context_folder_add,
         api::project_context_folder_remove,
         api::project_context_folder_write,
@@ -230,13 +230,13 @@ fn main() {
         chat::interaction::chat_step_decide,
         chat::interaction::chat_request_dismiss,
         chat::interaction::chat_queue, chat::interaction::chat_steer,
-        chat::interaction::chat_queue_edit, chat::wake::chat_wake_go, chat::chat_typing, chat::interaction::chat_queue_move, chat::interaction::chat_queue_join, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
+        chat::interaction::chat_queue_edit, chat::wake::chat_wake_go, chat::report::chat_report, chat::chat_typing, chat::interaction::chat_queue_move, chat::interaction::chat_queue_join, chat::interaction::chat_queue_resume, chat::interaction::chat_media_take, chat::interaction::queue_list,
         chat::models_get,
         attach::attach_pick, attach::attach_add, attach::attach_paste, attach::attach_read, attach::attach_remove,
         chrome::chrome_snap, chrome::context_menu_pick, chrome::spell_suggest, chrome::spell_add,
-        tray::tray_action, tray::tray_resize, tray::tray_waiting,
+        tray::tray_action, tray::tray_resize, tray::tray_chats,
         ask::ask_state, ask::ask_send, ask::ask_open, ask::ask_resize, ask::ask_close, ask::ask_shortcut_get, ask::ask_shortcut_set, quit::quit_answer,
-        relay::relay_setup, relay::relay_sign_in, relay::relay_sign_in_cancel, relay::relay_forget_token,
+        relay::relay_setup, relay::relay_sign_in, relay::relay_sign_in_cancel, relay::relay_forget_token, relay::relay_link_again,
         gemini::gemini_open,
         gemini::gemini_set_visible,
     ];
@@ -487,6 +487,7 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     let conn = server::load(data.join("connection.json"))
         .map_err(|e| ("Could not load connection.json", Reason::saved_state(&e)))?;
     store::load(data.join("chats.json")).map_err(|e| ("Could not load chats.json", Reason::saved_state(&e)))?;
+    connected::recall();
     schedules::load(data.join("schedules.json")).map_err(|e| ("Could not load schedules.json", Reason::saved_state(&e)))?;
     // Started by another app that uses it: the user sees nothing of it, once its first questions are answered.
     let hidden = (std::env::args().skip(1).any(|arg| arg == notifications::BACKGROUND) && api::settings().local_bridge_enabled && api::settings().privacy_accepted).then_some(false);
@@ -497,6 +498,17 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
     tray::install(app).map_err(|_| ("Could not start the Progravity tray", Reason::MainWindowFailed))?;
 
     app.manage(conn.clone());
+    #[cfg(windows)]
+    if let Err(e) = shell::resume(&data) { log::add(format!("Commands cannot go on without the app now ({e}).")); }
+    chat::journal::resume(chat::journal::path(&data));
+    // Windows starts the app again after a crash, a hang or its own restart. The installer does that after an update.
+    #[cfg(windows)]
+    if !cfg!(debug_assertions) {
+        use windows::Win32::System::Recovery::{RegisterApplicationRestart, RESTART_NO_PATCH};
+        if let Err(e) = unsafe { RegisterApplicationRestart(&windows::core::HSTRING::from(notifications::BACKGROUND), RESTART_NO_PATCH) } {
+            log::add(format!("Windows will not start the app again after a crash ({}).", e.code()));
+        }
+    }
     let (requests, changes) = tokio::sync::mpsc::channel(1);
     app.manage(accounts::Requests(requests));
     notifications::init(app, &data);
@@ -521,6 +533,8 @@ fn start_app(app: &AppHandle) -> Result<(), (&'static str, Reason)> {
         }
     });
     chat::init(app);
+    #[cfg(windows)]
+    if shell::commands_running() { shell::shutdown_reason(app); awake::look(app); }
     #[cfg(harness)]
     harness::init(app);
     schedules::init(app);
@@ -780,7 +794,10 @@ async fn serve_extra(app: AppHandle, conn: server::Shared, i: usize, slots: Rela
                 Ok(r) => r,
                 Err(reason) => {
                     report_connection_issue(&app, i, reason);
-                    conn.lock().unwrap().failed_extra(i, false);
+                    if reason == Reason::RelayNameTaken {
+                        conn.lock().unwrap().name_taken(i);
+                        let _ = tauri::Emitter::emit(&app, "relay-info", relay::current(&app));
+                    } else { conn.lock().unwrap().failed_extra(i, false); }
                     chat::interaction::wake_queue();
                     agents::wake();
                     return;
@@ -1254,6 +1271,8 @@ fn relay_problem(error: &str) -> Option<Reason> {
         relay::CONNECTING | relay::PUBLISHING => None,
         relay::SETUP_AGAIN => Some(Reason::RelayRefused),
         relay::OUTDATED => Some(Reason::RelayOutdated),
+        // Cloudflare is there, so another network does not help.
+        _ if relay::refused_by_cloudflare(error) => Some(Reason::RelayAllowance),
         _ => Some(Reason::RelayUnavailable),
     }
 }
@@ -1281,6 +1300,7 @@ fn startup_distinguishes_relay_setup_from_an_outage() {
     assert_eq!(relay_problem(relay::PUBLISHING), None);
     assert_eq!(relay_problem(relay::SETUP_AGAIN), Some(Reason::RelayRefused));
     assert_eq!(relay_problem(relay::OUTDATED), Some(Reason::RelayOutdated));
+    assert_eq!(relay_problem("the relay answered 429"), Some(Reason::RelayAllowance));
     assert_eq!(relay_problem("dns"), Some(Reason::RelayUnavailable), "a reconnect that failed");
 }
 

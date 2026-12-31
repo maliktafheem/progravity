@@ -222,7 +222,31 @@ export function snapshotCommit(repo, main, version) {
   return main.sha;
 }
 
+export function checkCI(runs, commit, jobs) {
+  // Push and manual runs always include Linux. A pull request can skip that job.
+  for (const run of runs) {
+    if (run.head_sha !== commit || !['push', 'workflow_dispatch'].includes(run.event)) continue;
+    if (run.conclusion === 'success') return;
+    if (!run.conclusion) throw new Error('CI is still pending for this release commit.');
+    // A runner allocation failure has no steps. Don't let it hide an earlier real failure.
+    if (jobs(run.id).some(job => job.steps?.length)) throw new Error('CI failed on this release commit.');
+  }
+  return 'CI did not run on this commit. Using the local release tests that preceded the build.';
+}
+
+export function checkCli(script) {
+  const files = script.split(/\r?\n/).filter(line => /^\s*File\s.*progravity-cli\.exe/i.test(line));
+  if (files.length !== 1 || !/[\\/]release[\\/]progravity-cli\.exe"\s*$/i.test(files[0])) {
+    throw new Error('The installer must include exactly one CLI from the release build.');
+  }
+}
+
 function publishRelease(root, git, version, createRelease) {
+  const commit = git('rev-parse', 'HEAD').trim();
+  const actions = `repos/${repository}-dev/actions`;
+  const runs = ghJson(root, `${actions}/workflows/tests.yml/runs?head_sha=${commit}`).workflow_runs;
+  const warning = checkCI(runs, commit, id => ghJson(root, `${actions}/runs/${id}/jobs`).jobs);
+  if (warning) console.warn(warning);
   // Large commit diffs can overflow the CLI buffer. Only the commit metadata is needed here.
   const sha = snapshotCommit(ghJson(root, `repos/${repository}`), ghJson(root, `repos/${repository}/commits/main?per_page=1`), version);
   checkSnapshotFiles(git, ghJson(root, `repos/${repository}/git/trees/${sha}?recursive=1`));
@@ -247,14 +271,12 @@ async function buildInstaller(root, tauriDir, signing, keyFile) {
   // The tests are debug builds: what only those have would otherwise be missed until after all of them.
   execFileSync('cargo', ['check', '--release', '--locked', '--no-default-features'], { cwd: tauriDir, stdio: 'inherit' });
   // Releases leave out the default features, the team's own tools: tested as developed and as shipped.
-  for (const features of [[], ['--no-default-features']]) await rustTests(tauriDir, features);
+  for (const features of [[], ['--no-default-features']]) await rustTests(tauriDir, features, '1..=20');
   execSync('npm test', { cwd: join(root, 'ui'), stdio: 'inherit' });
   execFileSync(process.execPath, ['--test', 'scripts/node.test.mjs', 'src-tauri/relay/worker.test.mjs'],
     { cwd: root, stdio: 'inherit' });
 
-  // Only the builds that bundle the CLI make it: a fast build would otherwise wait for a second LTO build.
-  execFileSync(process.execPath, [join(root, 'scripts', 'build-cli.mjs')], { cwd: root, stdio: 'inherit' });
-  const build = [join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), 'build', '--config', join(tauriDir, 'tauri.cli.conf.json')];
+  const build = [join(root, 'node_modules', '@tauri-apps', 'cli', 'tauri.js'), 'build'];
   if (signing) build.push('--config', JSON.stringify(signing.config));
   build.push('--', '--no-default-features');
   execFileSync(process.execPath, build, {
@@ -306,6 +328,7 @@ async function release(args) {
     await recordBuild(join(root, directory), installerName(version), commit);
   }
 
+  checkCli(await readFile(join(tauriDir, 'target/release/nsis/x64/installer.nsi'), 'utf8'));
   const installer = `${directory}/${installerName(version)}`;
   await writeManifest(join(root, directory), version, notesFile);
   const bridge = version === bridgeVersion;
@@ -324,7 +347,7 @@ async function release(args) {
     const files = [
       join(root, installer),
       join(tauriDir, 'target', 'release', 'progravity.exe'),
-      join(tauriDir, 'assets', 'progravity-cli.exe'),
+      join(tauriDir, 'target', 'release', 'progravity-cli.exe'),
     ];
     console.log(`Authenticode: ${checkAuthenticode(authenticode(root, files), signing.thumbprint)} files validly signed and timestamped.`);
   }

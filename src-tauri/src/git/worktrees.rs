@@ -212,6 +212,7 @@ fn change_command(root: &Path) -> Command {
         &format!("core.hooksPath={null}"),
         "-c",
         "submodule.recurse=false",
+        "-c", "core.longpaths=true",
     ]);
     command
 }
@@ -301,7 +302,7 @@ pub(crate) async fn attached(chat: &Chat) -> Result<Checkout, String> {
         &store::data_dir()?,
         &chat.project,
         &chat.id,
-        worktree,
+        worktree, false,
     )
     .await
 }
@@ -312,12 +313,13 @@ pub(super) async fn locate(
     project: &str,
     chat: &str,
     worktree: &ChatWorktree,
+    removing: bool,
 ) -> Result<Checkout, String> {
     let root = managed_worktree_root(data, project, chat, worktree)?;
     let (main, prefix) = project_prefix(project_dir).await?;
     let reference = branch_ref(&main, &worktree.branch).await?;
     object_id(&worktree.base)?;
-    if plain_dir(&root)? {
+    if plain_dir(&root)? && !(removing && forgotten(&main, &root).await?) {
         verify_linked(&main, &root).await?;
     }
     Ok(Checkout {
@@ -647,7 +649,7 @@ impl Checkout {
 
     pub(crate) async fn check_clean_for_delete(&self) -> Result<(), String> {
         self.check_unlocked().await?;
-        if plain_dir(&self.root)? {
+        if plain_dir(&self.root)? && !forgotten(&self.main, &self.root).await? {
             on_branch(&self.root, &self.reference).await?;
             self.check_local_changes(None).await?;
         }
@@ -768,6 +770,12 @@ async fn registration(main: &Path, root: &Path) -> Result<Option<bool>, String> 
     Ok(found)
 }
 
+// Git on Windows can drop the registration and .git even when a file was busy.
+async fn forgotten(main: &Path, root: &Path) -> Result<bool, String> {
+    Ok(matches!(fs::symlink_metadata(root.join(".git")), Err(e) if e.kind() == ErrorKind::NotFound)
+        && registration(main, root).await?.is_none())
+}
+
 pub(super) async fn remove_checkout(main: &Path, root: &Path, force: bool) -> Result<(), String> {
     crate::type_errors::let_go(root);
     let dest = crate::browse::display_path(root);
@@ -778,10 +786,17 @@ pub(super) async fn remove_checkout(main: &Path, root: &Path, force: bool) -> Re
             args.push("--force");
         }
         args.extend(["--", &dest]);
-        change(main, &args).await?;
-        if plain_dir(root)? {
-            fs::remove_dir(root)
-                .map_err(|e| format!("Git left files in the managed worktree folder: {e}"))?;
+        if let Err(error) = change(main, &args).await {
+            if !forgotten(main, root).await? { return Err(error); }
+        }
+        for attempt in 0..5 {
+            if !plain_dir(root)? { break; }
+            if !forgotten(main, root).await? { return Err("Git still owns this checkout.".into()); }
+            match super::copies::unlink(root).and_then(|_| fs::remove_dir_all(root)) {
+                Ok(()) => break,
+                Err(e) if attempt == 4 => return Err(format!("Close programs using {} and retry removal: {e}", root.display())),
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            }
         }
     }
     remove_empty_parent(root);

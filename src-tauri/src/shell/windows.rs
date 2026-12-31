@@ -7,28 +7,9 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 use windows::{core::{PCWSTR, PWSTR}, Win32::{
-    Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0},
-    System::{JobObjects::*, SystemInformation::GetSystemDirectoryW, Threading::*},
+    Foundation::{SetHandleInformation, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, WAIT_OBJECT_0},
+    System::{Diagnostics::ToolHelp::*, JobObjects::*, SystemInformation::GetSystemDirectoryW, Threading::*},
 }};
-
-#[cfg(harness)]
-pub(super) mod sandbox;
-/// Only Harness² runs commands in a container, so without it neither type has a value.
-#[cfg(not(harness))]
-mod sandbox {
-    use std::{io, path::Path};
-    use windows::Win32::System::Threading::LPPROC_THREAD_ATTRIBUTE_LIST;
-
-    pub(in crate::shell) enum Policy {}
-    impl Policy {
-        pub(super) fn check_program(&self, _: &Path) -> io::Result<()> { match *self {} }
-    }
-    pub(super) enum Environment {}
-    impl Environment {
-        pub(super) fn create(policy: &Policy) -> io::Result<Self> { match *policy {} }
-        pub(super) fn attach(&self, _: LPPROC_THREAD_ATTRIBUTE_LIST) -> io::Result<()> { match *self {} }
-    }
-}
 
 pub(super) struct Job(OwnedHandle, Option<sandbox::Environment>);
 
@@ -46,8 +27,31 @@ impl Job {
     }
 
     pub(super) fn stop(&self) -> io::Result<()> {
-        unsafe { TerminateJobObject(raw(&self.0), 1) }?;
-        Ok(())
+        let outside = self.outside();
+        let stopped = unsafe { TerminateJobObject(raw(&self.0), 1) };
+        for process in &outside { let _ = unsafe { TerminateProcess(raw(process), 1) }; }
+        Ok(stopped?)
+    }
+
+    /// What the job's processes started and Windows took out of the job: a program from the Microsoft Store (`pwsh`,
+    /// `python`) starts in a job of its own, so Stop left it running (live 2026-12-31). Its parent still names it.
+    // ponytail: one whose parent has ended is not found, and a crash of the app ends none of them.
+    fn outside(&self) -> Vec<OwnedHandle> {
+        let mut known: Vec<_> = self.ids().into_iter().flatten().filter_map(|pid| Some((pid, born(&open(pid)?)?))).collect();
+        let mut found = vec![];
+        let all = if known.is_empty() { vec![] } else { parents() };
+        let mut next = 0;
+        while let Some(&(parent, since)) = known.get(next) {
+            next += 1;
+            for &(pid, _) in all.iter().filter(|(_, of)| *of == parent) {
+                if known.iter().any(|(k, _)| *k == pid) { continue; }
+                // An older process only has the number of a parent that is gone.
+                let Some((process, at)) = open(pid).and_then(|p| { let at = born(&p)?; Some((p, at)) }).filter(|(_, at)| *at >= since) else { continue };
+                known.push((pid, at));
+                found.push(process);
+            }
+        }
+        found
     }
 
     /// A command runs while a process of its job runs, except the helpers Microsoft's linker
@@ -61,12 +65,14 @@ impl Job {
             QueryInformationJobObject(Some(raw(&self.0)), JobObjectBasicAccountingInformation,
                 (&raw mut info).cast(), size_of_val(&info) as u32, None)?;
         }
-        Ok(info.ActiveProcesses != 0 && !self.only_build_helpers())
+        Ok(info.ActiveProcesses != 0 && !self.ids().is_some_and(|ids| ids.iter().all(|pid| image_name(*pid).is_some_and(|name| {
+            ["vctip.exe", "mspdbsrv.exe", "conhost.exe"].iter().any(|helper| name.eq_ignore_ascii_case(helper))
+        }))))
     }
 
-    fn only_build_helpers(&self) -> bool {
+    fn ids(&self) -> Option<Vec<u32>> {
         // The list's two u32 counts take the first usize; a longer list fails and counts as running.
-        let mut list = [0usize; 64];
+        let mut list = [0usize; 512];
         let listed = unsafe {
             QueryInformationJobObject(Some(raw(&self.0)), JobObjectBasicProcessIdList,
                 list.as_mut_ptr().cast(), size_of_val(&list) as u32, None)
@@ -74,13 +80,50 @@ impl Job {
         let header = list.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
         let (assigned, shown) = unsafe { ((*header).NumberOfAssignedProcesses, (*header).NumberOfProcessIdsInList) };
         if listed.is_err() || shown == 0 || assigned != shown {
-            return false;
+            return None;
         }
         let ids = unsafe { std::slice::from_raw_parts((&raw const (*header).ProcessIdList).cast::<usize>(), shown as usize) };
-        ids.iter().all(|&pid| image_name(pid as u32).is_some_and(|name| {
-            ["vctip.exe", "mspdbsrv.exe", "conhost.exe"].iter().any(|helper| name.eq_ignore_ascii_case(helper))
-        }))
+        Some(ids.iter().map(|&pid| pid as u32).collect())
     }
+
+    /// Report a shell exit without guessing which remaining children can be killed.
+    pub(super) fn remaining(&self, root: &OwnedHandle, last: &mut tokio::time::Instant, output: bool) -> Option<String> {
+        let exit = wait_exit_timeout(root, 0).ok()?;
+        if output || exit.is_none() { *last = tokio::time::Instant::now(); }
+        let code = exit?;
+        if last.elapsed() < std::time::Duration::from_secs(5) { return None; }
+        let mut names: Vec<_> = self.ids()?.into_iter().filter_map(image_name).collect();
+        if names.is_empty() { return None; }
+        names.sort_unstable();
+        names.dedup();
+        names.truncate(6);
+        Some(format!("The shell exited with code {code}. Still running: {}.", names.join(", ")))
+    }
+}
+
+/// Every process with its parent.
+fn parents() -> Vec<(u32, u32)> {
+    let mut all = vec![];
+    let Ok(list) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else { return all };
+    let list = unsafe { own(list) };
+    let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+    let mut more = unsafe { Process32FirstW(raw(&list), &mut entry) };
+    while more.is_ok() {
+        all.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        more = unsafe { Process32NextW(raw(&list), &mut entry) };
+    }
+    all
+}
+
+fn open(pid: u32) -> Option<OwnedHandle> {
+    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, pid) }.ok().map(|p| unsafe { own(p) })
+}
+
+/// When the process started.
+fn born(process: &OwnedHandle) -> Option<u64> {
+    let [mut at, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe { GetProcessTimes(raw(process), &mut at, &mut ended, &mut kernel, &mut user) }.ok()?;
+    Some(u64::from(at.dwHighDateTime) << 32 | u64::from(at.dwLowDateTime))
 }
 
 /// The file name of a running process, if Windows lets the app read it.
@@ -450,6 +493,24 @@ fn a_child_starts_in_the_plain_form_of_a_verbatim_folder() {
     assert_eq!(text.trim(), crate::browse::display_path(&dir), "{text}");
 }
 
+/// Only on a computer that has PowerShell from the Microsoft Store.
+#[test]
+fn stop_also_ends_a_store_program() {
+    let paths = std::env::var_os("PATH").unwrap();
+    let Some(pwsh) = std::env::split_paths(&paths).map(|dir| dir.join("pwsh.exe")).find(|p| in_windows_apps(p) && p.symlink_metadata().is_ok()) else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let command = spawn(&format!("& '{}' -NoProfile -Command \"Start-Sleep 60\"", pwsh.display()), dir.path()).unwrap();
+    let start = std::time::Instant::now();
+    let outside = loop {
+        let outside = command.job.outside();
+        if !outside.is_empty() { break outside; }
+        assert!(start.elapsed().as_secs() < 30, "pwsh did not start outside the job");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    command.job.stop().unwrap();
+    for process in &outside { assert!(wait_exit_timeout(process, 5_000).unwrap().is_some(), "it still runs"); }
+}
+
 #[test]
 fn a_job_left_with_only_the_linker_s_telemetry_helper_has_ended() {
     let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
@@ -461,6 +522,7 @@ fn a_job_left_with_only_the_linker_s_telemetry_helper_has_ended() {
         let child = spawn_program(&helper, &["-n", "30", "127.0.0.1"], dir.path()).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(300));
         let active = child.job.active().unwrap();
+        assert!(child.job.ids().unwrap().into_iter().filter_map(image_name).any(|n| n.eq_ignore_ascii_case(name)));
         child.job.stop().unwrap();
         active
     };

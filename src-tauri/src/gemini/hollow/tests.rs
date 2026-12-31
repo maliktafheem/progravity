@@ -162,20 +162,66 @@ async fn google_reads_only_the_tool_lists_that_are_getting_old() {
     freshen_tools(&app, model).await.unwrap();
     assert_eq!(sim.warmed().len(), 1, "all are fresh now");
 
-    // Google leaves the request unread: the message goes out all the same.
+    // Google leaves an old list unread: it is asked once more, and then the message goes out all the same.
     ago(0, 301);
+    sim.leave_unread(2);
+    freshen_tools(&app, model).await.unwrap();
+    assert_eq!(sim.warmed()[1..], [[0], [0]]);
+    assert!(!tools_stale(&app), "and the next one does not ask again");
+
+    // Nobody knows when it was read: Google left it unread because it still has it.
+    state.lock().unwrap().saved.entry_mut(0).forget_reading();
     sim.leave_unread(1);
     freshen_tools(&app, model).await.unwrap();
-    assert_eq!(sim.warmed()[1..], [[0]]);
-    assert!(!tools_stale(&app), "and the next one does not ask again: Google still has the list");
+    assert_eq!(sim.warmed()[3..], [[0]]);
 
     // Kept with the account's entries, so a new start knows it, and a new link does not.
     let read = |state: &crate::server::Shared| serde_json::to_value(state.lock().unwrap().saved.entry(0)).unwrap()["tools_read"].is_u64();
     assert!(read(&state));
     state.lock().unwrap().save_link(0, None).unwrap();
     assert!(!read(&state));
-    assert_eq!(sim.closed().len(), 2, "no request stays open");
+    assert_eq!(sim.closed().len(), 4, "no request stays open");
     assert!(sim.sends().is_empty(), "none of them is a message");
+}
+
+// Live 2026-12-30: the spare entry came up while Google read the first one's list, and Google read its old list in the
+// middle of the message.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_connects_while_google_reads_is_read_too() {
+    let _scene = sim::SCENARIO.lock().await;
+    let app = sim::app();
+    let sim = Sim::install(vec![]);
+    let state = app.state::<crate::server::Shared>().inner().clone();
+    let _first = crate::server::test_relay(&state, 0);
+    (0..2).for_each(|i| state.lock().unwrap().read_tools_ago(i, Duration::from_secs(301)));
+    sim.leave_unread(1);
+    let connect = async { tokio::time::sleep(Duration::from_secs(2)).await; crate::server::test_relay(&state, 1) };
+    let (dropped, _spare) = tokio::join!(freshen_tools(&app, (sim::MODEL_HEX, 1, 1)), connect);
+    assert!(dropped.unwrap().is_empty());
+    assert_eq!(sim.warmed(), [vec![0], vec![0, 1]]);
+    assert!(!tools_stale(&app));
+}
+
+// Live 2026-12-30: the first entry's relay dropped while Google read its list, the message went out without tools,
+// and Gemini answered that it had hit a tool-call limit.
+#[tokio::test(start_paused = true)]
+async fn a_list_whose_entry_dropped_while_google_read_it_is_not_read() {
+    let _scene = sim::SCENARIO.lock().await;
+    let app = sim::app();
+    let sim = Sim::install(vec![]);
+    let state = app.state::<crate::server::Shared>().inner().clone();
+    let model = (sim::MODEL_HEX, 1, 1);
+    let relay = crate::server::test_relay(&state, 0);
+    state.lock().unwrap().read_tools_ago(0, Duration::from_secs(301));
+    sim.leave_unread(1);
+    let drop_it = async { tokio::time::sleep(Duration::from_secs(2)).await; drop(relay); };
+    let (dropped, ()) = tokio::join!(freshen_tools(&app, model), drop_it);
+    assert_eq!(dropped.unwrap(), [0], "it was away, so Google could not have read it");
+    let _relay = crate::server::test_relay(&state, 0);
+    assert!(tools_stale(&app), "nothing marks it fresh");
+    assert_eq!(freshen_tools(&app, model).await.unwrap(), Vec::<usize>::new());
+    assert_eq!(sim.warmed(), [[0], [0]], "back, it is asked for again and read");
+    assert!(!tools_stale(&app));
 }
 
 #[tokio::test]

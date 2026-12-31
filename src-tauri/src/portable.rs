@@ -196,7 +196,7 @@ pub struct Exported {
     notes: Vec<String>,
 }
 
-fn write_export(out: &mut impl Write, root: &Path, home: &Source, look: &Value, notes: &mut Vec<String>) -> Result<usize, String> {
+fn write_export(out: &mut impl Write, root: &Path, home: &Source, look: &Value, notes: &mut Vec<String>, chat_limit: u64) -> Result<usize, String> {
     let failed = |e: serde_json::Error| if e.is_io() { io::Error::from(e).kind().to_string() } else { "a chat could not be encoded".into() };
     let io = |e: io::Error| e.kind().to_string();
     let mut text = |what: &str, read: Result<Option<String>, String>| read.unwrap_or_else(|e| { notes.push(format!("{what} are not in the file: {e}")); None });
@@ -227,6 +227,10 @@ fn write_export(out: &mut impl Write, root: &Path, home: &Source, look: &Value, 
                 Err(_) => { if store::chat_exists(id) { missing.add(1, title); } return Ok(None) }
             };
             let (saved, gone) = saved_chat(root, chat)?;
+            if !fits(&saved, chat_limit) {
+                notes.push(format!("The chat “{}” was too large to export.", saved.chat.title));
+                return Ok(None);
+            }
             messages.add(gone, title);
             Ok(Some(saved))
         };
@@ -282,7 +286,7 @@ fn export_to(folder: &Path, home: &Source, look: &Value) -> Result<Exported, Str
         let file = File::create_new(&stage).map_err(|e| could_not(e.kind().to_string()))?;
         let mut out = BufWriter::with_capacity(1 << 20, file);
         let mut notes = vec![];
-        let chats = write_export(&mut out, &root, home, look, &mut notes).map_err(could_not)?;
+        let chats = write_export(&mut out, &root, home, look, &mut notes, LIMITS.chat).map_err(could_not)?;
         let file = out.into_inner().map_err(|e| could_not(e.error().kind().to_string()))?;
         file.sync_all().map_err(|e| could_not(e.kind().to_string()))?;
         let bytes = file.metadata().map_or(0, |m| m.len());
@@ -311,11 +315,34 @@ fn export_to(folder: &Path, home: &Source, look: &Value) -> Result<Exported, Str
 
 /// Counts what is read against a budget, as what it will weigh in memory: every value costs far more than
 /// its comma, so a small file of nothing but commas cannot fill the memory.
-struct Meter<R> { inner: R, left: std::rc::Rc<Cell<u64>>, empty: std::rc::Rc<Cell<bool>> }
+#[derive(Default)]
+struct Cost { quoted: bool, escaped: bool, bytes: u64 }
+
+impl Write for Cost {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        for &b in buf {
+            self.bytes += 1;
+            if self.escaped { self.escaped = false; }
+            else if self.quoted && b == b'\\' { self.escaped = true; }
+            else if b == b'"' { self.quoted = !self.quoted; }
+            else if !self.quoted && matches!(b, b',' | b'[' | b'{' | b':') { self.bytes += 63; }
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn fits(chat: &SavedChat, limit: u64) -> bool {
+    let mut cost = Cost::default();
+    serde_json::to_writer(&mut cost, chat).is_ok() && cost.bytes <= limit
+}
+
+struct Meter<R> { inner: R, left: std::rc::Rc<Cell<u64>>, empty: std::rc::Rc<Cell<bool>>, cost: Cost }
 impl<R: Read> Read for Meter<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
-        let cost = buf[..n].iter().map(|b| if matches!(b, b',' | b'[' | b'{' | b':') { 64 } else { 1 }).sum();
+        self.cost.write_all(&buf[..n])?;
+        let cost = std::mem::take(&mut self.cost.bytes);
         match self.left.get().checked_sub(cost) {
             Some(left) => { self.left.set(left); Ok(n) }
             None => { self.empty.set(true); Err(io::Error::other("too large")) }
@@ -327,7 +354,7 @@ impl<R: Read> Read for Meter<R> {
 /// is read, with its weight.
 struct Reader<'a> {
     chat: &'a mut dyn FnMut(Group, u64) -> Result<(), String>,
-    refill: &'a dyn Fn() -> u64,
+    refill: &'a dyn Fn(bool) -> u64,
     /// What went wrong, in the user's words.
     said: &'a RefCell<Option<String>>,
     /// The file said that it is an export.
@@ -360,7 +387,7 @@ impl<'de> Visitor<'de> for &mut Reader<'_> {
         self.known.set(true);
         let mut seen = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            (self.refill)();
+            (self.refill)(false);
             if !seen.insert(key.clone()) { return Err(self.refuse(DAMAGED)); }
             match key.as_str() {
                 "app" => rest.app = map.next_value()?,
@@ -389,9 +416,10 @@ impl<'de> Visitor<'de> for Chats<'_, '_> {
     fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str("a list of chats") }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         loop {
-            (self.0.refill)();
-            let Some(group) = seq.next_element::<Group>()? else { return Ok(()) };
-            let weight = (self.0.refill)();
+            (self.0.refill)(true);
+            let group = seq.next_element::<Group>()?;
+            let weight = (self.0.refill)(false);
+            let Some(group) = group else { return Ok(()) };
             (self.0.chat)(group, weight).map_err(|e| self.0.refuse(&e))?;
         }
     }
@@ -405,12 +433,18 @@ fn read(file: &File, limits: &Limits, mut chat: impl FnMut(Group, u64) -> Result
     file.rewind().map_err(|_| UNREADABLE)?;
     let (left, empty) = (std::rc::Rc::new(Cell::new(limits.chat)), std::rc::Rc::new(Cell::new(false)));
     let (said, known, budget) = (RefCell::new(None), Cell::new(false), left.clone());
-    let refill = || limits.chat - budget.replace(limits.chat);
+    let refill = |group: bool| {
+        let left = budget.replace(if group { limits.all } else { limits.chat });
+        if group { 0 } else { limits.all.saturating_sub(left) }
+    };
     let mut take = |group: Group, weight| {
+        if weight > limits.chat && std::iter::once(&group.main).chain(&group.subagents).any(|c| !fits(c, limits.chat)) {
+            return Err(CHAT_TOO_LARGE.into());
+        }
         let subagents = group.subagents.into_iter().map(clean).collect::<Result<_, _>>()?;
         chat(Group { main: clean(group.main)?, subagents, jobs: group.jobs }, weight)
     };
-    let meter = Meter { inner: BufReader::with_capacity(1 << 20, file.take(limits.file)), left, empty: empty.clone() };
+    let meter = Meter { cost: Cost::default(), inner: BufReader::with_capacity(1 << 20, file.take(limits.file)), left, empty: empty.clone() };
     let mut de = serde_json::Deserializer::from_reader(meter);
     let mut reader = Reader { chat: &mut take, refill: &refill, said: &said, known: &known };
     let rest = reader.deserialize(&mut de).and_then(|rest| de.end().map(|()| rest)).map_err(|e| {
@@ -959,6 +993,7 @@ mod tests {
         let limits = Limits { file: 20_000, chat: 5_000, all: 6_000 };
         let sized = |text: &str| check(&b.file(text), &limits).map(|_| ()).unwrap_err();
         check(&b.file(&good), &limits).unwrap();
+        check(&b.file(&edit(&|v| v["main"]["chat"]["messages"][0]["text"] = json!(",[:{".repeat(200)))), &limits).unwrap();
         assert_eq!(sized(&edit(&|v| v["main"]["chat"]["messages"][0]["text"] = json!("x".repeat(30_000)))), TOO_LARGE);
         assert_eq!(sized(&edit(&|v| v["main"]["chat"]["messages"][0]["text"] = json!("x".repeat(6_000)))), CHAT_TOO_LARGE);
         assert_eq!(sized(&edit(&|v| v["main"]["chat"]["messages"][0]["blocks"] = json!(vec![0; 200]))), CHAT_TOO_LARGE, "400 bytes that would be many values");
@@ -1059,6 +1094,18 @@ mod tests {
     }
 
     #[test]
+    fn a_heavy_chat_does_not_prevent_export_of_the_rest() {
+        let b = bench();
+        let id = chat(store::PLAIN,"heavy",None);
+        chat(store::PLAIN,"light",None);
+        store::update_chat(&id, |c| { c.messages[0].text = "x".repeat(20_000); Ok(()) }).unwrap();
+        let (mut bytes,mut notes) = (vec![],vec![]);
+        assert_eq!(write_export(&mut bytes,b.data.path(),&home(&b.folder),&json!({}),&mut notes,10_000).unwrap(),1);
+        assert!(notes.iter().any(|n| n.contains("heavy")));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["chats"][0]["main"]["chat"]["title"], "light");
+    }
+
+    #[test]
     fn an_export_says_which_chats_are_missing() {
         if !store::one_file_each() { return; } // chats.json has no file of one chat that could be damaged
         let b = bench();
@@ -1129,8 +1176,8 @@ mod tests {
 
     #[test]
     fn every_setting_is_classified_as_portable_or_excluded() {
-        const EXCLUDED: [&str; 15] = [
-            "hardwareAcceleration", "autoSwitchAccount", "trayNoteShown", "privacyAccepted",
+        const EXCLUDED: [&str; 16] = [
+            "hardwareAcceleration", "autoSwitchAccount", "awayAnswers", "trayNoteShown", "privacyAccepted",
             "connectionChosen", "permissionRules", "localBridgeEnabled", "localBridgeAllowFullAccess", "localBridgeAskHere",
             "harnessWindow", "harnessWeekly", "harnessModel", "harnessLevel",
             "askAnywhere", "askShortcut",

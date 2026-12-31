@@ -30,7 +30,7 @@ it('shows the older messages above the chat, page by page, down to its start', a
   await click(more());
   await settle();
   expect(more()).toBeNull();
-  expect(text().startsWith('The start of this chat')).toBe(true);
+  expect(text().startsWith('ConversationThe start of this chat')).toBe(true);
   expect(text().match(/Earlier question \d+/g)).toHaveLength(37);
   expect(document.activeElement?.textContent).toBe('The start of this chat');
 });

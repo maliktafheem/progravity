@@ -9,7 +9,7 @@ import { ago, changedFiles, chatDiff, commitWords, diffLines, documentKind, extr
 import { highlightLine } from './highlight';
 import { diffChecks } from './review';
 import {
-  addComment, gitCommit, gitCommitStop, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, loadGit, loadGitSuggest, openDiff, openFile,
+  projectWorks, addComment, gitCommit, gitCommitStop, gitPush, gitStageFile, gitStageHunk, gitUnstageFile, gitUnstageHunk, loadGit, loadGitSuggest, openDiff, openFile,
   removeComment, restoreRemoved, reviewChanges, setChangesOf, showDiff, useApp, type ChangesScope,
 } from './store';
 import { DocumentIcon } from './Looks';
@@ -412,7 +412,7 @@ function DiffBody({ d, item }: { d: NonNullable<ReturnType<typeof useApp.getStat
 
 /** Files Undo or going back deleted (Gemini had created them): their copies stay 30 days. */
 function Removed() {
-  const { removed, busy } = useApp(useShallow(s => ({ removed: s.removed, busy: !!s.running || s.sending })));
+  const { removed, busy } = useApp(useShallow(s => ({ removed: s.removed, busy: projectWorks(s) || s.sending })));
   const [restoring, setRestoring] = useState<string | null>(null);
   if (!removed.length) return null;
   const putBack = async (id: string) => { setRestoring(id); try { await restoreRemoved(id); } finally { setRestoring(null); } };

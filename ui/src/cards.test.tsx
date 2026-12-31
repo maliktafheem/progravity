@@ -547,3 +547,32 @@ it('offers one way on from a failed reply: Continue after its steps, Try again w
     r.unmount();
   }
 });
+
+it('says when the recommended choice counts without an answer, and Settings has the switch for it', async () => {
+  await open('?s=question');
+  expect(card().textContent).toContain('Gemini waits until you answer');
+  unmount!();
+  await open('?s=away');
+  expect(card().textContent).toContain('At 14:32 the recommended choice counts');
+  unmount!();
+  const { store, core } = await open('?s=settings&section=general');
+  const saved: { settings: { awayAnswers?: boolean } }[] = [];
+  core('settings_set', a => { saved.push(a as never); });
+  const toggle = document.querySelector('[aria-label="Answer for me when I am away"]')!;
+  expect(toggle.getAttribute('aria-checked')).toBe('false');
+  await click(toggle);
+  await settle();
+  expect(saved.at(-1)!.settings.awayAnswers).toBe(true);
+  expect(store.useApp.getState().core!.settings.awayAnswers).toBe(true);
+});
+
+it('says under a long task what it did', async () => {
+  const { store } = await open('?s=chat&report');
+  const report = () => document.querySelector('[data-report]');
+  expect(report()!.querySelector('h3')!.textContent).toBe('This took 7 h 40 min');
+  expect(report()!.querySelectorAll('li')).toHaveLength(8);
+  expect(report()!.querySelector('code')!.textContent).toBe('npm run lint -- --max-warnings 0');
+  // Not while the chat works.
+  await act(async () => { store.useApp.setState({ running: 'c1' }); });
+  expect(report()).toBeNull();
+});

@@ -26,7 +26,7 @@ impl Several {
     fn message(&self, chat: Option<&str>, text: &str, mode: Permission) -> String { self.message_in(&self.scene.project, chat, text, mode) }
     fn message_in(&self, project: &str, chat: Option<&str>, text: &str, mode: Permission) -> String {
         let turn = NewTurn { project: project.into(), ..self.scene.turn(chat, text, mode) };
-        send_or_queue(&self.scene.app, turn, vec![], false).unwrap()["chat"].as_str().unwrap().to_owned()
+        send_or_queue(&self.scene.app, turn, vec![]).unwrap()["chat"].as_str().unwrap().to_owned()
     }
     async fn at(&self, gate: &'static str) { until(gate, || self.sim.waiting_at(gate)).await; }
     fn read(&self, path: &str) -> String { std::fs::read_to_string(self.scene.root.join(path)).unwrap_or_else(|_| "(none)".into()) }
@@ -258,7 +258,7 @@ async fn a_stopped_stricter_reply_refuses_unattended_calls_without_a_card() {
         let now = Instant::now();
         let stopped = HollowCapture::open(7401, Some(1));
         stopped.begin(now, None);
-        stopped.record(now, now, Record { position: (1,0), counter: 1, conversation: "eeee", reply: "1111", entry: Some(1) });
+        stopped.record(now, now, Record { position: (1,0), counter: 1, conversation: "eeee", reply: "1111", entry: Some(1), delivered: None });
         stopped.close_in(false, old);
         binding::stopped(1);
         for mode in modes {

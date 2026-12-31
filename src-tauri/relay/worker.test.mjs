@@ -53,6 +53,7 @@ test('relay bounds streamed bodies and releases failed sends and disconnected up
   assert.equal(relay.waiting.size, 0);
   const pending = Array.from({ length: 8 }, () => relay.fetch(request(new ReadableStream())));
   assert.equal((await relay.fetch(request(''))).status, 503);
+  relay.bridge = 5;
   relay.drop(ws);
   for (const res of await Promise.all(pending)) assert.equal(res.status, 502);
   assert.equal((await worker.fetch(new Request('https://relay.test/unknown'), {})).status, 404);
@@ -219,6 +220,7 @@ test('strangers can neither stop accepted calls nor send the app a body', async 
   assert.deepEqual(real.map(r => r.status), Array(8).fill(200), 'every accepted call still goes through');
   assert.deepEqual((await Promise.all(stalled)).map(r => r.status), [408, 408, 503, 408, 408, 503], 'two bodies per address, four in all');
   assert.equal(relay.failures.get('203.0.113.3').count, 2, 'a body that never ends is a failed try');
+  relay.bridge = 5;
   relay.drop(ws);
   assert.deepEqual((await Promise.all(guesses)).map(r => r.status).sort(), [502, 502, 502, 502, 503, 503]);
   assert.equal(relay.waiting.size, 0);
@@ -252,30 +254,74 @@ test('an accepted credential outlasts the relay going to sleep, a refused one do
   assert.deepEqual(sent, [''], 'asked again, without the body');
 });
 
-test('replacing a live app socket drops its in-flight requests immediately', async () => {
-  const closed = [];
-  let ws = {
-    readyState: WebSocket.OPEN,
-    deserializeAttachment: () => ({ conn: 'old' }),
-    serializeAttachment() {},
-    send() {},
-    close(code, reason) { closed.push([code, reason]); },
+/** A relay whose app connects, breaks off and comes back. `Response` with status 101 exists only at Cloudflare. */
+async function connections() {
+  let sockets = [];
+  globalThis.WebSocketPair = function () {
+    const sent = [];
+    let attachment = null;
+    const server = { sent, readyState: WebSocket.OPEN, send: m => sent.push(JSON.parse(m)), serializeAttachment: a => { attachment = a; },
+      deserializeAttachment: () => attachment, close() { this.readyState = WebSocket.CLOSED; } };
+    return { 0: {}, 1: server };
   };
-  const relay = new Relay({
-    getWebSockets: () => [ws],
-    acceptWebSocket(next) { ws = next; },
-    setWebSocketAutoResponse() {},
-  }, { SECRET: 's', RELAY_VERSION: '6' });
-  const pending = relay.fetch(new Request('https://relay.test/authorize', { method: 'GET' }));
-  await new Promise(resolve => setTimeout(resolve, 5));
-  assert.equal(relay.waiting.size, 1);
-  // Replace connection directly via drop+close path (same as /connect replacement).
-  for (const old of relay.ctx.getWebSockets()) {
-    relay.drop(old);
-    old.close(1000, 'replaced');
-  }
-  const res = await pending;
-  assert.equal(res.status, 502);
+  const relay = new Relay({ getWebSockets: () => [...sockets], acceptWebSocket(ws) { sockets.push(ws); }, setWebSocketAutoResponse() {} }, { SECRET: 's', RELAY_VERSION: '7' });
+  globalThis.crypto.subtle.timingSafeEqual ??= (a, b) => Buffer.compare(a, b) === 0;
+  await accepted(relay, 'Bearer good');
+  const connect = async () => {
+    // Node's Response refuses 101: everything before it has happened then.
+    const refused = await relay.fetch(new Request('https://relay.test/connect', { headers: { upgrade: 'websocket', authorization: 'Bearer s' } })).catch(e => { assert.ok(e instanceof RangeError, String(e)); });
+    assert.equal(refused, undefined, String(refused?.status));
+    return sockets.at(-1);
+  };
+  const breaks = ws => { ws.readyState = WebSocket.CLOSED; sockets = sockets.filter(w => w !== ws); relay.webSocketClose(ws); };
+  const call = body => relay.fetch(new Request('https://relay.test/mcp', { method: 'POST', body, headers: { authorization: 'Bearer good' } }));
+  const settle = async (done = () => true) => { for (let i = 0; i < 200; i++) { await new Promise(resolve => setTimeout(resolve, 5)); if (done()) return; } };
+  const give = (ws, id, body) => relay.webSocketMessage(ws, JSON.stringify({ id, status: 200, body }));
+  return { relay, connect, breaks, call, settle, give };
+}
+
+test('a call outlives a short break: its answer comes over the next connection, and nothing is sent twice', async () => {
+  const { relay, connect, breaks, call, settle, give } = await connections();
+  const first = await connect();
+  const open = call('build');
+  await settle(() => first.sent.length === 1);
+  const { id } = first.sent[0];
+  breaks(first);
+  // One that comes in the break waits for the connection.
+  const late = call('test');
+  await settle(() => relay.returned.size === 1);
+  const second = await connect();
+  await settle(() => second.sent.length === 1);
+  assert.deepEqual(second.sent.map(m => m.body), ['test'], 'the call the app has is not sent again');
+  give(first, id, 'from the old connection');
+  give(second, id, 'built');
+  give(second, second.sent[0].id, 'tested');
+  assert.deepEqual([await (await open).text(), await (await late).text()], ['built', 'tested']);
   assert.equal(relay.waiting.size, 0);
-  assert.deepEqual(closed, [[1000, 'replaced']]);
+  // A new connection beside one that still looks alive does the same.
+  const kept = call('lint');
+  await settle(() => second.sent.length === 2);
+  const third = await connect();
+  relay.webSocketClose(second);
+  give(third, second.sent.at(-1).id, 'linted');
+  assert.equal(await (await kept).text(), 'linted');
+});
+
+test('a call ends when the app stays away, and at once when it said goodbye', async () => {
+  const { relay, connect, breaks, call, settle } = await connections();
+  relay.bridge = 30; relay.arrival = 20;
+  const first = await connect();
+  const open = call('build');
+  await settle(() => first.sent.length === 1);
+  breaks(first);
+  const late = call('test');
+  assert.deepEqual([(await open).status, (await late).status], [502, 503]);
+  relay.bridge = relay.arrival = 60000;
+  const second = await connect();
+  const last = call('build');
+  await settle(() => second.sent.length === 1);
+  relay.webSocketMessage(second, 'bye');
+  breaks(second);
+  assert.deepEqual([(await last).status, (await call('test')).status], [502, 503]);
+  assert.equal(relay.waiting.size, 0);
 });

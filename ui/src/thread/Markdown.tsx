@@ -6,7 +6,7 @@ import type { Block, CheckSummary, Inline, MathNode, Message, Token, ToolEvent, 
 import { highlightCode } from '../highlight';
 import { GeneratedImage } from '../Looks';
 import { checkView, filePath, mathStyle, withSuggestion, type Line } from '../logic';
-import { openFile, openLink, setDraft, showNotice, toggleWrap, useApp } from '../store';
+import { copyText, openFile, openLink, setDraft, showNotice, toggleWrap, useApp } from '../store';
 import { DiffText, IconButton, Link, StatusMark, Tip, cx } from '../ui';
 
 /** The reply's cited pages, for the citation marks in its text (numbered from 1). */
@@ -148,7 +148,7 @@ export function CheckIcon({ c, size = 14 }: { c: CheckSummary; size?: number }) 
 /** Copy, with a short check mark as confirmation. Accepts a lazy getter so markdown formatting runs only on click. */
 export function CopyAction({ text, label }: { text: string | (() => string); label: string }) {
   const [copied, setCopied] = useState(false);
-  const copy = () => navigator.clipboard.writeText(typeof text === 'function' ? text() : text).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
+  const copy = () => copyText(typeof text === 'function' ? text() : text).then(ok => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1200); } });
   return (
     <>
       <IconButton label={copied ? 'Copied' : label} onClick={() => void copy()}>{copied ? <Check size={14} /> : <Copy size={14} />}</IconButton>
@@ -162,7 +162,7 @@ function CodeBlock({ lang, s, tok }: { lang?: string; s: string; tok?: Token[] }
   const streaming = useContext(StreamingBlock);
   const [copied, setCopied] = useState(false);
   const hl = useMemo(() => (tok ? null : highlightCode(s, lang, !streaming)), [tok, s, lang, streaming]);
-  const copy = () => navigator.clipboard.writeText(s).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1200); });
+  const copy = () => copyText(s).then(ok => { if (ok) { setCopied(true); setTimeout(() => setCopied(false), 1200); } });
   return (
     <div className="overflow-hidden rounded-xl border border-line bg-code">
       <div className="flex h-8 items-center justify-between border-b border-line bg-fill/60 pr-1.5 pl-3 text-xs text-muted">

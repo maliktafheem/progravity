@@ -5,7 +5,7 @@
 //! files, folders, registry keys or WebView2 profiles. Test code is left out. Each count is
 //! listed in `SITES` with where those writes go, as reviewed. A new write call, or
 //! one that moved, fails the test until someone checks where it writes and updates `SITES`
-//! and the notes on the data folder. The installer hooks are checked too: they only remove things.
+//! and the notes on the data folder. Installation stages files in the install folder.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -56,12 +56,16 @@ const SITES: &[(&str, usize, &str)] = &[
     ("attach.rs", 9, "data: attachments/ (root set from data_dir in main.rs)"),
     ("browse.rs", 1, "user-chosen: the folder picker's New folder, a name the user typed in a folder the user picked"),
     ("bridge_windows.rs", 3, "data: bridge.token for progravity-cli (written by the app, read by the CLI)"),
+    ("bin/progravity-cli/runner.rs", 1, "data: ownership lock for a background job"),
+    ("shell/runners.rs", 4, "data: command runner directory, instance lock and per-job folders"),
     ("chat/bin.rs", 3, "data: bin/, the chats deleted in the last 30 days"),
+    ("chat/journal.rs", 1, "data: open-tasks.json, what goes on after a crash"),
     ("chat/recall.rs", 4, "data: history/recall/ (recall/ while the chats are in chats.json)"),
     ("crash.rs", 2, "data: last-crash.txt breadcrumb written on panic or unhandled exception"),
     ("gemini.rs", 1, "data: the Gemini page's WebView2 profile"),
     ("portable.rs", 1, "user-chosen: the export, in the folder the user picked"),
     ("gemini/hollow.rs", 3, "data: hollow.log and the hollow host's WebView2 profile"),
+    ("git/restore.rs", 3, "data: private snapshots in restore-points/"),
     ("git/copies.rs", 8, "data: copies/, a subagent's or concurrent chat's copy of a project; user-chosen: a temporary index and folder in the project's own .git while a copy is made or read, deleted at once"),
     ("git/run_snapshot.rs", 1, "data: harness run checkout"),
     ("git/worktrees.rs", 1, "data: worktrees/"),
@@ -72,8 +76,8 @@ const SITES: &[(&str, usize, &str)] = &[
     ("mcp_client.rs", 1, "temp: isolated empty working directory for projectless MCP servers so they never spawn in .progravity"),
     ("notifications.rs", 3, "data: notification-icon.png; HKCU: Software\\Classes\\progravity-chat and AppUserModelId"),
     ("server/dpapi.rs", 1, "data: .unix-key, per-install random key for non-Windows connection encryption"),
-    ("store.rs", 4, "data: chats/<id>, the folder of a chat without a project, its fork and one that comes back"),
-    ("store/files.rs", 7, "data: history/, a file per chat with its last good copy, the projects and the index; damaged ones set aside there"),
+    ("store.rs", 5, "data: running steps under history/chats/ and chats/<id>, the folder of a chat without a project, its fork and one that comes back"),
+    ("store/files.rs", 9, "data: newer-version backups in history/, a file per chat with its last good copy, the projects and the index; damaged ones set aside there"),
     ("store/moving.rs", 7, "data: history.moving/, which becomes history/; history/moved.json; history/recall/ and history/looks/ of the chats that came from chats.json; chats/<id> of a chat that is here twice after an older version"),
     ("store/persist.rs", 19, "data: chats.json (when the chats have no files of their own), settings and the other store files (write_atomic and its backup staging helpers)"),
     ("store/types.rs", 1, "data: store metadata helper"),
@@ -234,6 +238,9 @@ fn every_webview_profile_is_in_the_data_folder() {
 #[test]
 fn the_uninstaller_hooks_only_remove() {
     let hooks = include_str!("../installer-hooks.nsh");
+    let (install, hooks) = hooks.split_once("!macro NSIS_HOOK_PREUNINSTALL").unwrap();
+    assert!(install.contains("GetTempFileName $Stage \"$INSTDIR\""));
+    assert!(install.lines().all(|l| !l.contains("$PROFILE") && !l.contains("$APPDATA") && !l.contains("$LOCALAPPDATA")));
     for write in ["WriteReg", "CreateDirectory", "SetOutPath", "CopyFiles", "File ", "Exec", "CreateShortCut", "FileOpen"] {
         assert!(!hooks.lines().any(|l| l.trim_start().starts_with(write)), "installer-hooks.nsh adds something: {write}");
     }

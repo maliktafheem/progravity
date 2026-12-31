@@ -135,7 +135,7 @@ export class Safe extends Component<{ what: string; onClose?: () => void; childr
         onClose ? 'pop fixed bottom-6 left-1/2 z-50 -translate-x-1/2' : 'my-2')}>
         <span className="mr-auto">Could not show this {this.props.what}.</span>
         <button type="button" className={small} onClick={() => this.setState({ error: null })}>Try again</button>
-        <button type="button" className={small} onClick={() => void navigator.clipboard.writeText(error).then(() => this.setState({ copied: true }))}>
+        <button type="button" className={small} onClick={() => void navigator.clipboard.writeText(error).then(() => this.setState({ copied: true }), () => {})}>
           {copied ? 'Copied' : 'Copy details'}
         </button>
         {onClose && <button type="button" className={small} onClick={() => { onClose(); this.setState({ error: null }); }}>Close</button>}

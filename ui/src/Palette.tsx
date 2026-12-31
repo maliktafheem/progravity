@@ -8,8 +8,9 @@ import {
 } from 'lucide-react';
 import type { ChatSummary, FoundMessage } from './tauri';
 import { Excerpt, useSearch } from './Found';
-import { age, dayText, fileCount, filesText, orderedChats, PLAIN, rankPalette, waitingChats, type PaletteMatchable } from './logic';
+import { age, dayText, fileCount, filesText, orderedChats, PLAIN, rankPalette, type PaletteMatchable } from './logic';
 import {
+  needsYou,
   openAside, openMain, findFiles, openFile,
   addContextFolder, jumpToChat, jumpToNextWaiting, MAX_CONTEXT_FOLDERS, newChat, openDataFolder, openGoalSetup, openHandoffDialog, openFound, openHarnessStart, openRewindDialog, openSettings, openWorktreeCreate, openWorktreeHandoff, reviewChanges,
   setPalette, setTheme, showGemini, switchProject, toggleExpandedWork, toggleSidebar, toggleTerminal, useApp, workingChats,
@@ -65,7 +66,7 @@ function Items({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
   const [picked, setPicked] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const workIds = useApp(useShallow(workingChats));
-  const waitingIds = useApp(useShallow(s => waitingChats(s.chats, s.running, s.live, s.asks, s.others)));
+  const waitingIds = useApp(useShallow(needsYou));
 
   const items = useMemo<PaletteItem[]>(() => {
     const now = Date.now();

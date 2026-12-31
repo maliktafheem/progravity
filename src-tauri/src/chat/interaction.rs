@@ -45,9 +45,9 @@ struct Queued {
     mentions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<String>,
-    /// The app sends it by itself (a goal's next step), so it does not start beside the chat's subagents.
+    /// The app answered for the user, who was away.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    alone: bool,
+    away: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -80,15 +80,12 @@ impl Queued {
     fn new(text: String, kind: Kind, config: Config) -> Self {
         Self {
             id: store::new_id(), order: NEXT_ITEM.fetch_add(1, Ordering::Relaxed), text,
-            kind, config, confirmed_media: None, background: None, files: vec![], attachments: vec![], mentions: vec![], account: None, alone: false,
+            kind, config, confirmed_media: None, background: None, files: vec![], attachments: vec![], mentions: vec![], account: None, away: false,
         }
     }
 
-    /// It waits until no turn runs at all: a schedule's run, a bridge turn, a wake and a goal's next step do.
-    fn waits_for_all(&self) -> bool { self.alone || self.background.is_some() }
-
     /// The user wrote it, or answered with it.
-    fn is_users(&self) -> bool { !self.waits_for_all() && self.kind != Kind::Media }
+    fn is_users(&self) -> bool { self.background.is_none() && self.kind != Kind::Media && !self.away }
 
     fn wake(&self) -> Option<&[wake::News]> {
         match &self.background { Some(BackgroundOrigin::Wake(news)) => Some(news), _ => None }
@@ -123,7 +120,13 @@ pub(crate) struct Config {
     pub(crate) permission: Option<Permission>,
 }
 
+/// Why a queue waits after a start.
+pub(crate) const RESTARTED: &str = "The app restarted. Press Continue to send what waits.";
+
 impl Config {
+    /// In this mode at most, with the chat's own model.
+    pub(super) fn strict(permission: Permission) -> Self { Self { permission: Some(permission), ..Default::default() } }
+
     /// For work the app starts later by itself: as the chat is set now, and never in Full access, because what
     /// starts it brings text of other people.
     pub(crate) fn of(mode: Option<String>, level: Option<String>, permission: Option<Permission>) -> Self {
@@ -155,8 +158,23 @@ struct Request {
     config: Config,
     #[serde(default)]
     staged: Option<Decision>,
+    /// When the recommended choice counts without an answer. Never saved: after a restart the question waits.
+    #[serde(skip)]
+    away_at: Option<u64>,
     #[serde(flatten)]
     prompt: Prompt,
+}
+
+/// How long a question waits for the user before the recommended choice counts, if the user allows that in Settings.
+const AWAY_MS: u64 = if cfg!(test) { 300 } else { 10 * 60_000 };
+const RECOMMENDED: &str = "(recommended)";
+
+/// The recommended choice of each question. None when one of them has none, so only the user can answer.
+fn recommended(questions: &[Question]) -> Option<Vec<Answer>> {
+    questions.iter().map(|q| {
+        let i = q.options.iter().position(|o| o.label.trim_end().to_ascii_lowercase().ends_with(RECOMMENDED))?;
+        Some(Answer { options: vec![i], other: None })
+    }).collect()
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -269,7 +287,7 @@ impl Input {
     /// Only a message the user wrote may take output waiting in the composer.
     pub(crate) fn takes_shell_output(&self, queued: Option<&str>) -> bool {
         queued.is_none_or(|id| self.queue.iter().any(|item| item.id == id && item.background.is_none()
-            && !item.alone && matches!(item.kind, Kind::Message | Kind::Steer)))
+            && matches!(item.kind, Kind::Message | Kind::Steer)))
     }
 
     pub fn has_pending(&self) -> bool {
@@ -302,6 +320,11 @@ impl Input {
 
     pub fn has_queue(&self) -> bool { !self.queue.is_empty() || !self.steering.is_empty() }
 
+    /// Messages of the user wait here. One of another app waits only while that app is there.
+    pub(super) fn waits_here(&self) -> bool {
+        !self.steering.is_empty() || self.queue.iter().any(|q| !matches!(q.background, Some(BackgroundOrigin::Bridge | BackgroundOrigin::Wake(_))))
+    }
+
     /// The wake waiting in the queue: what it says and how it goes.
     pub(super) fn waiting_wake(&self) -> Option<(&[wake::News], &Config)> {
         self.queue.iter().find_map(|q| Some((q.wake()?, &q.config)))
@@ -309,16 +332,17 @@ impl Input {
 
     /// Something of the user's waits here, or a schedule's run, a bridge turn or a goal's step: the next message
     /// that goes out takes the news along.
-    pub(super) fn has_other_work(&self) -> bool { self.queue.iter().any(|q| q.wake().is_none()) || !self.steering.is_empty() }
+    pub(crate) fn has_other_work(&self) -> bool { self.queue.iter().any(|q| q.wake().is_none()) || !self.steering.is_empty() }
 
     /// Put `wake` in the queue, in the place of the one that waits there; None takes it out.
-    pub(super) fn set_wake(&mut self, wake: Option<(Vec<wake::News>, Config, String)>) {
+    pub(super) fn set_wake(&mut self, wake: Option<(Vec<wake::News>, Config, String, bool)>) {
         let at = self.queue.iter().position(|q| q.wake().is_some());
-        let Some((news, config, account)) = wake else {
+        let Some((news, config, account, seen)) = wake else {
             if let Some(i) = at { self.queue.remove(i); }
             return self.clear_empty_pause();
         };
-        let mut item = Queued::new(wake::message(&news), Kind::Message, config);
+        let mut item = Queued::new(wake::message(&news, seen), Kind::Message, config);
+        item.attachments = news.iter().flat_map(|n| n.files.clone()).collect();
         item.background = Some(BackgroundOrigin::Wake(news));
         item.account = Some(account);
         match at {
@@ -336,6 +360,7 @@ impl Input {
     pub(crate) fn shown(&self) -> Value {
         let mut input = json!(self);
         input["queue"] = json!(self.queue);
+        if let Some(at) = self.request.as_ref().and_then(|r| r.away_at) { input["request"]["away_at"] = json!(at); }
         expose_step(&mut input);
         input
     }
@@ -418,7 +443,7 @@ impl Input {
 
     pub fn interrupt(&mut self) {
         if self.has_pending() {
-            self.finish(Some("The app restarted. Press Continue to send what waits."));
+            self.finish(Some(RESTARTED));
         }
     }
 
@@ -449,9 +474,10 @@ impl Input {
             Prompt::Question { .. } | Prompt::Agents { .. } => String::new(),
             Prompt::Step { step, folder } => format!("Manual step request:\n{}\n\n", json!({ "step": step, "folder": folder })),
         };
-        let text = format!("{context}My response to your request:\n{}", decision.result);
+        let text = format!("{context}{ANSWERS}\n{}", decision.result);
         if send_while_paused { self.ready_answer = Some(request.id.clone()); }
         let mut item = Queued::new(text, Kind::Answer, config);
+        item.away = decision.result["away"] == true;
         item.id = request.id;
         self.queue.insert(i, item);
     }
@@ -670,6 +696,10 @@ pub(super) fn prepare_card(r: &mut Run, tool: &str, card: &Value) -> Result<Opti
         reply: r.msg.clone(),
         config: Config::from(&*r),
         staged: None,
+        away_at: match &prompt {
+            Prompt::Question { questions } if crate::api::settings().away_answers && recommended(questions).is_some() => Some(store::now() + AWAY_MS),
+            _ => None,
+        },
         prompt: prompt.clone(),
     };
     update(&r.chat, |c| {
@@ -713,7 +743,7 @@ pub(crate) fn offer_agents(turn: u64, agents: Vec<agents::proposal::Planned>) ->
     let r = runs.iter_mut().flatten().find(|r| r.turn == turn && !r.stop).ok_or(STOPPED)?;
     if r.gate.is_some() { return Err("Another question of this reply waits for the user. Propose the subagents after it.".into()); }
     let id = store::new_id();
-    let request = Request { id: id.clone(), reply: r.msg.clone(), config: Config::from(&*r), staged: None, prompt: Prompt::Agents { agents } };
+    let request = Request { id: id.clone(), reply: r.msg.clone(), config: Config::from(&*r), staged: None, away_at: None, prompt: Prompt::Agents { agents } };
     update(&r.chat, |c| {
         if c.input.request.as_ref().is_some_and(|p| p.staged.is_some()) { return Err("The user's last answer is still on its way. Propose the subagents after it.".into()); }
         // A list or question from before gives way, as for a new card.
@@ -866,6 +896,31 @@ pub(crate) fn answer_question(chat: &str, request_id: &str, answers: Vec<Answer>
     resolve(&mut runs, chat, request, result, None)
 }
 
+/// Questions whose time is up get the recommended choice, if the user allows that. Returns when to look again.
+/// A chat the user stopped or paused, or whose app is gone, waits for them.
+fn answer_for_away() -> Option<tokio::time::Instant> {
+    let open: Vec<_> = store::inspect_chats(|chats, pause| chats.iter()
+        .filter(|c| !c.archived && chat_paused(chats, pause, &c.id).is_none())
+        .filter_map(|c| c.input.request.as_ref().filter(|r| r.staged.is_none()).and_then(|r| Some((c.id.clone(), r.clone(), r.away_at?)))).collect());
+    let mut next = None;
+    for (chat, request, at) in open {
+        let Prompt::Question { questions } = &request.prompt else { continue };
+        if !crate::api::settings().away_answers || wake::waits_for_user(&chat) { continue; }
+        let left = at.saturating_sub(store::now());
+        if left > 0 {
+            next = Some(next.map_or(left, |n: u64| n.min(left)));
+            continue;
+        }
+        let Some(mut result) = recommended(questions).and_then(|answers| question_result(questions, answers).ok()) else { continue };
+        result["away"] = json!(true);
+        result["note"] = json!("The user did not answer in time, so the app took the choices you recommended. Go on with them, and say in your answer what was decided this way.");
+        let mut runs = RUN.lock().unwrap();
+        if open_request(&chat, &request.id).is_err() { continue; } // the user was faster
+        if let Err(e) = resolve(&mut runs, &chat, request, result, None) { crate::log::add(format!("question: the recommended choice was not taken ({e})")); }
+    }
+    next.map(|left| tokio::time::Instant::now() + Duration::from_millis(left))
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepDecision {
@@ -990,6 +1045,7 @@ fn resolve(
     }
     let mut active = runs.iter_mut().flatten().find(|r| r.chat == chat);
     result["requestId"] = json!(request.id);
+    let away = result["away"] == true;
     let decision = Decision { result, permission };
     let turn = active.as_ref().map(|r| r.turn);
     let gate =
@@ -1003,7 +1059,7 @@ fn resolve(
             Ok(())
         })?;
         gate.answer = Some(decision);
-        if let Some(turn) = turn { wake::user_wrote(chat, turn); }
+        if let Some(turn) = turn.filter(|_| !away) { wake::user_wrote(chat, turn); }
         return Ok("card");
     }
     let send_while_paused = store::inspect_chats(|chats, pause| chat_paused(chats, pause, chat).is_some());
@@ -1267,7 +1323,11 @@ fn take_queued(chat: &str, id: &str) -> Result<(), String> {
         Ok(item)
     })?;
     // The user does not want Gemini to go on by itself with this: it goes with their next message.
-    if item.wake().is_some() { crate::shell::hush(chat); }
+    if item.wake().is_some() {
+        crate::shell::hush(chat);
+        // Or its next step comes back at once.
+        goal::stopped(chat);
+    }
     for file in item.attachments { file.discard(); }
     if let Some(app) = app() {
         withdrawn(&app, &[(chat.to_owned(), id.to_owned())]);
@@ -1400,7 +1460,7 @@ pub(super) fn drop_unseen() {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(super) fn resume_for_app(app: &AppHandle, chat: Option<&str>) -> Result<(), String> {
     let (global, own, affected) = store::inspect_chats(|chats, pause| {
-        let global = global_pause(chats, pause).is_some();
+        let global = pause.is_some();
         let reached = |c: &&store::Row| global || chat.is_none_or(|id| c.id == id);
         (global,
             chats.iter().filter(reached).flat_map(|c| &c.input.queue).any(|q| !matches!(q.background, Some(BackgroundOrigin::Bridge | BackgroundOrigin::Wake(_)))),
@@ -1417,7 +1477,7 @@ pub(super) fn resume_for_app(app: &AppHandle, chat: Option<&str>) -> Result<(), 
 /// Another app stopped only this reply, or it failed while all that waits comes from other apps. Whoever waits there
 /// sees one chat, not the queue, so a pause would only break their messages off.
 fn others_go_on(r: &Run) -> bool {
-    if r.page_failed || store::has_uncertain_delivery() { return false; }
+    if r.page_failed || store::has_uncertain_delivery(&r.chat) { return false; }
     if r.stop { return stopped_alone(r.turn); }
     crate::connected::has(&r.chat) && store::inspect_chats(|chats, _| chats.iter().flat_map(|c| &c.input.queue).all(|q| matches!(q.background, Some(BackgroundOrigin::Bridge))))
 }
@@ -1427,7 +1487,7 @@ pub(super) fn finish(r: &Run, failed: bool) {
         return;
     }
     let reason = if r.page_failed {
-        Some(gemini::PAGE_FAILED)
+        failed.then_some(gemini::PAGE_FAILED)
     } else if r.stop {
         Some("The turn was stopped.")
     } else if failed && holding() {
@@ -1453,12 +1513,9 @@ pub(super) fn finish(r: &Run, failed: bool) {
             if let Some(app) = app() { store_failed(&app, &e); }
         }
     }
-    // A delivery Google may still hold pauses every chat, until the user settles it.
-    if reason.is_some() && store::has_uncertain_delivery() { pause(receipt::UNCERTAIN); }
 }
 
 pub(super) fn pause(reason: &str) {
-    let reason = if store::has_uncertain_delivery() { receipt::UNCERTAIN } else { reason };
     let result = store::pause_queue(reason);
     if let Some(app) = app() {
         if let Err(e) = result { store_failed(&app, &e); }
@@ -1474,7 +1531,7 @@ static QUEUE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// after a restart the queue is paused as before. A switch of account ends it. A held message can be
 /// edited (`chat_queue_edit`) and moved (`chat_queue_move`); nothing goes before the reset, which then
 /// sends in the new order. Moving never changes which account sends.
-struct Hold { until: Option<u64> }
+struct Hold { until: Option<u64>, asks: bool }
 static HOLD: std::sync::Mutex<Option<Hold>> = std::sync::Mutex::new(None);
 /// Gemini's reset can come a little after the time it shows.
 pub(crate) const RESET_MARGIN_MS: u64 = 60_000;
@@ -1487,7 +1544,11 @@ pub(crate) static TEST_RESET_MARGIN: AtomicU64 = AtomicU64::new(RESET_MARGIN_MS)
 pub(super) fn reset_margin() -> u64 { TEST_RESET_MARGIN.load(Ordering::Relaxed) }
 const LIMIT_PAUSE: &str = "Gemini's usage limit was reached. Press Continue once it resets.";
 
-pub(crate) fn hold_at_limit() { *HOLD.lock().unwrap() = Some(Hold { until: None }); }
+pub(crate) fn hold_at_limit() {
+    let mut hold = HOLD.lock().unwrap();
+    // One whose reset is being looked for already stays.
+    if !hold.as_ref().is_some_and(|h| h.until.is_none()) { *hold = Some(Hold { until: None, asks: false }); }
+}
 
 /// The queue waits for a usage limit (its reset time may still be unknown).
 pub(crate) fn holding() -> bool {
@@ -1521,18 +1582,49 @@ pub(crate) fn limit_reset(usage: &Value, now: u64) -> Option<u64> {
         .into_iter().max()
 }
 
-/// After the usage read: hold until the reset, or, when its time is unknown, pause the queue as before.
-pub(crate) fn settle_hold(app: &AppHandle, usage: &Value) {
-    let until = limit_reset(usage, store::now());
-    let settled = {
+/// How often, and how many times, the usage is read again when the reset is not known.
+const LIMIT_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const LIMIT_READS: usize = 12;
+
+/// The usage read gives the hold its end. False while the time is still unknown.
+fn settled(app: &AppHandle, usage: &Value) -> bool {
+    // Google may still show a full pool whose reset has just passed.
+    let until = limit_reset(usage, store::now()).or_else(|| limit_reset(usage, store::now().saturating_sub(LIMIT_EVERY.as_millis() as u64)));
+    {
         let mut hold = HOLD.lock().unwrap();
-        match (hold.as_mut(), until) {
-            (Some(h), Some(t)) if h.until.is_none() => { h.until = Some(t); true }
-            (Some(h), None) if h.until.is_none() => { hold.take(); false }
-            _ => return,
+        let Some(h) = hold.as_mut().filter(|h| h.until.is_none()) else { return true };
+        if until.is_none() { return false; }
+        h.until = until;
+    }
+    queue_changed(app);
+    crate::awake::look(app);
+    true
+}
+
+/// After the usage read: hold until the reset. One failed read at night must not cost the rest of it, so while the
+/// time is unknown the usage is read again for an hour. Only then the user decides.
+pub(crate) fn settle_hold(app: &AppHandle, usage: &Value) {
+    if settled(app, usage) { return; }
+    if HOLD.lock().unwrap().as_mut().is_none_or(|h| std::mem::replace(&mut h.asks, true)) { return; }
+    queue_changed(app);
+    crate::awake::look(app);
+    let app = app.clone();
+    tokio::spawn(async move {
+        for _ in 0..LIMIT_READS {
+            tokio::time::sleep(LIMIT_EVERY).await;
+            if HOLD.lock().unwrap().as_ref().is_none_or(|h| h.until.is_some()) { return; }
+            super::read_usage_hollow(&app).await;
+            let usage = USAGE.lock().unwrap().clone();
+            if settled(&app, &usage) { return; }
+            let free = usage["stale"] != true && ["current", "weekly"].iter().all(|pool| usage[*pool]["used"].as_u64().is_some_and(|u| u < 100));
+            if free {
+                crate::log::add("queue: the usage is below its limit again, sending held messages".into());
+                clear_hold(&app);
+                return;
+            }
         }
-    };
-    if settled { queue_changed(app); } else { pause(LIMIT_PAUSE); }
+        if HOLD.lock().unwrap().take_if(|h| h.until.is_none()).is_some() { pause(LIMIT_PAUSE); }
+    });
 }
 
 /// The reset came: held messages go now, in order.
@@ -1555,24 +1647,21 @@ pub fn queue_changed(app: &AppHandle) {
     wake_queue();
 }
 
-pub(super) fn has_queue() -> bool {
+pub(crate) fn has_queue() -> bool {
     store::inspect_chats(|chats, _| chats.iter().any(|c| c.input.has_queue()))
 }
 
-/// Global pause reason affecting every chat (uncertain delivery or an explicit global queue pause).
-pub(super) fn global_pause<'a>(chats: &'a [store::Row], pause: Option<&'a str>) -> Option<&'a str> {
-    if chats.iter().any(|c| c.unresolved.is_some()) { return Some(receipt::UNCERTAIN); }
-    pause
-}
-
-/// Pause reason for one specific chat: a global pause, or that chat's own pause.
+/// Why nothing goes out in this chat by itself: a message that may have reached Gemini or not (it holds only its own
+/// chat), the pause of every chat (`pause`), or the chat's own.
 pub(super) fn chat_paused<'a>(chats: &'a [store::Row], pause: Option<&'a str>, chat: &str) -> Option<&'a str> {
-    global_pause(chats, pause).or_else(|| chats.iter().find(|c| c.id == chat).and_then(|c| c.input.paused()))
+    let own = chats.iter().find(|c| c.id == chat);
+    if own.is_some_and(|c| c.unresolved.is_some()) { return Some(receipt::UNCERTAIN); }
+    pause.or_else(|| own.and_then(|c| c.input.paused()))
 }
 
 pub(super) fn check_queue_not_paused(chat: Option<&str>) -> Result<(), String> {
     store::inspect_chats(|chats, pause| {
-        let paused = chat.map_or_else(|| global_pause(chats, pause), |id| chat_paused(chats, pause, id));
+        let paused = chat.map_or(pause, |id| chat_paused(chats, pause, id));
         if paused.is_some() { Err("The chat queue is paused.".into()) } else { Ok(()) }
     })
 }
@@ -1590,6 +1679,23 @@ pub(super) fn cancel_continuation(chat: &str) -> Result<(), String> {
     })?;
     if let Some(app) = app() { queue_changed(&app); }
     Ok(())
+}
+
+/// Takes back what of `ids` Gemini has not read, and returns its text. On Stop such words went out as a message of their
+/// own, and the chat and its subagents went on (T3 Code, live 2026-12-31).
+#[cfg(windows)]
+pub(super) fn take_back(chat: &str, ids: &[String]) -> Result<Vec<String>, String> {
+    if !store::chat(chat).is_some_and(|c| c.input.said().any(|(id, _)| ids.iter().any(|i| i == id))) { return Ok(vec![]); }
+    let texts = update(chat, |c| {
+        let mut texts = vec![];
+        for list in [&mut c.input.queue, &mut c.input.steering] {
+            list.retain(|q| { let stays = !ids.contains(&q.id); if !stays { texts.push(q.text.clone()); } stays });
+        }
+        c.input.clear_empty_pause();
+        Ok(texts)
+    })?;
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(texts)
 }
 
 #[cfg(windows)]
@@ -1619,12 +1725,28 @@ pub(super) fn remove_bridge_queue_item(chat: &str, id: &str) -> Result<(), Strin
     Ok(())
 }
 
-/// What a message waits for, for the app it came from: Gemini itself, its limit, or the chat at work.
+/// More words for a message of another app that still waits here: they go out with it.
+#[cfg(windows)]
+pub(super) fn add_to_bridge_message(chat: &str, id: &str, text: &str) -> Result<(), String> {
+    check_queued_text(text)?;
+    update(chat, |c| {
+        let item = c.input.queue.iter_mut().find(|q| q.id == id && matches!(q.background, Some(BackgroundOrigin::Bridge)))
+            .ok_or("That queued message has already started or been removed.")?;
+        let both = format!("{}\n\n{text}", item.text);
+        if !bounded(&both, TEXT_LIMIT) { return Err("Both messages together are too long.".into()); }
+        item.text = both.trim().to_owned();
+        Ok(())
+    })?;
+    if let Some(app) = app() { queue_changed(&app); }
+    Ok(())
+}
+
+/// What a message waits for, for the app it came from: Gemini itself, its limit, or a free place.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn waits_for(app: &AppHandle, chat: &str) -> Value {
     if let Some((why, user)) = crate::startup::trouble(app) { return json!({ "connect": why, "user": user }); }
     if super::ready().is_err() { return json!({ "connect": "Progravity is connecting to Gemini.", "user": false }); }
-    if let Some(until) = held_until() { return json!({ "until": until }); }
+    if holding() { let until = held_until(); return json!({ "until": until, "at": until.and_then(crate::schedules::clock) }); }
     let busy = RUN.lock().unwrap().iter().flatten().find(|r| r.chat != chat && r.worker.is_none()).map(|r| r.chat.clone());
     busy.and_then(|busy| store::chat_title(&busy)).map_or(Value::Null, |title| json!({ "chat": title }))
 }
@@ -1643,30 +1765,28 @@ pub fn queue_list(webview: tauri::Webview) -> Result<Value, String> {
 
 pub(super) fn queue_snapshot() -> Value {
     let runs = RUN.lock().unwrap();
-    let agents = only_subagents(&*runs).map(|(chat, permission)| json!({ "chat": chat, "permission": permission }));
     let holds: BTreeMap<_, _> = runs.iter().flatten().filter_map(|r| r.folder.notice.as_ref().map(|line| (&r.chat, line))).collect();
     store::inspect_chats(|chats, pause| {
-        let paused = global_pause(chats, pause);
         let items: Vec<_> = ordered_items(chats).into_iter().enumerate().map(|(i, (c, q))| json!({
             "id": q.id, "chat": c.id, "title": c.title, "project": c.project, "kind": q.kind,
-            "preview": q.wake().map_or_else(|| q.text.chars().take(160).collect(), wake::lines), "position": i + 1, "config": q.config, "alone": q.waits_for_all(), "wake": q.wake().is_some(),
+            "preview": q.wake().map_or_else(|| q.text.chars().take(160).collect(), wake::lines), "position": i + 1, "config": q.config, "wake": q.wake().is_some(),
             "paused": c.input.paused(),
             "attachment_names": q.attachments.iter().map(attach::QueuedFile::name).collect::<Vec<_>>(),
         })).collect();
-        // The chat with the message that pauses it, to go there.
-        let unclear = chats.iter().find(|c| c.unresolved.is_some()).map(|c| json!({ "chat": c.id, "title": c.title, "project": c.project }));
-        json!({ "items": items, "paused": paused, "unclear": unclear, "held_until": held_until(), "agents": agents, "holds": holds })
+        // The chats that wait for the user to say whether a message arrived.
+        let unclear: Vec<_> = chats.iter().filter(|c| c.unresolved.is_some()).map(|c| &c.id).collect();
+        json!({ "items": items, "paused": pause, "unclear": unclear, "held_until": held_until(), "held": holding(), "holds": holds })
     })
 }
 
-pub(super) fn enqueue_send(app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES], alone: bool) -> Result<Value, String> {
-    enqueue_with_title(app, t, mentions, runs, (None, None), None, alone)
+pub(super) fn enqueue_send(app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES]) -> Result<Value, String> {
+    enqueue_with_title(app, t, mentions, runs, (None, None), None)
 }
 
 pub(super) fn enqueue_with_title(
     app: &AppHandle, t: NewTurn, mentions: Vec<String>, runs: &mut [Option<Run>; PAGES],
     // The title and the id that a new chat gets, when the caller has them.
-    (requested_title, fresh): (Option<&str>, Option<&str>), background: Option<BackgroundOrigin>, alone: bool,
+    (requested_title, fresh): (Option<&str>, Option<&str>), background: Option<BackgroundOrigin>,
 ) -> Result<Value, String> {
     if RESTARTING.load(Ordering::Relaxed) { return Err("Wait for the account change or restart before queueing a message.".into()); }
     if t.text.len() > TEXT_LIMIT { return Err("Queued messages can contain up to 120,000 bytes. Attach longer text as a file.".into()); }
@@ -1686,7 +1806,6 @@ pub(super) fn enqueue_with_title(
     let mut item = Queued::new(t.text, Kind::Message, Config { mode: t.mode, level: t.level, permission: Some(t.permission) });
     item.confirmed_media = t.confirmed_media;
     item.background = background;
-    item.alone = alone;
     bind_model(&mut item.config, &models())?;
     item.mentions = mentions;
     let account = crate::accounts::active_id(app);
@@ -1741,7 +1860,7 @@ struct Dispatch {
 impl Dispatch {
     /// Its own chat still answers, or it waits for all of that chat's work.
     fn waits_for_own(&self, runs: &[Option<Run>]) -> bool {
-        let all = self.item.waits_for_all() && self.item.wake().is_none();
+        let all = matches!(self.item.background, Some(BackgroundOrigin::Schedule(_))) && self.item.wake().is_none();
         runs.iter().flatten().any(|r| r.chat == self.chat || all && apart::family(r) == self.chat)
     }
 
@@ -1797,10 +1916,8 @@ fn select_next(chats: &[store::Row], pause: Option<&str>) -> Option<Dispatch> { 
 
 /// The messages that only wait for running turns, in order.
 fn waiting<'a>(chats: &'a [store::Row], pause: Option<&'a str>) -> impl Iterator<Item = Dispatch> + 'a {
-    let paused = global_pause(chats, pause);
-    let items = if paused == Some(receipt::UNCERTAIN) { vec![] } else { ordered_items(chats) };
-    items.into_iter().filter(move |(c, item)| {
-        (paused.is_none() && c.input.paused().is_none()) || c.input.ready_answer.as_deref() == Some(&item.id)
+    ordered_items(chats).into_iter().filter(move |(c, item)| {
+        c.unresolved.is_none() && ((pause.is_none() && c.input.paused().is_none()) || c.input.ready_answer.as_deref() == Some(&item.id))
     }).map(|(c, item)| Dispatch {
         chat: c.id.clone(), project: c.project.clone(), archived: c.archived,
         account: item.account.clone().unwrap_or_else(|| c.account_id.clone()), item: item.clone(),
@@ -1857,7 +1974,10 @@ pub(super) async fn run_queue(app: AppHandle) {
         let wake_due = async {
             match next_wake { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await }
         };
-        match held_until() {
+        // Also one whose time is over already: it passed while this worked or the computer slept, and only `end_hold`
+        // lets the subagents go on.
+        let ends = HOLD.lock().unwrap().as_ref().and_then(|h| h.until);
+        match ends {
             Some(until) => {
                 let wait = (until + reset_margin()).saturating_sub(store::now());
                 tokio::select! {
@@ -1872,7 +1992,9 @@ pub(super) async fn run_queue(app: AppHandle) {
             },
         }
         loop {
-            next_wake = wake::pass(&app);
+            let away = answer_for_away();
+            next_wake = wake::pass(&app).into_iter().chain(away).min();
+            attention_changed(&app);
             let check = admission(&RUN.lock().unwrap());
             let next = match check {
                 Admission::Idle => break,
@@ -1954,13 +2076,13 @@ fn dispatch_step(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::A
                 "text": item.text, "permission": item.config.permission, "mode": item.config.mode, "level": item.config.level,
                 "wake": item.wake().is_some(), "answer": item.kind == Kind::Answer,
             }));
-            if item.wake().is_some() { wake::went(&next.chat); }
+            if let Some(news) = item.wake() { wake::went(&next.chat, news); }
             else if item.is_users() || matches!(item.background, Some(BackgroundOrigin::Bridge)) { wake::user_wrote(&next.chat, started.turn); }
             // A subagent's question that moved into this reply (`start_turn`): the UI knows the reply only now.
             show_ask_in(&*runs, started.page);
             if let Some(c) = store::chat(&next.chat) { emit_input(app, &next.chat, &c.input); }
             queue_changed(app);
-            tauri::async_runtime::spawn(drive(app.clone(), started, None));
+            spawn_turn(drive(app.clone(), started, None));
             agents::wake(); // subagents that let this message go first
             DispatchStep::Stop
         }
@@ -2004,6 +2126,9 @@ fn dispatch_step(app: &AppHandle, checked: Dispatch, files: Result<Vec<attach::A
 /// The message that brings the files Gemini asked to see.
 /// Plain text: the chat shows it as the user's message, which is not Markdown.
 fn media_text(files: &[String]) -> String { format!("{BRINGS}{}. Continue the task.", files.join(", ")) }
+const ANSWERS: &str = "My response to your request:";
+/// A message that the app wrote: files Gemini asked to see, or the user's answer to a card. The same task goes on with it.
+pub(super) fn from_app(text: &str) -> bool { text.starts_with(BRINGS) || text.contains(ANSWERS) }
 const BRINGS: &str = "Here are the files you asked to see with view_media: ";
 
 /// So many of these messages go out in a row. Each one costs a reply, so then the user has the word.
@@ -2257,9 +2382,9 @@ mod tests {
         assert_eq!(limit_reset(&usage(full(now + 10), json!({ "used": 100, "reset_at": null })), now), None);
         assert_eq!(limit_reset(&Value::Null, now), None);
         // A hold stands while its time is unknown, and until a minute past the reset.
-        assert!(Hold { until: None }.stands(now));
-        assert!(Hold { until: Some(now) }.stands_with(now + RESET_MARGIN_MS - 1, RESET_MARGIN_MS));
-        assert!(!Hold { until: Some(now) }.stands_with(now + RESET_MARGIN_MS, RESET_MARGIN_MS));
+        assert!(Hold { until: None, asks: false }.stands(now));
+        assert!(Hold { until: Some(now), asks: false }.stands_with(now + RESET_MARGIN_MS - 1, RESET_MARGIN_MS));
+        assert!(!Hold { until: Some(now), asks: false }.stands_with(now + RESET_MARGIN_MS, RESET_MARGIN_MS));
     }
 
     #[test]
@@ -2308,8 +2433,8 @@ mod tests {
         let order = || store::inspect_chats(|chats, _| ordered_items(chats).iter().map(|(_, q)| q.id.clone()).collect::<Vec<_>>());
         assert_eq!(order(), [first.clone(), second_id.clone(), third]);
         assert!(store::chat(&chat_b).unwrap().messages.is_empty(), "a queued first send creates only the chat and its input");
-        assert!(background_busy(&*RUN.lock().unwrap(), &chat_b));
-        assert!(!background_busy(&*RUN.lock().unwrap(), "missing-chat"));
+        assert!(background_busy(&*RUN.lock().unwrap(), &chat_b, true));
+        assert!(!background_busy(&*RUN.lock().unwrap(), "missing-chat", true));
 
         let maintenance = engine_lock(Page::MAIN).try_lock().unwrap();
         assert!(matches!(admit_next(&IDLE), Admission::Maintenance(Page::MAIN)));
@@ -2481,7 +2606,7 @@ mod tests {
         let (saved, active, idle) = (chat(), chat(), chat());
         store::update_chat_atomic(&saved, |c| {
             c.archived = true;
-            c.input.request = Some(Request { id: "q".into(), reply: "r".into(), staged: None, prompt: question(),
+            c.input.request = Some(Request { id: "q".into(), reply: "r".into(), staged: None, away_at: None, prompt: question(),
                 config: Config { mode: None, level: None, permission: Some(Permission::Ask) } });
             Ok(())
         }).unwrap();

@@ -34,8 +34,8 @@ pub async fn gemini_chats_delete_all(app: AppHandle, webview: Webview) -> Result
 pub fn state_get(app: AppHandle) -> Value {
     let relay = crate::relay::current(&app);
     json!({ "projects": store::projects(), "chats": store::chat_list(), "connection": connect::current(),
-            "relay": relay.relay, "relayNotice": relay.relay_notice, "tokenKept": relay.token_kept, "signIn": relay.sign_in,
-            "developer": harness(), "running": crate::chat::running_reply() })
+            "relay": relay.relay, "relayNotice": relay.relay_notice, "tokenKept": relay.token_kept, "signIn": relay.sign_in, "relayNotes": relay.relay_notes,
+            "developer": harness(), "running": crate::chat::running_replies(), "stands": crate::chat::standing::all() })
 }
 
 /// Make a saved message ready for the UI: its steps checked, its blocks in today's format.
@@ -75,6 +75,7 @@ pub fn chat_get(id: String) -> Result<Value, String> {
     chat["unread"] = json!(unread);
     chat["asks"] = json!(crate::chat::open_asks(&id));
     chat["wakes"] = crate::chat::wake::state(&id);
+    chat["offer"] = crate::accounts::open_offer(&id);
     chat["input"] = input;
     Ok(chat)
 }
@@ -101,7 +102,7 @@ pub fn seen_on_focus(app: &AppHandle) {
     let app = app.clone();
     // The window's thread waits for no disk.
     tauri::async_runtime::spawn_blocking(move || match store::mark_seen(&id) {
-        Ok(Some(summary)) => { let _ = app.emit("chat-organized", summary); }
+        Ok(Some(summary)) => { let _ = app.emit("chat-organized", summary); crate::chat::attention_changed(&app); }
         Ok(None) => {}
         Err(e) => crate::log::add(format!("unread: {e}")),
     });
@@ -418,6 +419,8 @@ pub struct Settings {
     pub wake_chats: bool,
     /// A reply that Gemini's usage limit ended goes on by itself after the reset (chat/wake.rs).
     pub go_on_after_limit: bool,
+    /// A question that nobody answers for ten minutes gets the choice Gemini recommends (chat/interaction.rs).
+    pub away_answers: bool,
     /// Subagents that change files at the same time each work in a copy of the project (agents/copy.rs).
     pub own_copies: bool,
     /// Gemini may search the other chats of a project and read one (chat/recall.rs).
@@ -480,7 +483,7 @@ fn notification_settings<'de, D: serde::Deserializer<'de>>(deserializer: D) -> R
 }
 
 impl Default for Settings {
-    fn default() -> Self { Settings { answer_style: None, hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, awake_after: None, compact_at: Some(900_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, local_bridge_ask_here: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true, own_copies: true, look_in_chats: true, suggest_notes: true, ask_anywhere: true, ask_shortcut: crate::ask::DEFAULT.into() } }
+    fn default() -> Self { Settings { answer_style: None, hardware_acceleration: false, subagents: 1, notifications: Notifications::default(), keep_awake: true, awake_after: None, compact_at: Some(900_000), compact_snapshot: true, auto_switch_account: false, update_check: true, close_to_tray: true, tray_note_shown: false, privacy_accepted: false, connection_chosen: false, permission_rules: Vec::new(), local_bridge_enabled: false, local_bridge_allow_full_access: false, local_bridge_ask_here: false, harness_window: harness_window_default(), harness_weekly: harness_weekly_default(), harness_model: harness_model_default(), harness_level: harness_level_default(), notebooks: true, wake_chats: true, go_on_after_limit: true, away_answers: false, own_copies: true, look_in_chats: true, suggest_notes: true, ask_anywhere: true, ask_shortcut: crate::ask::DEFAULT.into() } }
 }
 
 /// Workers leave one entry free for the user.
@@ -553,7 +556,6 @@ pub(crate) fn global_permission_rules() -> Vec<crate::permissions::PermissionRul
     SETTINGS.lock().unwrap().as_ref().map(|settings| settings.permission_rules.clone()).unwrap_or_default()
 }
 
-#[cfg(windows)]
 pub(crate) fn bridge_settings() -> (bool, bool) {
     SETTINGS.lock().unwrap().as_ref().map_or((false, false), |s| (s.local_bridge_enabled, s.local_bridge_allow_full_access))
 }

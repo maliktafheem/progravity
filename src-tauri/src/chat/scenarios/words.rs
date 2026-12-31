@@ -63,7 +63,7 @@ async fn a_running_subagent_reads_the_user_with_its_next_step_and_a_finished_one
 async fn a_paused_or_stopped_subagent_gets_the_words_when_it_goes_on() {
     let d = Delegated::with(Permission::Auto, false, |_| vec![gated(ONE, REPLY, "one", "One.")]).await;
     // Stopping: nothing is taken that nobody would read.
-    agents::agents_cancel(d.chat.clone(), Some("agent-1".into())).unwrap();
+    agents::stop(&d.chat, Some("agent-1")).unwrap();
     if d.status(0) == Status::Running { assert!(words::write(&d.chat, "agent-1", "Wait").unwrap_err().contains("stopping")); }
     until("it stopped", || d.status(0) == Status::Cancelled && idle()).await;
     // Paused as a whole: it waits for Continue, and the words with it.

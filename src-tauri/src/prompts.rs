@@ -208,6 +208,22 @@ fn available(kind: Kind, project: Option<&str>) -> Result<BTreeMap<String, Promp
     Ok(collect(kind, home.as_ref(), project.as_ref(), true).0)
 }
 
+/// The saved commands and the app's own ready-made ones, for the menu of another app: name, description, hint.
+#[cfg(windows)]
+pub(crate) fn commands(project: Option<&str>) -> Result<Vec<(String, String, String)>, String> {
+    Ok(available(Kind::Command, project)?.into_values().map(|p| (p.name, p.description.unwrap_or_else(|| "Your saved command".into()), p.argument_hint.unwrap_or_default())).collect())
+}
+
+/// What Gemini gets for `/name args`. None: no saved command has that name.
+#[cfg(windows)]
+pub(crate) fn expanded(project: Option<&str>, name: &str, args: &str) -> Option<String> {
+    Some(available(Kind::Command, project).ok()?.remove(name)?.text.replace("$ARGUMENTS", args))
+}
+
+/// The names of the answer styles.
+#[cfg(windows)]
+pub(crate) fn styles(project: Option<&str>) -> Result<Vec<String>, String> { Ok(available(Kind::Style, project)?.into_keys().collect()) }
+
 /// What Gemini reads for the answer style of a chat. None: a style whose file is gone.
 pub(crate) fn style(name: &str, home: Option<&Source>, project: Option<&Source>, enabled: bool) -> Option<String> {
     collect(Kind::Style, home, project, enabled).0.remove(name).map(|style| style.text)
@@ -318,8 +334,12 @@ pub fn chat_style(app: tauri::AppHandle, webview: Webview, chat: Option<String>,
     attach::main_only(&webview)?;
     if let Some(style) = &style { validate(Kind::Style, style)?; }
     let Some(chat) = chat else { return crate::api::update_settings(|s| s.answer_style = style) };
-    let summary = crate::store::organize_chat(&chat, |c| { c.style = style; Ok(()) })?;
-    let _ = tauri::Emitter::emit(&app, "chat-organized", summary);
+    choose_style(&app, &chat, style)
+}
+
+pub(crate) fn choose_style(app: &tauri::AppHandle, chat: &str, style: Option<String>) -> Result<(), String> {
+    let summary = crate::store::organize_chat(chat, |c| { c.style = style; Ok(()) })?;
+    let _ = tauri::Emitter::emit(app, "chat-organized", summary);
     Ok(())
 }
 

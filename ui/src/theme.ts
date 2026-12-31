@@ -10,7 +10,8 @@ export function applyTheme(theme: string) {
 // Per-viewer conveniences in localStorage. Reads and writes can fail (private mode, blocked storage).
 export const prefs = {
   get<T>(k: string, d: T): T { try { return (JSON.parse(localStorage.getItem(k) ?? 'null') as T) ?? d; } catch { return d; } },
-  set(k: string, v: unknown) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* convenience only */ } },
+  /** False when it could not be kept. Only text that the user wrote is worth a word about it (store.ts `keepText`). */
+  set(k: string, v: unknown): boolean { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
 };
 
 function migratePrefs() {
@@ -20,6 +21,7 @@ function migratePrefs() {
       const key = localStorage.key(i);
       if (key?.startsWith('gos.')) keys.push(key);
     }
+    localStorage.removeItem('progravity.goals'); // the core keeps them now
   } catch { /* storage is unavailable */ }
   for (const old of keys) {
     try {

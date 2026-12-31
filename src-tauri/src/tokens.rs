@@ -39,7 +39,7 @@ const AUDIO_PER_SECOND: u64 = 26;
 const VIDEO_PER_SECOND: u64 = 105;
 const AUDIO: &[&str] = &["mp3", "wav", "m4a", "aac", "ogg", "oga", "flac", "opus", "aif", "aiff", "wma"];
 const VIDEO: &[&str] = &["mp4", "m4v", "mov", "avi", "mkv", "webm", "wmv", "mpg", "mpeg", "3gp", "flv"];
-/// Keep the BPE symbol and merge buffers bounded. Beyond this, use a conservative byte estimate.
+/// Keep the BPE symbol and merge buffers bounded: longer text is counted in pieces of this size, cut at line ends.
 const MAX_BPE_BYTES: usize = 256 << 10;
 const IDLE: Duration = Duration::from_secs(60);
 
@@ -314,7 +314,10 @@ pub fn warm() { let _ = bpe(); }
 
 /// The upper estimate for text, preserving whitespace outside the typed composer prompt.
 pub fn text(s: &str) -> u64 {
-    if s.len() > MAX_BPE_BYTES { return byte_estimate(s.len() as u64); }
+    if s.len() > MAX_BPE_BYTES {
+        let end = piece(s.as_bytes());
+        return text(&s[..end]).saturating_add(text(&s[end..]));
+    }
     if s.is_empty() { return 0; }
     match bpe() {
         Some(b) => {
@@ -323,6 +326,31 @@ pub fn text(s: &str) -> u64 {
             n
         }
         None => byte_estimate(s.len() as u64),
+    }
+}
+
+/// Where a piece of long UTF-8 text ends: after its last line, or between two characters.
+fn piece(bytes: &[u8]) -> usize {
+    let most = &bytes[..MAX_BPE_BYTES];
+    most.iter().rposition(|b| *b == b'\n').map_or_else(|| match std::str::from_utf8(most) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => most.len(),
+    }, |at| at + 1)
+}
+
+/// A text file of any length, read a piece at a time. One that fills the window is not read further.
+fn text_file(mut file: impl std::io::Read) -> std::io::Result<u64> {
+    use std::io::Read;
+    let (mut held, mut total) = (Vec::new(), 0u64);
+    loop {
+        file.by_ref().take((MAX_BPE_BYTES - held.len()) as u64).read_to_end(&mut held)?;
+        if held.is_empty() || total >= WINDOW { return Ok(total); }
+        let rest = if held.len() == MAX_BPE_BYTES { held.split_off(piece(&held)) } else { vec![] };
+        total += match std::str::from_utf8(&held) {
+            Ok(s) => text(s),
+            Err(_) => byte_estimate(held.len() as u64),
+        };
+        held = rest;
     }
 }
 
@@ -423,20 +451,12 @@ pub fn file(path: &Path, image: bool, size: u64) -> u64 {
     } else if ext == "pdf" {
         pdf_pages(path).map_or(WINDOW, |pages| pages.max(1) * PER_PDF_PAGE)
     } else if AUDIO.contains(&ext.as_str()) {
-        seconds(path, false).map_or(WINDOW, |s| s * AUDIO_PER_SECOND)
+        // Of unknown length, as if recorded at 64 kbit/s; a video below at 512. Most hold more bytes per second.
+        seconds(path, false).unwrap_or(size / 8_000 + 1).saturating_mul(AUDIO_PER_SECOND).min(WINDOW)
     } else if VIDEO.contains(&ext.as_str()) {
-        seconds(path, true).map_or(WINDOW, |s| s * VIDEO_PER_SECOND)
+        seconds(path, true).unwrap_or(size / 64_000 + 1).saturating_mul(VIDEO_PER_SECOND).min(WINDOW)
     } else {
-        use std::io::Read;
-        let Ok(file) = std::fs::File::open(path) else { return PER_FILE + WINDOW; };
-        let size = file.metadata().map_or(size, |m| m.len()).max(size);
-        if size > MAX_BPE_BYTES as u64 { return PER_FILE + byte_estimate(size); }
-        let mut bytes = Vec::new();
-        if file.take(MAX_BPE_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() { return PER_FILE + WINDOW; }
-        match std::str::from_utf8(&bytes) {
-            Ok(s) => text(s),
-            Err(_) => byte_estimate(bytes.len() as u64),
-        }
+        std::fs::File::open(path).and_then(text_file).unwrap_or(WINDOW)
     }
 }
 
@@ -500,7 +520,7 @@ pub fn estimate_legacy(c: &mut crate::store::Chat) {
 /// Precomputed token count of the Windows `tools::advertised()` so opening a chat never unpacks the
 /// 31 MB BPE table just to read a constant. Verified by `tool_list_constant_matches_exact_bpe`.
 #[cfg(windows)]
-const TOOL_LIST_TOKENS: u64 = 9144;
+const TOOL_LIST_TOKENS: u64 = 8612;
 
 /// The tool list Gemini gets once per conversation.
 fn tool_list() -> u64 {
@@ -608,8 +628,21 @@ mod tests {
         assert_eq!(prompt("\n\nline one\r\nline two"), prompt("line one\nline two"));
         assert_eq!(text("\r\n"), upper(bpe().unwrap().count("\r\n")));
         assert!(text("\r\n") > 0);
-        let long = " ".repeat(MAX_BPE_BYTES + 1);
-        assert_eq!(text(&long), byte_estimate(long.len() as u64));
+    }
+
+    #[test]
+    fn a_long_text_counts_as_its_pieces_do() {
+        let line = "    let total = items.iter().map(|item| item.price * item.count).sum::<u64>(); // für alle\n";
+        let long = line.repeat(1_000_000 / line.len());
+        let one = text(line) * (long.len() / line.len()) as u64;
+        let whole = text(&long);
+        assert!(whole <= one + one / 2 && whole >= one / 2, "{whole} against {one}");
+        assert!(whole < byte_estimate(long.len() as u64) / 2, "not the estimate by size");
+        assert_eq!(text_file(long.as_bytes()).unwrap(), whole, "a file counts the same");
+        // No line end to cut at: between two characters.
+        let wide = "é".repeat(MAX_BPE_BYTES);
+        assert_eq!(text_file(wide.as_bytes()).unwrap(), text(&wide));
+        assert!(text_file(std::io::repeat(b'x')).unwrap() >= WINDOW, "an endless one ends at the window");
     }
 
     #[test]

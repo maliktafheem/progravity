@@ -19,7 +19,7 @@ static SETUP: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 const WORKER: &str = include_str!("../relay/worker.js");
 const SCRIPT: &str = "progravity";
 const LEGACY_SCRIPT: &str = "gemini-on-steroids";
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
 /// Requests one entry answers at once: the Worker's 8 for accepted credentials and 4 for the rest.
 pub(crate) const SLOTS: usize = 12;
 const API: &str = "api.cloudflare.com";
@@ -392,6 +392,18 @@ fn apply_step(token: &str, a: &Account, i: usize, step: Step, secret: &str, owne
     }
 }
 
+const FOREIGN: &str = "A Worker with this name already exists and does not belong to this installation.";
+
+/// The tag of a Worker that some installation of Progravity made (`extra_owner`).
+fn is_owner(tag: &Value) -> bool { tag.as_str().is_some_and(|t| t.starts_with("progravity:")) }
+
+/// The extra Workers on the account now. Whoever sets the address up has it from then on, and these were made by the
+/// installation that had it before: without them no more than four chats could ever work here.
+fn extras_there(a: &Account) -> Vec<usize> {
+    (server::BASE_ENTRIES..server::MAX_ENTRIES).filter(|&i| a.scripts.iter().any(|s| s["id"] == script(i)
+        && s["tags"].as_array().is_some_and(|tags| tags.iter().any(is_owner)))).collect()
+}
+
 /// A name and a migration tag do not establish ownership. Tag only new Workers, tied
 /// to the install's stable relay secret so even a 1.3.4 re-save can recover them.
 fn extra_owner(saved: &server::Saved, a: &Account, i: usize) -> Result<Option<String>, SetupError> {
@@ -405,8 +417,9 @@ fn extra_owner(saved: &server::Saved, a: &Account, i: usize) -> Result<Option<St
     let base = saved.entry(0).relay.as_ref().unwrap();
     let marker = server::sha256_b64(&Zeroizing::new(format!("progravity-worker-{i}:{}", base.secret)));
     let owner = format!("progravity:{}", &marker[..22]);
-    if a.scripts.iter().any(|s| s["id"] == script(i) && !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == &owner))) {
-        return Err(format!("The Worker {} already exists and does not belong to this installation.", script(i)).into());
+    let ours = |t: &Value| t == &owner || saved.taken.contains(&i) && is_owner(t);
+    if a.scripts.iter().any(|s| s["id"] == script(i) && !s["tags"].as_array().is_some_and(|tags| tags.iter().any(ours))) {
+        return Err(SetupError::Local(FOREIGN.into()));
     }
     Ok(Some(owner))
 }
@@ -453,6 +466,7 @@ pub async fn provision(app: &AppHandle, i: usize) -> Result<Conf, crate::startup
                 state.lock().unwrap().forget_relay_credential().map_err(|e| Reason::saved_state(&e))?;
                 return Err(Reason::RelayTokenRefused);
             }
+            if matches!(error, SetupError::Local(why) if why == FOREIGN) { return Err(Reason::RelayNameTaken); }
         }
         result.map_err(|_| Reason::RelayUpdateFailed)
     }).await.map_err(|_| Reason::RelayUpdateFailed)?;
@@ -557,7 +571,8 @@ async fn set_up(app: AppHandle, token: Zeroizing<String>, keep: bool) -> Result<
         if taken_elsewhere(&state.lock().unwrap().saved, &a) && WARNED.lock().unwrap().replace(a.id.clone()).as_ref() != Some(&a.id) {
             return Err(TAKEN.into());
         }
-        let result = deploy(&handle, &state, token, &a, false);
+        let result = deploy(&handle, &state, token, &a, false)
+            .and_then(|()| Ok(state.lock().unwrap().update_saved(|saved| saved.taken = extras_there(&a))?));
         if keep { finish_setup(&state, result, Credential { account: a.id, token: Zeroizing::new(token.to_owned()) }) }
         else { finish_signed_in(&state, result, &a.id) }
     }).await.map_err(|e| e.to_string())?;
@@ -624,6 +639,19 @@ pub struct Info {
     pub token_kept: bool,
     /// The app can offer a sign-in in place of a token (relay/signin.rs).
     pub sign_in: bool,
+    pub relay_notes: Notes,
+}
+
+/// What the user should know or do about the connection, beside its state.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notes {
+    /// Another computer has linked its Progravity to this Google account.
+    pub elsewhere: bool,
+    /// A Worker of the user's own has a name that Progravity needs for more chats at once.
+    pub name_taken: bool,
+    /// How much of the free daily allowance the calls of today have used, in percent, once that is worth a word.
+    pub allowance: Option<u8>,
 }
 
 pub fn current(app: &AppHandle) -> Info {
@@ -634,7 +662,98 @@ pub fn current(app: &AppHandle) -> Info {
         || (0..server::BASE_ENTRIES).any(|i| g.saved.entry(i).relay.as_ref().is_some_and(|r| r.is_legacy(i)));
     let outdated = g.live.iter().filter_map(|l| l.relay_version).any(|version| version != VERSION);
     let relay_notice = if renaming { Some("rename") } else if outdated { Some("update") } else { None };
-    Info { relay, relay_notice, token_kept: g.saved.relay_credential.is_some(), sign_in: signin::available() }
+    Info { relay, relay_notice, token_kept: g.saved.relay_credential.is_some(), sign_in: signin::available(),
+        relay_notes: Notes { elsewhere: g.live.iter().any(|l| l.elsewhere), name_taken: g.live.iter().any(|l| l.name_taken), allowance: allowance::worth_a_word() } }
+}
+
+/// The user's answer to `Info::elsewhere`: this computer takes the account's tools back.
+#[tauri::command]
+pub fn relay_link_again(app: AppHandle, webview: Webview) -> Result<(), String> {
+    crate::attach::main_only(&webview)?;
+    app.state::<server::Shared>().lock().unwrap().link_again();
+    let _ = app.emit("relay-info", current(&app));
+    Ok(())
+}
+
+/// Cloudflare's free plan gives an account 13,000 GB-s a day for Durable Objects, and one counts as 128 MB for as long
+/// as a call is open in it: 28 hours a day for all entries together. Calls that wait on long commands get there.
+pub(crate) mod allowance {
+    use std::{collections::BTreeMap, sync::Mutex, time::{Duration, Instant}};
+
+    const FREE: Duration = Duration::from_secs(13_000 * 1_000 / 128);
+    const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+    #[derive(Default)]
+    pub(super) struct Used { day: u64, time: Duration, open: BTreeMap<usize, (usize, Instant)>, said: u8 }
+
+    static USED: Mutex<Used> = Mutex::new(Used { day: 0, time: Duration::ZERO, open: BTreeMap::new(), said: 0 });
+
+    impl Used {
+        pub(super) fn opened(&mut self, entry: usize, now: Instant) { self.open.entry(entry).or_insert((0, now)).0 += 1; }
+        /// Calls of one entry that overlap count once. Returns the tenth of the allowance that is reached newly.
+        pub(super) fn closed(&mut self, entry: usize, now: Instant, day: u64) -> Option<u8> {
+            if day != self.day { (self.day, self.time, self.said) = (day, Duration::ZERO, 0); }
+            let (calls, since) = self.open.get_mut(&entry)?;
+            *calls -= 1;
+            if *calls == 0 { self.time += now - *since; self.open.remove(&entry); }
+            let tenth = self.percent() / 10;
+            (tenth > self.said).then(|| { self.said = tenth; tenth * 10 })
+        }
+        pub(super) fn percent(&self) -> u8 { (self.time.as_secs() * 100 / FREE.as_secs()).min(100) as u8 }
+    }
+
+    /// One call that Cloudflare keeps open.
+    pub(super) struct Call(usize, tauri::AppHandle);
+    impl Call {
+        pub(super) fn open(entry: usize, app: tauri::AppHandle) -> Self {
+            USED.lock().unwrap().opened(entry, Instant::now());
+            Self(entry, app)
+        }
+    }
+    impl Drop for Call {
+        fn drop(&mut self) {
+            let Some(percent) = USED.lock().unwrap().closed(self.0, Instant::now(), crate::store::now() / DAY_MS) else { return };
+            crate::gemini::hollow::append_hollow_log(&format!("relay allowance_percent={percent}"));
+            if percent >= 80 { let _ = tauri::Emitter::emit(&self.1, "relay-info", super::current(&self.1)); }
+        }
+    }
+
+    pub(super) fn worth_a_word() -> Option<u8> {
+        let used = USED.lock().unwrap();
+        Some(used.percent()).filter(|p| *p >= 80 && used.day == crate::store::now() / DAY_MS)
+    }
+
+    /// When the day starts again, by the user's clock.
+    pub(crate) fn starts_again() -> String {
+        #[cfg(windows)]
+        {
+            use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+            let (here, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
+            let minutes = |t: &windows::Win32::Foundation::SYSTEMTIME| i32::from(t.wHour) * 60 + i32::from(t.wMinute);
+            // Every time zone is a whole number of quarters away.
+            let away = ((minutes(&here) - minutes(&utc)).rem_euclid(1_440) + 7) / 15 * 15 % 1_440;
+            format!("{:02}:{:02}", away / 60, away % 60)
+        }
+        #[cfg(not(windows))]
+        "00:00 UTC".into()
+    }
+
+    #[test]
+    fn calls_that_overlap_count_once_and_a_new_day_starts_at_nothing() {
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        let mut used = Used::default();
+        used.opened(0, t);
+        used.opened(0, t + s(10));
+        assert_eq!(used.closed(0, t + s(50), 1), None);
+        assert_eq!(used.closed(0, t + s(20_000), 1), Some(10), "one entry, open for 20,000 s of 101,562");
+        used.opened(1, t);
+        assert_eq!(used.closed(1, t + s(70_000), 1), Some(80));
+        assert_eq!(used.percent(), 88);
+        used.opened(1, t);
+        assert_eq!((used.closed(1, t + s(5), 2), used.percent()), (None, 0));
+        let local = starts_again();
+        assert!(local.len() >= 5 && local.as_bytes()[2] == b':', "{local}");
+    }
 }
 
 #[derive(Deserialize)]
@@ -648,70 +767,103 @@ struct Request {
     body: String,
 }
 
-/// Answer one request from the relay with our own router (no second HTTP hop).
-async fn answer(r: Request, router: axum::Router) -> Option<String> {
+/// Answer one request from the relay with our own router (no second HTTP hop). Also says whether it is the tool list.
+async fn answer(r: Request, router: axum::Router) -> Option<(String, bool)> {
     let mut b = axum::http::Request::builder().method(r.method.as_str()).uri(r.path.as_str());
     for (k, v) in &r.headers {
         b = b.header(k.as_str(), v.as_str());
     }
     let reply = |status: u16, headers: Vec<(String, String)>, body: String| json!({ "id": r.id, "status": status, "headers": headers, "body": body }).to_string();
-    let Ok(req) = b.body(axum::body::Body::from(r.body)) else {
-        return Some(reply(400, vec![], "Bad request.".into()));
+    let Ok(req) = b.extension(server::Relayed).body(axum::body::Body::from(r.body)) else {
+        return Some((reply(400, vec![], "Bad request.".into()), false));
     };
     let res = router.oneshot(req).await.ok()?;
+    let list = res.extensions().get::<server::ToolList>().is_some();
     let status = res.status().as_u16();
     let headers = res.headers().iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string()))).collect();
     let Ok(body) = axum::body::to_bytes(res.into_body(), REPLY_LIMIT).await else {
-        return Some(reply(502, vec![], "The app response exceeded the relay limit.".into()));
+        return Some((reply(502, vec![], "The app response exceeded the relay limit.".into()), false));
     };
-    Some(reply(status, headers, String::from_utf8_lossy(&body).into_owned()))
+    Some((reply(status, headers, String::from_utf8_lossy(&body).into_owned()), list))
 }
 
 pub(crate) const REPLY_LIMIT: usize = 4 << 20;
 
+/// What waits to go to the relay. It outlives a connection: the relay keeps the calls that were open for a moment,
+/// and takes their answers from the next connection.
+struct Outbox {
+    send: tokio::sync::mpsc::Sender<(String, bool)>,
+    outgoing: tokio::sync::mpsc::Receiver<(String, bool)>,
+    /// Handed to a connection that may have broken before it left. The relay drops one that it had.
+    unsure: Option<(String, bool)>,
+}
+
+impl Outbox {
+    fn new() -> Self {
+        let (send, outgoing) = tokio::sync::mpsc::channel(SLOTS * 2 + 8);
+        Self { send, outgoing, unsure: None }
+    }
+}
+
+/// A connection that nothing came from is asked with a ping, sooner while Gemini works on this entry: a call must not
+/// hang in a dead one. Without an answer it counts as gone.
+fn heartbeat(busy: bool) -> (Duration, Duration) {
+    if busy { (Duration::from_secs(15), Duration::from_secs(20)) } else { (Duration::from_secs(30), Duration::from_secs(35)) }
+}
+
 /// Serve one connection until it drops: requests run concurrently, answers go back as they finish.
 async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch::Sender<Result<(), String>>,
-               slots: &Arc<tokio::sync::Semaphore>, state: &server::Shared, i: usize) {
+               slots: &Arc<tokio::sync::Semaphore>, app: &AppHandle, i: usize, outbox: &mut Outbox) {
+    let state = &*app.state::<server::Shared>();
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let reader = {
         let ws = ws.clone();
         std::thread::spawn(move || while let Some(m) = ws.recv() { if tx.blocking_send(m).is_err() { break; } })
     };
-    let (send, mut outgoing) = tokio::sync::mpsc::channel::<String>(SLOTS * 2 + 8);
+    let Outbox { send, outgoing, unsure } = outbox;
     let writer = async {
-        while let Some(out) = outgoing.recv().await {
+        loop {
+            if unsure.is_none() { *unsure = outgoing.recv().await; }
+            let Some((out, list)) = unsure.clone() else { break };
             let ws = ws.clone();
             if !matches!(tokio::task::spawn_blocking(move || ws.send(&out)).await, Ok(Ok(()))) { break; }
+            *unsure = None;
+            if list {
+                state.lock().unwrap().tools_read(i, Duration::ZERO);
+                // The next start of the app has to know it.
+                let state = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = state.lock().unwrap().save() { log::add(format!("relay e{}: could not save when Google read the tools: {e}", i + 1)); }
+                });
+            }
         }
     };
     tokio::pin!(writer);
-    // Idle-only 30 s heartbeat answered by the relay without waking the Durable Object; silence
+    // A heartbeat answered by the relay without waking the Durable Object; silence
     // means the connection is dead, which TCP alone can take minutes to notice.
-    let mut beat = tokio::time::interval_at(
-        (Instant::now() + Duration::from_secs(30)).into(),
-        Duration::from_secs(30),
-    );
+    let mut beat = tokio::time::interval(Duration::from_secs(5));
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut heard = Instant::now();
+    let (mut heard, mut asked) = (Instant::now(), None::<Instant>);
     // Why it ended, as a fixed word: the relay's close code, a lost connection, a send that failed.
     let why = loop {
         tokio::select! {
             biased;
-            _ = up.closed() => break "app",
-            _ = &mut writer => break "send_failed",
-            _ = tokio::time::sleep_until((heard + Duration::from_secs(65)).into()) => {
-                append_hollow_log(&format!("relay e{} heartbeat_timeout", i + 1));
-                break "heartbeat_timeout";
+            _ = up.closed() => {
+                // On purpose: the relay need not wait for this app to come back.
+                let ws = ws.clone();
+                let _ = tokio::time::timeout(Duration::from_secs(1), tokio::task::spawn_blocking(move || ws.send("bye"))).await;
+                break "app";
             }
+            _ = &mut writer => break "send_failed",
             m = rx.recv() => {
                 let Some(m) = m else { break ws.ended() };
-                heard = Instant::now();
+                (heard, asked) = (Instant::now(), None);
                 if m == "pong" { continue; }
                 let Ok(request) = serde_json::from_str::<Request>(&m) else { continue };
                 let Ok(slot) = slots.clone().try_acquire_owned() else {
                     state.lock().unwrap().record_status(i, 503);
                     let busy = json!({ "id": request.id, "status": 503, "body": "App busy." }).to_string();
-                    match send.try_send(busy) {
+                    match send.try_send((busy, false)) {
                         Ok(()) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
                             let send = send.clone();
@@ -721,8 +873,9 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
                     }
                     continue;
                 };
-                let (send, router) = (send.clone(), router.clone());
+                let (send, router, call) = (send.clone(), router.clone(), allowance::Call::open(i, app.clone()));
                 tokio::spawn(async move {
+                    let _call = call;
                     if let Some(out) = answer(request, router).await {
                         let _ = send.send(out).await;
                     }
@@ -730,8 +883,15 @@ async fn serve(ws: Arc<WebSocket>, router: axum::Router, up: &tokio::sync::watch
                 });
             }
             _ = beat.tick() => {
-                if heard.elapsed() < Duration::from_secs(25) { continue; }
-                match send.try_send("ping".into()) {
+                let (every, within) = heartbeat(crate::chat::entry_runs(i));
+                if let Some(asked) = asked {
+                    if asked.elapsed() < within { continue; }
+                    append_hollow_log(&format!("relay e{} heartbeat_timeout", i + 1));
+                    break "heartbeat_timeout";
+                }
+                if heard.elapsed() < every { continue; }
+                asked = Some(Instant::now());
+                match send.try_send(("ping".into(), false)) {
                     Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
                     Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break "send_failed",
                 }
@@ -796,6 +956,9 @@ fn failure_kind(error: &str) -> &'static str {
     }
 }
 
+/// Cloudflare answered in place of our Worker, or could not run it.
+pub(crate) fn refused_by_cloudflare(error: &str) -> bool { matches!(failure_kind(error), "rate_limited" | "http_5xx") }
+
 /// Keep this install connected to its relay, forever. `up`: Ok while Gemini can reach us, else
 /// why not.
 pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up: Arc<tokio::sync::watch::Sender<Result<(), String>>>,
@@ -804,6 +967,7 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
     let entry = i + 1;
     let mut retry = crate::startup::retries(&app, crate::startup::Step::Tools);
     let (mut pause, mut last_err) = (1u64, String::new());
+    let mut outbox = Outbox::new();
     loop {
         if up.is_closed() { return; }
         retry.borrow_and_update();
@@ -839,8 +1003,11 @@ pub async fn keep(app: AppHandle, i: usize, conf: Conf, router: axum::Router, up
                     (pause, last_err) = (1, String::new());
                     append_hollow_log(&format!("relay e{entry} up"));
                     let _ = up.send_replace(Ok(()));
-                    serve(Arc::new(ws), router.clone(), &up, &slots, &app.state::<server::Shared>(), i).await;
+                    let stood = Instant::now();
+                    serve(Arc::new(ws), router.clone(), &up, &slots, &app, i, &mut outbox).await;
                     if up.is_closed() { return; }
+                    // Cloudflare broke off a good connection: the relay holds the open calls, so come back at once.
+                    if stood.elapsed() >= Duration::from_secs(10) { continue; }
                 }
             }
             Err(e) => {
@@ -1005,6 +1172,8 @@ mod tests {
         let mut saved = state.lock().unwrap().saved.clone();
         let account = |scripts: &[String]| Account { id: "1".repeat(32), subdomain: "example".into(), scripts: scripts.iter().map(|s| json!({ "id": s })).collect() };
         assert!(!taken_elsewhere(&saved, &account(&["my-own-worker".into()])), "a new address is free");
+        let extras = Account { scripts: vec![json!({ "id": script(4), "tags": ["progravity:of-another-one"] }), json!({ "id": script(5), "tags": ["mine"] }), json!({ "id": script(6) })], ..account(&[]) };
+        assert_eq!(extras_there(&extras), [4], "a Worker of the user's own stays theirs");
         let used = account(&[script(2)]);
         assert!(taken_elsewhere(&saved, &used));
         // This PC's own setup, begun or finished, is no other installation.
@@ -1119,10 +1288,8 @@ mod tests {
 
 /// The app's side of the relay (`keep` and `serve`) against a local fake relay that speaks the
 /// Worker's `/connect` protocol (`relay/worker.js`): the Bearer secret, the version header,
-/// text frames, `ping`/`pong`. Unix only: it uses the same WebSocket client the app uses there
-/// (tokio-tungstenite), which also serves the fake; on Windows the app's client is WinHTTP and
-/// these cases stay live checks. Only real Cloudflare and the network stay live.
-#[cfg(all(test, not(windows)))]
+/// text frames, `ping`/`pong`. Each platform uses its shipping client.
+#[cfg(test)]
 mod fake_relay {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
@@ -1277,6 +1444,25 @@ mod fake_relay {
         tokio::time::timeout(Duration::from_secs(10), task).await.expect("keep stops when nobody listens").unwrap();
     }
 
+    /// The Worker keeps the calls that were open and takes their answers from the next connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_that_is_ready_after_a_drop_goes_over_the_next_connection() {
+        let mut fake = Fake::start(vec![], Plan::Serve(VERSION)).await;
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let wait = ready.clone();
+        let (mut up, task) = keep_with(fake.conf(), routes().route("/build", axum::routing::get(move || async move { wait.notified().await; "built" })));
+        let first = fake.next_conn().await;
+        let _ = until(&mut up, Result::is_ok).await;
+        first.request("1", "GET", "/build", &[]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        first.drop_connection();
+        let _ = until(&mut up, Result::is_err).await;
+        ready.notify_one();
+        let answer = fake.next_conn().await.answer().await.unwrap();
+        assert_eq!((answer["id"].as_str(), answer["body"].as_str()), (Some("1"), Some("built")));
+        stop(up, task).await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_dropped_connection_reconnects_after_the_backoff_and_serves_again() {
         let mut fake = Fake::start(vec![], Plan::Serve(VERSION)).await;
@@ -1297,6 +1483,44 @@ mod fake_relay {
         second.request("2", "GET", "/fast", &[]);
         assert_eq!(second.answer().await.unwrap()["status"], 200, "it serves again");
         assert_eq!(fake.attempts(), 2);
+        stop(up, task).await;
+    }
+
+    /// Live 2026-12-30: on a slow line the message left before Google had the list, and its reply had no tools.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_tool_list_is_read_once_its_answer_has_left() {
+        let dir = crate::test_dir::test_dir();
+        let own = server::load(dir.path().join("connection.json")).unwrap();
+        let bearer = format!("Bearer {}", server::test_access(&own, ENTRY));
+        let list = |router: axum::Router, relayed: bool| {
+            let mut r = axum::http::Request::builder().method("POST").uri("/mcp").header("authorization", bearer.as_str())
+                .header("content-type", "application/json");
+            if relayed { r = r.extension(server::Relayed); }
+            router.oneshot(r.body(axum::body::Body::from(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string())).unwrap())
+        };
+        let read = |state: &server::Shared| state.lock().unwrap().tools_read_within(ENTRY, Duration::from_secs(5));
+        own.lock().unwrap().read_tools_ago(ENTRY, Duration::from_secs(301));
+        let answer = list(server::router(own.clone(), ENTRY), true).await.unwrap();
+        assert!(answer.extensions().get::<server::ToolList>().is_some() && !read(&own), "it still has to leave");
+        list(server::router(own.clone(), ENTRY), false).await.unwrap();
+        assert!(read(&own), "the quick tunnel takes it as it is made");
+
+        let app = crate::gemini::sim::app();
+        let state = app.state::<server::Shared>().inner().clone();
+        state.lock().unwrap().read_tools_ago(ENTRY, Duration::from_secs(301));
+        let router = axum::Router::new().route("/list", axum::routing::get(|| async { (axum::Extension(server::ToolList), "tools") }))
+            .merge(routes());
+        let mut fake = Fake::start(vec![], Plan::Serve(VERSION)).await;
+        let (mut up, task) = keep_with(fake.conf(), router);
+        let mut conn = fake.next_conn().await;
+        let _ = until(&mut up, Result::is_ok).await;
+        conn.request("1", "GET", "/fast", &[]);
+        conn.answer().await.unwrap();
+        assert!(!read(&state), "another answer says nothing of the list");
+        conn.request("2", "GET", "/list", &[]);
+        conn.answer().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async { while !read(&state) { tokio::time::sleep(Duration::from_millis(10)).await; } })
+            .await.expect("noted right after the answer left");
         stop(up, task).await;
     }
 

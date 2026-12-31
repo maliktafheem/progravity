@@ -5,7 +5,7 @@ use super::journeys::works;
 use crate::actions;
 
 /// The check passes while a file in `src` has the word ok in it.
-fn set_up(scene: &Scene) {
+pub(super) fn set_up(scene: &Scene) {
     std::fs::create_dir_all(scene.root.join("src")).unwrap();
     std::fs::write(scene.root.join("src/a.txt"), "nothing\n").unwrap();
     let (program, args) = if cfg!(windows) {
@@ -155,7 +155,7 @@ async fn a_new_message_takes_over_from_a_running_check() {
     let sim = Sim::install(vec![works(&scene, &[write], None, "Done.")]);
     let id = scene.send(None, "Begin", Permission::Auto).await.id;
     until("it runs", || check(&id, 1).is_some_and(|c| c.id.is_some())).await;
-    assert_eq!((autocheck::starting(&scene.project), wake::state(&id)["pending"] == true), (vec!["test".to_owned()], crate::api::settings().wake_chats));
+    assert_eq!((autocheck::chats().contains(&id), wake::state(&id)["pending"] == true), (true, crate::api::settings().wake_chats));
     // A reply without edits is checked all the same: the check of the one before never came to an end.
     sim.push(answer(CONV, "Hello."));
     scene.send(Some(&id), "Hello", Permission::Auto).await;

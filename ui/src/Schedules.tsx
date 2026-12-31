@@ -5,7 +5,7 @@ import { Menu } from '@base-ui/react/menu';
 import { ChevronDown, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { Perm, Schedule, ScheduleCadence, ScheduleInput, ScheduleKind } from './tauri';
 import { moment, PERM_ICON, permTone, PERMS, upper } from './logic';
-import { closeSettings, deleteSchedule, keep, kept, loadSchedules, runScheduleNow, saveSchedule, selectChat, selectProject, toggleSchedule, useApp } from './store';
+import { closeSettings, deleteSchedule, keep, kept, loadSchedules, runScheduleNow, saveSchedule, seeSchedules, selectChat, selectProject, toggleSchedule, useApp } from './store';
 import { Choice, MenuPopup } from './Composer';
 import { Group, Line } from './settingsUi';
 import { Button, cx, FIELD, IconButton, Segmented, StatusMark, Toggle, type Status } from './ui';
@@ -105,6 +105,7 @@ export function SchedulesSettings() {
   const [runningId, setRunningId] = useState<string | null>(null);
 
   useEffect(() => {
+    seeSchedules();
     void loadSchedules();
   }, []);
 

@@ -118,7 +118,11 @@ const runStep = async (step, a) => {
   // A request that got no answer at all (offline, a dropped connection) rejects with a TypeError, which
   // elsewhere means a bug. Its own class lets Rust tell the person so; aborts and the rest pass through.
   class NetworkError extends Error { constructor() { super('network'); this.name = 'NetworkError'; } }
-  const fetch = (...args) => globalThis.fetch(...args).catch(e => { throw e instanceof TypeError ? new NetworkError() : e; });
+  // One that hangs counts the same. Requests with a signal of their own are ended by whoever holds it.
+  const REQUEST_MS = 60000;
+  const DOWNLOAD_MS = 110000; // just under the core's own limit for a step
+  const fetch = (url, opts) => globalThis.fetch(url, { signal: AbortSignal.timeout(REQUEST_MS), ...opts })
+    .catch(e => { throw e instanceof TypeError || (e && e.name === 'TimeoutError') ? new NetworkError() : e; });
   // Errors leave this page only as one of these short codes (security review 2026-12-13, "Free-text
   // errors from the page"): an exception's text can quote what it failed on (a `JSON.parse` error
   // quotes the page's text, a fetch error its URL), which could one day hold a token.
@@ -252,12 +256,16 @@ const runStep = async (step, a) => {
       srcVal = state.bgTtPolicy.createScriptURL(full);
     }
     s.src = srcVal;
+    // One start waits for this script on behalf of every chat.
+    const limit = setTimeout(() => s.onerror(), 20000);
     s.onload = () => {
+      clearTimeout(limit);
       state.loadedBgScripts.add(full);
       try { s.remove(); } catch {}
       resolve();
     };
     s.onerror = () => {
+      clearTimeout(limit);
       try { s.remove(); } catch {}
       reject(new Error('bg_script_load_failed'));
     };
@@ -282,6 +290,7 @@ const runStep = async (step, a) => {
         bg.ready = false;
         bg.asyncSnapshot = null;
         const res = await fetch(WAA_CREATE_URL, {
+          signal: AbortSignal.timeout(20000),
           method: 'POST',
           credentials: 'omit',
           headers: {
@@ -682,6 +691,7 @@ const runStep = async (step, a) => {
       turnUuid
     );
     const handshake = () => fetch(`${ENDPOINT}?VER=8&RID=${rid++}&CVER=22&X-HTTP-Session-Id=gsessionid&$httpHeaders=${encodeURIComponent(headers)}&zx=${zx()}&t=1`, {
+      signal: AbortSignal.timeout(20000),
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -725,7 +735,8 @@ const runStep = async (step, a) => {
     // Start downlink long-poll reader in-page; reconnect on ~60s idle closes until terminal.
     const sess = `gsessionid=${encodeURIComponent(gsid)}&SID=${encodeURIComponent(sid)}`;
     (async () => {
-      let consecutiveErrors = 0;
+      let refusals = 0; // in a row, by Google
+      let lost = 0; // in a row, connections
       let emptyPolls = 0;
       try {
         // The core ends a reply that stays silent, so a long one is read for as long as it takes.
@@ -765,7 +776,7 @@ const runStep = async (step, a) => {
               const { value, done } = got;
               if (done) break;
               if (value && value.byteLength) {
-                consecutiveErrors = 0;
+                refusals = lost = 0;
                 emptyPolls = 0;
                 entry.reconnecting = false;
                 const txt = dec.decode(value, { stream: true });
@@ -775,7 +786,7 @@ const runStep = async (step, a) => {
             }
             const tail = dec.decode();
             if (tail) {
-              consecutiveErrors = 0;
+              refusals = lost = 0;
               observeChunk(entry, tail);
             }
             if (entry.closed || entry.terminal || entry.error || controller.signal.aborted) break;
@@ -784,19 +795,20 @@ const runStep = async (step, a) => {
           } catch (err) {
             if (controller.signal.aborted || entry.closed || entry.terminal) break;
             entry.pollErrors++;
-            consecutiveErrors++;
             // Only retry the reader. Resume the same session at the last complete
             // frame, never resend the prompt or an approval. For a lost network
             // the core owns the idle deadline and closes this reader on Stop.
             // HTTP refusals and busy responses keep their separate limits.
             const code = err.retry || errCode(err, true);
             const managed = opts.managedReader === true && code === 'fetch_failed';
-            if ((code !== 'fetch_failed' && !err.retry) || (!managed && consecutiveErrors >= 8)) {
+            // Counted apart: a long outage must not use up the patience for a busy server after it.
+            const tries = code === 'fetch_failed' ? ++lost : ++refusals;
+            if ((code !== 'fetch_failed' && !err.retry) || (!managed && tries >= 8)) {
               entry.error = code;
               break;
             }
             entry.reconnecting = true;
-            await sleep(1000 * Math.min(managed ? 12 : 8, 2 ** (consecutiveErrors - 1)));
+            await sleep(1000 * Math.min(managed ? 12 : 8, 2 ** (tries - 1)));
           }
         }
       } finally {
@@ -1168,6 +1180,7 @@ const runStep = async (step, a) => {
           return {
             ok: started,
             id: streamOpened.id,
+            status: res.status,
             ofs0Status: opts.batchOfs01 ? res.status : 200,
             ofs1Status: res.status,
             ofs1Attempted: true,
@@ -1280,7 +1293,8 @@ const runStep = async (step, a) => {
       // a few are kept at once, oldest dropped first.
       const now = Date.now();
       for (const [key, up] of uploads) {
-        if (now - up.touched > UPLOAD_IDLE_MS) uploads.delete(key);
+        // Not the one asked for: a part may run as long as this before it is sent again.
+        if (key !== id && now - up.touched > UPLOAD_IDLE_MS) uploads.delete(key);
       }
       let up = uploads.get(id);
       if (a && a.resume && up && up.next === -1) {
@@ -1431,7 +1445,7 @@ const runStep = async (step, a) => {
       }
       for (let hop = 0; hop < 6; hop++) {
         const hopUrl = withAlrYes(url);
-        const res = await fetch(hopUrl, { credentials: 'include', redirect: 'follow' });
+        const res = await fetch(hopUrl, { credentials: 'include', redirect: 'follow', signal: AbortSignal.timeout(DOWNLOAD_MS) });
         const mime = (res.headers.get('content-type') || '').trim();
         if (!res.ok) {
           return { ok: false, stage: 'fetch_failed', status: res.status, mime, hop };
@@ -1530,7 +1544,7 @@ const runStep = async (step, a) => {
         return { ok: true, state: going ? 'working' : 'stopped', reason: going ? '' : reason.slice(0, 600), shape };
       }
       if (!/^https:\/\/[a-z0-9-]+\.usercontent\.google\.com\/download\?/.test(url)) return { ok: false, stage: 'url_not_allowed', shape };
-      const get = () => fetch(url, { credentials: 'include' });
+      const get = () => fetch(url, { credentials: 'include', signal: AbortSignal.timeout(DOWNLOAD_MS) });
       let got = await get();
       if (got.status === 403) {
         // The download host wants a cookie for its own host, which the browser makes when a <video>

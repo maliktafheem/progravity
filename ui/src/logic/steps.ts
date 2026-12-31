@@ -1,7 +1,7 @@
 // Permissions, connection state, tool step formatting, approval cards, and model picker logic.
 import { FilePen, Map as MapIcon, ShieldCheck, ShieldOff, Zap, type LucideIcon } from 'lucide-react';
 import type { ActionApproval, Ask, Message, Modes, Perm, QuitWork, SuggestedRule, ToolEvent, TurnReceipt } from '../tauri';
-import { duration, shortUrl } from './format';
+import { duration, moment, shortUrl } from './format';
 
 // What Gemini may do in a turn. The backend enforces it; these are the words the user sees.
 /** Each mode in full (`text`) and in one line for the mode menu (`short`; the menu shows the full text of
@@ -57,10 +57,16 @@ export function chatRoot(p: { path: string; plain?: boolean } | undefined, chat:
 }
 
 /** What still runs when the user quits, and what quitting does to it. */
-export function quitText({ chats, commands }: QuitWork): string {
-  const chat = chats === 1 ? 'a chat' : `${chats} chats`;
-  if (!chats) return 'A command is still running. Quitting ends it.';
-  return `Gemini is still working in ${chat}${commands ? ' and a command is running' : ''}. Quitting stops ${chats > 1 || commands ? 'them' : 'it'}. The text so far is kept, and you can continue ${chats === 1 ? 'the chat' : 'each chat'} next time.`;
+export function quitText({ chats, commands, terminal, waiting = [], until, runners = [] }: QuitWork): string[] {
+  const chat = chats === 1 ? 'a chat' : `${chats} chats`, waits = waiting.length, one = runners.length === 1;
+  return [
+    chats ? `Gemini is still working in ${chat}${commands ? ' and a command is running' : ''}. Quitting stops ${chats > 1 || commands ? 'them' : 'it'}. The text so far is kept, and you can continue ${chats === 1 ? 'the chat' : 'each chat'} next time.`
+      : commands ? 'A command is still running. Quitting ends it.' : '',
+    terminal ? 'A command in your terminal is still running. Quitting ends it.' : '',
+    waits ? `${waits === 1 ? 'A chat waits' : `${waits} chats wait`} to go on by ${waits === 1 ? 'itself' : 'themselves'}${until ? `, when the usage limit resets ${moment(until)}` : ''}. That happens only while Progravity is open.` : '',
+    one ? 'This command can go on without Progravity, which finds it again at the next start:'
+      : runners.length ? `These ${runners.length} commands can go on without Progravity, which finds them again at the next start:` : '',
+  ].filter(Boolean);
 }
 
 export type ConnState = 'ok' | 'busy' | 'you' | 'bad';
@@ -75,9 +81,8 @@ export function connView(s: string): ConnView {
   if (s === 'connected') return v('ok', 'Connected to Gemini');
   if (s.startsWith('sign in')) return v('you', 'Sign in to Gemini in the window that opened', 'Open Gemini');
   if (s.startsWith('Google asks')) return v('you', 'Google wants to check you are not a robot. Answer it in the Gemini window', 'Open Gemini');
-  const retry = s.match(/trying again in (\d+) min/);
-  if (s.startsWith('failed') && retry) return v('bad', `Gemini refused the connection. Trying again in ${retry[1]} min`, 'Show Gemini');
-  if (s.startsWith('failed')) return v('bad', 'Could not connect to Gemini', 'Show Gemini');
+  // The core says what happened and what to do, in whole sentences.
+  if (s.startsWith('failed')) return v('bad', s.replace(/^failed:?\s*/, '') || 'Could not connect to Gemini', s.includes('Connection settings') ? 'Open Settings' : 'Show Gemini');
   if (s.startsWith('waiting for network')) return v('busy', 'No internet connection. Progravity reconnects by itself');
   if (s.includes('still publishing')) return v('busy', 'Cloudflare is publishing the stable address');
   if (s.includes('set up the stable address again')) return v('bad', 'The stable address refused this app. Set it up again', 'Open Settings');
@@ -93,7 +98,7 @@ const DONE: Record<string, string> = {
   start_agent: 'Started subagent', propose_agents: 'Proposed', wait_agent: 'Waited for', cancel_agent: 'Stopped subagent', list_agents: 'Listed subagents',
   use_skill: 'Used skill', remember: 'Remembered', screenshot: 'Looked at', generate_image: 'Generated image', generate_video: 'Generated video', generate_music: 'Generated music', deep_research: 'Deep research', save_image: 'Saved image',
   mcp_list_tools: 'Listed MCP tools', mcp_call: 'Called MCP tool',
-  run_action: 'Ran action', run_script: 'Ran a script', list_actions: 'Listed actions', recall: 'Looked back', step_for_you: 'Asked you to do',
+  run_action: 'Ran action', run_script: 'Ran a script', look_again: 'Will look again', list_actions: 'Listed actions', recall: 'Looked back', step_for_you: 'Asked you to do',
 };
 const FAILED: Record<string, string> = {
   list_context_folders: 'List other folders',
@@ -102,7 +107,7 @@ const FAILED: Record<string, string> = {
   start_agent: 'Start subagent', propose_agents: 'Propose', wait_agent: 'Wait for', cancel_agent: 'Stop subagent', list_agents: 'List subagents',
   use_skill: 'Use skill', remember: 'Remember', screenshot: 'Look at', generate_image: 'Generate image', generate_video: 'Generate video', generate_music: 'Generate music', deep_research: 'Deep research', save_image: 'Save image',
   mcp_list_tools: 'List MCP tools', mcp_call: 'Call MCP tool',
-  run_action: 'Run action', run_script: 'Run a script', list_actions: 'List actions', recall: 'Look back', step_for_you: 'Ask you to do',
+  run_action: 'Run action', run_script: 'Run a script', look_again: 'Look again', list_actions: 'List actions', recall: 'Look back', step_for_you: 'Ask you to do',
 };
 /** view_media answers now (a look), unless Gemini asked for the real file with the next message. */
 const looks = (t: ToolEvent) => t.name === 'view_media' && t.args?.attach !== true
@@ -565,6 +570,7 @@ function askFields(ask: Ask, name?: string): AskView {
     v.notes.push('Gemini will read this note in every new chat, in all your projects.');
   } else if (tool === 'exec_command' && typeof a.cmd === 'string') {
     v.preview = lines(null, '> ', take('cmd') as string);
+    if (typeof a.cleanup === 'string') v.preview.push({ kind: 'hunk', text: 'And if it is stopped or cut off' }, ...lines(null, '> ', take('cleanup') as string));
     if (a.workdir || folder) v.workdir = inFolder(folder, a.workdir ? String(take('workdir')) : '');
     v.notes.push(...watchNotes(take, a));
     if (a.background === true && !a.watch) {

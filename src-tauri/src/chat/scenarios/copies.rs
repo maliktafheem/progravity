@@ -43,7 +43,7 @@ fn job(d: &Delegated, i: usize) -> agents::Job { agents::test_job(&d.jobs[i]).un
 fn chat_of(d: &Delegated, i: usize) -> String { job(d, i).chat.unwrap() }
 fn copies_left(d: &Delegated) -> usize { git(&d.scene.root, &["worktree", "list"]).lines().count() - 1 }
 fn state(d: &Delegated, i: usize) -> Value {
-    agents::agents_list(d.chat.clone()).as_array().unwrap().iter().find(|j| j["handle"] == format!("agent-{}", i + 1)).unwrap()["copy"].clone()
+    agents::listed(&d.chat).as_array().unwrap().iter().find(|j| j["handle"] == format!("agent-{}", i + 1)).unwrap()["copy"].clone()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -132,6 +132,23 @@ async fn no_copy_stays_or_is_made_for_nothing() {
 
     let d = Delegated::with(Permission::Auto, false, |scene| vec![gated(ONE, REPLY, "one", "One."), calls(scene, 2, TWO, REPLY, &[("write_file", json!({ "path": "b.txt", "content": "b" }))], "two", "Two.")]).await;
     assert_eq!((read(&d, "b.txt"), state(&d, 1)), ("b".into(), json!({ "state": "shared", "why": "the project is not in a Git repository" })));
+    d.end().await;
+}
+
+/// The limit refused its first message, so its chat goes. Its copy waits for the next try and is not left behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_copy_of_a_refused_one_is_used_again() {
+    let d = Delegated::with(Permission::FullAccess, false, |scene| { repository(scene); vec![gated(ONE, REPLY, "one", "One.")] }).await;
+    let full = sim::usage(100, Some(store::now() + 60_000));
+    d.sim.set_usage(full.clone());
+    *USAGE.lock().unwrap() = full;
+    let second = agents::test_add(&d.jobs[0], "agent-2", "Second task");
+    agents::wake();
+    until("the limit refused it", || agents::test_waiting(&second).is_some_and(|w| w.contains("usage limit")) && agents::test_job(&second).unwrap().chat.is_none()).await;
+    assert_eq!(copies_left(&d), 1);
+    assert!(matches!(crate::git::copies::ready::have(&second), Some(crate::git::copies::ready::Got::Copy(_))), "the next try has it");
+    agents::cancel(&d.chat, "agent-2").unwrap();
+    until("nobody needs it", || copies_left(&d) == 0).await;
     d.end().await;
 }
 

@@ -10,12 +10,15 @@ use crate::gemini::sim::{self, Card, Downlink, Ev, Frame, Reply, Sim};
 
 mod asides;
 mod autochecks;
+mod away;
 mod bangs;
 #[cfg(windows)] // The local bridge is a Windows pipe.
 mod connected;
 mod copies;
 mod cut;
+mod restarts;
 mod scripts;
+mod goals;
 mod hooks;
 mod journeys;
 mod limit;
@@ -55,7 +58,11 @@ impl Scene {
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("notes.txt"), "first line\n").unwrap();
         let project = store::add_project(crate::browse::display_path(&root.canonicalize().unwrap())).id;
-        Scene { app: sim::app(), project, root, _dir: dir, _store: store_lock, _runs: runs, _scenario: scenario }
+        let app = sim::app();
+        interaction::clear_hold(&app);
+        // The main page's entry is reachable, as through a quick tunnel: a message waits for its entry.
+        app.state::<crate::server::Shared>().lock().unwrap().live[0].origin = Some("https://sim.invalid".into());
+        Scene { app, project, root, _dir: dir, _store: store_lock, _runs: runs, _scenario: scenario }
     }
 
     fn turn(&self, chat: Option<&str>, text: &str, permission: Permission) -> NewTurn {
@@ -93,6 +100,7 @@ impl Drop for Scene {
     fn drop(&mut self) {
         crate::connect::status(&self.app, "");
         *RUN.lock().unwrap() = [const { None }; PAGES];
+        self.app.state::<crate::server::Shared>().lock().unwrap_or_else(std::sync::PoisonError::into_inner).live[0].origin = None;
     }
 }
 
@@ -127,7 +135,9 @@ async fn a_slow_first_reply_gets_the_chat_budget_but_metadata_cannot_extend_it()
     let sim = Sim::install(vec![
         Reply::Stream(vec![
             slow.chunk(&[frame()]),
-            Ev::Wait(Duration::from_secs(80)),
+            Ev::Wait(Duration::from_secs(30)),
+            slow.chunk(&[frame().thoughts("Looking at the project")]),
+            Ev::Wait(Duration::from_secs(90)),
             slow.chunk(&[frame().tool(0, &title, 1)]),
             Ev::Call { entry: 0, tool: "read_file".into(), args: json!({ "path": "notes.txt" }) },
             slow.chunk(&[frame().tool(0, &title, 4)]),
@@ -181,9 +191,9 @@ async fn a_silent_follow_up_is_asked_again_in_its_conversation() {
         answer(CONV, "Checkpoint ALPHA."),
         Reply::Stream(vec![
             d.chunk(&[Frame::of(CONV, REPLY2)]),
-            Ev::Wait(Duration::from_secs(210)),
+            Ev::Wait(Duration::from_secs(20)),
             d.chunk(&[Frame::of(CONV, REPLY2).thoughts("Still preparing.")]),
-            Ev::Wait(Duration::from_secs(60)),
+            Ev::Wait(Duration::from_secs(230)),
             d.chunk(&[Frame::of(CONV, REPLY2).text("Late").done()]),
         ]),
         answer(CONV, "Recovered."),
@@ -218,7 +228,7 @@ async fn a_message_google_leaves_unanswered_goes_out_again_and_its_conversation_
     assert_eq!(chat.messages.last().unwrap().error, None);
     assert!(sim.sends()[1..].iter().all(|s| s.conversation == Some(format!("c_{CONV}"))), "never a new conversation");
     assert!(sim.sends()[2].prompt.contains("check") && sim.sends()[3].prompt.contains("check"));
-    assert!(sim.sends()[5].prompt.contains("tools to answer my previous message.") && sim.sends()[6].prompt.contains("tools to answer my previous message."));
+    assert!(sim.sends()[5].prompt.contains("tools are connected now, and you have a new set of tool rounds. Use the tools for this request of mine:") && sim.sends()[6].prompt.contains("tools are connected now, and you have a new set of tool rounds. Use the tools for this request of mine:"));
     assert!(chat.messages.len() == 4 && chat.messages[2].handoff.is_none() && chat.previous_urls.is_empty() && sim.deleted().is_empty());
 }
 
@@ -260,7 +270,7 @@ async fn a_message_google_never_answers_ends_after_the_last_try_and_stays_in_its
     let chat = scene.send(Some(&first.id), "check", Permission::Auto).await;
     assert_eq!(sim.sends().len(), 2 + AGAIN.len());
     let error = chat.messages.last().unwrap().error.clone().unwrap();
-    assert!(error.starts_with("Gemini did not answer within 2 minutes. Progravity asked 6 times. Your chat is safe."), "{error}");
+    assert!(error.starts_with("Gemini did not answer within 90 seconds. Progravity asked 6 times. Your chat is safe."), "{error}");
     let chat = scene.send(Some(&first.id), "check", Permission::Auto).await;
     assert_eq!(reply_text(&chat), "Back.");
     assert_eq!(sim.sends().last().unwrap().conversation, Some(format!("c_{CONV}")));
@@ -280,19 +290,26 @@ async fn stop_ends_the_wait_before_the_next_try() {
     assert_eq!(store::chat(&id).unwrap().messages.last().unwrap().error.as_deref(), Some(STOPPED));
 }
 
-/// A message Gemini took and never answers goes out again after 90 seconds, not after the four minutes that a pause
-/// in the middle of a reply may last. One with a file waits the four minutes and takes its file along again.
+/// A message Gemini took and never answers goes out again after 35 seconds, and the next try gets 90, in case all of
+/// Google is slow. A pause in the middle of a reply may last four minutes. A message with a file waits those as well
+/// and takes its file along again.
 #[tokio::test(start_paused = true)]
 async fn a_reply_that_never_starts_is_asked_for_again_sooner() {
     let scene = Scene::new().await;
     attach::init(std::path::PathBuf::from(crate::test_dir::home()).join("sim-attachments"));
     let silent = || Reply::Stream(vec![Downlink::new().chunk(&[frame()]), Ev::Wait(Duration::from_secs(900))]);
-    let sim = Sim::install(vec![silent(), answer("5c0ffee1", "Here."), silent(), answer("5c0ffee2", "A report.")]);
+    let sim = Sim::install(vec![silent(), answer("5c0ffee1", "Here."), silent(), silent(), answer("5c0ffee3", "There."),
+        silent(), answer("5c0ffee2", "A report.")]);
     let begun = tokio::time::Instant::now();
     let chat = scene.send(None, "Hello", Permission::Auto).await;
     let took = begun.elapsed().as_secs();
-    assert!((90..120).contains(&took), "{took} s");
+    assert!((35..60).contains(&took), "{took} s");
     assert_eq!(reply_text(&chat), "Here.");
+    let begun = tokio::time::Instant::now();
+    let chat = scene.send(None, "Hello again", Permission::Auto).await;
+    let took = begun.elapsed().as_secs();
+    assert!((125..160).contains(&took), "{took} s");
+    assert_eq!(reply_text(&chat), "There.");
 
     std::fs::write(scene.root.join("report.pdf"), b"%PDF-1.7\nshort").unwrap();
     let root = scene.root.canonicalize().unwrap();
@@ -306,8 +323,8 @@ async fn a_reply_that_never_starts_is_asked_for_again_sooner() {
     assert!((240..270).contains(&took), "{took} s");
     assert_eq!(reply_text(&store::chat(&id).unwrap()), "A report.");
     let sends = sim.sends();
-    assert_eq!(sends.len(), 4);
-    assert!(sends[2].attachments.len() == 1 && sends[3].attachments.len() == 1, "the second try has the file too");
+    assert_eq!(sends.len(), 7);
+    assert!(sends[5].attachments.len() == 1 && sends[6].attachments.len() == 1, "the second try has the file too");
 }
 
 /// A message from the queue, such as the one that goes on after a background command, gets its second try as well.
@@ -322,7 +339,7 @@ async fn a_queued_message_gemini_never_answers_is_asked_again_once() {
     let chat = scene.send(None, "One", Permission::Auto).await;
     let id = chat.id.clone();
     let turn = |text| scene.turn(Some(&id), text, Permission::Auto);
-    let item = interaction::enqueue_send(&scene.app, turn("Two"), vec![], &mut RUN.lock().unwrap(), false).unwrap()["queued"].as_str().unwrap().to_owned();
+    let item = interaction::enqueue_send(&scene.app, turn("Two"), vec![], &mut RUN.lock().unwrap()).unwrap()["queued"].as_str().unwrap().to_owned();
     // As the queue's runner starts it, but on the clock of this test.
     let started = start_turn_locked(&scene.app, turn("Two"), Pick::User, &mut RUN.lock().unwrap(), Some(&item)).unwrap();
     drive(scene.app.clone(), started, None).await;
@@ -436,7 +453,7 @@ async fn reconcile_a_write_after_consent_even_when_the_card_had_text() {
     ]);
     sim.set_saved_answer("Finished once.");
     let chat = scene.send(None, "Write saved.txt", Permission::Auto).await;
-    assert_eq!(reply_text(&chat), "Finished once.");
+    assert_eq!(reply_text(&chat), "Before the card.\nFinished once.");
     assert_eq!(sim.sends().len(), 2, "only the prompt and consent");
     assert_eq!(sim.calls().len(), 1);
     assert!(chat.messages.last().unwrap().error.is_none());
@@ -571,6 +588,53 @@ async fn no_message_goes_out_while_a_tool_list_is_old() {
     chat_stop(None);
     running.await.unwrap();
     assert_eq!(sim.sends().len(), 3);
+}
+
+/// Progravity on another computer has linked itself to the account: the app of the same name leads there. One with a new
+/// ID through which Google does reach this computer is taken as ours.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_does_not_go_to_the_app_of_another_computer() {
+    let scene = Scene::new().await;
+    let state = scene.app.state::<crate::server::Shared>().inner().clone();
+    let _relay = crate::server::test_relay(&state, 0);
+    state.lock().unwrap().own_connector(0, "the-one-before");
+    let sim = Sim::install(vec![answer(CONV, "One."), answer(CONV, "Two.")]);
+    sim.leave_unread(1);
+    let chat = scene.send(None, "First", Permission::Auto).await;
+    let error = chat.messages[1].error.clone().unwrap();
+    assert!(error.contains("another computer") && error.contains("Link again"), "{error}");
+    assert!(sim.sends().is_empty() && crate::relay::current(&scene.app).relay_notes.elsewhere);
+    let chat = scene.send(Some(&chat.id), "Again", Permission::Auto).await;
+    assert_eq!(reply_text(&chat), "One.", "Google read the tools here");
+    assert!(!crate::relay::current(&scene.app).relay_notes.elsewhere);
+
+    // The user takes the place back: the entry is linked again.
+    state.lock().unwrap().live[0].elsewhere = true;
+    state.lock().unwrap().link_again();
+    assert!(*state.lock().unwrap().live[0].repair.borrow());
+    state.lock().unwrap().live[0].repair.send_replace(false);
+}
+
+/// Live 2026-12-30: the main entry's relay dropped while Google read its tool list, the message went out without
+/// tools, and Gemini answered that it had hit a tool-call limit. Now it waits for the entry and has the list read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_waits_for_its_entry_and_a_list_google_could_not_read() {
+    let scene = Scene::new().await;
+    let state = scene.app.state::<crate::server::Shared>().inner().clone();
+    state.lock().unwrap().live[0].origin = None;
+    let relay = crate::server::test_relay(&state, 0);
+    state.lock().unwrap().read_tools_ago(0, Duration::from_secs(301));
+    let sim = Sim::install(vec![answer(CONV, "One.")]);
+    sim.leave_unread(1);
+    let running = scene.spawn(scene.start(None, "First", Permission::Auto));
+    until("Google is asked", || sim.warmed().len() == 1).await;
+    drop(relay);
+    tokio::time::sleep(Duration::from_secs(13)).await;
+    assert!(sim.sends().is_empty(), "nothing goes out while the entry is away");
+    let _relay = crate::server::test_relay(&state, 0);
+    running.await.unwrap();
+    assert_eq!(sim.warmed(), [[0], [0]], "back, the list is asked for again");
+    assert_eq!(sim.sends().len(), 1);
 }
 
 /// While Gemini thinks, the running reply gets one plain line of it: also after a step, never beside new
@@ -765,6 +829,30 @@ async fn a_card_for_another_entry_lets_that_entry_refuse_the_call() {
     assert!(refusal.contains("refused") && refusal.contains(&own), "{refusal}");
     assert!(!scene.root.join("new.txt").exists(), "nothing ran through the other entry");
     assert_eq!(reply_text(&chat), "That was refused.");
+}
+
+/// An app of the Google account that is not Progravity's own: nobody here can check what it does, so its card gets
+/// a no, in Full access too, and the reply says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_card_of_a_foreign_app_gets_a_no_and_the_reply_says_so() {
+    let scene = Scene::new().await;
+    let (mut d1, mut d2) = (Downlink::new(), Downlink::new());
+    let sim = Sim::install(vec![
+        Reply::Stream(vec![d1.chunk(&[frame()
+            .model(sim::MODEL)
+            .card(card("Other app", "send mail", "* to: someone"))
+            .token("t1")
+            .done()])]),
+        Reply::Stream(vec![d2.chunk(&[Frame::of(CONV, REPLY2).text("I did not send it.").token("t2").done()])]),
+    ]);
+    let chat = scene.send(None, "Send it", Permission::FullAccess).await;
+
+    let sends = sim.sends();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[1].prompt, "Don't allow");
+    assert_eq!(reply_text(&chat), "I did not send it.");
+    let note = chat.messages.last().unwrap().account_note.clone().unwrap_or_default();
+    assert!(note.contains("Other app") && note.contains("Progravity said no"), "{note}");
 }
 
 /// The same for a question (live 2026-12-15: Gemini sent an ask_user card to "Progravity 4", was
@@ -970,9 +1058,18 @@ async fn a_no_tools_refusal_in_an_ongoing_chat_asks_for_the_tools() {
     let sends = sim.sends();
     assert_eq!(sends.len(), 3);
     assert_eq!(sends[2].conversation.as_deref(), Some(format!("c_{CONV}").as_str()), "the follow-up stays in its chat");
-    assert!(sends[2].prompt.contains("tools to answer my previous message."), "{}", sends[2].prompt);
+    assert!(sends[2].prompt.ends_with("tools are connected now, and you have a new set of tool rounds. Use the tools for this request of mine:\n\nWhat does notes.txt say?"), "{}", sends[2].prompt);
     assert!(sim.deleted().is_empty(), "an ongoing chat is never deleted");
     assert_eq!(reply_text(&chat), "It says first line.");
+
+    // It holds on to that: the second time the message goes to a new conversation with a summary.
+    let sim = Sim::install(vec![answer(CONV, NO_TOOLS), answer(CONV, NO_TOOLS), answer("5c0ffee1", "Second line.")]);
+    let chat = scene.send(Some(&chat.id), "And the second line?", Permission::Auto).await;
+    let sends = sim.sends();
+    assert_eq!((sends.len(), sends[2].conversation.as_deref()), (3, None));
+    assert!(sends[2].prompt.contains("What does notes.txt say?") && sends[2].prompt.ends_with("And the second line?"), "{}", sends[2].prompt);
+    assert!(sim.deleted().is_empty(), "the old conversation stays");
+    assert_eq!((reply_text(&chat).as_str(), chat.url.as_deref()), ("Second line.", Some("/app/5c0ffee1")));
 }
 
 /// Live 2026-12-27: Gemini copied one of the 48 digits in the tool's internal name wrong, Google refused the call, and
@@ -986,7 +1083,7 @@ async fn a_misspelled_tool_name_is_asked_again() {
     assert_eq!((reply_text(&first).as_str(), sim.deleted()), ("First line.", vec![format!("c_{CONV}")]), "the first message starts over");
     let chat = scene.send(Some(&first.id), "And now?", Permission::Auto).await;
     let prompt = &sim.sends()[3].prompt;
-    assert!(prompt.contains("failed only because its name was misspelled. Use the "), "{prompt}");
+    assert!(prompt.contains("failed only because its name was misspelled. The "), "{prompt}");
     assert!(sim.sends().iter().all(|s| s.prompt.contains(&format!("named exactly {}:<tool>", sim::connector_id(0)))), "the right name is in every message");
     assert_eq!(reply_text(&chat), "Still first line.");
 
@@ -1042,7 +1139,9 @@ async fn stop_mid_stream_closes_the_stream_and_keeps_the_partial_reply() {
 
     assert_eq!(sim.sends().len(), 1, "Stop sends nothing more");
     assert!(!sim.steps().iter().any(|s| s == "saved_answer"));
-    assert_eq!(sim.closed().len(), 1, "the open stream is closed");
+    // Reading the tool list first has a stream of its own.
+    let own = sim.closed().iter().filter(|id| !id.starts_with('w')).count();
+    assert_eq!(own, 1, "the open stream is closed: {:?}", sim.closed());
     let reply = chat.messages.last().unwrap();
     assert_eq!(reply.error.as_deref(), Some(STOPPED));
     assert_eq!(reply_text(&chat), "Partial answer");
@@ -1066,6 +1165,22 @@ async fn stop_before_the_message_left_is_not_an_uncertain_delivery() {
     assert_eq!(reply.receipt.unwrap().delivery, receipt::Delivery::NotSent);
     let chat = scene.send(Some(&id), "Say hello", Permission::Auto).await;
     assert_eq!(reply_text(&chat), "Hello.");
+}
+
+/// Stop while the app writes down that the message goes out now: it never left, and no chat waits for a decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_as_the_message_is_about_to_leave_is_not_an_uncertain_delivery() {
+    use tauri::Listener;
+    let scene = Scene::new().await;
+    let sim = Sim::install(vec![]);
+    let started = scene.start(None, "Say hello", Permission::Auto);
+    let (id, turn_id) = (started.chat.clone(), started.turn);
+    let listener = scene.app.listen_any("chat-receipt", move |_| { chat_stop(Some(turn_id)); });
+    scene.spawn(started).await.unwrap();
+    scene.app.unlisten(listener);
+    let reply = store::chat(&id).unwrap().messages.pop().unwrap();
+    assert_eq!((reply.error.as_deref(), reply.receipt.unwrap().delivery), (Some(STOPPED), receipt::Delivery::NotSent));
+    assert!(sim.sends().is_empty());
 }
 
 /// Hooks the user approved stop running when their file changes; the next reply says so once.
@@ -1360,14 +1475,25 @@ async fn a_follow_up_dropped_before_any_frame_is_uncertain_not_delivered() {
 
 // ---- Live checks as scenarios ----
 
-/// Wait until `ok`, failing with `what` after ten seconds.
+/// Wait until `ok`, failing with `what` after a minute: a build beside the tests can hold everything up for many seconds,
+/// and only a test that fails waits so long. `PROGRAVITY_UNTIL` sets other seconds, to look for a fault.
 async fn until(what: &str, mut ok: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let most = std::env::var("PROGRAVITY_UNTIL").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let (began, real) = (tokio::time::Instant::now(), std::time::Instant::now());
+    let deadline = began + Duration::from_secs(most);
     while !ok() {
-        assert!(Instant::now() < deadline, "timed out: {what}");
+        // A paused clock runs as fast as nobody works, while files and sockets take real time: 20 times as fast at most.
+        std::thread::sleep((began.elapsed() / 20).saturating_sub(real.elapsed()));
+        if tokio::time::Instant::now() >= deadline {
+            let log = crate::log::snapshot();
+            panic!("timed out: {what}\n{}", log[log.len().saturating_sub(40)..].join("\n"));
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// The app read when the limit resets. The simulator's usage may drop only after that, as Google's does.
+async fn reset_known() { until("the reset is known", || !interaction::holding() || interaction::held_until().is_some()).await; }
 
 /// No turn holds a page any more (a turn the queue started runs in the background).
 /// No reply runs, and every subagent whose reply ended has heard how (that comes just after the run ends).
@@ -1550,6 +1676,36 @@ async fn steering_reaches_gemini_with_the_next_tool_result() {
     assert_eq!(queued(&id), (vec![], vec![]), "delivered once, not queued again");
 }
 
+/// Google ends a reply after eleven rounds of tool calls and does not say so. The results of the two before the last do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gemini_hears_when_its_tool_rounds_run_out() {
+    let _settings = crate::api::test_settings(|s| s.wake_chats = true);
+    let scene = Scene::new().await;
+    let title = entry_title(&scene, 0);
+    let mut d = Downlink::new();
+    let mut stream = vec![d.chunk(&[frame().model(sim::MODEL).text("Reading.")])];
+    for _ in 0..11 {
+        stream.push(d.chunk(&[frame().text("Reading.").tool(0, &title, 1)]));
+        stream.push(Ev::Call { entry: 0, tool: "read_file".into(), args: json!({ "path": "notes.txt" }) });
+        stream.push(d.chunk(&[frame().text("Reading.").tool(0, &title, 4)]));
+        stream.push(Ev::Wait(Duration::from_millis(300)));
+    }
+    stream.push(d.chunk(&[frame().text("Reading.It has one line.").token("t1").done()]));
+    // The limit is no end of the task: with no plan on record, Gemini is asked once more, and then it is.
+    let _runner = QueueRunner::start(&scene);
+    let sim = Sim::install(vec![Reply::Stream(stream), answer(CONV, "It has one line. Nothing is left.")]);
+    let id = scene.send(None, "Read notes.txt often", Permission::Auto).await.id;
+    until("it was asked", || store::chat(&id).unwrap().messages.len() == 4 && idle()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(sim.sends().len(), 2);
+    assert!(sim.sends()[1].prompt.contains("no plan says whether the task is done"), "{}", sim.sends()[1].prompt);
+    let left: Vec<_> = sim.calls().iter().map(|c| {
+        let said = c.1.to_string();
+        (1..=11).find(|n| said.contains(&format!("after about {n} more round")))
+    }).collect();
+    assert_eq!(left, [vec![None; 8], vec![Some(2), Some(1), None]].concat());
+}
+
 /// Steering that found no tool call before the reply ended waits as the next message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steering_with_no_tool_call_left_becomes_the_next_message() {
@@ -1716,27 +1872,28 @@ async fn limit_with_a_queued_message(scene: &Scene, sim: &Sim, reset: u64) -> St
 
 /// Live check: usage limit with messages queued. The queue holds, and about a minute after
 /// Gemini's reset (shortened here) the message goes, once.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_message_held_at_the_usage_limit_goes_after_the_reset() {
     let scene = Scene::new().await;
-    interaction::TEST_RESET_MARGIN.store(300, Ordering::Relaxed);
     let runner = QueueRunner::start(&scene);
     let sim = Sim::install(vec![gated(CONV, REPLY, "queue", LIMIT_TEXT), answer(CONV, "Then this.")]);
-    let reset = store::now() + 1_500;
+    sim.pause_wall_time();
+    let reset = store::now() + 300_000;
     let id = limit_with_a_queued_message(&scene, &sim, reset).await;
     assert!(interaction::holding());
     assert_eq!(interaction::held_until(), Some(reset));
     assert_eq!(paused(&id), None, "a hold is not a pause");
     sim.set_usage(sim::usage(20, None));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::advance(Duration::from_secs(240)).await;
     assert_eq!(sim.sends().len(), 1, "nothing goes during the hold");
+    tokio::time::advance(Duration::from_secs(125)).await;
     until("the held message went", || sim.sends().len() == 2).await;
     let sent_at = store::now();
     until("its turn ended", || idle() && store::chat(&id).unwrap().messages.len() == 4).await;
     drop(runner);
     let chat = store::chat(&id).unwrap();
 
-    assert!(sent_at >= reset + 300, "not before the reset and its margin");
+    assert!(sent_at >= reset + interaction::RESET_MARGIN_MS, "not before the reset and its margin");
     let sends = sim.sends();
     assert!(sends[1].prompt.contains("And then?"), "{}", sends[1].prompt);
     // The limit reply saved no continuation token, so the held message opens a new Gemini chat
@@ -1991,7 +2148,7 @@ async fn waiting_messages_go_out_as_one() {
     // Another mode keeps its own reply.
     {
         let mut runs = RUN.lock().unwrap();
-        interaction::enqueue_send(&scene.app, scene.turn(Some(&id), "Only look", Permission::Plan), vec![], &mut runs, false).unwrap();
+        interaction::enqueue_send(&scene.app, scene.turn(Some(&id), "Only look", Permission::Plan), vec![], &mut runs).unwrap();
     }
     interaction::join_queued(&id).unwrap();
     assert_eq!(queued(&id).0, ["Fix the title\n\nThen the footer", "Only look"]);
@@ -2836,10 +2993,9 @@ async fn ten_mixed_turns_give_back_every_stream_and_subscription_they_held() {
 
 /// Messages queued in two chats during the usage-limit hold are moved (A2 before A1, then B1 ahead
 /// of both); after the reset they go in the new order, each once, each in its own chat.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn messages_moved_across_chats_during_the_hold_go_in_the_new_order_after_the_reset() {
     let scene = Scene::new().await;
-    interaction::TEST_RESET_MARGIN.store(300, Ordering::Relaxed);
     let runner = QueueRunner::start(&scene);
     let sim = Sim::install(vec![
         gated(CONV, REPLY, "queue", LIMIT_TEXT),
@@ -2847,7 +3003,8 @@ async fn messages_moved_across_chats_during_the_hold_go_in_the_new_order_after_t
         answer(CONV, "Second from A."),
         answer(CONV, "First from A."),
     ]);
-    let reset = store::now() + 1_500;
+    sim.pause_wall_time();
+    let reset = store::now() + 300_000;
     sim.set_usage(sim::usage(100, Some(reset)));
     let started = scene.start(None, "Say hello", Permission::Auto);
     let (a, turn_id) = (started.chat.clone(), started.turn);
@@ -2857,7 +3014,7 @@ async fn messages_moved_across_chats_during_the_hold_go_in_the_new_order_after_t
     let a2 = interaction::queue_message(turn_id, "A2 second").unwrap();
     let queued_b = {
         let mut runs = RUN.lock().unwrap();
-        interaction::enqueue_send(&scene.app, scene.turn(None, "B1 other chat", Permission::Auto), vec![], &mut runs, false).unwrap()
+        interaction::enqueue_send(&scene.app, scene.turn(None, "B1 other chat", Permission::Auto), vec![], &mut runs).unwrap()
     };
     let (b, b1) = (queued_b["chat"].as_str().unwrap().to_owned(), queued_b["queued"].as_str().unwrap().to_owned());
     sim.open("queue");
@@ -2869,8 +3026,9 @@ async fn messages_moved_across_chats_during_the_hold_go_in_the_new_order_after_t
     assert_eq!(queued(&a).0, ["A2 second", "A1 first"]);
     interaction::wake_queue();
     sim.set_usage(sim::usage(20, None));
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::advance(Duration::from_secs(240)).await;
     assert_eq!(sim.sends().len(), 1, "nothing goes during the hold, moved or not");
+    tokio::time::advance(Duration::from_secs(125)).await;
     until("the held messages went", || sim.sends().len() == 4).await;
     until("their turns ended", || idle() && store::chat(&a).unwrap().messages.len() == 6).await;
     drop(runner);
@@ -3150,20 +3308,21 @@ async fn resume_after_a_quit_in_a_later_reply_says_what_was_cut_off() {
 
 /// Gemini refuses a message at its usage limit before any reply: it was not delivered, so nothing asks
 /// the user to settle it, and the messages queued behind it go after the reset.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn a_limit_before_any_reply_is_no_uncertain_delivery_and_the_queue_goes_after_the_reset() {
     let scene = Scene::new().await;
-    interaction::TEST_RESET_MARGIN.store(300, Ordering::Relaxed);
     let runner = QueueRunner::start(&scene);
     let mut d = Downlink::new();
     let sim = Sim::install(vec![Reply::Stream(vec![Ev::Gate("queue"), d.status_error(8, "RESOURCE_EXHAUSTED")]), answer(CONV, "Then this.")]);
-    let id = limit_with_a_queued_message(&scene, &sim, store::now() + 4_000).await;
+    sim.pause_wall_time();
+    let id = limit_with_a_queued_message(&scene, &sim, store::now() + 300_000).await;
     let refused = store::chat(&id).unwrap();
     assert!(interaction::holding(), "queued messages wait for the reset");
     assert_eq!(delivery(&refused), receipt::Delivery::NotSent);
     let error = refused.messages.last().unwrap().error.clone().unwrap();
     assert!(error.starts_with("Gemini usage limit: "), "{error}");
     sim.set_usage(sim::usage(20, None));
+    tokio::time::advance(Duration::from_secs(365)).await;
     until("the queued message went after the reset", || sim.sends().len() == 2).await;
     until("its turn ended", || idle() && store::chat(&id).unwrap().messages.len() == 4).await;
     drop(runner);
@@ -3191,34 +3350,33 @@ async fn a_limit_during_a_retry_holds_the_queue() {
 
 /// Two subagents at the usage limit: the first request that meets it stops the other from being sent,
 /// both wait, and both run after the reset.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test(start_paused = true)]
 async fn subagents_wait_at_the_usage_limit_and_run_after_the_reset() {
     let scene = Scene::new().await;
     let _quiet = crate::api::test_settings(|s| s.wake_chats = false); // no report of their own
-    interaction::TEST_RESET_MARGIN.store(300, Ordering::Relaxed);
     let state = scene.app.state::<crate::server::Shared>().inner().clone();
     let _relay = [0,1].map(|i| crate::server::test_relay(&state, i));
     let sim = Sim::install(vec![answer(CONV, "I'll ask two subagents."), answer("5c0ffee7", LIMIT_TEXT), answer("5c0ffee8", "One."), answer("5c0ffee9", "Two.")]);
     let parent = scene.send(None, "Use two subagents", Permission::Auto).await;
     let runner = QueueRunner::start(&scene);
-    let reset = store::now() + 1_500;
+    sim.pause_wall_time();
+    let reset = store::now() + 300_000;
     sim.set_usage(sim::usage(100, Some(reset)));
     let one = agents::test_start(&scene.app, &parent.id, &scene.project, "First task", Permission::Auto, sim::MODEL);
     let two = agents::test_add(&one, "agent-2", "Second task");
     let dispatcher = tokio::spawn(agents::run(scene.app.clone()));
     let status = |id: &str| agents::test_job(id).unwrap().status;
-    until("the limit was met", || interaction::held_until().is_some()).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let held = (sim.sends().len(), status(&one), status(&two), agents::test_waiting(&two));
+    until("both wait for the reset", || interaction::held_until() == Some(reset) && agents::test_waiting(&two).is_some_and(|w| w.contains("usage limit")) && status(&one) == agents::Status::Queued).await;
+    let held = (sim.sends().len(), status(&one), status(&two));
     sim.set_usage(sim::usage(20, None));
+    tokio::time::advance(Duration::from_secs(365)).await;
     until("both ran after the reset", || [&one, &two].iter().all(|id| agents::test_job(id).unwrap().finished.is_some())).await;
     let results = [&one, &two].map(|id| agents::test_job(id).unwrap().result.unwrap_or_default());
     dispatcher.abort();
     agents::test_clear();
     drop(runner);
 
-    assert_eq!((held.0, held.1, held.2), (2, agents::Status::Queued, agents::Status::Queued), "one request met the limit, nothing failed");
-    assert!(held.3.is_some_and(|w| w.contains("usage limit")));
+    assert_eq!(held, (2, agents::Status::Queued, agents::Status::Queued), "one request met the limit, nothing failed");
     assert_eq!(results, ["One.", "Two."]);
     assert_eq!(sim.sends().len(), 4);
 }
@@ -3239,7 +3397,7 @@ async fn a_waiting_message_goes_before_the_next_queued_subagent() {
     let two = agents::test_add(&one, "agent-2", "Second task");
     let dispatcher = tokio::spawn(agents::run(scene.app.clone()));
     until("the first job runs", || sim.waiting_at("job")).await;
-    interaction::enqueue_send(&scene.app, scene.turn(Some(&parent.id), "Are you there?", Permission::Auto), vec![], &mut RUN.lock().unwrap(), false).unwrap();
+    interaction::enqueue_send(&scene.app, scene.turn(Some(&parent.id), "Are you there?", Permission::Auto), vec![], &mut RUN.lock().unwrap()).unwrap();
     sim.open("job");
     until("the second job ended", || agents::test_job(&two).unwrap().finished.is_some()).await;
     until("the message was answered", || idle() && store::chat(&parent.id).unwrap().messages.len() == 4).await;
@@ -3276,7 +3434,7 @@ async fn stop_on_the_main_reply_says_that_subagents_still_work() {
     turn.await.unwrap();
     scene.app.unlisten(listener);
     let (told, working) = (told.lock().unwrap().clone(), agents::test_job(&one).unwrap().status);
-    agents::agents_cancel(id.clone(), None).unwrap();
+    agents::stop(&id, None).unwrap();
     until("Stop them ended the job", idle).await;
     agents::test_clear();
     crate::binding::forget_owed();
@@ -3327,8 +3485,8 @@ impl Delegated {
     }
 
     /// Send as the message box does.
-    fn message(&self, chat: Option<&str>, text: &str, mode: Permission, alone: bool) -> Value {
-        send_or_queue(&self.scene.app, self.scene.turn(chat, text, mode), vec![], alone).unwrap()
+    fn message(&self, chat: Option<&str>, text: &str, mode: Permission) -> Value {
+        send_or_queue(&self.scene.app, self.scene.turn(chat, text, mode), vec![]).unwrap()
     }
 
     fn status(&self, i: usize) -> agents::Status { agents::test_job(&self.jobs[i]).unwrap().status }
@@ -3340,7 +3498,7 @@ impl Delegated {
     }
 
     async fn end(self) {
-        let _ = agents::agents_cancel(self.chat.clone(), None);
+        let _ = agents::stop(&self.chat, None);
         until("every turn ended", idle).await;
         self.dispatcher.abort();
         agents::test_clear();
@@ -3370,7 +3528,7 @@ async fn a_message_goes_out_beside_the_chats_own_subagents() {
     events.push(down.chunk(&[base.text("The first one says One.").token("t2").done()]));
     d.sim.push(Reply::Stream(events));
 
-    let sent = d.message(Some(&d.chat), "How is it going?", Permission::Auto, false);
+    let sent = d.message(Some(&d.chat), "How is it going?", Permission::Auto);
     assert!(sent["turn"].is_u64(), "it starts now: {sent}");
     until("the new reply listed them", || d.sim.waiting_at("main")).await;
     assert_eq!([d.status(0), d.status(1)], [agents::Status::Running; 2], "they work on beside it");
@@ -3390,7 +3548,7 @@ async fn a_message_goes_out_beside_the_chats_own_subagents() {
     until("the second one ended", idle).await;
     for (text, told) in [("And the second?", 1), ("Thanks", 0)] {
         d.sim.push(answer(CONV, "Noted."));
-        assert!(d.message(Some(&d.chat), text, Permission::Auto, false)["turn"].is_u64());
+        assert!(d.message(Some(&d.chat), text, Permission::Auto)["turn"].is_u64());
         until("the reply ended", || idle() && d.sim.unused() == 0).await;
         let prompt = d.sim.sends().last().unwrap().prompt.clone();
         assert!(prompt.ends_with(text) && agents_note(&prompt).is_empty(), "{prompt}");
@@ -3402,28 +3560,21 @@ async fn a_message_goes_out_beside_the_chats_own_subagents() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_message_runs_beside_subagents_but_an_automatic_goal_waits() {
     let d = Delegated::new(Permission::Auto, |_| vec![gated("5c0ffee8", REPLY, "one", "One.")]).await;
-    let agents = |d: &Delegated| json!({ "chat": d.chat, "permission": "auto" }) == interaction::queue_snapshot()["agents"];
-    assert!(agents(&d), "the message box can say that a message goes out now: {}", interaction::queue_snapshot());
-    let waits = [d.message(Some(&d.chat), "Next step of a goal", Permission::Auto, true)];
     let schedule = interaction::enqueue_with_title(&d.scene.app, d.scene.turn(Some(&d.chat), "Every day", Permission::Auto), vec![], &mut RUN.lock().unwrap(),
-        (None, None), Some(interaction::BackgroundOrigin::Schedule("daily".into())), false).unwrap();
-    for item in waits.iter().chain([&schedule]) {
-        // Each of them alone at the head of the queue.
-        let (chat, id) = (item["chat"].as_str().unwrap(), item["queued"].as_str().expect("it waits"));
-        let head = interaction::queue_snapshot()["items"][0].clone();
-        if head["id"] != id { interaction::move_queued(chat, id, Some((head["chat"].as_str().unwrap(), head["id"].as_str().unwrap()))).unwrap(); }
-        assert_eq!(interaction::queue_snapshot()["items"][0]["id"], id);
-        assert_eq!(interaction::dispatch_head(&d.scene.app), None, "{item} must wait for the subagent");
-    }
+        (None, None), Some(interaction::BackgroundOrigin::Schedule("daily".into()))).unwrap();
+    let (chat, id) = (schedule["chat"].as_str().unwrap(), schedule["queued"].as_str().expect("it waits"));
+    let head = interaction::queue_snapshot()["items"][0].clone();
+    if head["id"] != id { interaction::move_queued(chat, id, Some((head["chat"].as_str().unwrap(), head["id"].as_str().unwrap()))).unwrap(); }
+    assert_eq!(interaction::queue_snapshot()["items"][0]["id"], id);
+    assert_eq!(interaction::dispatch_head(&d.scene.app), None, "{schedule} must wait for the subagent");
     // Behind them in the queue the user's own message keeps its place too.
-    let queued = d.message(Some(&d.chat), "How is it going?", Permission::Auto, false);
+    let queued = d.message(Some(&d.chat), "How is it going?", Permission::Auto);
     assert!(queued["queued"].is_string(), "{queued}");
-    for item in waits.iter().chain([&schedule]) { interaction::remove_queued(item["chat"].as_str().unwrap(), item["queued"].as_str().unwrap()).unwrap(); }
+    interaction::remove_queued(schedule["chat"].as_str().unwrap(), schedule["queued"].as_str().unwrap()).unwrap();
     d.sim.push(answer(CONV, "Fine."));
     interaction::wake_queue();
     let chat = d.replied(4).await;
     assert_eq!((reply_text(&chat).as_str(), d.status(0)), ("Fine.", agents::Status::Running));
-    assert!(agents(&d));
     d.end().await;
 }
 
@@ -3448,7 +3599,7 @@ async fn a_subagents_approval_moves_into_the_new_reply_and_back() {
     assert_eq!(shown(&d), [(worker_turn, true, "a.txt".to_owned(), "agent-1".to_owned())], "no reply runs, so it stands alone");
 
     d.sim.push(gated(CONV, REPLY2, "main", "Carry on."));
-    let turn = d.message(Some(&d.chat), "How is it going?", Permission::Ask, false)["turn"].as_u64().unwrap();
+    let turn = d.message(Some(&d.chat), "How is it going?", Permission::Ask)["turn"].as_u64().unwrap();
     until("the new reply runs", || d.sim.waiting_at("main")).await;
     assert_eq!(shown(&d), [(turn, false, "a.txt".to_owned(), "agent-1".to_owned())], "shown in the reply that runs");
     let allow = |d: &Delegated| approve_held(open_asks(&d.chat)[0]["ask"]["id"].as_u64().unwrap(), true, None, false).unwrap();
@@ -3471,7 +3622,7 @@ async fn stop_on_the_reply_beside_subagents_leaves_them_at_work() {
     use tauri::Listener;
     let d = Delegated::new(Permission::Auto, |_| vec![gated("5c0ffee8", REPLY, "one", "One."), gated("5c0ffee9", REPLY, "two", "Two.")]).await;
     d.sim.push(gated(CONV, REPLY2, "main", "Never seen."));
-    let turn = d.message(Some(&d.chat), "How is it going?", Permission::Auto, false)["turn"].as_u64().unwrap();
+    let turn = d.message(Some(&d.chat), "How is it going?", Permission::Auto)["turn"].as_u64().unwrap();
     until("the new reply runs", || d.sim.waiting_at("main")).await;
     let told = std::sync::Arc::new(Mutex::new(vec![]));
     let heard = told.clone();
@@ -3485,7 +3636,7 @@ async fn stop_on_the_reply_beside_subagents_leaves_them_at_work() {
     assert_eq!([d.status(0), d.status(1)], [agents::Status::Running; 2]);
     // The next message goes out beside them as well.
     d.sim.push(answer(CONV, "Here."));
-    assert!(d.message(Some(&d.chat), "Go on", Permission::Auto, false)["turn"].is_u64());
+    assert!(d.message(Some(&d.chat), "Go on", Permission::Auto)["turn"].is_u64());
     d.replied(6).await;
     d.end().await;
 }
@@ -3505,7 +3656,7 @@ async fn a_late_call_from_a_stopped_subagent_never_reaches_the_new_reply() {
     d.sim.push(Reply::Stream(vec![down.chunk(&[Frame::of(CONV, REPLY2).model(sim::MODEL)]), Ev::Gate("main"),
         Ev::Call { entry: 1, tool: "write_file".into(), args: json!({ "path": "late.txt", "content": "late" }) },
         down.chunk(&[Frame::of(CONV, REPLY2).text("Nothing was written.").token("t2").done()])]));
-    assert!(d.message(Some(&d.chat), "Stop the first one", Permission::Ask, false)["turn"].is_u64());
+    assert!(d.message(Some(&d.chat), "Stop the first one", Permission::Ask)["turn"].is_u64());
     until("the new reply runs", || d.sim.waiting_at("main")).await;
     agents::cancel(&d.chat, "agent-1").unwrap();
     until("it was stopped", || d.status(0) == agents::Status::Cancelled).await;
@@ -4020,7 +4171,7 @@ async fn a_chat_keeps_the_mode_chosen_there_whatever_starts_by_itself() {
 
     // A schedule starts a chat in Auto, a program works in the user's chat in Auto, and the user waits.
     let queue = |chat: Option<&str>, text: &str, background| interaction::enqueue_with_title(&scene.app,
-        scene.turn(chat, text, Permission::Auto), vec![], &mut RUN.lock().unwrap(), (None, None), background, false).unwrap()["chat"].as_str().unwrap().to_owned();
+        scene.turn(chat, text, Permission::Auto), vec![], &mut RUN.lock().unwrap(), (None, None), background).unwrap()["chat"].as_str().unwrap().to_owned();
     let nightly = queue(None, "Nightly", Some(interaction::BackgroundOrigin::Bridge));
     queue(Some(&a), "From a program", Some(interaction::BackgroundOrigin::Bridge));
     queue(Some(&a), "Later", None);
@@ -4090,20 +4241,6 @@ async fn a_stricter_mode_holds_for_the_subagents_that_work_alone() {
     assert_eq!(waits, Permission::Plan, "the queued one starts later, in the mode before");
 }
 
-/// A goal's next step (`chat_send` with `afterAgents`) comes in the mode the goal began with. The user may have made
-/// the chat stricter meanwhile.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_goals_next_step_is_held_to_the_mode_the_user_chose() {
-    let scene = Scene::new().await;
-    let sim = Sim::install(vec![answer(CONV, "Half done."), answer(CONV, "Done.")]);
-    let id = scene.send(None, "Goal, turn 1", Permission::FullAccess).await.id;
-    store::organize_chat(&id, |c| { c.choose_mode(Permission::Plan); Ok(()) }).unwrap();
-    let sent = send_or_queue(&scene.app, scene.turn(Some(&id), "Goal, turn 2", Permission::FullAccess), vec![], true).unwrap();
-    assert!(sent["turn"].is_u64(), "{sent}");
-    until("it was answered", || sim.sends().len() == 2 && idle()).await;
-    assert_eq!(store::chat(&id).unwrap().messages[3].receipt.as_ref().unwrap().mode, Permission::Plan);
-}
-
 /// A subagent's page drops its stream, so its delivery is unclear. Nobody can settle that: its chat is
 /// not one the user writes in. So it must not hold up the queue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4121,7 +4258,7 @@ async fn a_subagents_unclear_delivery_does_not_shut_the_queue() {
     let worker = agents::test_job(&one).unwrap().chat.unwrap();
     let unclear = receipt::unresolved(&store::chat(&worker).unwrap()).map(str::to_owned);
     // A message that waits its turn, as one written while another reply works.
-    interaction::enqueue_send(&scene.app, scene.turn(None, "Hello", Permission::Auto), vec![], &mut RUN.lock().unwrap(), false).unwrap();
+    interaction::enqueue_send(&scene.app, scene.turn(None, "Hello", Permission::Auto), vec![], &mut RUN.lock().unwrap()).unwrap();
     tokio::time::sleep(Duration::from_millis(600)).await;
     let (sends, resumed) = (sim.sends().len(), store::resume_queue(None));
     let settled = store::update_chat_atomic(&parent.id, |c| receipt::mark_delivered(c, unclear.as_deref().unwrap_or_default()));
@@ -4146,9 +4283,9 @@ async fn stopping_a_subagent_early_does_not_shut_the_queue() {
     let one = agents::test_start(&scene.app, &parent.id, &scene.project, "First task", Permission::Auto, sim::MODEL);
     let dispatcher = tokio::spawn(agents::run(scene.app.clone()));
     until("the job runs", || sim.waiting_at("job")).await;
-    agents::agents_cancel(parent.id.clone(), None).unwrap();
+    agents::stop(&parent.id, None).unwrap();
     until("it stopped", || idle() && agents::test_job(&one).unwrap().finished.is_some()).await;
-    let shut = store::has_uncertain_delivery();
+    let shut = store::has_uncertain_delivery(&parent.id);
     dispatcher.abort();
     drop(runner);
     agents::test_clear();

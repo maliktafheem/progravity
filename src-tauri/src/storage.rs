@@ -23,11 +23,22 @@ pub struct Part {
 #[derive(Serialize, Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub total: u64,
+    pub folders: Vec<ManagedFolder>,
     pub parts: Vec<Part>,
     /// What "Remove leftovers" would free now (saved check results of removed projects).
     pub leftovers: u64,
     /// A walk stopped early: the sizes are at least this much.
     pub partial: bool,
+}
+
+#[derive(Serialize, Debug, PartialEq, Eq)]
+pub struct ManagedFolder {
+    kind: &'static str,
+    project: String,
+    chat: Option<String>,
+    path: PathBuf,
+    bytes: u64,
+    changed: Option<bool>,
 }
 
 /// Which part a top-level entry of the data folder belongs to.
@@ -38,11 +49,11 @@ fn part_of(name: &str) -> &'static str {
         "ebwebview" => "browser",
         "recall" | HISTORY | "history.moving" => "chats",
         "bin" => "bin",
-        "checkpoints" | "removed" => "undo",
+        "checkpoints" | "removed" | "restore-points" => "undo",
         "check-results" => "checks",
         "looks" => "looks",
         "attachments" => "attachments",
-        "worktrees" => "worktrees",
+        "worktrees" | "copies" => "worktrees",
         "harness" => "harness",
         _ if stem == "chats" => "chats",
         _ => "other",
@@ -137,7 +148,7 @@ pub fn report(root: &Path, projects: &[String], binned: &[String]) -> Report {
     }
     let leftovers = stale_check_results(root, projects).iter()
         .filter_map(|p| fs::symlink_metadata(p).ok()).map(|m| m.len()).sum();
-    Report { total: parts.iter().map(|p| p.bytes).sum(), parts, leftovers, partial: budget == 0 }
+    Report { folders: vec![], total: parts.iter().map(|p| p.bytes).sum(), parts, leftovers, partial: budget == 0 }
 }
 
 /// The file name of a project's saved check results (checks.rs `path`).
@@ -200,7 +211,30 @@ fn project_ids() -> Vec<String> {
 pub async fn storage_report(webview: tauri::Webview) -> Result<Report, String> {
     crate::attach::main_only(&webview)?;
     let root = crate::store::data_dir()?;
-    tauri::async_runtime::spawn_blocking(move || report(&root, &project_ids(), &crate::chat::bin::ids())).await.map_err(|e| e.to_string())
+    let mut report = tauri::async_runtime::spawn_blocking(move || {
+        let mut report = report(&root, &project_ids(), &crate::chat::bin::ids());
+        let chats = crate::store::inspect_chats(|rows, _| rows.iter().filter_map(|r| {
+            Some((PathBuf::from(&r.worktree.as_ref()?.root), r.id.clone()))
+        }).collect::<std::collections::HashMap<_,_>>());
+        for kind in ["copies","worktrees"] {
+            let dir = root.join(kind);
+            if !dir.symlink_metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) { continue; }
+            for project in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if !project.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) { continue; }
+                for entry in fs::read_dir(project.path()).into_iter().flatten().flatten() {
+                    if !entry.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) { continue; }
+                    let Ok(path) = entry.path().canonicalize() else { continue };
+                    report.folders.push(ManagedFolder { kind, project: project.file_name().to_string_lossy().into_owned(),
+                        chat: chats.get(&path).cloned(), bytes: size(&path).0, path: crate::browse::display_path(&path).into(), changed: None });
+                }
+            }
+        }
+        report
+    }).await.map_err(|e| e.to_string())?;
+    for folder in &mut report.folders {
+        folder.changed = crate::git::managed_changes(&folder.path, folder.kind == "copies").await.ok();
+    }
+    Ok(report)
 }
 
 /// "Remove leftovers": bytes freed.
@@ -238,7 +272,8 @@ mod tests {
         write(&root.join("history/looks/c1/new.jpg"), 8);
         // A picture that both versions have is one file with two names.
         fs::hard_link(root.join("looks/c1/p.jpg"), root.join("history/looks/c1/p.jpg")).unwrap();
-        write(&root.join("worktrees/p/c/file.rs"), 20);
+        write(&root.join("worktrees/p/c/file.rs"), 15);
+        write(&root.join("copies/p/c/file.rs"), 5);
         let outside = crate::test_dir::test_dir();
         write(&outside.path().join("big"), 10_000);
         #[cfg(unix)]

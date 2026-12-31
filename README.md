@@ -79,7 +79,7 @@ flowchart LR
 
 ### 1. Install
 
-Download `Progravity_<version>_x64-setup.exe` from the [releases page](https://github.com/maliktafheem/progravity/releases/latest) and run it. You don't need administrator rights.
+Download `Progravity_<version>_x64-setup.exe` from the [releases page](https://github.com/maliktafheem/progravity/releases/latest) and run it. You don't need administrator rights. With WinGet it is `winget install Progravity.Progravity`; that version can be older, and the app then offers its update.
 
 Windows may show **"Windows protected your PC"**. This happens because the app is new and does not have a paid code signing certificate yet. Click **More info**, then **Run anyway**.
 
@@ -120,7 +120,7 @@ For example: *"Explain how this project is organised"* or *"Add a dark mode swit
 
 ## Features
 
-These features describe the source in this branch. See the [changelog](CHANGELOG.md) for what is in your installed version and what is coming next.
+See the [changelog](CHANGELOG.md) for the features included in your installed version.
 
 ### Start from a project
 
@@ -131,7 +131,7 @@ The main chat can delegate substantial tasks. For larger jobs, review the propos
 ### Work on your code
 
 - Read and search project files. Press **Ctrl+K** to find a file by name. Gemini can return matching lines, paths or counts.
-- Review a batch of edits in one approval. `edit_file` can create or edit up to 20 files together. `edit_many_files` handles up to 16 existing files.
+- Review a batch of edits in one approval. One edit can create or change up to 20 files together.
 - Move, rename or delete individual files with Undo, including binary files up to 16 MB. For a rename that changes only the letter case on Windows, use an intermediate name.
 - Gemini can use `run_script` to combine dependent tool calls into one round. Each call follows your permission settings and appears in the chat.
 - Run builds, tests and scripts, with live output and a time limit
@@ -149,7 +149,7 @@ The main chat can delegate substantial tasks. For larger jobs, review the propos
 - Open reports, spreadsheets, PDFs and images from the reply. A file listed after a command may also have been changed by you or another program during the reply.
 - See at a glance that Gemini is working: one orange mark moves beside the reply and beside its chat in the sidebar
 - **Type errors after an edit:** Gemini hears at once what an edit broke, from the project's language server (TypeScript 7, Pyright, rust-analyzer, gopls or clangd). Off until you switch it on for a project
-- **Goal mode:** set a goal, and Gemini keeps working toward it for the number of turns you choose
+- **Goal mode:** set a goal, and Gemini keeps working toward it for the number of turns you choose, also with the window closed. Before it counts as met, a second look has to prove it
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset=".github/assets/working-light.webp">
@@ -196,7 +196,7 @@ Your own **Always allow** rules count in every mode but Plan, and Gemini can sav
 - **Undo:** put a reply's file edits back, for as long as the chat keeps its copies of them. A file that changed since is replaced only if you say so. If an undo deletes a file the reply made, a copy is kept for 30 days and you can put it back.
 - **Deleted chats:** a chat you delete is deleted in Gemini too, and stays in Progravity for 30 days. If it belongs to another of your Google accounts, Gemini deletes it when you next use that account. Bring it back with Undo, or in **Settings › Storage and privacy**.
 - **Export and import:** take your projects, chats, settings and notes to another computer in one file, in **Settings › Storage and privacy**. The file is not encrypted, and your Google sign-in and permission rules are never in it.
-- **Rewind:** go back to an earlier message. Take back the chat, the files or both, or start a new chat from that point (`/rewind`, or press Esc twice).
+- **Rewind:** go back to an earlier message. Take back the chat, the files or both, or start a new chat from that point (`/rewind`, or press Esc twice). In a Git project the files that commands changed can go back too, and you see first which ones do.
 - **Protected files.** Built-in file tools exclude secrets and Git internals. Shell commands run with your Windows permissions and can reach outside the project. Review them carefully, especially before enabling Full access.
 
 ### Fit it into how you work
@@ -216,7 +216,7 @@ Your own **Always allow** rules count in every mode but Plan, and Gemini can sav
 - **Your other chats:** refer to earlier work, and Gemini finds the chat in the same project and reads it. You can switch this off
 - Add more tools through MCP servers on your PC
 - **Hooks:** run your own scripts before and after Gemini's steps, when a chat starts, before a message goes out, when a reply or a subagent ends, and with each notification. A script can stop a step or a message, tell Gemini something, or send it back to work. **Settings › Instructions › Hooks** lists every moment
-- **Use it in other apps:** pick Progravity as the agent in T3 Code, Zed, JetBrains IDEs and other apps that take agents over the Agent Client Protocol (ACP). Models, modes, approvals, plans, questions and file changes show there. Turn it on under **Settings › Connection**, which also shows what to paste in each app. Progravity starts in the tray when needed. In an app without forms, confirm a new folder by resending your message with the displayed code on its own first line. If the other app cannot show all the arguments, review the approval in Progravity. Writing there while Gemini works steers the running reply, as in this window. That app's own mode decides what runs without asking. In T3 Code's Full access, Gemini changes files and runs commands without asking you
+- **Use it in other apps:** pick Progravity as the agent in T3 Code, Zed, JetBrains IDEs and other apps that take agents over the Agent Client Protocol (ACP). Models, modes, approvals, plans, questions, file changes, subagents and Gemini's thoughts show there, and so do Progravity's commands: type `/`, for example `/usage`, `/compact` or `/goal`. Turn it on under **Settings › Connection**, which also shows what to paste in each app. Progravity starts in the tray when needed. In an app without forms, confirm a new folder by resending your message with the displayed code on its own first line. If the other app cannot show all the arguments, review the approval in Progravity. Writing there while Gemini works steers the running reply, as in this window. That app's own mode decides what runs without asking. In T3 Code's Full access, Gemini changes files and runs commands without asking you
 - **Command line:** `progravity-cli.exe`, installed beside the app, runs a message, a terminal view or an MCP server through the same connection
 
 ### Long sessions
@@ -228,7 +228,10 @@ Your own **Always allow** rules count in every mode but Plan, and Gemini can sav
 - **Tidy Gemini history:** each project's chats sit in their own Gemini notebook ("Progravity: " and the project's name), so they don't crowd your other Gemini chats. Delete a chat or remove a project in Progravity, and it is deleted in Gemini too. You can turn the notebooks off in **Settings › General**.
 - **When Gemini does not answer:** Progravity sends your message again by itself, up to five times over about 18 minutes. The chat shows when the next try comes, and Stop ends the wait.
 - **Usage limits.** The meter shows usage and reset times. Work goes on until the limit is really reached. At 100 %, Gemini web would answer on a much lighter model, so Progravity sends nothing then: it says so, and goes on after the reset or on another account. When Gemini cuts a reply short, eligible chats and workers can resume after the reset while Progravity stays open. After three consecutive resumptions, the app waits for you. Choose **Do not continue** for this reply or turn off **Continue by itself after the reset** in **Settings › Accounts and usage**. Queued messages have their own hold.
-- **Long builds and tests:** Gemini can leave one running and end its reply. When it is done, Gemini reads the result and goes on by itself. It can also watch a log or a dev server and act on an error as it appears. After five times without a word from you it waits. A reply that broke off, for example because the connection dropped, goes on by itself too, up to three times in a row. You can turn this off in **Settings › General**.
+- **Long builds and tests:** Gemini can leave one running and end its reply. When it is done, Gemini reads the result and goes on by itself. It can also watch a log or a dev server and act on an error as it appears, or set a time to look again. Such a command goes on while Progravity updates or after it crashed, and when you quit, Progravity asks whether to stop it. Work goes on by itself while it gets somewhere, and waits for you after three replies in a row without a new step. You can turn this off in **Settings › General**.
+- **After a crash, an update or a restart of Windows,** Progravity goes on where it was: with the reply, its subagents and the messages that waited. What you stopped yourself, and everything open when you quit, waits for you.
+- **After a long task,** a short report under the answer says how it ended, what still fails, which files changed and what it waited for.
+- **While you are away:** switch on in Settings that a question nobody answers for ten minutes takes the choice Gemini recommends. Permissions and plans always wait for you.
 - **Several chats at once:** write in another chat while one works, and both go on, each in its own mode. With instant connect, up to 16 chats can work together for each Google account; each connection after the fourth is added the first time it is needed, in about half a minute. Chats share the project folder. When one would change a file another chat is changing, it moves into its own copy by itself, and its changes come back when the other chat is done.
 - **Queue and steer:** type your next message while Gemini works, or send a correction in the middle of a task. Move waiting messages up or down, also ahead of another chat's.
 - **Tray and notifications:** close the window and Progravity keeps running. It tells you when Gemini finishes or needs you.

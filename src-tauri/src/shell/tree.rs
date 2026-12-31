@@ -43,6 +43,21 @@ impl Tree {
         Ok((child, Self { job, finished: false }))
     }
 
+    /// Git for Windows can have a launcher between us and the process that owns a lock.
+    pub(crate) fn contains(&self, pid: u32) -> bool {
+        #[cfg(unix)]
+        { pid == self.group as u32 }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+            use windows::Win32::{Foundation::HANDLE, System::{JobObjects::IsProcessInJob, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}};
+            let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else { return false };
+            let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
+            let mut inside = Default::default();
+            unsafe { IsProcessInJob(HANDLE(process.as_raw_handle()), Some(HANDLE(self.job.as_raw_handle())), &mut inside) }.is_ok() && inside.as_bool()
+        }
+    }
+
     /// The program ended by itself: what it left running on purpose (a signing agent) stays.
     pub(crate) fn finished(mut self) { self.finished = true; }
 }

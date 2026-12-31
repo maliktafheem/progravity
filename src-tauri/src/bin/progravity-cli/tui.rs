@@ -49,7 +49,7 @@ impl Console {
             SetConsoleMode(input, input_mode).map_err(|_| console_error())?;
         }
         console.alternate = true;
-        paint("\x1b[?1049h\x1b[?25l")?;
+        paint("\x1b[?1049h\x1b[?25l\x1b[?2004h")?;
         Ok(console)
     }
 
@@ -117,7 +117,7 @@ impl Console {
 
 impl Drop for Console {
     fn drop(&mut self) {
-        if self.alternate { let _ = paint("\x1b[0m\x1b[?25h\x1b[?1049l"); }
+        if self.alternate { let _ = paint("\x1b[?2004l\x1b[0m\x1b[?25h\x1b[?1049l"); }
         unsafe {
             let _ = SetConsoleMode(self.input, self.old_input);
             let _ = SetConsoleMode(self.output, self.old_output);

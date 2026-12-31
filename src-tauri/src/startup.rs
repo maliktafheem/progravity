@@ -57,6 +57,9 @@ pub enum Reason {
     RelayOutdated,
     RelayTokenRefused,
     RelayUpdateFailed,
+    /// Cloudflare itself refuses the address: most likely the day's free allowance is used up.
+    RelayAllowance,
+    RelayNameTaken,
     LocalServerFailed,
     ConnectionStopped,
     ModelsUnavailable,
@@ -106,6 +109,12 @@ impl Reason {
             Self::RelayOutdated => (Setup, "The stable address needs an update. Do it in Connection settings."),
             Self::RelayTokenRefused => (Setup, "Cloudflare no longer accepts the saved token. Add a new one in Connection settings."),
             Self::RelayUpdateFailed => (Retry, "Progravity could not update the stable address. Check your internet connection, then press Try again."),
+            Self::RelayAllowance => {
+                static SAYS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("Cloudflare answers, but refuses Progravity’s address. Most likely today’s free allowance of your Cloudflare account is used up. It starts again at {}, and Progravity tries by itself.",
+                    crate::relay::allowance::starts_again()));
+                (Retry, SAYS.as_str())
+            }
+            Self::RelayNameTaken => (Setup, "A Worker in your Cloudflare account has a name that Progravity needs for more chats at once, and it is not Progravity’s. Set the address up again in Connection settings, or rename that Worker."),
             Self::LocalServerFailed => (Restart, "Progravity could not start its project tools. Restart Progravity."),
             Self::ConnectionStopped => (Restart, "Progravity’s connection stopped. Restart Progravity."),
             Self::ModelsUnavailable => (Retry, "Progravity could not read Gemini’s model list. Press Try again."),
@@ -441,7 +450,7 @@ pub fn ready(app: &AppHandle) -> bool {
     app.state::<Startup>().snapshot.lock().unwrap().ready
 }
 
-/// Returns the failure detail when startup is stuck on a non-retryable issue (e.g. sign-in, robot check, refused relay).
+/// Returns the failure detail when startup is stuck on an issue that neither the app nor the user can end here.
 pub fn blocked(app: &AppHandle) -> Option<String> {
     let startup = app.state::<Startup>();
     let snapshot = startup.snapshot.lock().unwrap();
@@ -520,7 +529,7 @@ mod tests {
         let source = include_str!("startup.rs");
         let variants = source.split("pub enum Reason {").nth(1).unwrap().split('}').next().unwrap();
         let ui = include_str!("../../ui/src/tauri.ts");
-        let names: Vec<&str> = variants.lines().map(|l| l.trim().trim_end_matches(',')).filter(|l| !l.is_empty()).collect();
+        let names: Vec<&str> = variants.lines().map(|l| l.trim().trim_end_matches(',')).filter(|l| !l.is_empty() && !l.starts_with("//")).collect();
         assert!(names.len() > 30, "{names:?}");
         for name in names {
             let mut code = String::new();

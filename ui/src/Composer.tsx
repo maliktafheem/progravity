@@ -7,16 +7,15 @@ import { Popover } from '@base-ui/react/popover';
 import { ClipboardList, FolderGit2, ArchiveRestore, ArrowDown, ArrowUp, AtSign, Check, ChevronDown, GitFork, Info, ListPlus, ListTodo, ChevronRight, MessageCircleQuestion, MessageSquareText, MessageSquareQuote, Paperclip, Plus, RotateCcw, Shrink, Square, SquareSlash, SquareTerminal, Target, X } from 'lucide-react';
 import type { Perm } from './tauri';
 import { AsideCard } from './Aside';
-import { elapsed, forYou, enterSends, fileKind, fileSize, findChat, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, permTone, PERMS, planLine, recallSent, resetText, resetTime, sendChoice, styleName, tokenCount, waitingChats } from './logic';
-import { boxPerm, chatCopyBack, dropChatCopy, openProjectFolder, worksIn, cancelMediaGen, isAsideCommand, openAside, confirmMediaGen, loadStyles, setStyle, styleOf, dismissUndoToast, goToRunning, holdsDraft, MAX_FILES, modelMenuOpened, openCommand, openGoalSetup, openHandoffDialog, openPaste, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, takePaste, toggleBangEntry, useApp } from './store';
+import { agentsLeft, elapsed, forYou, enterSends, fileKind, fileSize, findChat, hasUsage, latestPlan, levelsOf, menuNumber, ownComment, pasteAttaches, PERM_ICON, permTone, PERMS, planLine, recallSent, resetText, resetTime, sendChoice, styleName, tokenCount, waitingChats } from './logic';
+import { boxPerm, chatCopyBack, chatPlace, dropChatCopy, openProjectFolder, worksIn, cancelMediaGen, isAsideCommand, openAside, confirmMediaGen, loadStyles, setStyle, styleOf, dismissUndoToast, goToRunning, holdsDraft, MAX_FILES, modelMenuOpened, openCommand, openGoalSetup, openHandoffDialog, openPaste, openSettings, pasteFiles, pick, pickFiles, removeAttachment, removeComment, runUndoToast, send, sendWhileRunning, setDraft, setPanelOpen, setPerm, showNotice, stopCommand, stopSnapshot, takePaste, toggleBangEntry, useApp } from './store';
 import { foldsPaste, markAt, marksIn } from './pastes';
-import { besideAgents, waitsForReply } from './beside';
 import { GoalProgressBar, GoalSetupCard } from './GoalBar';
 import { QueueList } from './Input';
 import { PickerList, usePicker } from './Picker';
 import { StartupLine } from './Launch';
 import { InterruptedChats } from './Interrupted';
-import { InBackground, WakeWaits } from './Wakes';
+import { InBackground, LongRunCheck, LooksAgain, WakeWaits } from './Wakes';
 import { BarRow, Button, cx, IconButton, StatusMark, Tip } from './ui';
 
 const trigger = 'inline-flex h-[30px] min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2 text-sm text-text-2 transition-colors hover:bg-fill hover:text-text data-popup-open:bg-nav data-popup-open:text-text disabled:opacity-45';
@@ -253,6 +252,8 @@ function AskPill() {
   const { approval, chat, running, messages, request, asks } = useApp(useShallow(s => ({
     approval: waitingChats([], s.running, s.live, {}, s.others).length > 0, chat: s.chat, running: s.running, messages: s.messages, request: s.input?.request, asks: (s.chat && s.asks[s.chat]?.length) || 0,
   })));
+  // One in another chat is named: pressing goes there.
+  const elsewhere = useApp(s => { const id = waitingChats([], s.running, s.live, {}, s.others).find((id, _, all) => id !== s.chat && !all.includes(s.chat!)); return id ? chatPlace(s, id) : null; });
   const [away, setAway] = useState(false);
   const plan = !!request && request.staged == null;
   const open = plan || asks > 0;
@@ -288,12 +289,13 @@ function AskPill() {
     requestAnimationFrame(() => {
       const card = document.querySelector<HTMLElement>('[data-ask]');
       card?.scrollIntoView({ block: 'center' });
-      card?.querySelector<HTMLElement>('[data-focus], input, button:not([disabled])')?.focus();
+      // The card, not its first button: a second Enter must never approve anything.
+      if (card) { card.tabIndex = -1; card.focus({ preventScroll: true }); }
     });
   };
   return (
     <Button variant="you" data-seek onClick={() => void go()} className="pointer-events-auto rounded-full px-4 shadow-[var(--pop-shadow)]">
-      {plan && !approval && request?.kind === 'plan' ? 'Gemini waits for you to approve its plan' : plan && !approval && request?.kind === 'agents' ? 'Subagents wait for you to start them' : 'Gemini waits for your answer'}
+      {elsewhere && !open ? <span className="max-w-[260px] truncate">{`Waiting in ${elsewhere}`}</span> : plan && !approval && request?.kind === 'plan' ? 'Gemini waits for you to approve its plan' : plan && !approval && request?.kind === 'agents' ? 'Subagents wait for you to start them' : 'Gemini waits for your answer'}
     </Button>
   );
 }
@@ -336,6 +338,7 @@ function RunningCommands() {
           </>}
           more={(c.background || c.watch) && !c.stopped && <InBackground c={c} />}>
           <span className="block truncate font-mono text-[12.5px] text-text">{c.command}</span>
+          {c.last_line && <span data-last-line className="block truncate font-mono text-xs text-muted">{c.last_line}</span>}
         </BarRow>
       ))}
       {running.length > shown.length && <p className="pb-2 pl-10 text-xs text-muted">and {running.length - shown.length} more; each has its step in the conversation</p>}
@@ -651,8 +654,8 @@ function Attachments() {
 const STOP_AFTER = 400;
 
 export function Composer() {
-  const { draft, talked, running, sending, switching, conn, project, projects, perm, enterOn, chat, files, comments, dragging, attaching, waits, queued, bangBusy, beside, behind } = useApp(useShallow(s => ({
-    queued: s.queue?.items.filter(q => !s.queue!.holds || q.chat === s.chat).length ?? 0, beside: s.running && !(s.queue?.holds && s.running !== s.chat) ? null : besideAgents(s.queue, s.chat, boxPerm(s)), behind: waitsForReply(s, boxPerm(s)),
+  const { draft, talked, running, sending, switching, conn, project, projects, perm, enterOn, chat, files, comments, dragging, attaching, waits, queued, bangBusy, beside } = useApp(useShallow(s => ({
+    queued: s.queue?.items.some(q => q.chat === s.chat) ?? false, beside: !!agentsLeft(s.agents)?.stop,
     draft: s.draft, talked: s.messages.length > 0, running: s.running, sending: s.sending, switching: s.switching, conn: s.conn, project: s.project, waits: holdsDraft(s),
     projects: s.projects, perm: boxPerm(s), enterOn: s.enterSends, chat: s.chat, files: s.attachments.length, comments: s.comments.filter(c => ownComment(c, s)).length, dragging: s.dragging, attaching: s.attaching, bangBusy: s.bangBusy,
   })));
@@ -682,11 +685,10 @@ export function Composer() {
   const steerable = typed || comments > 0;
   const bangReady = !!draft.trim().slice(1).trim();
   const ready = conn === 'connected';
-  // Gemini works in another chat that this one cannot go beside, messages already wait, or subagents work that
-  // it cannot go beside (another chat's, or in another mode): it joins the queue.
-  const queues = !bangMode && (behind || queued > 0 || beside === 'mode' || beside === 'other');
-  const hold = useApp(s => (s.queue?.paused ? 'you press Continue' : s.queue?.held_until ? `the usage limit resets, ${resetTime(s.queue.held_until)}` : null));
-  const waitsFor = beside === 'mode' ? 'the subagents are done' : beside === 'other' ? 'another chat’s subagents are done' : hold ?? 'Gemini is free';
+  // Messages of this chat already wait, or the limit is used up: it joins the queue.
+  const hold = useApp(s => (s.queue?.paused && s.queue.items.length ? 'you press Continue' : s.queue?.held ? `the usage limit resets${s.queue.held_until ? `, ${resetTime(s.queue.held_until)}` : ''}` : null));
+  const queues = !bangMode && (queued || !!hold);
+  const waitsFor = hold ?? 'Gemini is free';
   // A message can go into the reply while an own command runs beside it.
   const canSend = !sending && (here ? !bangMode || (!bangBusy && bangReady)
     : !bangBusy && !attaching && !switching && !waits && !!project && (bangMode ? bangReady : !!draft.trim() || files > 0 || comments > 0));
@@ -741,10 +743,13 @@ export function Composer() {
         <Notice />
         <UndoToast />
         <StartupLine />
-        <InterruptedChats />
+        {/* The start page lists them itself. */}
+        {chat != null && <InterruptedChats />}
         <GoalSetupCard />
         <GoalProgressBar />
         <RunningCommands />
+        <LongRunCheck />
+        <LooksAgain />
         <WakeWaits />
         <CompactLine />
         <PlanLine />
@@ -794,7 +799,7 @@ export function Composer() {
             // Your own command runs as it stands.
             if (!bangMode && foldsPaste(text)) { e.preventDefault(); insertText(e.currentTarget, takePaste(text)); }
           }}
-          placeholder={here ? 'Add something while Gemini works' : queues ? `Goes out when ${waitsFor}` : beside === 'now' ? 'Message Gemini now, the subagents work on'
+          placeholder={here ? 'Add something while Gemini works' : queues ? `Goes out when ${waitsFor}` : beside ? 'Message Gemini now, the subagents work on'
             : talked ? 'Reply, or give the next task' : proj?.plain ? 'Ask anything. Type / for a command' : 'Describe the task. Type @ for a file, / for a command'}
           className={cx('block max-h-[min(260px,30vh)] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 leading-relaxed outline-none placeholder:text-muted',
             bangMode ? 'font-mono text-sm' : 'text-base')}

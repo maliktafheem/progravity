@@ -104,6 +104,7 @@ fn first_uses_in(powershell: bool, cmd: &str, workdir: &str, root: &str, known: 
     let texts = if powershell { quoted_heads(cmd) } else { vec![] };
     let mut found: Vec<String> = vec![];
     for (i, words) in commands.iter().enumerate() {
+        let words = super::approval::plain_inner(words).unwrap_or(words);
         // `'a text' | Out-File x`: PowerShell reads a quoted word there as a value.
         if texts.len() == commands.len() && texts[i] { continue; }
         let Some((head, rest)) = started(words).and_then(<[String]>::split_first) else { continue };

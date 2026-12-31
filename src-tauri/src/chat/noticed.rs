@@ -98,7 +98,8 @@ fn print(text: &str) -> String {
 
 pub(super) fn known(parts: &[Part]) -> Known {
     let mut known = Known::new();
-    for (name, all, _) in by_name(parts) { known.insert(name.into(), print(&all)); }
+    // One there was no room for is not known, and goes along as soon as there is.
+    for (name, all, _) in by_name(parts).into_iter().filter(|(.., shown)| !shown.is_empty()) { known.insert(name.into(), print(&all)); }
     known
 }
 
@@ -124,7 +125,7 @@ pub(super) fn context(before: &Known, parts: &[Part], read: impl Fn(&str) -> boo
         noticed.push(Noticed { name: name.into(), how: How::Context });
     };
     let now = by_name(parts);
-    for (name, all, shown) in &now {
+    for (name, all, shown) in now.iter().filter(|(.., shown)| !shown.is_empty()) {
         match before.get(*name) {
             Some(known) if *known == print(all) => {}
             _ if file_of(name).is_some_and(&read) => {}
@@ -190,6 +191,11 @@ mod tests {
         let before = known(&first);
         let nothing = |_: &str| false;
         assert_eq!(context(&before, &first, nothing), (None, vec![]));
+
+        // One without room is not gone, and goes along once there is room.
+        let full = [part("Project instructions (AGENTS.md)", "Use tabs."), Part { shown: String::new(), ..part("Project memory", "- one\n") }, part("Rule (a.md)", "x")];
+        assert_eq!(context(&before, &full, nothing), (None, vec![]));
+        assert!(context(&known(&full), &first, nothing).0.unwrap().contains("- one"));
 
         let now = [part("Project instructions (AGENTS.md)", "Use spaces."), part("Project memory", "- one\n- two\n")];
         let (note, noticed) = context(&before, &now, nothing);

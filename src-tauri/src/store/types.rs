@@ -314,6 +314,9 @@ pub struct ChatSummary {
     /// How Gemini answers here (`Chat::style`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<String>,
+    /// The other app its last message came from (`Chat::app`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     /// The chat's file could not be read: why, and where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unread_file: Option<String>,
@@ -347,6 +350,12 @@ pub struct Chat {
     /// A subagent's chat: the chat that started it (agents.rs). Not listed in the sidebar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// The other app that its last message came from (connected.rs). None: this window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// What the user wants Gemini to go on to by itself (chat/goal.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "saved_aim")]
+    pub aim: Option<crate::chat::goal::Goal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

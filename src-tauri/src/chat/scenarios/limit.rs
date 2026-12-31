@@ -43,6 +43,7 @@ async fn a_reply_the_limit_cut_off_goes_on_after_the_reset() {
     until("it waits in the queue", || queued(&l.id).0.len() == 1).await;
     // The app reads when the limit resets once the reply has ended.
     until("the reset is known", || interaction::held_until() == Some(l.reset)).await;
+    assert!(crate::shell::work_alone(), "the chat needs the computer awake for the reset");
     let state = wake::state(&l.id);
     assert_eq!((&state["pending"], &state["limit"], &state["held"]), (&json!(true), &json!(true), &Value::Null), "a goal waits for it");
     l.sim.push(answer(CONV, "Your notes say one."));
@@ -110,7 +111,7 @@ async fn a_full_pool_stops_the_message_before_it_goes_out() {
     let _settings = crate::api::test_settings(|s| (s.go_on_after_limit, s.wake_chats) = (true, false));
     let _runner = QueueRunner::start(&scene);
     let sim = Sim::install(vec![answer(CONV, "Your notes say one.")]);
-    let reset = store::now() + 4_000;
+    let reset = store::now() + 8_000;
     sim.set_usage(sim::usage(100, Some(reset)));
     *USAGE.lock().unwrap() = sim::usage(100, Some(reset));
     let id = scene.send(None, "Sum up my notes", Permission::AcceptEdits).await.id;
@@ -118,11 +119,33 @@ async fn a_full_pool_stops_the_message_before_it_goes_out() {
     assert!(error.starts_with(USAGE_LIMIT) && error.contains("100% of this account's usage"), "{error}");
     assert!(sim.sends().is_empty(), "nothing went to Gemini");
     until("it waits in the queue", || queued(&id).0.len() == 1).await;
+    reset_known().await;
     sim.set_usage(sim::usage(3, None));
     until("the chat was answered", || { let c = store::chat(&id).unwrap(); c.messages.len() == 4 && c.messages[3].done.is_some() && idle() }).await;
     let chat = store::chat(&id).unwrap();
     assert!(chat.messages[2].time.unwrap() >= reset, "not before the reset");
     assert_eq!(reply_text(&chat), "Your notes say one.");
+    let prompt = sim.sends()[0].prompt.clone();
+    assert!(prompt.contains("you have not read it yet") && prompt.contains("Sum up my notes"), "{prompt}");
+
+    // The same in a chat that Gemini knows, with a file.
+    crate::attach::init(std::path::PathBuf::from(crate::test_dir::home()).join("sim-attachments"));
+    let root = scene.root.canonicalize().unwrap();
+    std::fs::write(root.join("shot.png"), b"\x89PNG\r\n\x1a\n picture").unwrap();
+    sim.push(answer(CONV, "It shows a bill."));
+    let reset = store::now() + 8_000;
+    sim.set_usage(sim::usage(100, Some(reset)));
+    *USAGE.lock().unwrap() = sim::usage(100, Some(reset));
+    let mut turn = scene.turn(Some(&id), "What does it show?", Permission::AcceptEdits);
+    turn.media = vec![crate::attach::media(&root, root.join("shot.png")).unwrap()];
+    drive(scene.app.clone(), start_turn(&scene.app, turn, Pick::User).unwrap(), None).await;
+    assert_eq!((sim.sends().len(), sim.uploads().len()), (1, 0));
+    reset_known().await;
+    sim.set_usage(sim::usage(3, None));
+    until("the question was answered", || { let c = store::chat(&id).unwrap(); c.messages.len() == 8 && c.messages[7].done.is_some() && idle() }).await;
+    let prompt = sim.sends()[1].prompt.clone();
+    assert!(prompt.contains("What does it show?\nAttached to it: shot.png.") && !prompt.contains("Sum up my notes"), "{prompt}");
+    assert_eq!(sim.uploads().len(), 1);
     crate::shell::forget_owned(&id);
     interaction::clear_hold(&scene.app);
     interaction::TEST_RESET_MARGIN.store(interaction::RESET_MARGIN_MS, Ordering::Relaxed);

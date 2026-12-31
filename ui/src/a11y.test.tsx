@@ -164,7 +164,7 @@ describe('Harness² and flow features (UI review 2026-12-12)', () => {
     expect(picked.length).toBe(3);
     expect(document.querySelectorAll('[data-chat-row]:not([data-picked])').length).toBeGreaterThan(0);
     const marks = () => [...document.querySelectorAll('nav [data-status]')].map(d => [d.getAttribute('data-status'), d.getAttribute('aria-label')]);
-    expect(marks()).toEqual([['you', 'Waiting for you']]);
+    expect(marks()).toEqual([['you', 'Waits for your answer']]);
     close();
     await open('?s=chat&unread');
     expect(marks()).toEqual([['new', 'New reply']]);

@@ -133,17 +133,51 @@ pub(super) fn ask(app: &AppHandle, chat: String, question: String, mode: Option<
     Ok(aside)
 }
 
+/// The same question from another app, which shows the answer when it is whole.
+#[cfg(windows)]
+pub(crate) async fn answered(app: &AppHandle, chat: &str, question: String) -> Result<String, String> {
+    let choice = store::read_chat(chat, |c| c.turn_choice.clone()).flatten().unwrap_or_default();
+    let part = |key: &str| choice[key].as_str().map(str::to_owned);
+    let id = ask(app, chat.to_owned(), question, part("mode"), part("level"))?.id;
+    /// The app stopped waiting for it.
+    struct Asked(AppHandle, String, u64);
+    impl Drop for Asked { fn drop(&mut self) { stop(&self.0, &self.1, self.2); } }
+    let _asked = Asked(app.clone(), chat.to_owned(), id);
+    loop {
+        tokio::time::sleep(SHOWN_EVERY).await;
+        let aside = list(chat).into_iter().find(|a| a.id == id).ok_or(STOPPED)?;
+        match aside.state {
+            State::Asking => {}
+            State::Answered => return Ok(crate::agents::blocks_markdown(&aside.blocks)),
+            State::Failed | State::Stopped => return Err(aside.error.unwrap_or_else(|| STOPPED.into())),
+        }
+    }
+}
+
 async fn answer(app: &AppHandle, chat: &str, id: u64, question: &str, earlier: Vec<(String, String)>, model: (Option<String>, Option<String>),
                 stop: &AtomicBool) -> Result<crate::gemini::hollow::HollowTurnResult, String> {
-    use crate::gemini::hollow::{self, HollowTurnRequest};
     let live = || if stop.load(Ordering::SeqCst) { Err(STOPPED.to_owned()) } else { Ok(()) };
     let _slot = Slot::take(Kind::Aside).await?;
     live()?;
     // Read when its turn has come, so that it knows the newest steps.
     let (asked, about) = (question.to_owned(), chat.to_owned());
     let prompt = tokio::task::spawn_blocking(move || prompt(&about, &asked, &earlier)).await.map_err(|e| e.to_string())??;
+    let mut shown = Instant::now();
+    converse(app, prompt, model, || stop.load(Ordering::SeqCst), |text| {
+        if shown.elapsed() < SHOWN_EVERY { return; }
+        shown = Instant::now();
+        let blocks = crate::gemini::blocks::markdown_to_blocks(text);
+        change(app, chat, id, |a| if a.state == State::Asking { a.blocks = blocks; });
+    }).await
+}
+
+/// One question to a conversation of its own, without tools and with nothing in Gemini's history. The caller holds a place
+/// for it (`beside.rs`). `on`: the answer so far.
+pub(super) async fn converse(app: &AppHandle, prompt: String, (mode, level): (Option<String>, Option<String>), stop: impl Fn() -> bool, mut on: impl FnMut(&str))
+                             -> Result<crate::gemini::hollow::HollowTurnResult, String> {
+    use crate::gemini::hollow::{self, HollowTurnRequest};
     let catalog = hollow::models(app).await?;
-    let (model_hex_id, mode, think) = crate::gemini::protocol::resolve_model_choice(&catalog, model.0.as_deref(), model.1.as_deref())?;
+    let (model_hex_id, mode, think) = crate::gemini::protocol::resolve_model_choice(&catalog, mode.as_deref(), level.as_deref())?;
     let req = HollowTurnRequest {
         first_secs: starts_soon(0, prompt.len()).then_some(FIRST_CONTENT_SECS),
         timeout_secs: Some(240),
@@ -151,14 +185,10 @@ async fn answer(app: &AppHandle, chat: &str, id: u64, question: &str, earlier: V
         temporary: true,
         ..Default::default()
     };
-    live()?;
-    let mut shown = Instant::now();
+    if stop() { return Err(STOPPED.into()); }
     let res = hollow::run_turn_streaming(app, req, None, |progress| {
-        let Some(text) = progress.text.as_deref().filter(|t| !t.is_empty() && shown.elapsed() >= SHOWN_EVERY) else { return };
-        shown = Instant::now();
-        let blocks = crate::gemini::blocks::markdown_to_blocks(text);
-        change(app, chat, id, |a| if a.state == State::Asking { a.blocks = blocks; });
-    }, || stop.load(Ordering::SeqCst)).await?;
+        if let Some(text) = progress.text.as_deref().filter(|t| !t.is_empty()) { on(text); }
+    }, &stop).await?;
     if res.stopped { return Err(STOPPED.into()); }
     if let Some(limit) = &res.usage_limit { return Err(format!("{USAGE_LIMIT}{limit}")); }
     if !res.ok { return Err(res.status_error.clone().unwrap_or_else(|| "Gemini did not answer. Try again.".into())); }

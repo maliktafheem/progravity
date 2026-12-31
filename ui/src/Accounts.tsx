@@ -6,7 +6,7 @@ import { useShallow } from 'zustand/react/shallow';
 import { Menu } from '@base-ui/react/menu';
 import { Check, Settings2, UserPlus } from 'lucide-react';
 import type { Account, LimitOffer } from './tauri';
-import { addAccount, answerLimit, openSettings, removeAccount, setAutoSwitchAccount, switchAccount, useApp } from './store';
+import { addAccount, answerLimit, openSettings, removeAccount, setAutoSwitchAccount, switchAccount, useApp, workingChats } from './store';
 import { Group, Row } from './settingsUi';
 import { hasUsage, resetText } from './logic';
 import { Button, cx, StatusMark, Tip, Toggle, Trouble } from './ui';
@@ -41,7 +41,7 @@ function useUsage() {
 /** The account in use and how much of its limit is used, at the foot of the sidebar; its menu switches, adds
  *  and manages accounts. `connected`: the connection's words while it is fine (a problem gets its own line above). */
 export function AccountMenu({ connected }: { connected?: string }) {
-  const { accounts, busy, running } = useApp(useShallow(s => ({ accounts: s.accounts, busy: s.accountBusy, running: s.running != null })));
+  const { accounts, busy, running } = useApp(useShallow(s => ({ accounts: s.accounts, busy: s.accountBusy, running: workingChats(s).length > 0 })));
   const usage = useUsage();
   const active = accounts?.accounts.find(a => a.id === accounts.activeId);
   if (!accounts || !active) return null;
@@ -113,7 +113,7 @@ function AccountRow({ a, active, locked, busy }: { a: Account; active: boolean; 
           <span className="truncate font-medium">{accountName(a)}</span>
           {active && <span className="shrink-0 rounded-md border border-line-2 px-1.5 text-xs text-text-2">In use</span>}
         </div>
-        <div className="truncate text-sm text-muted max-[559px]:whitespace-normal max-[559px]:[overflow-wrap:anywhere]">
+        <div className="text-sm text-muted [overflow-wrap:anywhere]">
           {accountLine(a)}{pct != null && <span className={cx(pct >= 80 && 'font-semibold text-text')}>{`, ${pct}% of the current limit used`}</span>}
         </div>
       </div>
@@ -138,7 +138,7 @@ function AccountRow({ a, active, locked, busy }: { a: Account; active: boolean; 
 /** Settings → Accounts. */
 export function AccountsSettings({ usage, after }: { usage: ReactNode; after: ReactNode }) {
   const { accounts, busy, note, running, auto } = useApp(useShallow(s => ({
-    accounts: s.accounts, busy: s.accountBusy, note: s.accountNote, running: s.running != null, auto: s.core?.settings.autoSwitchAccount ?? false,
+    accounts: s.accounts, busy: s.accountBusy, note: s.accountNote, running: workingChats(s).length > 0, auto: s.core?.settings.autoSwitchAccount ?? false,
   })));
   const locked = running || !!busy;
   return (
@@ -149,7 +149,7 @@ export function AccountsSettings({ usage, after }: { usage: ReactNode; after: Re
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3">
           <p className="min-w-0 flex-[1_1_220px] text-sm text-muted">
             {busy === 'add' ? 'Sign in to Google in the window that opened. Gemini\'s tools link by themselves after that.'
-              : running ? 'Accounts change once Gemini has finished this reply.'
+              : running ? 'Accounts change once Gemini is done in every chat.'
               : 'You sign in once per account. The rest is set up for you.'}
           </p>
           <Button disabled={locked} onClick={() => void addAccount()}><UserPlus size={14} aria-hidden="true" />Add an account</Button>

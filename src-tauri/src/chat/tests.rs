@@ -29,17 +29,20 @@ fn the_record_says_what_is_left_and_what_was_new() {
     let reply = |tools: Value| store::Message { role: "gemini".into(), tools: tools.as_array().unwrap().clone(), ..Default::default() };
     let plan = |a: &str, b: &str| json!({ "name": "update_plan", "ok": true, "args": { "plan": [{ "step": "One", "status": a }, { "step": "Two", "status": b }] } });
     let read = |path: &str, ok: bool| json!({ "name": "read_file", "ok": ok, "args": { "path": path } });
-    let edit = json!({ "name": "edit_file", "ok": true, "args": { "path": "a.txt" } });
+    let edit = json!({ "name": "edit_file", "ok": true, "args": { "path": "a.txt" }, "summary": "+1 −1" });
+    let runs = json!({ "name": "exec_command", "ok": true, "args": { "cmd": "npm test" } });
+    let more = json!({ "name": "edit_file", "ok": true, "args": { "path": "a.txt" }, "summary": "+2 −0" });
     assert!(work(&[]).open.is_none() && !work(&[]).new);
     // A refused plan and an empty one say nothing.
     let refused = json!({ "name": "update_plan", "ok": false, "args": {} });
     let empty = json!({ "name": "update_plan", "ok": true, "args": { "plan": [] } });
-    let first = reply(json!([plan("completed", "pending"), read("a.txt", true), edit, refused, empty]));
+    let first = reply(json!([plan("completed", "pending"), read("a.txt", true), edit, runs, refused, empty]));
     let w = work(std::slice::from_ref(&first));
     assert_eq!((w.open, w.total, w.new, w.files), (Some(1), 2, true, vec!["a.txt".to_owned()]));
-    // The same read again, one that failed and the plan itself bring nothing new. Another edit of the same file does.
-    for (tools, new) in [(json!([read("a.txt", true), read("b.txt", false), plan("completed", "completed")]), false),
-        (json!([read("b.txt", true)]), true), (json!([edit]), true), (json!([]), false)] {
+    // The same read, command or edit again, a read that failed and the same plan bring nothing new. Another edit of the
+    // same file does, and a step that is done now.
+    for (tools, new) in [(json!([read("a.txt", true), read("b.txt", false), runs, edit, plan("completed", "pending")]), false),
+        (json!([read("b.txt", true)]), true), (json!([more]), true), (json!([plan("completed", "completed")]), true), (json!([]), false)] {
         assert_eq!(work(&[first.clone(), store::Message::default(), reply(tools.clone())]).new, new, "{tools}");
     }
     assert_eq!(work(&[first.clone(), reply(json!([plan("completed", "completed")]))]).open, Some(0));
@@ -114,6 +117,10 @@ fn tool_refusal_corpus() {
         "test.txt was not created because the local Progravity file and command tools are not available in this turn.",
         // Live 2026-12-24, 4 Neon High, a follow-up sent while another entry was being linked.
         "blog and api remain unverified: calls to the Progravity project tools (start_agent and read_many_files) failed with an invalid-function error because those project tools are not currently registered in this turn, so blog/dates.js could not be read.",
+        // Live 2026-12-30, 4 Neon High, the first message on another account.
+        "Quick heads-up before anything else: the Progravity local file and shell tools aren't connected in this turn, so I couldn't directly edit your files on disk or run tools/check_docs.py yet.",
+        // Live 2026-12-30, 4 Neon High, asked again after a reply that met no tools.
+        "I physically can't run any Progravity tools right now \u{2014} the system has locked this chat at 0 remaining tool calls, so any tool request is blocked.",
     ];
     // Ambiguous availability alone is insufficient once a tool has run.
     let weak = [
@@ -122,6 +129,17 @@ fn tool_refusal_corpus() {
         "list_files and read_file aren't available to me.",
         "No file tools are available here.",
         "I have no tools in this session.",
+        "Progravity isn't connected in this chat.",
+        "Progravity is not connected right now, so I can't look at the files.",
+        "The Progravity tools aren't connected right now.",
+        "The Progravity tools are currently unavailable.",
+        "The Progravity tools are no longer available.",
+        "I don't currently have access to the Progravity tools.",
+        "I no longer have access to Progravity's tools.",
+        "The project tools aren't available to me at the moment.",
+        "It looks like Progravity was disconnected before I could start.",
+        "I couldn't reach the Progravity tools just now.",
+        "Without access to Progravity I can only answer from memory.",
     ];
     let ordinary = [
         "The --help flag is not available in this script, so I added it to the project.",
@@ -166,6 +184,17 @@ fn tool_refusal_corpus() {
         "The file tools are not available to guests. I updated the permissions table.",
         "structuredClone is not available in Node 16, so I used JSON.",
         "src/math.js exports a single add function.",
+        "The printer isn't connected. I saved the PDF in the project instead.",
+        "Note: the GPU tools aren't connected on this runner.",
+        "The loop now stops when the model has reached the tool-call limit, and the last answer is kept.",
+        "The agent stops because no tool calls remain, so I added a final summary step.",
+        "I changed the loop so that it ends when it has reached the tool-call limit.",
+        "If tool calls are unavailable, the client now shows a message instead of hanging.",
+        "I can't use PowerShell to click buttons in the window, so please check the dialog yourself.",
+        "I can't run exec_command to test the installer, because it needs administrator rights.",
+        "I cannot access the repository to push the branch: GitHub asks for your sign-in.",
+        "When the Progravity tools are not available, the app asks again.",
+        "Progravity connects the project tools for you.",
     ];
     for (cases, expected) in [(strong.as_slice(), [true, true]), (&weak, [true, false]), (&ordinary, [false, false])] {
         for s in cases {
@@ -253,15 +282,16 @@ fn update_reservation_refuses_running_and_pending_work() {
 #[test]
 fn tool_refusal_recovery_requires_eligible_prose_and_conversation() {
     let refusal = json!([{ "t": "p", "c": [{ "s": "I cannot access the project." }] }]);
-    assert!(!should_retry(&refusal, true, false, "/app", &[]));
-    assert!(!should_retry(&refusal, false, true, "/app/chat", &[]));
-    assert!(should_retry(&refusal, true, false, "/app/chat", &[]));
+    assert!(!should_retry(&refusal, true, false, "/app", &[], "").is_some());
+    assert!(!should_retry(&refusal, false, true, "/app/chat", &[], "").is_some());
+    assert!(should_retry(&refusal, true, false, "/app/chat", &[], "").is_some());
     // Gemini tells what a file says: no refusal, and no reply is spent on it.
     let read = |shown: &str| [format!("read_file {{}}\n{shown}")];
     let told = json!([{ "t": "p", "c": [{ "s": "The page then says: shell tools are not available (code 7). I\u{2019}d reword it." }, { "s": " Tool access is unavailable, it adds." }] }]);
-    assert!(should_retry(&told, true, false, "/app/chat", &read("something else")));
-    assert!(!should_retry(&told, true, false, "/app/chat", &read("Note:\n  Tool access is\n  unavailable, sorry")));
-    assert!(should_retry(&refusal, true, false, "/app/chat", &["i cannot access the project {}\nno".into()]), "its own arguments prove nothing");
+    assert!(should_retry(&told, true, false, "/app/chat", &read("something else"), "").is_some());
+    assert!(!should_retry(&told, true, false, "/app/chat", &read("Note:\n  Shell tools are\n  not available, sorry"), "").is_some());
+    assert!(should_retry(&told, true, false, "/app/chat", &[], "Why does it say \"shell tools are not available\"?").is_none(), "the user's own words");
+    assert!(should_retry(&refusal, true, false, "/app/chat", &["i cannot access the project {}\nno".into()], "").is_some(), "its own arguments prove nothing");
     let inline = gemini::blocks::markdown_to_blocks("I cannot invoke `write_stdin` here.");
     let code = json!([{"t":"code","s":"throw Error('tools are not available')"}]);
     for used in [true, false] {
@@ -275,7 +305,7 @@ pub(super) fn run(permission: Permission) -> Run {
     Run { harness: false, snapshot: false, confirmed_media: None, turn: 7, project_id: "p".into(), project: std::env::temp_dir(), chat: "c".into(), msg: "m".into(), tools: vec![], trace: Default::default(), stop: false, page_failed: false, generated: vec![], sent: Some(Instant::now() - Duration::from_secs(90)),
           queued_id: None,
           folder: Default::default(), permission, permission_version: 0, blocked: false, asks: vec![], results: vec![],
-          choice: None, seen: None, ever_sent: true, worker: None, gate: None, card_error: None, question_keys: Default::default(), has_input: false, steering: false, main_told: None, context_told: None }
+          choice: None, seen: None, ever_sent: true, worker: None, gate: None, card_error: None, question_keys: Default::default(), has_input: false, steering: false, main_told: None, context_told: None, rounds: Default::default() }
 }
 
 #[test]
@@ -292,6 +322,11 @@ fn one_spare_follows_demand_and_a_freed_entry_beats_a_pending_link() {
     let now = Instant::now();
     assert!(wanted_for(&runs, &mut g, &[1, 2, 3], now).is_empty());
     runs[0] = Some(run(Permission::Ask));
+    for sent in [None, Some(now - Duration::from_secs(5))] {
+        runs[0].as_mut().unwrap().sent = sent;
+        assert!(wanted_for(&runs, &mut g, &[1, 2, 3], now).is_empty(), "its message is still on the way");
+    }
+    runs[0].as_mut().unwrap().sent = Some(now - SPARE_AFTER);
     assert_eq!(wanted_for(&runs, &mut g, &[1, 2, 3], now), [1]);
     assert_eq!(wanted_for(&runs, &mut g, &[3, 2, 1], now), [1], "only one pending link");
     drop(g);
@@ -303,7 +338,8 @@ fn one_spare_follows_demand_and_a_freed_entry_beats_a_pending_link() {
     assert_eq!(g.request_free(&[2, 3, 1]), Some(1), "the first entry freed wins");
     runs[0] = None;
     assert_eq!(wanted_for(&runs, &mut g, &[], now + Duration::from_secs(20)), [1, 2]);
-    assert!(wanted_for(&runs, &mut g, &[], now + Duration::from_secs(95)).is_empty());
+    assert_eq!(wanted_for(&runs, &mut g, &[], now + Duration::from_secs(95)), [1], "the last one used stays as the spare");
+    assert!(wanted_for(&runs, &mut g, &[], now + Duration::from_secs(31 * 60)).is_empty());
     assert!(!g.relay_ready(1));
 }
 
@@ -315,6 +351,12 @@ fn a_recovered_turn_cannot_repeat_a_completed_command() {
     r.trace.recovered_steps = 1;
     assert!(prepare_admission(&mut r, &dest, "exec_command", &json!({"cmd":" echo check "}), Instant::now()).is_err());
     assert!(prepare_admission(&mut r, &dest, "exec_command", &json!({"cmd":"echo next"}), Instant::now()).is_ok());
+    assert!(prepare_admission(&mut r, &dest, "exec_command", &json!({"cmd":"echo check","workdir":"web"}), Instant::now()).is_ok(), "in another folder");
+    // A look changes nothing. An edit does, and then the same command checks it.
+    r.tools.push(json!({"name":"read_file","args":{"path":"a.txt"},"ok":true}));
+    assert!(prepare_admission(&mut r, &dest, "exec_command", &json!({"cmd":"echo check"}), Instant::now()).is_err());
+    r.tools.push(json!({"name":"edit_file","args":{"path":"a.txt"},"ok":true}));
+    assert!(prepare_admission(&mut r, &dest, "exec_command", &json!({"cmd":"echo check"}), Instant::now()).is_ok());
 }
 
 #[test]
@@ -389,7 +431,9 @@ fn each_mode_admits_exactly_its_tools() {
     assert_eq!(policy(Auto, "write_stdin", &json!({ "chars": "anything", "kill": true })), Policy::Allow);
     let all = ["list_context_folders", "list_files", "read_file", "view_media", "glob", "grep_search", "read_many_files", "recall", "update_plan", "ask_user", "step_for_you", "use_skill", "remember", "exit_plan_mode", "edit_file", "edit_many_files", "write_file", "delete_file", "move_file", "save_image", "generate_image", "generate_video", "generate_music", "deep_research", "exec_command", "write_stdin", "list_actions", "run_action", "run_script", "web_fetch", "screenshot", "mcp_list_tools", "mcp_call", "no_such_tool"];
     let advertised: Vec<String> = tools::list().as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert!(advertised.iter().all(|t| all.contains(&t.as_str())), "a new tool needs a row in this table");
+    assert!(advertised.iter().all(|t| t == "look_again" || all.contains(&t.as_str())), "a new tool needs a row in this table");
+    // It lets Gemini start a reply later, which is no part of a plan.
+    for mode in modes { assert_eq!(policy(mode, "look_again", &json!({})), if mode == Plan { Policy::Deny } else { Policy::Allow }); }
     for t in all {
         let safe = if t == "remember" { json!({ "scope": "project", "text": "x" }) } else { safe.clone() };
         let looks = tools::READ_ONLY.contains(&t);
@@ -586,7 +630,7 @@ async fn a_subagents_question_is_shown_after_the_parents_reply_ended() {
     assert_eq!((&event(1)["turn"], &event(1)["ask"]["worker"], &event(1)["detached"]), (&json!(7), &json!("agent-1"), &Value::Null));
     let shown = open_asks("c");
     assert_eq!((shown.len(), &shown[0]["turn"], &shown[0]["detached"]), (1, &json!(7), &Value::Null), "the running reply shows one");
-    assert_eq!(running_reply(), Some(json!({ "chat": "c", "turn": 7 })));
+    assert_eq!(running_replies(), [json!({ "chat": "c", "turn": 7 })]);
 
     finish_run(Page::MAIN, false, false).await;
     for (page, turn) in [(1, 21), (2, 22)] {
@@ -594,7 +638,7 @@ async fn a_subagents_question_is_shown_after_the_parents_reply_ended() {
         assert_eq!((&event["chat"], &event["turn"], &event["detached"]), (&json!("c"), &json!(turn), &json!(true)));
         assert_eq!(event["ask"]["args"]["cmd"], "npm test");
     }
-    assert_eq!(running_reply(), None, "a subagent is no reply of the user's");
+    assert!(running_replies().is_empty(), "a subagent is no reply of the user's");
     let open = open_asks("c");
     assert_eq!(open.len(), 2, "each subagent has its own card");
     assert_eq!(working_chats(), 1, "both work for one chat");
@@ -920,9 +964,9 @@ fn gemini_failure_answers_are_recognised_and_real_answers_are_not() {
               "I seem to be encountering an error. Can I try something else for you?",
               "I\u{2019}m having a hard time fulfilling your request. Can I help you with something else instead?"] {
         assert!(gemini_failed(&p(s)), "{s}");
-        assert!(should_retry(&p(s), true, false, "/app/1", &[]), "tools ran: give the results back");
-        assert!(should_retry(&p(s), false, false, "/app", &[]), "no tool ran: ask again");
-        assert!(!should_retry(&p(s), true, true, "/app/1", &[]), "the mode refused a tool");
+        assert!(should_retry(&p(s), true, false, "/app/1", &[], "").is_some(), "tools ran: give the results back");
+        assert!(should_retry(&p(s), false, false, "/app", &[], "").is_some(), "no tool ran: ask again");
+        assert!(!should_retry(&p(s), true, true, "/app/1", &[], "").is_some(), "the mode refused a tool");
     }
     assert!(!gemini_failed(&p("The files in the project root are:")));
     assert!(!gemini_failed(&p("Something went wrong in step 3. Try again.")));
@@ -937,6 +981,9 @@ fn gemini_failure_answers_are_recognised_and_real_answers_are_not() {
 #[test]
 fn a_chat_whose_app_decides_is_not_told_ask_first() {
     use Permission::*;
+    let _store = store::TEST_STORE.lock().unwrap();
+    let fixture = crate::test_dir::test_dir();
+    store::load(fixture.path().join("chats.json")).unwrap();
     crate::connected::sent_from("decides-chat", "T3 Code", true);
     assert_eq!(chat_mode_note("decides-chat", Ask, false), APP_DECIDES_NOTE);
     assert_eq!(chat_mode_note("decides-chat", Plan, false), mode_note(Plan, false), "Plan stays Plan");
@@ -1031,6 +1078,7 @@ async fn local_shell_history_stays_in_its_workspace_and_survives_failed_admissio
     let id = started.id;
     let worktree = data.join("worktrees").join(&project.id).join(&id);
     std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join(".git"), "gitdir: fixture").unwrap();
     let path = worktree.canonicalize().unwrap().to_string_lossy().into_owned();
     store::set_chat_worktree(&id, Some(store::ChatWorktree {
         root: path.clone(), path, branch: "test".into(), base: "test".into(),
@@ -1062,9 +1110,9 @@ async fn local_shell_history_stays_in_its_workspace_and_survives_failed_admissio
         store::Message { role: "gemini".into(), id: "reply".into(), receipt: Some(receipt), ..Default::default() },
     ];
     assert!(store::start_turn_for_account(Some(&id), &[], None, &project.id, "test",
-        turn.clone(), (Some("missing"), crate::accounts::DEFAULT)).is_err());
+        turn.clone(), (Some("missing"), crate::accounts::DEFAULT, None)).is_err());
     assert_eq!(store::chat(&id).unwrap().pending_bangs.len(), 2);
-    store::start_turn_for_account(Some(&id), &[], None, &project.id, "test", turn, (None, crate::accounts::DEFAULT)).unwrap();
+    store::start_turn_for_account(Some(&id), &[], None, &project.id, "test", turn, (None, crate::accounts::DEFAULT, None)).unwrap();
     let mut saved = store::chat(&id).unwrap();
     assert!(saved.has_conversation());
     assert!(saved.pending_bangs.is_empty());

@@ -279,7 +279,7 @@ fn select<'a>(accounts: impl Iterator<Item = &'a Account>, from: &str, model: Op
     accounts.filter(|a| eligible(a, from, model, now)).max_by_key(|a| (a.last_used_at, &a.id))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Offer {
     chat: String,
@@ -294,13 +294,26 @@ struct Offer {
 
 struct Decision {
     turn: u64,
+    offer: Offer,
+    until: std::time::Instant,
     choice: oneshot::Sender<bool>,
 }
 
+/// How long the offer waits for an answer.
+const OFFER_WAITS: std::time::Duration = std::time::Duration::from_secs(120);
 static DECISION: std::sync::Mutex<Option<Decision>> = std::sync::Mutex::new(None);
 
 pub fn pending_limit_turn() -> Option<u64> {
     DECISION.lock().unwrap().as_ref().map(|d| d.turn)
+}
+
+/// The offer that waits for the user in `chat`, for a window that was loaded after it was made.
+pub fn open_offer(chat: &str) -> serde_json::Value {
+    DECISION.lock().unwrap().as_ref().filter(|d| d.offer.chat == chat).map_or(serde_json::Value::Null, |d| {
+        let mut offer = serde_json::json!(d.offer);
+        offer["leftMs"] = (d.until.saturating_duration_since(std::time::Instant::now()).as_millis() as u64).into();
+        offer
+    })
 }
 
 #[tauri::command]
@@ -348,7 +361,7 @@ pub async fn continue_at_limit(app: &AppHandle, chat: &str, turn: u64, model: Op
         let (choice, receive) = oneshot::channel();
         let mut decision = DECISION.lock().unwrap();
         if decision.is_some() { return Ok(None); }
-        *decision = Some(Decision { turn, choice });
+        *decision = Some(Decision { turn, offer: offer.clone(), until: std::time::Instant::now() + OFFER_WAITS, choice });
         Some(receive)
     };
     let _ = app.emit_to("main", "account-limit", &offer);
@@ -358,7 +371,7 @@ pub async fn continue_at_limit(app: &AppHandle, chat: &str, turn: u64, model: Op
         let accept = tokio::select! {
             biased;
             _ = chat::wait_for_stop(turn) => false,
-            result = tokio::time::timeout(std::time::Duration::from_secs(120), receive) => matches!(result, Ok(Ok(true))),
+            result = tokio::time::timeout(OFFER_WAITS, receive) => matches!(result, Ok(Ok(true))),
         };
         let mut decision = DECISION.lock().unwrap();
         if decision.as_ref().is_some_and(|d| d.turn == turn) { decision.take(); }
@@ -368,7 +381,9 @@ pub async fn continue_at_limit(app: &AppHandle, chat: &str, turn: u64, model: Op
     }
     // Once queued, finish the profile change even if the turn is stopped, then discard the retry.
     request(app, Change::Switch(offer.to_id.clone()), Some(turn)).await?;
-    tokio::time::timeout(std::time::Duration::from_secs(120), async {
+    // What only the user can end, for example the sign-in. They can do it meanwhile, so it is said and the reply waits.
+    let mut asks = None;
+    let started = tokio::time::timeout(std::time::Duration::from_secs(120), async {
         loop {
             tokio::select! {
                 biased;
@@ -385,8 +400,17 @@ pub async fn continue_at_limit(app: &AppHandle, chat: &str, turn: u64, model: Op
             if let Some(detail) = startup::blocked(app) {
                 return Err(format!("The selected Google account could not start: {detail}"));
             }
+            let now = startup::trouble(app).filter(|(_, user)| *user).map(|(why, _)| why);
+            if now != asks {
+                asks = now;
+                if let Some(why) = now { let _ = app.emit("chat", serde_json::json!({ "chat": chat, "turn": turn, "done": false, "blocks": [], "status": why })); }
+            }
         }
-    }).await.map_err(|_| "The selected Google account was not ready within 120 seconds. Check Settings, Connection.".to_string())?
+    }).await;
+    started.map_err(|_| match asks {
+        Some(why) => format!("The selected Google account could not start: {why}"),
+        None => "The selected Google account was not ready within 120 seconds. Check Settings, Connection.".to_string(),
+    })?
 }
 
 pub fn observe(app: &AppHandle, label: &str) -> Result<(), String> {
@@ -492,8 +516,10 @@ pub(crate) fn test_second_account(app: &AppHandle) -> TestAccounts {
         let mut g = conn.lock().unwrap();
         // Another scenario can have saved a made-up account id, which this file's own check refuses.
         let _ = std::fs::remove_file(std::path::PathBuf::from(crate::test_dir::home()).join("sim-app/connection.json"));
+        let tunnel = g.live[0].origin.clone();
         g.activate(None, Some(second)).unwrap();
         g.activate(Some(DEFAULT), None).unwrap();
+        g.live[0].origin = tunnel;
     }
     let handle = app.clone();
     let task = tokio::spawn(async move {
@@ -501,7 +527,10 @@ pub(crate) fn test_second_account(app: &AppHandle) -> TestAccounts {
         loop {
             tokio::select! {
                 Some(request) = requests.recv() => {
+                    // A switch starts the connections again; the scene's tunnel is back at once.
+                    let tunnel = conn.lock().unwrap().live[0].origin.clone();
                     apply(&handle, &conn, request).await;
+                    conn.lock().unwrap().live[0].origin = tunnel;
                     use startup::{Progress, Step};
                     for step in [Step::Connection, Step::Engine, Step::Signin, Step::Tools, Step::Models] {
                         startup::set(&handle, step, Progress::Done);
@@ -520,7 +549,13 @@ pub(crate) fn test_second_account(app: &AppHandle) -> TestAccounts {
 #[cfg(test)]
 pub(crate) fn test_take_second(accounts: &TestAccounts) {
     let app = &accounts.app;
-    app.state::<server::Shared>().lock().unwrap().activate(Some(&accounts.second), None).unwrap();
+    {
+        let state = app.state::<server::Shared>();
+        let mut g = state.lock().unwrap();
+        let tunnel = g.live[0].origin.clone();
+        g.activate(Some(&accounts.second), None).unwrap();
+        g.live[0].origin = tunnel;
+    }
     startup::reset(app);
     for step in [startup::Step::Connection, startup::Step::Engine, startup::Step::Signin, startup::Step::Tools, startup::Step::Models] { startup::set(app, step, startup::Progress::Done); }
     chat::clear_account_cache(app);

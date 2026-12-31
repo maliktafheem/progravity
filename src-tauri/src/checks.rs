@@ -443,14 +443,33 @@ fn digest_files(root: &Path, inputs: &git::CheckInputs, end: Instant) -> Option<
         }
         hash.update((rel.len() as u64).to_le_bytes());
         hash.update(rel.as_bytes());
-        let Some(path) = tools::resolve_existing(root, Path::new(rel)).ok()? else {
-            hash.update([0]); // deleted
-            continue;
-        };
-        let (mut file, metadata) = tools::open_plain_file(&path, 1).ok()?;
-        if metadata.len() > bytes_left {
-            return None;
+        if rel.contains(':') { return None; }
+        let path = root.join(rel);
+        let mut parent = root.to_owned();
+        for part in rel.split('/').take(rel.matches('/').count()) {
+            parent.push(part);
+            match std::fs::symlink_metadata(&parent) {
+                Ok(meta) => tools::check_link(&parent, &meta).ok()?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return None,
+            }
         }
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => { hash.update([0]); continue; }
+            Err(_) => return None,
+        };
+        // For protected, linked and oversized files, fingerprint metadata without reading their contents.
+        if meta.len() > SNAPSHOT_BYTES || tools::check_rel(Path::new(rel), false).is_err() || tools::entry_metadata(&path).is_err() {
+            hash.update([2]);
+            hash.update(meta.len().to_le_bytes());
+            hash.update(format!("{:?}{:?}", meta.modified().ok()?, meta.created().ok()));
+            #[cfg(unix)]
+            { use std::os::unix::fs::MetadataExt; hash.update(meta.ino().to_le_bytes()); }
+            continue;
+        }
+        let (mut file, metadata) = tools::open_plain_file(&path, 1).ok()?;
+        if metadata.len() > bytes_left { return None; }
         let mut contents = Sha256::new();
         loop {
             if Instant::now() >= end {
@@ -470,7 +489,6 @@ fn digest_files(root: &Path, inputs: &git::CheckInputs, end: Instant) -> Option<
 }
 
 async fn refresh(project: String, requested_chat: Option<String>, id: Option<String>) -> Result<Vec<Value>, String> {
-    let _files = tools::FILES.lock().await;
     store::project(&project).ok_or("This project is no longer in the app.")?;
     let chat = if let Some(id) = &id {
         update(&project, |data, _| {
@@ -480,7 +498,7 @@ async fn refresh(project: String, requested_chat: Option<String>, id: Option<Str
         store::workspace(&project, requested_chat.as_deref())?.1
     };
     let in_scope = |row: &Run| row.chat == chat && id.as_ref().is_none_or(|id| row.id == *id);
-    let names = update(&project, |data, _| {
+    let (names, sampled) = update(&project, |data, _| {
         let names: HashSet<_> = data
             .0
             .iter()
@@ -494,7 +512,8 @@ async fn refresh(project: String, requested_chat: Option<String>, id: Option<Str
             })
             .map(|row| row.name.clone())
             .collect();
-        (names, false)
+        let sampled: HashSet<_> = data.0.iter().filter(|r| in_scope(r) && r.finished.is_some()).map(|r| r.id.clone()).collect();
+        ((names, sampled), false)
     })?;
     let root = if names.is_empty() { None } else { workspace_root(&project, chat.as_deref()) };
     let workspace = match &root {
@@ -513,7 +532,7 @@ async fn refresh(project: String, requested_chat: Option<String>, id: Option<Str
     // Project removal can run during the snapshot. An empty store stays empty.
     update(&project, |data, _| {
         let mut changed = false;
-        for row in data.0.iter_mut().filter(|row| in_scope(row)) {
+        for row in data.0.iter_mut().filter(|row| in_scope(row) && sampled.contains(&row.id)) {
             changed |= row.recheck(&workspace, fingerprints.get(&row.name));
         }
         let mut seen = HashSet::new();
@@ -546,32 +565,11 @@ pub async fn checks_list(webview: Webview, project: String, chat: Option<String>
     refresh(project, chat, None).await
 }
 
-/// Names of this workspace's checks that are still running. Goal mode waits for its required
-/// check here instead of sending Gemini another turn to wait for it.
-#[tauri::command]
-pub async fn checks_running(webview: Webview, project: String, chat: Option<String>) -> Result<Vec<String>, String> {
-    attach::main_only(&webview)?;
-    store::project(&project).ok_or("This project is no longer in the app.")?;
-    let chat = store::workspace(&project, chat.as_deref())?.1;
-    let mut names = update(&project, |data, _| (running_names(data, &chat), false))?;
-    names.extend(crate::chat::autocheck::starting(&project));
-    Ok(names)
-}
-
 /// The result of this check for the files as they are now, when it passed.
 pub(crate) async fn passed(chat: &str, name: &str) -> Option<String> {
     let project = store::chat_project(chat)?;
     refresh(project, Some(chat.into()), None).await.ok()?.into_iter()
         .find(|run| run["name"] == name && run["state"] == "passed").and_then(|run| run["id"].as_str().map(str::to_owned))
-}
-
-fn running_names(data: &Data, chat: &Option<String>) -> Vec<String> {
-    let mut names: Vec<String> = data.0.iter()
-        .filter(|row| row.chat == *chat && row.finished.is_none())
-        .map(|row| row.name.clone())
-        .collect();
-    names.dedup();
-    names
 }
 
 #[tauri::command]
@@ -612,18 +610,6 @@ mod tests {
                 error: None,
             }),
         }
-    }
-
-    #[test]
-    fn only_checks_still_running_in_the_workspace_are_named() {
-        let mut running = completed(2, "test", StopReason::Exited, Some(0));
-        running.finished = None;
-        let mut other = completed(3, "lint", StopReason::Exited, Some(0));
-        other.finished = None;
-        other.chat = Some("worktree-chat".into());
-        let data = Data(vec![completed(1, "build", StopReason::Exited, Some(0)), running, other]);
-        assert_eq!(running_names(&data, &None), vec!["test".to_string()]);
-        assert_eq!(running_names(&data, &Some("worktree-chat".into())), vec!["lint".to_string()]);
     }
 
     #[test]
@@ -789,6 +775,7 @@ mod tests {
         let chat = store::new_id();
         let worktree = data.join("worktrees").join(&project).join(&chat);
         fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join(".git"), "gitdir: fixture").unwrap();
         let worktree = worktree.canonicalize().unwrap();
         let checkout_path = worktree.to_str().unwrap().to_owned();
         store::create_worktree_chat(
@@ -881,6 +868,7 @@ mod tests {
             let chat = store::new_id();
             let checkout = data.join("worktrees").join(&project).join(&chat);
             fs::create_dir_all(&checkout).unwrap();
+            fs::write(checkout.join(".git"), "gitdir: fixture").unwrap();
             let checkout = checkout.canonicalize().unwrap().to_str().unwrap().to_owned();
             store::create_worktree_chat(chat.clone(), &project, title, crate::accounts::DEFAULT,
                 store::ChatWorktree { root: checkout.clone(), path: checkout, branch: title.into(), base: String::new(), ..Default::default() },
@@ -927,6 +915,11 @@ mod tests {
         };
         assert_eq!(snapshot(root, SNAPSHOT_TIME).await, Workspace::NoGit);
         git(&["init"]);
+        fs::write(root.join(".env.example"), "a").unwrap();
+        let protected = snapshot(root, SNAPSHOT_TIME).await;
+        assert!(matches!(protected, Workspace::Git { .. }));
+        fs::write(root.join(".env.example"), "changed").unwrap();
+        assert_ne!(snapshot(root, SNAPSHOT_TIME).await, protected);
         fs::write(root.join("code.txt"), "v1").unwrap();
         git(&["add", "code.txt"]);
         git(&["update-index", "--assume-unchanged", "code.txt"]);

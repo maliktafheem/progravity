@@ -15,6 +15,23 @@ pub(crate) const PAUSED_CALL: &str = "The user paused this work, so this call wa
 #[derive(PartialEq, Debug)]
 pub(super) enum Turn { Now, Waits(String), Never(String) }
 
+/// Whether `job` comes after work that ended unfinished, also at one remove: nothing starts it before the user lets that
+/// work go on, so nobody waits for it.
+pub(super) fn blocked(g: &Jobs, job: &Job) -> bool {
+    job.status == Status::Queued && job.after.iter().filter_map(|h| g.list.iter().find(|j| j.parent == job.parent && j.handle == *h))
+        .any(|before| matches!(before.status, Status::Failed | Status::Interrupted) && !before.paused || blocked(g, before))
+}
+
+/// Whether `job` works, or comes to its turn by itself.
+pub(super) fn goes_on(g: &Jobs, job: &Job) -> bool { job.status.active() && !blocked(g, job) }
+
+/// For the chat that hears of a failure: who does not start because of it.
+pub(super) fn left_behind(g: &Jobs, parent: &str) -> String {
+    let names: Vec<String> = g.list.iter().filter(|j| j.parent == parent && blocked(g, j)).map(|j| format!("{} ({})", j.handle, called(j))).collect();
+    if names.is_empty() { return String::new(); }
+    format!("\nThese come after work that did not finish, so they do not start: {}. They start once the user lets that work go on. To do without it, cancel them with cancel_agent and start them again without after.", names.join(", "))
+}
+
 fn called(j: &Job) -> String { j.name.clone().unwrap_or_else(|| one_line(&title(&j.brief), MAX_NAME)) }
 
 /// The handles in `after`, checked: subagents of this chat, which exist before the new one, so no circle is possible.

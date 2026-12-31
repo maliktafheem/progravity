@@ -831,3 +831,77 @@ fn a_lost_record_brings_no_erased_chat_back() {
     b.start();
     assert!(!chat_exists(&one), "{:?}", NOTICES.with_borrow(|n| n.last().cloned()));
 }
+
+#[test]
+fn flushed_steps_survive_a_torn_tail_and_replay_only_once() {
+    use std::io::Write;
+    let b = Bench::with(1, 2);
+    b.start();
+    let id = id('c', 0);
+    let msg = chat(&id).unwrap().messages[1].id.clone();
+    update_chat(&id, |c| { c.messages[1].done = None; Ok(()) }).unwrap();
+    let path = b.file(&id);
+    let base = fs::read(&path).unwrap();
+    add_step(&id, &msg, json!({"name":"glob","ok":true}), 11, None).unwrap();
+    assert!(fs::read(&path).unwrap() == base);
+    let log = path.with_extension("running.jsonl");
+    let line = fs::read(&log).unwrap();
+    fs::OpenOptions::new().append(true).open(&log).unwrap().write_all(b"{").unwrap();
+    b.start();
+    assert_eq!(chat(&id).unwrap().messages[1].tools.len(), 3);
+    update_chat(&id, |c| { c.messages[1].done = Some(3); Ok(()) }).unwrap();
+    assert!(!log.exists());
+    fs::write(log, line).unwrap();
+    b.start();
+    assert_eq!(chat(&id).unwrap().messages[1].tools.len(), 3);
+}
+
+#[test]
+fn heavy_replies_move_to_recall_before_the_count_limit() {
+    let b = Bench::with(1, 200);
+    b.start();
+    let id = id('c', 0);
+    let mut c = chat(&id).unwrap();
+    for msg in c.messages.iter_mut().filter(|m| m.role == "gemini") {
+        msg.tools = vec![json!({"name":"exec_command","detail":"x".repeat(600)});60];
+    }
+    trim_messages(&b.path(), &mut c).unwrap();
+    assert!(c.messages.len() >= 20 && files::encode(&c, &[]).unwrap().len() < 2*1024*1024);
+    for i in 3..c.recall_archived { assert!(crate::chat::recall::archived(b.root(), &c, i).is_some()); }
+}
+
+#[test]
+fn a_newer_chat_survives_the_first_save() {
+    let b = Bench::with(1, 2);
+    b.start();
+    let id = id('c',0);
+    let path = b.file(&id);
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["saved_by"] = json!("9.9.9");
+    data["chat"]["future"] = json!("keep this");
+    data["chat"]["messages"][1]["apart"] = json!({"state":"future"});
+    fs::write(&path, data.to_string()).unwrap();
+    b.start();
+    say(&id, "later");
+    assert_eq!(fs::read_to_string(path.with_extension("json.before-9.9.9")).unwrap(),data.to_string());
+}
+
+#[test]
+fn a_damaged_step_keeps_the_chat_and_every_earlier_step() {
+    let b = Bench::with(1,2);
+    b.start();
+    let id = id('c',0);
+    let msg = chat(&id).unwrap().messages[1].id.clone();
+    update_chat(&id, |c| { c.messages[1].done = None; Ok(()) }).unwrap();
+    for i in 0..2 { add_step(&id,&msg,json!({"name":"glob","i":i}),1,None).unwrap(); }
+    let log = b.file(&id).with_extension("running.jsonl");
+    let good = fs::read_to_string(&log).unwrap();
+    let damaged = good.replacen('\n',"\n{broken}\n",1);
+    fs::write(&log,&damaged).unwrap();
+    b.start();
+    assert_eq!(chat(&id).unwrap().messages[1].tools.len(),3);
+    assert_eq!(fs::read_to_string(log.with_extension("jsonl.bad")).unwrap(),damaged);
+    assert!(!log.exists());
+    b.start();
+    assert_eq!(chat(&id).unwrap().messages[1].tools.len(),3);
+}

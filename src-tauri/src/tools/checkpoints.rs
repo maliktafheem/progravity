@@ -14,7 +14,7 @@ use tauri::Emitter;
 
 pub(crate) mod removed;
 
-const MAX_TURNS: usize = 50;
+const MAX_TURNS: usize = 200;
 const MAX_BYTES: u64 = 64 * 1024 * 1024;
 const FULL: &str = "The checkpoint limit was reached. No file was changed.";
 
@@ -511,6 +511,8 @@ pub struct RewindTurn {
     reply_id: String,
     time: Option<u64>,
     checkpoint_files: Vec<PathBuf>,
+    unrestorable: Vec<PathBuf>,
+    restore_point: bool,
     has_checkpoint: bool,
 }
 
@@ -550,6 +552,25 @@ fn workspace_matches(checkpoint: &Checkpoint, root: &Path, worktree: bool) -> bo
     checkpoint.workspace.as_deref().map_or(!worktree, |saved| saved == root)
 }
 
+pub(crate) fn originals(chat: &str, reply: &str, root: &Path) -> Result<BTreeMap<String,Option<Vec<u8>>>,String> {
+    let mut files = BTreeMap::new();
+    if let Some(point) = read(&record_path(&directory()?, chat, reply)?)?.filter(|p| p.workspace.as_deref() == Some(root)) {
+        for file in point.files.into_iter().filter(|f| f.folder.is_none()) {
+            files.insert(shown(&file.path),file.original_bytes()?);
+        }
+    }
+    Ok(files)
+}
+
+fn unrecorded(reply: &store::Message) -> Vec<PathBuf> {
+    let mut paths = reply.tools.iter().flat_map(super::changes::edited)
+        .map(|edit| PathBuf::from(edit.path.as_ref()))
+        .filter(|path| !reply.undone.contains_key(&shown(path))).collect::<Vec<_>>();
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
 pub(crate) async fn read_preview(chat: String) -> Result<RewindPreview, String> {
     let _files = FILES.lock().await;
     let running = chat::chat_has_run(&chat);
@@ -557,10 +578,12 @@ pub(crate) async fn read_preview(chat: String) -> Result<RewindPreview, String> 
     let (project, worktree) = store::workspace(&saved.project, Some(&chat))?;
     let root = crate::files::workspace_root(&project.id, Some(&chat))?;
     let dir = directory()?;
+    let points = crate::git::restore::replies(&chat, &root)?;
     let turns = turns(&saved.messages).enumerate().map(|(index, (user, at))| {
         let reply = &saved.messages[at];
         let checkpoint = read(&record_path(&dir, &chat, &reply.id)?)?
             .filter(|checkpoint| workspace_matches(checkpoint, &root, worktree.is_some()));
+        let unrestorable = if checkpoint.is_none() { unrecorded(reply) } else { vec![] };
         let files = checkpoint.into_iter().flat_map(|checkpoint| checkpoint.files)
             .filter(|file| super::check_rel(&file.path, false).is_ok() && !reply.undone.contains_key(&shown(&file.path))).map(|file| file.path).collect::<Vec<_>>();
         let asked = &saved.messages[user];
@@ -570,7 +593,7 @@ pub(crate) async fn read_preview(chat: String) -> Result<RewindPreview, String> 
         Ok(RewindTurn {
             index, user_preview: preview.chars().take(160).collect(),
             reply_id: reply.id.clone(), time: saved.messages[user].time.or(reply.time),
-            has_checkpoint: !files.is_empty(), checkpoint_files: files,
+            has_checkpoint: !files.is_empty(), checkpoint_files: files, unrestorable, restore_point: points.contains(&reply.id),
         })
     }).collect::<Result<Vec<_>, String>>()?;
     Ok(RewindPreview { turns, running })
@@ -609,7 +632,12 @@ fn preflight(
     let mut net = BTreeMap::<PathBuf, (Change, bool, &str)>::new();
     for msg in messages.iter().rev().filter(|m| m.role == "gemini" && !m.id.is_empty()) {
         let journal = record_path(workspace.dir, owner, &msg.id)?;
-        let Some(checkpoint) = read(&journal)? else { continue };
+        let Some(checkpoint) = read(&journal)? else {
+            for path in unrecorded(msg) {
+                files.push(UndoFile { path, status: "error", error: Some("The undo record is no longer available.".into()), kept: None });
+            }
+            continue;
+        };
         if !workspace_matches(&checkpoint, workspace.root, workspace.worktree.is_some()) {
             return Err("A checkpoint belongs to a different workspace.".into());
         }
@@ -628,6 +656,9 @@ fn preflight(
                 net.insert(change.path.clone(), (change, mixed, &msg.id));
             }
         }
+    }
+    if !files.is_empty() {
+        return Err("Some undo records are gone. Nothing was put back. Choose a later point or rewind only the conversation.".into());
     }
     let places = Places { project: workspace.project, root: workspace.root, ignores: crate::agent_files::ProjectIgnores::new(workspace.root) };
     let mut ready = Vec::new();
@@ -676,9 +707,7 @@ fn rewind_conversation(chat: &str, keep: usize, root: &Path) -> Result<Dropped, 
             message.role == "bang" && message.blocks["id"] == entry.id
         }));
         if let Some(url) = chat.url.take() { chat.previous_urls.push(url); }
-        chat.hollow_token = None;
-        chat.hollow_reply_id = None;
-        chat.hollow_turn_index = 0;
+        chat.starts_over();
         chat.compact_snapshot = None;
         chat.snapshot_attempted = None;
         chat.compact_notes = None;
@@ -1034,7 +1063,7 @@ mod tests {
             chat, &[], None, &project.id, "Rewind test", [
                 store::Message { role: "user".into(), text: prompt.into(), ..Default::default() },
                 store::Message { role: "gemini".into(), id: reply.into(), ..Default::default() },
-            ], (None, crate::accounts::DEFAULT),
+            ], (None, crate::accounts::DEFAULT, None),
         ).unwrap();
         let chat = add_turn(None, "Surviving request", "first");
         add_turn(Some(&chat), "Discarded request", "second");
@@ -1247,6 +1276,13 @@ mod tests {
         store::write_atomic(&j1, &prepare(&j1, Some(&root), (None, rel), Some("v0"), Some("v1".as_bytes())).unwrap()).unwrap();
         let mut out = vec![];
         let ws = Rollback { project: "p", root: &root, dir: &journals, worktree: None };
+        let mut missing = msgs.clone();
+        missing[0].tools.push(json!({"name":"edit_file","ok":true,"args":{"path":"app.txt"}}));
+        missing[0].id = "expired".into();
+        let mut unavailable = Vec::new();
+        assert!(preflight(&ws, "chat1", &missing, true, &mut unavailable).is_err());
+        assert!(unavailable.iter().any(|file| file.path == Path::new("app.txt") && file.status == "error"));
+
         let plan = preflight(&ws, "chat1", &msgs[..1], false, &mut out).unwrap();
         assert_eq!(plan.ready.len(), 1);
         assert_eq!(out[0].status, "unchanged");
@@ -1291,7 +1327,7 @@ mod tests {
             None, &[], None, &project.id, "Undo test",
             [store::Message { role: "user".into(), ..Default::default() },
              store::Message { role: "gemini".into(), id: "r1".into(), ..Default::default() }],
-            (None, crate::accounts::DEFAULT),
+            (None, crate::accounts::DEFAULT, None),
         ).unwrap();
         let j = record_path(&journals, &chat, "r1").unwrap();
 

@@ -16,7 +16,7 @@ import { Blocks } from './Thread';
 import type { AskShortcut, Block, Theme } from './tauri';
 import { comboOf, connView, hasUsage, NEW_CHAT_PERMS, PERM_ICON, permTone, PERMS, resetText, settingsFor, tokenCount } from './logic';
 import { bridge } from './tauri';
-import { closeSettings, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setOwnCopies, setLookInChats, setSuggestNotes, forgetRelayToken, setNewChatMode, setKeepAwake, setAwakeAfter, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode } from './store';
+import { closeSettings, openSettings, restartApp, setEnterSends, setHardwareAcceleration, setCompactAt, setCompactSnapshot, setNotebooks, setWakeChats, setGoOnAfterLimit, setAwayAnswers, setOwnCopies, setLookInChats, setSuggestNotes, forgetRelayToken, linkAgain, setNewChatMode, setKeepAwake, setAwakeAfter, setNotifications, setSubagents, NOTIFY_DEFAULT, type NotificationChoices, setTheme, showGemini, useApp, setZoom, ZOOMS, checkUpdate, installUpdate, setUpdateCheck, setCloseToTray, updateFailure, type NewChatMode } from './store';
 import { Bar } from './Chrome';
 import { Button, cx, IconButton, IfDeveloper, Mark, Safe, Segmented, StatusMark, Toggle, type Segment } from './ui';
 import { REPORT_NOTE, ReportProblem } from './Launch';
@@ -157,7 +157,9 @@ function OnItsOwn() {
   return (
     <Group title="While Gemini works">
       <Switch label="Continue by itself" on={wakes} set={v => void setWakeChats(v)}
-        text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 5 such replies in a row it waits for you. It also continues an unfinished plan when the last reply made new progress, and a reply that Gemini broke off, up to 3 times in a row.' : 'A result waits and goes with your next message. Unfinished plans and replies that broke off wait for you.'} />
+        text={wakes ? 'When a build or test it left running ends, or a log shows the line it waits for, Gemini reads the result and goes on. After 3 such replies in a row without a new step it waits for you. It also continues an unfinished plan when the last reply made new progress, and a reply that Gemini broke off, up to 3 times in a row.' : 'A result waits and goes with your next message. Unfinished plans and replies that broke off wait for you.'} />
+      <Switch label="Answer for me when I am away" on={core.settings.awayAnswers ?? false} set={v => void setAwayAnswers(v)}
+        text="When a question gets no answer for ten minutes, the choice Gemini recommends counts and the work goes on. Gemini says in its answer what was decided that way. Permissions, plans and questions without a recommended choice always wait for you." />
       <Switch label="Keep the computer awake" text="Windows does not go to sleep during a reply. The screen can still turn off, and closing the lid still lets it sleep." on={awake} set={v => void setKeepAwake(v)} />
       <Row label="Also after a reply" text={awake ? 'While a build, a test or the checks of a pull request still run. A server that only stays up does not count.' : 'Works only with “Keep the computer awake” on.'}>
         <Segmented label="Also after a reply" value={after == null ? 'end' : String(after)} items={items} onChange={v => void setAwakeAfter(v === 'end' ? null : Number(v))} />
@@ -252,8 +254,8 @@ function ThisComputer() {
 }
 
 function RelayForm() {
-  const { relay, relayNotice, relayBusy: busy, relayStatus: status, tokenKept } = useApp(useShallow(s => ({
-    relay: s.relay, relayNotice: s.relayNotice, relayBusy: s.relayBusy, relayStatus: s.relayStatus, tokenKept: s.tokenKept,
+  const { relay, relayNotice, relayBusy: busy, relayStatus: status, tokenKept, notes } = useApp(useShallow(s => ({
+    relay: s.relay, relayNotice: s.relayNotice, relayBusy: s.relayBusy, relayStatus: s.relayStatus, tokenKept: s.tokenKept, notes: s.relayNotes,
   })));
   const host = relay ? relay.replace(/^https:\/\//, '') : null;
   const steps = <RelaySteps again={!!host} />;
@@ -271,6 +273,8 @@ function RelayForm() {
               <button type="button" disabled={busy} onClick={() => void forgetRelayToken()} className="rounded-md text-text-2 underline underline-offset-2 hover:text-text disabled:opacity-50">Forget the token</button>
             </p>
           ) : <p className="mt-1 text-muted">No Cloudflare token is kept here, so an update of the relay needs you to set it up again.</p>)}
+          {host && notes?.allowance != null && <p className="mt-1 text-text-2">Today’s calls have used about {notes.allowance}% of Cloudflare’s free daily allowance. If it runs out, Gemini cannot reach this app until midnight UTC.</p>}
+          {host && notes?.nameTaken && <p className="mt-1 text-text-2">A Worker in your Cloudflare account has a name that Progravity needs for more chats at once, and it is not Progravity’s. Set the address up again, or rename that Worker in Cloudflare.</p>}
           {/* Once it is on, the steps are only needed to set it up again (for example on another Cloudflare account). */}
           {host ? (
             <details className="group mt-2">
@@ -292,7 +296,7 @@ function RelayForm() {
 const CONN_MARK = { ok: 'ok', busy: 'work', you: 'you', bad: 'bad' } as const;
 
 function Connection() {
-  const conn = useApp(s => s.conn);
+  const conn = useApp(s => s.conn), notes = useApp(s => s.relayNotes);
   const cv = connView(conn || '');
   // The core's own words, when the heading says less than they do.
   const detail = conn && conn !== 'connected' && conn !== cv.text ? conn.charAt(0).toUpperCase() + conn.slice(1) : null;
@@ -301,11 +305,11 @@ function Connection() {
       <Group title="Gemini" note="Gemini runs in a hidden window of this app, signed in with your Google account. The sign-in stays in that window.">
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5 px-4 py-3.5 text-sm">
           <span role="status" className="flex min-w-0 flex-[1_1_260px] items-start gap-2.5">
-            <StatusMark status={CONN_MARK[cv.state]} className="mt-px" />
-            <span className="min-w-0"><span className="block font-medium">{cv.text}</span>
-              <span className="block text-muted [overflow-wrap:anywhere]">{conn === 'connected' ? 'Gemini can use the tools of this app.' : detail}</span></span>
+            <StatusMark status={notes?.elsewhere ? 'you' : CONN_MARK[cv.state]} className="mt-px" />
+            <span className="min-w-0"><span className="block font-medium">{notes?.elsewhere ? 'Another computer uses this Google account' : cv.text}</span>
+              <span className="block text-muted [overflow-wrap:anywhere]">{notes?.elsewhere ? 'Gemini’s tools lead to Progravity there. Linking it again here disconnects that one.' : conn === 'connected' ? 'Gemini can use the tools of this app.' : detail}</span></span>
           </span>
-          <Button onClick={showGemini}>{cv.action === 'Open Settings' ? 'Show the Gemini window' : cv.action ?? 'Show the Gemini window'}</Button>
+          {notes?.elsewhere ? <Button variant="primary" onClick={() => void linkAgain()}>Link again</Button> : <Button onClick={showGemini}>{cv.action === 'Open Settings' ? 'Show the Gemini window' : cv.action ?? 'Show the Gemini window'}</Button>}
         </div>
       </Group>
       <RelayForm />

@@ -9,7 +9,7 @@ use serde_json::Value;
 /// that hides others from Gemini is just `ignore`.
 pub(crate) fn call_needs_approval(args: &Value) -> bool {
     let Some(cmd) = args["cmd"].as_str() else { return true };
-    super::command_needs_approval(cmd) || names_ignore_rules(cmd, args["workdir"].as_str().unwrap_or(""))
+    args.get("cleanup").is_some() || super::command_needs_approval(cmd) || names_ignore_rules(cmd, args["workdir"].as_str().unwrap_or(""))
 }
 
 /// Whether a command that runs in `.agents` names the file there that hides others from Gemini.
@@ -370,7 +370,7 @@ fn changes_a_site(args: &[String]) -> bool {
 }
 
 /// The commands that `find -exec` and `fd -x` run on what they find, and `rm` for `find -delete`.
-pub(super) fn run_by_find(words: &[String]) -> Vec<Vec<String>> {
+pub(crate) fn run_by_find(words: &[String]) -> Vec<Vec<String>> {
     let Some((head, args)) = words.split_first() else { return vec![] };
     let runs: &[&str] = match executable_name(head).as_str() {
         "find" | "gfind" => &["-exec", "-execdir", "-ok", "-okdir"],
@@ -442,7 +442,10 @@ fn overwrites(name: &str, args: &[String]) -> bool {
         "sed" => args.iter().any(|a| a == "-i" || a.starts_with("-i") && !a.starts_with("--") || a == "--in-place" || a.starts_with("--in-place=")),
         "expand-archive" | "compress-archive" | "rename-item" | "rni" | "ren" => switch("-force", 2),
         // For a folder, -Force only makes sure that it is there; a file it empties.
-        "new-item" | "ni" => switch("-force", 2) && !args.iter().any(|arg| matches!(arg.to_ascii_lowercase().as_str(), "directory" | "-itemtype:directory")),
+        "new-item" | "ni" => args.iter().any(|arg| {
+            let lower = arg.to_ascii_lowercase();
+            lower.contains("function:") || lower.contains("alias:")
+        }) || switch("-force", 2) && !args.iter().any(|arg| matches!(arg.to_ascii_lowercase().as_str(), "directory" | "-itemtype:directory")),
         _ => false,
     }
 }

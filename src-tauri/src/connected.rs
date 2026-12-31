@@ -16,7 +16,8 @@ pub fn app_name(name: &str) -> String {
 
 // ---------- who works in a chat ----------
 
-/// Chats whose last message came from another app. In memory: after a restart that app sends again first.
+/// Chats whose last message came from another app, as they are saved (`store::Chat::app`): a restart changes nothing about
+/// whose chat it is.
 static CHATS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 /// A single request owns a chat from admission through its last continuation.
 struct Task {
@@ -36,7 +37,8 @@ static STOPPED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 static DECIDES: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
 
 pub fn sent_from(chat: &str, app: &str, decides: bool) {
-    CHATS.lock().unwrap().insert(chat.into(), app.into());
+    let before = CHATS.lock().unwrap().insert(chat.into(), app.into());
+    if before.as_deref() != Some(app) { save(chat, Some(app)); }
     let mut deciding = DECIDES.lock().unwrap();
     if decides { deciding.insert(chat.into()); } else { deciding.remove(chat); }
 }
@@ -46,10 +48,21 @@ pub fn decides(chat: &str) -> bool { has(chat) && DECIDES.lock().unwrap().contai
 
 /// The user wrote in Progravity's window: the chat is theirs here again.
 pub fn sent_here(chat: &str) {
-    CHATS.lock().unwrap().remove(chat);
+    if CHATS.lock().unwrap().remove(chat).is_some() { save(chat, None); }
     DECIDES.lock().unwrap().remove(chat);
     OPEN.lock().unwrap().remove(chat);
     STOPPED.lock().unwrap().remove(chat);
+}
+
+fn save(chat: &str, app: Option<&str>) {
+    let saved = store::update_chat_kept(chat, |c| { c.app = app.map(str::to_owned); Ok(()) });
+    if let Err(e) = saved.and_then(|((), written)| written) { crate::log::add(format!("other apps: not saved whose chat it is ({e})")); }
+}
+
+/// Which chats belong to other apps, once the saved chats are read.
+pub fn recall() {
+    let saved = store::inspect_chats(|chats, _| chats.iter().filter_map(|c| Some((c.id.clone(), c.app.clone()?))).collect());
+    *CHATS.lock().unwrap() = saved;
 }
 
 /// The app stopped task `queued`: what it left running goes on until we know whether the user only had more to say.
@@ -68,6 +81,16 @@ pub fn ends_left_work(chat: &str, queued: &str) -> bool {
 
 /// Whether the chat's last message came from another app.
 pub fn has(chat: &str) -> bool { CHATS.lock().unwrap().contains_key(chat) }
+
+/// A saved grant cannot outlive the bridge setting that allowed it.
+pub(crate) fn resumed_mode(chat: &str, mode: crate::chat::Permission) -> crate::chat::Permission {
+    use crate::chat::Permission;
+    if mode.rank() <= Permission::Ask.rank() || !has(chat) { return mode; }
+    let (enabled, full) = api::bridge_settings();
+    if !enabled || mode == Permission::FullAccess && !full {
+        Permission::Ask
+    } else { mode }
+}
 
 /// A program shows the chat for as long as this lives.
 pub struct Showing { chat: String, queued: String, pub cancel_on_drop: bool }
@@ -108,6 +131,13 @@ pub fn steered(chat: &str, queued: &str, id: &str) {
 /// The message `id` is what the app's user wrote into a reply of the task that shows the chat.
 pub fn is_steer(chat: &str, id: &str) -> bool { OPEN.lock().unwrap().get(chat).is_some_and(|t| t.steers.iter().any(|s| s == id)) }
 
+/// What the app's user wrote into the replies of the task that shows the chat.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn steers(chat: &str) -> Vec<String> { OPEN.lock().unwrap().get(chat).map(|t| t.steers.clone()).unwrap_or_default() }
+
+/// The chats that a program shows now.
+pub fn open() -> Vec<String> { OPEN.lock().unwrap().keys().cloned().collect() }
+
 /// Whether a program would see a reply of this chat now.
 pub fn shown(chat: &str) -> bool { OPEN.lock().unwrap().contains_key(chat) }
 
@@ -130,8 +160,8 @@ pub fn tells_itself(chat: &str) -> bool { has(chat) && shown(chat) && !api::sett
 static ASKS: Mutex<BTreeMap<String, oneshot::Sender<bool>>> = Mutex::new(BTreeMap::new());
 
 /// Open for as long as it lives, so it goes with the app that shows it.
-pub struct FolderAsk { pub id: String, pub answer: oneshot::Receiver<bool> }
-impl FolderAsk {
+pub struct Ask { pub id: String, pub answer: oneshot::Receiver<bool> }
+impl Ask {
     pub fn new() -> Self {
         let (send, answer) = oneshot::channel();
         let id = crate::server::random_token();
@@ -139,10 +169,10 @@ impl FolderAsk {
         Self { id, answer }
     }
 }
-impl Drop for FolderAsk { fn drop(&mut self) { ASKS.lock().unwrap().remove(&self.id); } }
+impl Drop for Ask { fn drop(&mut self) { ASKS.lock().unwrap().remove(&self.id); } }
 
 /// The user's answer in the app. False: nobody waits for it any more.
-pub fn answer_folder(id: &str, allow: bool) -> bool { ASKS.lock().unwrap().remove(id).is_some_and(|ask| ask.send(allow).is_ok()) }
+pub fn answer(id: &str, allow: bool) -> bool { ASKS.lock().unwrap().remove(id).is_some_and(|ask| ask.send(allow).is_ok()) }
 
 /// The project for a folder that needs no question: it is one already, or it is a Git worktree of one, which such apps
 /// make for each chat. `Err(None)`: ask. The checks are those of the folder picker here: it exists, is no drive, no
@@ -207,6 +237,9 @@ mod tests {
 
     #[test]
     fn the_app_answers_everything_unless_the_user_prefers_commands_here() {
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = crate::test_dir::test_dir();
+        store::load(fixture.path().join("chats.json")).unwrap();
         sent_from("from-an-app", "T3 Code", false);
         let _showing = Showing::chat("from-an-app", "q", BTreeMap::new());
         let settings = api::test_settings(|s| s.local_bridge_ask_here = false);
@@ -224,6 +257,9 @@ mod tests {
 
     #[test]
     fn a_chat_is_unseen_when_its_app_shows_nothing_of_it() {
+        let _store = store::TEST_STORE.lock().unwrap();
+        let fixture = crate::test_dir::test_dir();
+        store::load(fixture.path().join("chats.json")).unwrap();
         sent_from("shown-chat", "T3 Code", false);
         assert!(unseen("shown-chat") && !unseen("a-chat-of-this-window"));
         let one = Showing::chat("shown-chat", "q", BTreeMap::from([("editor".into(), Value::Null)]));
@@ -261,11 +297,11 @@ mod tests {
 
     #[test]
     fn an_answer_about_a_folder_reaches_only_who_waits() {
-        let mut ask = FolderAsk::new();
-        assert!(answer_folder(&ask.id, true) && ask.answer.try_recv() == Ok(true));
-        assert!(!answer_folder(&ask.id, true), "answered already");
-        let id = FolderAsk::new().id.clone();
-        assert!(!answer_folder(&id, true), "the app that asked is gone");
+        let mut ask = Ask::new();
+        assert!(answer(&ask.id, true) && ask.answer.try_recv() == Ok(true));
+        assert!(!answer(&ask.id, true), "answered already");
+        let id = Ask::new().id.clone();
+        assert!(!answer(&id, true), "the app that asked is gone");
     }
 
     #[test]

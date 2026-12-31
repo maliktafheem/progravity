@@ -104,7 +104,8 @@ pub async fn call(a: &Admit, args: &Value) -> Result<Value, String> {
         return Err("A deep research is already planned or running in this chat. The user starts, changes or cancels a plan on its card, and the app tells you when a report is in.".into());
     }
     let info = chat::run_info(a.dest.turn).ok_or(chat::STOPPED)?;
-    let review = asked_by_command(&a.dest.chat, &a.dest.msg) || info.permission == Permission::Ask;
+    // The card of the plan is in this window. Another app asked before it sent the command.
+    let review = !crate::connected::has(&a.dest.chat) && (asked_by_command(&a.dest.chat, &a.dest.msg) || info.permission == Permission::Ask);
     // The files, checked and copied now, so a bad path fails before Google's research starts.
     let staged = stage(a.project.clone(), files.clone()).await?;
     let app = chat::app().ok_or("The Gemini engine is not initialized.")?;

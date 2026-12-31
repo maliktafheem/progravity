@@ -1,10 +1,11 @@
 // What a reply left behind, under it: the files it changed, whether anything checked them, and the commands that
 // Undo does not take back. Every line comes from a recorded step or result, never from Gemini's own words.
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
 import { ExternalLink, FilePen, RotateCcw, SquareTerminal } from 'lucide-react';
-import type { Message } from './tauri';
+import { bridge, type Message, type RunReport } from './tauri';
 import { PLAIN, documentKind, fileName, filesText, mediaLabel, replyDiff, replyReceipt, type Changed } from './logic';
 import { allowCheck, openCheck, openFile, openOutside, openSettings, reviewReply, showDiff, useApp } from './store';
+import { StepText } from './Input';
 import { useUndo } from './Recover';
 import { DocumentIcon } from './Looks';
 import { Button, cx, IconButton, StatusMark, Tip } from './ui';
@@ -123,5 +124,29 @@ export function Receipt({ m, undo, onStep, here: hereProp }: { m: Message; undo:
       )}
       {back.view}
     </div>
+  );
+}
+
+/** What a long task did, under its last reply. `ended`: when that reply ended, or null while the chat works. It comes a moment later than the reply: `shown` keeps
+    a reader at the end there. */
+export function TaskReport({ chat, ended, shown }: { chat: string; ended: number | null; shown: () => void }) {
+  // A question that opens or closes, and work that goes on by itself after all, change it.
+  const state = useApp(s => JSON.stringify([ended, s.input?.request?.id, s.wakes[chat]?.pending, s.wakes[chat]?.held]));
+  const [report, setReport] = useState<RunReport | null>(null);
+  useEffect(() => {
+    let current = true;
+    setReport(null);
+    if (ended !== null) void bridge.invoke('chat_report', { chat }).then(r => { if (current) setReport(r); }, () => {});
+    return () => { current = false; };
+  }, [chat, ended, state]);
+  useLayoutEffect(() => { if (report) shown(); }, [report]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (!report) return null;
+  return (
+    <section data-report aria-label="What this task did" className="card-surface mt-5 rounded-xl px-4 py-3.5 text-sm">
+      <h3 className="font-semibold">This took {report.took}</h3>
+      <ul className="mt-2 flex flex-col gap-1.5 text-text-2">
+        {report.lines.map((line, i) => <li key={i} className={cx('break-words', i === 0 && 'text-text')}><StepText text={line} /></li>)}
+      </ul>
+    </section>
   );
 }

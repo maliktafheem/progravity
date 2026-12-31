@@ -2,8 +2,7 @@
 // Two chats at work at the same time: each shows its own reply, and one that worked in a copy says where its changes are.
 import { act } from 'react';
 import { afterEach, describe, expect, it } from 'vitest';
-import { besideAgents, waitsForReply, waitText } from './beside';
-import { apartText, bulkPlan, chatMark, waitingChats } from './logic';
+import { apartText, bulkPlan, chatMark, waitText, waitingChats } from './logic';
 import type { ChatSummary, QueueSnapshot } from './tauri';
 import { button, click, forget, renderApp, settle, type } from './testing/dom';
 
@@ -130,14 +129,9 @@ describe('a chat in its own copy of the project', () => {
 });
 
 it('a message waits only for what holds it up', async () => {
-  const queue = (more: object) => ({ items: [], paused: null, agents: { chat: 'c', permission: 'auto' }, ...more }) as unknown as QueueSnapshot;
-  // Another chat's subagents hold nothing up, and the chat's own take a message in any mode beside them.
-  expect([besideAgents(queue({ holds: {} }), 'x', 'auto'), besideAgents(queue({ holds: {} }), 'c', 'plan')]).toEqual([null, 'now']);
-  expect([waitText(queue({ holds: { x: 'Waits for "Fix the login" to finish with auth.rs.' } }), 'x'), waitText(queue({ holds: {} }), 'x'), waitText(queue({ holds: { x: 'y.' }, paused: 'z' }), 'x')])
-    .toEqual(['Waits for "Fix the login" to finish with auth.rs', null, null]);
-  const at = (holds: object | null, others = {}) => ({ queue: queue({ holds }), chat: 'x', running: 'c', turnPerm: 'auto' as const, others });
-  // Each chat keeps its own mode beside the others.
-  expect([waitsForReply(at(null), 'auto'), waitsForReply(at({}), 'auto'), waitsForReply(at({}), 'ask'), waitsForReply(at({}, { d: { turnPerm: 'ask' } }), 'auto')]).toEqual([true, false, false, false]);
+  const queue = (more: object): QueueSnapshot => ({ items: [], paused: null, held: false, holds: {}, ...more });
+  expect([waitText(queue({ holds: { x: 'Waits for "Fix the login" to finish with auth.rs.' } }), 'x'), waitText(queue({}), 'x'), waitText(queue({ holds: { x: 'y.' }, paused: 'z' }), 'x'), waitText(queue({ held: true }), null)])
+    .toEqual(['Waits for "Fix the login" to finish with auth.rs', null, null, 'Sends when the usage limit resets']);
   const { store } = await open('?s=chat&two=held');
   const { queue: q, chat } = store.useApp.getState();
   expect([q!.holds, chat]).toEqual([{ c1: 'Works in its own copy, because "Fix the login" is changing auth.rs.' }, 'c1']);
@@ -150,6 +144,25 @@ it('a chat with a copy keeps its place and is marked', () => {
   const copy = { settles: [], why: null }, around = { waiting: [], running: null, open: null, now: 1 };
   expect(bulkPlan([chat('a', { copy }), chat('b')], ['a', 'b'], [], 'move', 'p2')).toEqual({ restore: false, ids: ['b'], left: 1 });
   expect(chatMark(chat('a', { copy }), around)?.status).toBe('you');
-  expect(chatMark(chat('a'), { ...around, queue: { items: [{ chat: 'a' }], paused: null, holds: { a: 'Another chat works in this folder.' } } as unknown as QueueSnapshot })?.line).toBe('A message waits: another chat works in this folder');
+  expect(chatMark(chat('a'), { ...around, stands: { a: { is: 'waits', why: 'A message waits: Another chat works in this folder' } } })?.status).toBe('todo');
   expect(chatMark(chat('a', { copy }), { ...around, running: 'z', others: { a: {} } })?.status).toBe('work');
+});
+
+it('a chat takes messages while its subagents go on, in any mode', async () => {
+  const { store } = await open('?s=chat&agents');
+  const line = () => [...document.querySelectorAll<HTMLElement>('[data-thread-body] > [data-app-note]')].at(-1)?.textContent;
+  expect([line()!.includes('1 subagent is still working, 1 more waits to start. You can go on writing.'), box().placeholder]).toEqual([true, 'Message Gemini now, the subagents work on']);
+  await act(async () => { store.setPerm('auto'); });
+  await type(box(), 'How is it going?');
+  expect([button('Send')!.disabled, button('Queue')]).toEqual([false, null]);
+  // The usage limit is used up and its reset is not known yet: a message waits, and says for what.
+  await act(async () => { store.useApp.setState({ queue: { ...store.useApp.getState().queue!, held: true } }); });
+  expect([!!button('Queue'), line()!.includes('You can go on writing.')]).toEqual([true, false]);
+});
+
+it('says which other app works in a chat', async () => {
+  await open('?s=chat&app');
+  expect(document.querySelector('[data-app]')?.textContent).toBe('T3 Code');
+  unmount!(); await open('?s=chat');
+  expect(document.querySelector('[data-app]')).toBeNull();
 });

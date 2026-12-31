@@ -762,6 +762,17 @@ fn command_running(active_processes: u32) -> bool {
     active_processes > 1
 }
 
+/// A terminal that is opening or cannot be queried is unsafe to close without asking.
+pub(crate) fn any_command_running() -> bool {
+    #[cfg(windows)]
+    { SESSIONS.lock().unwrap().values().any(|slot| match slot {
+        Slot::Opening => true,
+        Slot::Active(s) => s.job.active_processes().map(command_running).unwrap_or(true),
+    }) }
+    #[cfg(not(windows))]
+    { false }
+}
+
 #[cfg(windows)]
 fn get_session(project: &str, id: u32) -> Result<Arc<Session>, String> {
     let map = SESSIONS.lock().unwrap();
@@ -1141,6 +1152,7 @@ mod tests {
         let chat = store::new_id();
         let worktree = data.path().join("worktrees").join(&project).join(&chat);
         std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: fixture").unwrap();
         let root = worktree.canonicalize().unwrap();
         let path = root.to_str().unwrap().to_owned();
         store::create_worktree_chat(
@@ -1205,6 +1217,7 @@ mod tests {
         // Project removal refuses while the command runs and closes the idle terminal after.
         let workspace = || ("test-busy".to_owned(), None);
         SESSIONS.lock().unwrap().insert(workspace(), Slot::Active(session.clone()));
+        assert!(crate::chat::reserve_update().is_err());
         assert!(close_for_removal("test-busy", None).unwrap_err().contains("still running"));
         assert!(SESSIONS.lock().unwrap().contains_key(&workspace()), "the busy terminal stays");
         wait_for(false, "back at the prompt");

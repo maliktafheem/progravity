@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use std::{fs::{File, OpenOptions}, io::{Read, Write}, os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle}}, path::{Path, PathBuf}};
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions};
 use windows::{
-    core::{PCWSTR, PWSTR},
+    core::{BSTR, Interface, PCWSTR, PWSTR},
     Win32::{
         Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree},
         Security::{Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW},
@@ -10,7 +10,9 @@ use windows::{
         Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
             FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetFileInformationByHandle,
             MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, SECURITY_IDENTIFICATION},
-        System::{Pipes::GetNamedPipeServerProcessId, Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION}},
+        System::{Com::{CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IServiceProvider}, Variant::VARIANT,
+            Pipes::GetNamedPipeServerProcessId, Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION}},
+        UI::Shell::{IShellBrowser, IShellDispatch2, IShellFolderViewDual, IShellWindows, SID_STopLevelBrowser, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows},
     },
 };
 
@@ -79,9 +81,22 @@ pub fn create_pipe(name: &str, sid: &str, first: bool) -> Result<NamedPipeServer
     })?.map_err(|_| "Could not open the owner-only local bridge pipe.".into())
 }
 
+pub const NOT_THERE: &str = "Open Progravity and turn on Let other apps connect in Settings, Connection.";
+
 pub fn connect_pipe(name: &str, user: &str) -> Result<NamedPipeClient, String> {
-    let pipe = ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION.0).open(name)
-        .map_err(|_| "Open Progravity and turn on Let other apps connect in Settings, Connection.")?;
+    let mut tries = 0;
+    let pipe = loop {
+        match ClientOptions::new().security_qos_flags(SECURITY_IDENTIFICATION.0).open(name) {
+            Ok(pipe) => break pipe,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(NOT_THERE.into()),
+            // ERROR_PIPE_BUSY: between two connections every pipe is taken for a moment.
+            Err(error) if error.raw_os_error() == Some(231) && tries < 80 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => return Err(format!("Progravity runs, but it could not be reached. Try again in a moment. ({error})")),
+        }
+    };
     let mut pid = 0;
     unsafe {
         GetNamedPipeServerProcessId(HANDLE(pipe.as_raw_handle()), &mut pid).map_err(|_| SECURITY_ERROR)?;
@@ -98,14 +113,18 @@ fn token_path(data: &Path) -> Result<PathBuf, String> {
     Ok(data.join(TOKEN_FILE))
 }
 
-fn open_token(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path).map_err(|_| TOKEN_ERROR)?;
+pub fn open_plain(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
+    let file = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info).map_err(|_| TOKEN_ERROR)?; }
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?; }
     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || info.nNumberOfLinks != 1 {
-        return Err(TOKEN_ERROR.into());
+        return Err(std::io::Error::other("Expected a private file without links."));
     }
     Ok(file)
+}
+
+fn open_token(path: &Path) -> Result<File, String> {
+    open_plain(path, OpenOptions::new().read(true)).map_err(|_| TOKEN_ERROR.into())
 }
 
 pub fn read_token(data: &Path) -> Result<String, String> {
@@ -158,12 +177,60 @@ pub fn background_enabled(data: &Path) -> bool {
         .is_some_and(|settings| settings["localBridgeEnabled"] == true)
 }
 
+/// Has the Windows desktop start a program, as a double click does. T3 Code keeps each adapter in a job that no
+/// program can leave and ends that job when its thread is idle, with everything in it.
+fn start_from_desktop(program: &Path, argument: &str) -> windows::core::Result<()> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let nothing = VARIANT::default();
+        let desktop: IServiceProvider = windows.FindWindowSW(&nothing, &nothing, SWC_DESKTOP, &mut 0, SWFO_NEEDDISPATCH)?.cast()?;
+        let view = desktop.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)?.QueryActiveShellView()?;
+        let shell: IShellDispatch2 = view.GetItemObject::<windows::Win32::System::Com::IDispatch>(SVGIO_BACKGROUND)?.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
+        shell.ShellExecute(&BSTR::from(program.to_string_lossy().as_ref()), &VARIANT::from(argument), &nothing, &nothing, &nothing)
+    }
+}
+
 /// Starts a program that goes on when the one that asked for it ends, also where that one's children end with it.
 pub fn start_detached(program: &Path, argument: &str) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
+    // A thread of its own: COM stays set up on it.
+    let started = std::thread::scope(|s| s.spawn(|| start_from_desktop(program, argument).is_ok()).join().unwrap_or(false));
+    if started { return Ok(()); }
     let start = |flags: u32| std::process::Command::new(program).arg(argument).stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).creation_flags(flags).spawn().map(|_| ());
     let flags = DETACHED_PROCESS.0 | CREATE_NEW_PROCESS_GROUP.0;
-    // Not every job lets its programs leave.
+    // Without a desktop, as over SSH. Not every job lets its programs leave.
     start(flags | CREATE_BREAKAWAY_FROM_JOB.0).or_else(|_| start(flags))
+}
+
+/// T3 Code's job, as its files make it: no program can leave it, and its end is the end of everything in it.
+#[cfg(test)]
+#[test]
+fn a_detached_program_outlives_the_job_of_its_starter() {
+    use windows::Win32::System::{JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject}, Threading::{PROCESS_SET_QUOTA, PROCESS_TERMINATE}};
+    let dir = std::env::temp_dir().join(format!("progravity-detached-{}", std::process::id()));
+    if let Some(into) = std::env::var_os("PROGRAVITY_TEST_DETACH") {
+        std::thread::sleep(std::time::Duration::from_secs(1)); // Until it is in the job.
+        let script = Path::new(&into).join("on.cmd");
+        std::fs::write(&script, "ping -n 5 127.0.0.1 >nul\r\necho on > \"%~dp0on.txt\"\r\n").unwrap();
+        start_detached(&script, "x").unwrap();
+        std::fs::write(Path::new(&into).join("started"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        return;
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut starter = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["a_detached_program_outlives_the_job_of_its_starter", "--nocapture"]).env("PROGRAVITY_TEST_DETACH", &dir).spawn().unwrap();
+    let wait = |name: &str| (0..150).any(|_| { std::thread::sleep(std::time::Duration::from_millis(100)); dir.join(name).exists() });
+    unsafe {
+        let job = Handle(CreateJobObjectW(None, None).unwrap());
+        let process = Handle(OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, false, starter.id()).unwrap());
+        AssignProcessToJobObject(job.0, process.0).unwrap();
+        assert!(wait("started"));
+        TerminateJobObject(job.0, 1).unwrap();
+    }
+    starter.wait().unwrap();
+    assert!(!dir.join("on.txt").exists() && wait("on.txt"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

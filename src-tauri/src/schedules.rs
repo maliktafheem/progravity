@@ -5,6 +5,7 @@ use std::{path::PathBuf, sync::{Mutex, OnceLock}, time::Duration};
 use tauri::{AppHandle, Emitter, Webview};
 
 mod time;
+pub(crate) use time::clock;
 
 const MAX_SCHEDULES: usize = 32;
 const MAX_RUN_HISTORY: usize = 20;
@@ -323,14 +324,12 @@ fn run(app: &AppHandle, id: &str, automatic: bool) -> Result<Schedule, String> {
     let now = store::now();
     if !schedule.enabled { return Err("That schedule is paused.".into()); }
     // Whatever comes of this run, it is the one: the next counts from now.
-    let late = STATE.lock().unwrap().as_mut().is_some_and(|state| {
-        let before = state.late.len();
+    if let Some(state) = STATE.lock().unwrap().as_mut() {
         state.late.retain(|late| late != id);
-        state.late.len() < before
-    });
+    }
     if automatic && schedule.next_run_at.is_none_or(|at| at > now) { return Ok(schedule); }
     let next = schedule.cadence.next(now)?;
-    if automatic && !late && schedule.next_run_at.is_some_and(|due| missed_slot(due, now)) {
+    if automatic && !matches!(schedule.cadence, ScheduleCadence::Interval { .. }) && schedule.next_run_at.is_some_and(|due| missed_slot(due, now)) {
         let saved = record(id, next, ScheduleRun { at: now, chat: None, queued: None, harness_run: None, status: "skipped".into(),
             error: Some("The scheduled time passed while the app was unavailable.".into()) })?;
         changed(app);
@@ -830,10 +829,19 @@ mod tests {
         assert!(saved.next_run_at.unwrap() > store::now() + DAY - MINUTE);
         assert!(due(true).is_empty());
         assert_eq!(run(&app, &interval, true).unwrap().history.len(), 1);
-        // Late again while the app is open, it is skipped as before.
-        update(|rows| { row(rows, &interval)?.next_run_at = Some(days_ago); Ok(()) }).unwrap();
-        assert_eq!(due(false), std::slice::from_ref(&interval));
-        assert_eq!(run(&app, &interval, true).unwrap().last_status.as_deref(), Some("skipped"));
+        for (chat, queued) in get(&interval).unwrap().waiting() {
+            chat::interaction::remove_queued(&chat, &queued).unwrap();
+        }
+        // Sleeping through three intervals also gives one run.
+        update(|rows| {
+            let schedule = row(rows, &interval)?;
+            schedule.history.last_mut().unwrap().status = "stopped".into();
+            schedule.next_run_at = Some(days_ago);
+            Ok(())
+        }).unwrap();
+        assert_eq!(due(true), std::slice::from_ref(&interval));
+        assert_eq!(run(&app, &interval, true).unwrap().last_status.as_deref(), Some("queued"));
+        assert!(due(true).is_empty());
         for (chat, queued) in get(&interval).unwrap().waiting() { chat::interaction::remove_queued(&chat, &queued).unwrap(); }
         crate::connect::status(&app, "");
         *STATE.lock().unwrap() = None;

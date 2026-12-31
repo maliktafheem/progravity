@@ -83,7 +83,11 @@ fn normalize(effect: RuleEffect, kind: RuleKind, pattern: &str) -> Result<String
         }
         RuleKind::WebFetch if dns_host(head.strip_prefix("*.").unwrap_or(head))
             && words.next().is_none() => head.to_ascii_lowercase(),
-        RuleKind::Tool if words.next().is_none() && matches!(head, "exec_command" | "write_stdin"
+        RuleKind::Tool if words.next().is_some() => return Err(invalid.into()),
+        RuleKind::Tool if effect == RuleEffect::Deny && matches!(head,
+            "read_file" | "read_many_files" | "grep_search" | "glob" | "list_files" | "view_media" | "save_image"
+            | "generate_image" | "generate_video" | "generate_music" | "deep_research" | "run_script") => head.to_owned(),
+        RuleKind::Tool if matches!(head, "exec_command" | "write_stdin"
             | "write_file" | "edit_file" | "edit_many_files" | "delete_file" | "move_file"
             | "web_fetch" | "run_action" | "screenshot" | "mcp_call" | "mcp_list_tools")
             && (head != "screenshot" || effect == RuleEffect::Deny) => head.to_owned(),
@@ -174,11 +178,11 @@ fn allow_executable(head: &str) -> bool {
 fn visible_denied_command(pattern: &str, command: &str) -> bool {
     // In opaque input a visible command can start inside a wrapper's argument or script block.
     let joined = command.replace("`\r\n", "").replace("`\n", "").replace('`', "");
-    let unquoted = joined.replace(['"', '\'', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}'], "");
+    let unquoted = joined.replace(|c| matches!(c, '"' | '\'' | '\u{2018}'..='\u{201e}'), "");
     [joined, unquoted].into_iter().any(|text| {
         let words: Vec<_> = text.split(|c: char| c.is_whitespace()
         || matches!(c, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '{' | '}' | '"' | '\''
-            | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}' | '$' | '#' | ',' | '='))
+            | '\u{2018}'..='\u{201e}' | '$' | '#' | ',' | '='))
             .filter(|word| !word.is_empty() && *word != "--%").collect();
         (0..words.len()).any(|start| denied_words(pattern, &words[start..], true))
     })
@@ -193,7 +197,18 @@ fn fetch_host(args: &Value) -> Option<String> {
 fn matches_noncommand(rule: &PermissionRule, tool: &str, args: &Value) -> bool {
     match rule.kind {
         RuleKind::Command => false,
-        RuleKind::Tool => rule.pattern == tool,
+        // Deny covers other ways to do the same operation. Never widen an Allow.
+        RuleKind::Tool => rule.pattern == tool || rule.effect == RuleEffect::Deny && match rule.pattern.as_str() {
+            "read_file" | "read_many_files" => matches!(tool, "read_file" | "read_many_files" | "grep_search" | "view_media"),
+            "edit_file" | "edit_many_files" => matches!(tool, "edit_file" | "edit_many_files" | "write_file"),
+            "write_file" => crate::tools::changes::makes_files(tool, args)
+                || matches!(tool, "save_image" | "save_report" | "deep_research" | "move_file")
+                || matches!(tool, "generate_image" | "generate_video" | "generate_music") && args.get("path").is_some(),
+            "delete_file" => tool == "move_file",
+            "exec_command" => tool == "run_action" || tool == "write_stdin" && args["kill"] != true
+                && args["chars"].as_str().is_some_and(|s| !s.is_empty()),
+            _ => false,
+        },
         RuleKind::WebFetch => tool == "web_fetch" && fetch_host(args).is_some_and(|host| {
             if let Some(base) = rule.pattern.strip_prefix("*.") {
                 host.strip_suffix(base).is_some_and(|prefix| prefix.ends_with('.'))
@@ -227,14 +242,25 @@ impl Rules {
     }
 
     pub(crate) fn deny(&self, tool: &str, args: &Value) -> Option<&str> {
-        let command = (tool == "exec_command").then(|| args["cmd"].as_str()).flatten();
-        let parsed = command.and_then(approval::command_segments);
+        let commands = ["cmd", "cleanup"].into_iter().filter(|_| tool == "exec_command")
+            .filter_map(|key| args[key].as_str()).map(|cmd| (cmd, approval::command_segments(cmd))).collect::<Vec<_>>();
         self.iter(RuleEffect::Deny).find(|rule| {
             if rule.kind != RuleKind::Command { return matches_noncommand(rule, tool, args); }
-            command.is_some_and(|cmd| {
-                let Some(segments) = &parsed else { return visible_denied_command(&rule.pattern, cmd) };
+            if tool == "write_stdin" {
+                return args["kill"] != true && args["chars"].as_str().is_some_and(|s| visible_denied_command(&rule.pattern, s));
+            }
+            if tool == "run_action" {
+                let action = &args["action"]["definition"];
+                let words: Vec<_> = action["program"].as_str().into_iter()
+                    .chain(action["args"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
+                return denied_words(&rule.pattern, &words, false);
+            }
+            commands.iter().any(|(cmd, parsed)| {
+                let Some(segments) = parsed else { return visible_denied_command(&rule.pattern, cmd) };
                 segments.iter().any(|seg| denied_words(&rule.pattern, &seg.iter().map(String::as_str).collect::<Vec<_>>(), false))
-                    || (segments.iter().any(|seg| approval::shell_wrapper(&approval::executable_name(&seg[0])))
+                    || (segments.iter().any(|seg| approval::shell_wrapper(&approval::executable_name(&seg[0]))
+                        || crate::shell::programs::started(seg).is_none_or(|s| s.len() < seg.len())
+                        || !crate::shell::asks::run_by_find(seg).is_empty())
                         && visible_denied_command(&rule.pattern, cmd))
             })
         }).map(|rule| rule.pattern.as_str())
@@ -242,6 +268,7 @@ impl Rules {
 
     /// Whether an Allow rule covers this one command of a line.
     pub(crate) fn covers(&self, words: &[String]) -> bool {
+        let words = approval::plain_inner(words).unwrap_or(words);
         words.first().is_some_and(|head| allow_executable(head))
             && self.iter(RuleEffect::Allow).filter(|r| r.kind == RuleKind::Command)
                 .any(|rule| command_matches(&rule.pattern, words.iter().map(String::as_str)) && !starts_any(&rule.pattern, words)
@@ -251,6 +278,7 @@ impl Rules {
     pub(crate) fn allows(&self, tool: &str, args: &Value) -> bool {
         let tool_allowed = self.iter(RuleEffect::Allow).any(|rule| matches_noncommand(rule, tool, args));
         if tool != "exec_command" { return tool_allowed; }
+        if args.get("cleanup").is_some() { return false; }
         let Some(cmd) = args["cmd"].as_str() else { return false };
         if asks::names_ignore_rules(cmd, args["workdir"].as_str().unwrap_or("")) { return false; }
         approval::command_segments(cmd).is_some_and(|segments| {
@@ -264,6 +292,7 @@ impl Rules {
 pub(crate) fn suggest_rule(mode: Permission, tool: &str, args: &Value) -> Option<SuggestedRule> {
     let (kind, pattern) = match tool {
         "exec_command" => {
+            if args.get("cleanup").is_some() { return None; }
             let segments = approval::command_segments(args["cmd"].as_str()?)?;
             let [segment] = segments.as_slice() else { return None };
             if !allow_executable(&segment[0]) || crate::shell::programs::started(segment)?.len() < segment.len() { return None; }
@@ -397,6 +426,66 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_powershell_characters_never_hide_a_command() {
+        let rules = Rules::of(vec![rule(Allow, Command, "write-output"), rule(Deny, Command, "git push")]);
+        for c in ('\u{2018}'..='\u{201e}').chain('\u{2013}'..='\u{2015}') {
+            let q = if c < '\u{201c}' { "'" } else { "\"" };
+            let cmd = format!("Write-Output {q}ok{c}; git push #{q}");
+            let args = json!({"cmd":cmd});
+            assert!(approval::command_needs_approval(&cmd), "{cmd}");
+            assert!(!rules.allows("exec_command", &args), "{cmd}");
+            assert!(rules.deny("exec_command", &args).is_some(), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn deny_applies_to_equivalent_operations() {
+        for (pattern, tools) in [
+            ("read_file", &["read_file", "read_many_files", "grep_search", "view_media"][..]),
+            ("edit_file", &["edit_file", "edit_many_files", "write_file"]),
+            ("edit_many_files", &["edit_file", "edit_many_files"]),
+            ("write_file", &["write_file", "save_image", "generate_image", "generate_video", "generate_music", "deep_research"]),
+            ("delete_file", &["delete_file", "move_file"]),
+            ("move_file", &["move_file"]),
+            ("exec_command", &["exec_command", "run_action", "write_stdin"]),
+        ] {
+            let rules = Rules::of(vec![rule(Deny, Tool, pattern)]);
+            for tool in tools {
+                assert!(rules.deny(tool, &json!({"chars":"x","path":"a"})).is_some(), "{pattern} {tool}");
+            }
+        }
+        let rules = Rules::of(vec![rule(Deny, Command, "git push")]);
+        assert!(rules.deny("write_stdin", &json!({"chars":"git push\n"})).is_some());
+        assert!(rules.deny("exec_command", &json!({"cmd":"echo hi","cleanup":"git push"})).is_some());
+        assert!(rules.deny("exec_command", &json!({"cmd":"nohup git push"})).is_some());
+        assert!(rules.deny("run_action", &json!({"action":{"definition":{"program":"git","args":["push"]}}})).is_some());
+    }
+
+    #[test]
+    fn only_plain_wrapped_commands_can_use_inner_rules() {
+        let rules = Rules::of(vec![rule(Allow, Command, "git status"), rule(Deny, Command, "git push")]);
+        for prefix in ["cmd /c", "powershell -NoProfile -Command", "pwsh -c", "wsl"] {
+            let safe = format!("{prefix} git status");
+            assert!(!approval::command_needs_approval(&safe));
+            assert!(rules.allows("exec_command", &json!({"cmd":safe})));
+            for rest in ["git push", "'git status & git push'", "git status %X%", "git status $x"] {
+                let cmd = format!("{prefix} {rest}");
+                assert!(approval::command_needs_approval(&cmd), "{cmd}");
+                assert!(!rules.allows("exec_command", &json!({"cmd":cmd})));
+                if rest.contains("push") { assert!(rules.deny("exec_command", &json!({"cmd":cmd})).is_some()); }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_asks_for_program_replacements_and_hidden_changes() {
+        for cmd in ["New-Item Function:npm -Value x", "ni Alias:foo -Value x", "npm rm x", "npm un x",
+            "git diff --output=file", "git log --output=file", "git grep -Oprogram", "git fetch --upload-pack=program"] {
+            assert!(approval::command_needs_approval(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
     fn commands_require_every_segment_and_scan_opaque_denials() {
         let rules = Rules {
             global: vec![rule(Deny, Command, "git push")],
@@ -421,6 +510,7 @@ mod tests {
         assert!(normalize(Allow, Command, "PoWeRsHeLl.ExE").is_err());
         assert_eq!(normalize(Deny, Command, "PoWeRsHeLl.ExE").unwrap(), "powershell");
         assert!(normalize(Allow, Tool, "screenshot").is_err());
+        assert!(normalize(Allow, Tool, "exec_command git").is_err());
         let tool_rule = Rules { global: vec![rule(Allow, Tool, "exec_command")], project: vec![] };
         assert!(tool_rule.allows("exec_command", &json!({"cmd": "cargo test"})));
         assert!(!tool_rule.allows("exec_command", &json!({"cmd": "cargo test; git status"})));

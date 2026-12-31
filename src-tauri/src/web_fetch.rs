@@ -247,6 +247,35 @@ fn check_address(addr: SocketAddr) -> Result<(), String> {
     Ok(())
 }
 
+const CUT: &str = "\n[Only the first 2 MiB were downloaded.]";
+
+fn decode(header: &str, bytes: &[u8]) -> Result<String, String> {
+    let charset = header.split(';').skip(1).filter_map(|part| part.split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("charset"))
+        .map(|(_, v)| v.trim().trim_matches(['"', '\'']).to_ascii_lowercase()).unwrap_or_default();
+    let cut = bytes.len() > MAX_BODY;
+    let body = &bytes[..bytes.len().min(MAX_BODY)];
+    let charset = if body.starts_with(b"\xff\xfe") { "utf-16le" } else if body.starts_with(b"\xfe\xff") { "utf-16be" } else { &charset };
+    let text = match charset {
+        "" | "utf8" | "utf-8" | "us-ascii" => match std::str::from_utf8(body) {
+            Ok(text) => text.to_owned(),
+            Err(e) if cut && e.error_len().is_none() => String::from_utf8(body[..e.valid_up_to()].to_vec()).unwrap(),
+            Err(_) => return Err("The page is not UTF-8 text.".into()),
+        },
+        "windows-1252" | "cp1252" | "iso-8859-1" | "latin1" => {
+            const C1: &str = "€�‚ƒ„…†‡ˆ‰Š‹Œ�Ž��‘’“”•–—˜™š›œ�žŸ";
+            body.iter().map(|&b| if (128..160).contains(&b) { C1.chars().nth((b - 128) as usize).unwrap() } else { char::from(b) }).collect()
+        }
+        "utf-16" | "utf-16le" | "utf-16be" => {
+            let mut units = body.as_chunks::<2>().0.iter().map(|&p| if charset == "utf-16be" { u16::from_be_bytes(p) } else { u16::from_le_bytes(p) }).collect::<Vec<_>>();
+            if cut && units.last().is_some_and(|c| (0xd800..=0xdbff).contains(c)) { units.pop(); }
+            String::from_utf16(&units).map_err(|_| "The page is not UTF-16 text.")?
+        }
+        _ => return Err("Unsupported page charset.".into()),
+    };
+    Ok(text.trim_start_matches('\u{feff}').to_owned())
+}
+
 fn mime(content_type: &str) -> Result<String, String> {
     let kind = content_type
         .split(';')
@@ -257,6 +286,7 @@ fn mime(content_type: &str) -> Result<String, String> {
     if matches!(
         kind.as_str(),
         "text/html"
+            | "application/javascript" | "application/x-javascript" | "application/yaml" | "application/x-yaml"
             | "application/xhtml+xml"
             | "text/plain"
             | "text/markdown"
@@ -267,7 +297,7 @@ fn mime(content_type: &str) -> Result<String, String> {
             | "application/xml"
             | "text/xml"
             | "application/pdf"
-    ) || (kind.starts_with("application/")
+    ) || kind.starts_with("text/") || (kind.starts_with("application/")
         && (kind.ends_with("+json") || kind.ends_with("+xml")))
     {
         return Ok(kind);
@@ -338,7 +368,8 @@ async fn download(start: &Url) -> Result<Fetched, String> {
             }
             301 | 302 | 303 | 307 | 308 => return Err("The page exceeded five redirects.".into()),
             200..=299 => {
-                let kind = mime(&page.header("Content-Type")?.unwrap_or_default())?;
+                let content_type = page.header("Content-Type")?.unwrap_or_default();
+                let kind = mime(&content_type)?;
                 if page
                     .header("Content-Encoding")?
                     .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
@@ -349,23 +380,23 @@ async fn download(start: &Url) -> Result<Fetched, String> {
                     );
                 }
                 let limit = if kind == "application/pdf" { MAX_PDF } else { MAX_BODY };
-                if page
+                if kind == "application/pdf" && page
                     .header("Content-Length")?
                     .and_then(|s| s.parse::<u64>().ok())
                     .is_some_and(|n| n > limit as u64)
                 {
                     return Err(format!("The page exceeds the {} MiB download limit.", limit / (1024 * 1024)));
                 }
-                let bytes = page.body(limit).await?;
+                let bytes = page.body(limit + 1).await?;
                 if kind == "application/pdf" {
+                    if bytes.len() > limit { return Err("The PDF exceeds the 20 MiB download limit.".into()); }
                     if !bytes.starts_with(b"%PDF-") {
                         return Err("The server called the page a PDF, but it is not one.".into());
                     }
                     return Ok(Fetched::Page(Got::Pdf { url, bytes: Arc::new(bytes) }));
                 }
-                let text =
-                    std::str::from_utf8(&bytes).map_err(|_| "The page is not UTF-8 text.")?;
-                let text = text.trim_start_matches('\u{feff}');
+                let mut text = decode(&content_type, &bytes)?;
+                let cut = bytes.len() > limit;
                 if text.starts_with("%PDF-")
                     || text
                         .chars()
@@ -379,14 +410,11 @@ async fn download(start: &Url) -> Result<Fetched, String> {
                     let permit = RENDERS.acquire().await.map_err(|_| "HTML reader closed.")?;
                     let (cancel, cancelled) = tokio::sync::oneshot::channel::<()>();
                     let base = url.clone();
-                    let html = tokio::task::spawn_blocking(move || {
+                    let mut html = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         let mut cancelled = cancelled;
-                        // The UTF-8 and binary checks above covered the same bytes.
                         html::render(
-                            std::str::from_utf8(&bytes)
-                                .unwrap()
-                                .trim_start_matches('\u{feff}'),
+                            &text,
                             &base,
                             || {
                                 cancelled.try_recv()
@@ -397,8 +425,10 @@ async fn download(start: &Url) -> Result<Fetched, String> {
                     .await
                     .map_err(|_| "Could not render the HTML page.")??;
                     drop(cancel);
+                    if cut { html.text.push_str(CUT); }
                     return Ok(Fetched::Page(Got::Text { url, kind, title: html.title, text: html.text.into() }));
                 }
+                if cut { text.push_str(CUT); }
                 return Ok(Fetched::Page(Got::Text { url, kind, title: None, text: text.into() }));
             }
             status => return Err(format!("The page returned HTTP {status}.")),
@@ -592,6 +622,11 @@ mod tests {
         }
         assert!(!page.text.contains("omitted") && !page.text.contains("javascript:"));
         assert!(mime("image/png").is_err() && mime("application/octet-stream").is_err());
+        assert_eq!(decode("text/plain; charset=windows-1252", b"\x80").unwrap(), "€");
+        let mut body = vec![b'a'; MAX_BODY - 1];
+        body.extend("雪".as_bytes());
+        assert_eq!(decode("text/plain", &body).unwrap().len(), MAX_BODY - 1);
+        for kind in ["text/css", "text/csv", "application/yaml", "application/javascript"] { assert_eq!(mime(kind).unwrap(), kind); }
         assert_eq!(mime("application/pdf").unwrap(), "application/pdf");
         assert_eq!(
             mime("Application/JSON; charset=UTF-8").unwrap(),

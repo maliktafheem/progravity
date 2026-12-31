@@ -116,7 +116,7 @@ pub(crate) fn detail(told: &Value) -> Option<Value> {
 }
 
 /// The engine's process, or a thread in tests.
-struct Engine { input: Arc<Mutex<Box<dyn Write + Send>>>, said: mpsc::Receiver<Said>, _job: Option<Arc<crate::shell::ProtocolJob>> }
+struct Engine { input: mpsc::Sender<Vec<u8>>, said: mpsc::Receiver<Said>, _job: Option<Arc<crate::shell::ProtocolJob>> }
 
 impl Engine {
     #[cfg(not(test))]
@@ -147,15 +147,25 @@ impl Engine {
                 if send.blocking_send(said).is_err() { return; }
             }
         });
-        Self { input: Arc::new(Mutex::new(input)), said, _job: job }
+        // The engine can fill stdout with calls before reading a single reply.
+        // Bound the queue too: a script may keep issuing calls past the cap.
+        let (send, mut lines) = mpsc::channel::<Vec<u8>>(CALLS * 3);
+        tokio::task::spawn_blocking(move || {
+            let mut input = input;
+            while let Some(line) = lines.blocking_recv() {
+                if input.write_all(&line).and_then(|()| input.flush()).is_err() { break; }
+            }
+        });
+        Self { input: send, said, _job: job }
     }
 
-    async fn send(&self, value: &impl serde::Serialize) -> Result<(), String> {
+    fn send(&self, value: &impl serde::Serialize) -> Result<(), String> {
         let mut line = serde_json::to_vec(value).map_err(|e| e.to_string())?;
         line.push(b'\n');
-        let input = self.input.clone();
-        let sent = tokio::task::spawn_blocking(move || { let mut input = input.lock().unwrap(); input.write_all(&line).and_then(|()| input.flush()) }).await;
-        sent.ok().and_then(Result::ok).ok_or_else(|| GONE.into())
+        self.input.try_send(line).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => format!("Too many pending answers. A script makes at most {CALLS} calls."),
+            mpsc::error::TrySendError::Closed(_) => GONE.into(),
+        })
     }
 }
 
@@ -170,7 +180,7 @@ async fn run(script: Arc<Script>, from: From, start: Start) {
 
 async fn drive(script: &Arc<Script>, from: &From, start: Start) -> Result<Value, String> {
     let mut engine = Engine::open()?;
-    engine.send(&start).await?;
+    engine.send(&start)?;
     let until = tokio::time::Instant::now() + LIFE;
     // What Gemini has to know of a step whose result only the script saw.
     let mut news = News::default();
@@ -186,19 +196,19 @@ async fn drive(script: &Arc<Script>, from: &From, start: Start) -> Result<Value,
             Some(answer) = running.join_next() => {
                 let Ok((id, mut result)) = answer else { break Err(GONE.into()) };
                 news.take_from(&mut result);
-                if let Err(e) = engine.send(&Answer { id, result }).await { break Err(e); }
+                if let Err(e) = engine.send(&Answer { id, result }) { break Err(e); }
             }
             said = engine.said.recv() => match said {
                 Some(Said::Call { id, name, args }) => {
                     // Enforce host-side allowlist and call cap BEFORE spawning any task.
                     if !TOOLS.contains(&name.as_str()) {
                         let result = Err(format!("{name} is not available in scripts."));
-                        if let Err(e) = engine.send(&Answer { id, result }).await { break Err(e); }
+                        if let Err(e) = engine.send(&Answer { id, result }) { break Err(e); }
                         continue;
                     }
                     if dispatched >= CALLS {
                         let result = Err(format!("A script makes at most {CALLS} calls."));
-                        if let Err(e) = engine.send(&Answer { id, result }).await { break Err(e); }
+                        if let Err(e) = engine.send(&Answer { id, result }) { break Err(e); }
                         continue;
                     }
                     dispatched += 1;

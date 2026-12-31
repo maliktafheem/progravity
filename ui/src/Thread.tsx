@@ -12,16 +12,15 @@ import { LimitCard } from './Accounts';
 import type { BangBlock, Detached, TurnReceipt, Block, Handoff, HookRunEvent, InputRequest, StepRequest, Message, ToolEvent } from './tauri';
 import { RequestCard, ResearchCard, StepCard } from './Input';
 import { DeliveryCard, UNCERTAIN } from './Recover';
-import { Lined, Receipt } from './Receipt';
+import { Lined, Receipt, TaskReport } from './Receipt';
 import { WakeLine } from './Wakes';
 import { LookStrip } from './Looks';
 import { Earlier } from './Earlier';
 import { ReplyThreads } from './Threads';
 import { FindingCards } from './Findings';
-import { besideText } from './beside';
 import { extractFindings } from './review';
 import { agentsLeft, answerText, apartText, asProgress, goingOn, wentOn, moment, blocksMarkdown, mdLink, changedFiles, clock, deniedStep, stepLines, elapsed, fileSize, findChat, findQuery, foldHolds, foldText, PERMS, QUIET_AFTER, receiptLines, scriptCode, scriptResult, scriptView, type ScriptRun, replyFiles, replyMeta, liveSegments, followScroll, steersOf, quietFor, quietText, stepArg, stepVerb, pendingGeneration, perFile, tokenCount, workBrief, workTitle, afterLimit, resetTime, STOPPED_BY_USER, stoppedStep, failureText, nextAction, stepSummary, typedText, typeErrors, noticedText, offeredNote, type NextAction } from './logic';
-import { answerNote, cancelAfterLimit, CONTINUE, openLink, openRewindDialog, organizeChat, pauseAgents, send, setDraft, showNotice, stopAgents, toggleBangEntry, useApp, type Live, type ShownAsk, boxPerm } from './store';
+import { answerNote, cancelAfterLimit, CONTINUE, openLink, openRewindDialog, organizeChat, pauseAgents, send, setDraft, showNotice, stopAgents, toggleBangEntry, useApp, type Live, type ShownAsk } from './store';
 import { Button, IconButton, Link, Safe, StatusMark, Tip, Trouble, cx } from './ui';
 import { Blocks, CheckIcon, CiteSources, CopyAction, Lines, NO_SOURCES, PlanList, Searched, Sources, StreamingBlock, Suggests, WrapToggle } from './thread/Markdown';
 import { AskCard, Fact } from './thread/AskCard';
@@ -345,14 +344,14 @@ export function AppNote({ children, tone = 'muted', className, action }: { child
 /** Gemini's own reply has ended and its subagents go on (after Stop, or when it did not wait for them). */
 function AgentsLeft() {
   const left = useApp(useShallow(s => (s.running === s.chat ? null : agentsLeft(s.agents))));
-  // The user is not locked out: says so, or what a message waits for.
-  const next = useApp(s => (s.running ? null : besideText(s.queue, s.chat, boxPerm(s))));
+  // The user is not locked out: a message goes out beside them, unless one waits already.
+  const free = useApp(s => !s.queue?.held && !s.input?.queue.length);
   if (!left) return null;
   // The button goes once they are stopping, so its focus goes to the message box first.
   const stop = () => { document.getElementById('prompt')?.focus(); void stopAgents(null); };
   return (
     <AppNote className="mb-4" action={left.paused ? <Button variant="ghost" className="btn-sm" onClick={() => { document.getElementById('prompt')?.focus(); void pauseAgents(false); }}><Play size={11} aria-hidden="true" />Continue</Button> : left.stop && <Button variant="ghost" className="btn-sm" onClick={stop}><Square size={11} aria-hidden="true" />{left.stop}</Button>}>
-      <span role="status">{left.text}.{left.stop && next && ` ${next}`}</span>
+      <span role="status">{left.text}.{left.stop && free && ' You can go on writing.'}</span>
     </AppNote>
   );
 }
@@ -413,13 +412,15 @@ function QuietLine({ started, heard, waits, onStop }: { started: number; heard: 
   // Sleep until QUIET_AFTER elapses (zero timers during normal turns), then refresh every second once stalled.
   useEffect(() => {
     if (paused) return;
-    const current = Date.now();
-    setNow(current);
-    const elapsed = Math.max(0, current - since);
-    const wait = elapsed < QUIET_AFTER ? QUIET_AFTER - elapsed + 50 : 1000;
-    const id = setTimeout(() => setNow(Date.now()), wait);
+    let id: ReturnType<typeof setTimeout>;
+    const look = () => {
+      const current = Date.now(), left = QUIET_AFTER - (current - since);
+      setNow(current);
+      id = setTimeout(look, left > 0 ? left + 50 : 1000);
+    };
+    look();
     return () => clearTimeout(id);
-  }, [paused, since, now]);
+  }, [paused, since]);
   const quiet = quietFor({ started, heard: Math.max(heard, resumed) }, now, waits, commandRuns);
   if (quiet == null) return null;
   return <Quiet quiet={quiet} onStop={onStop} />;
@@ -863,6 +864,8 @@ export function Thread() {
     <div ref={box} onScroll={onScroll} data-region="conversation" tabIndex={0} role="region" aria-label="Conversation"
       className="min-h-0 flex-1 scroll-pb-16 overflow-y-auto outline-none [scrollbar-gutter:stable_both-edges] focus-visible:shadow-[inset_0_0_0_2px_var(--accent)]" id="thread">
       <div data-thread-body data-finding={finding || undefined} className={cx('mx-auto max-w-[772px] px-[14px] pb-12 max-[559px]:px-1.5', finding ? 'pt-16' : 'pt-5')}>
+        {/* What stands in the messages are headings of the third level. */}
+        <h2 className="sr-only">Conversation</h2>
         {!!chat && earlier > 0 && <Earlier key={chat} chat={chat} total={earlier} target={foundAt} box={box} row={renderEarlierRow} />}
         {messages.map((m, i) => {
           // Keyed by chat and stable message id when available: an opened diff or step list never shifts across edits.
@@ -875,6 +878,8 @@ export function Thread() {
             prompt={i === newest ? messages.findLast(p => p.role === 'user') : messages[i - 1]?.role === 'user' ? messages[i - 1] : undefined} undo={!!m.id && checkpoints.includes(m.id)}
             last={i === newest && running !== chat} progress={i === newest ? running !== chat && goesOn : wentOn(messages[i + 1])} onStop={isLive ? stopTurn : undefined} /></Safe></div>;
         })}
+        {chat && newest >= 0 && <TaskReport chat={chat} ended={running === chat ? null : messages[newest].done ?? null}
+          shown={() => { const el = box.current; if (el && near.current) el.scrollTop = el.scrollHeight; }} />}
         <BesideReply />
         <HookRunsStrip runs={hookRuns} />
         <AgentsLeft />

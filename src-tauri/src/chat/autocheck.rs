@@ -146,11 +146,6 @@ pub(crate) fn chats() -> BTreeSet<String> {
     WORK.lock().unwrap().iter().filter(|(_, w)| w.run.is_some()).map(|(id, _)| id.clone()).collect()
 }
 
-/// The names of checks that are about to run in this project, for a goal that waits for its required check.
-pub(crate) fn starting(project: &str) -> Vec<String> {
-    WORK.lock().unwrap().values().filter_map(|w| w.run.as_ref()).filter(|r| r.project == project && !r.over).map(|r| r.name.clone()).collect()
-}
-
 /// The check behind the reply still runs.
 pub(crate) fn runs(reply: &str) -> bool { WORK.lock().unwrap().values().any(|w| w.run.as_ref().is_some_and(|r| r.reply == reply)) }
 
@@ -274,19 +269,6 @@ pub(super) async fn for_goal(chat: &str, reply: &str, name: &str) -> Result<Valu
     ended(chat, over);
     interaction::wake_queue();
     Ok(came)
-}
-
-#[tauri::command]
-pub async fn chat_goal_check(webview: tauri::Webview, chat: String, reply: String, name: String) -> Result<Value, String> {
-    attach::main_only(&webview)?;
-    for_goal(&chat, &reply, &name).await
-}
-
-/// The user starts a goal that this check must pass, which allows it as the form showed it: the app runs it by itself.
-#[tauri::command(async)]
-pub fn goal_check_allow(webview: tauri::Webview, project: String, chat: Option<String>, name: String, fingerprint: String) -> Result<(), String> {
-    attach::main_only(&webview)?;
-    actions::allow(&project, &files::workspace_root(&project, chat.as_deref())?, &name, &fingerprint)
 }
 
 const ID: &str = "auto-check";

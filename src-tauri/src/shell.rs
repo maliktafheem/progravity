@@ -6,10 +6,26 @@ mod script;
 mod scrub;
 pub(crate) mod tree;
 pub(crate) mod watch;
+#[cfg(windows)]
+mod host;
+#[cfg(windows)]
+use crate::server::dpapi;
+#[cfg(windows)]
+mod runners;
+#[cfg(windows)]
+pub(crate) use runners::resume;
+#[cfg(all(windows, test))]
+pub(crate) use runners::reconnect_for_test;
 #[cfg(any(windows, test))]
 pub(crate) mod user_path;
 #[cfg(windows)]
-mod windows;
+mod windows {
+    #[cfg(harness)]
+    pub(super) mod sandbox;
+    #[cfg(not(harness))]
+    include!("shell/windows/plain.rs");
+    include!("shell/windows.rs");
+}
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
@@ -135,9 +151,16 @@ impl Output {
             .then(|| line.to_owned())
     }
 
+    fn last_line(&self, scrub: &Scrub) -> String {
+        if self.total == 0 { return String::new(); }
+        let tail = self.since(self.total.saturating_sub(4096));
+        let complete = if tail.dropped_bytes > 0 { tail.output.split_once('\n').map_or("", |(_, rest)| rest) } else { &tail.output };
+        scrub.text(complete).lines().rev().find(|s| !s.trim().is_empty()).unwrap_or("").chars().take(160).collect()
+    }
+
     fn recall(&self, scrub: &Scrub) -> String {
-        if self.total <= MAX_BUF as u64 { return scrub.text(&self.since(0).output); }
-        let tail_start = self.bytes.len() - MAX_BUF / 2;
+        if self.total == self.bytes.len() as u64 { return scrub.text(&self.since(0).output); }
+        let tail_start = self.bytes.len().saturating_sub(MAX_BUF / 2);
         let tail: Vec<_> = self.bytes.iter().skip(tail_start).copied().collect();
         let head_end = self.head.iter().rposition(|&b| b == b'\n').map_or(self.head.len(), |i| i + 1);
         let tail_skip = tail.iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
@@ -192,6 +215,8 @@ impl StopReason {
 }
 
 struct State {
+    force_at: Option<Instant>,
+    slept: Duration,
     job: Option<platform::Job>,
     output: Output,
     stop_reason: Option<StopReason>,
@@ -208,7 +233,33 @@ struct Expiry {
     reason: StopReason,
 }
 
+#[derive(Default)]
+struct Reminders {
+    warned: bool,
+    checks: usize,
+    last: Option<Instant>,
+}
+
+impl Reminders {
+    fn due(&mut self, now: Instant, last_output: Instant, limit: Duration, left: Duration) -> Option<&'static str> {
+        if !self.warned && left <= limit / 10 && now.saturating_duration_since(last_output) < Duration::from_secs(300) {
+            self.warned = true;
+            return Some("is near its time limit. Extend expected_runtime_ms with write_stdin if needed.");
+        }
+        let gap = [30, 60, 120].get(self.checks)?;
+        if now.saturating_duration_since(self.last.unwrap_or(last_output).max(last_output)) < Duration::from_secs(gap * 60) { return None; }
+        self.last = Some(now);
+        self.checks += 1;
+        Some("has been silent. Check its progress before deciding whether to wait.")
+    }
+}
+
 impl Expiry {
+    fn resume(&mut self, gap: Duration) {
+        self.at += gap;
+        self.wall_ms += gap.as_millis() as u64;
+    }
+
     fn new(now: Instant, wall_ms: u64, limit: Duration, reason: StopReason) -> Self {
         Self { at: now + limit, wall_ms: wall_ms + limit.as_millis() as u64, reason }
     }
@@ -226,6 +277,7 @@ fn total_limit(options: &RuntimeOptions) -> Duration {
 
 #[derive(Default)]
 pub(crate) struct RuntimeOptions {
+    pub cleanup: Option<String>,
     pub expected_runtime_ms: Option<u64>,
     pub keep_running: bool,
     /// The reply need not wait for it: its end sends the chat's next message (chat/wake.rs).
@@ -268,6 +320,7 @@ impl Cursor {
 }
 
 struct Session {
+    runner: Option<PathBuf>,
     id: u32,
     recall_id: String,
     owner: String,
@@ -295,6 +348,9 @@ struct Session {
 
 #[derive(Serialize)]
 pub struct CommandSummary<'a> {
+    chat: &'a str,
+    elapsed_ms: u64,
+    last_line: String,
     id: u32,
     command: &'a str,
     folder: &'a str,
@@ -319,13 +375,17 @@ impl Session {
     fn summary(&self) -> CommandSummary<'_> {
         let state = self.state.lock().unwrap();
         CommandSummary {
+            chat: &self.owner,
+            elapsed_ms: state.finished.as_ref().map_or_else(crate::store::now, |s| s.at)
+                .saturating_sub(self.started_at).saturating_sub(state.slept.as_millis() as u64),
+            last_line: state.output.last_line(&action_scrub(&self.project)),
             id: self.id, command: &self.command, folder: &self.folder, started_at: self.started_at,
             ended_at: state.finished.as_ref().map(|s| s.at),
             exit_code: state.finished.as_ref().and_then(|s| s.exit_code),
             stopped: state.stop_reason.is_some(), output_bytes: state.output.total,
-            expires_at: state.expires.filter(|_| state.job.is_some() && state.stop_reason.is_none()).map(|e| e.wall_ms),
+            expires_at: state.expires.filter(|_| state.finished.is_none() && state.stop_reason.is_none()).map(|e| e.wall_ms),
             stop_reason: state.stop_reason, background: self.background(),
-            watch: state.watch.as_ref().map(|w| WatchSummary { text: w.shown().to_owned(), until: w.until }),
+            watch: state.watch.as_ref().map(|w| WatchSummary { text: w.shown().to_owned(), until: state.expires.map_or(w.until, |e| e.wall_ms) }),
         }
     }
 
@@ -334,10 +394,12 @@ impl Session {
     fn watch_id(&self) -> String { format!("{}-watch", self.recall_id) }
 
     /// The chat remembers the command, for the case that the app closes before it has ended.
-    fn keep(&self) {
+    fn keep(&self) { wake::keep(&self.owner, self.kept()); }
+
+    fn kept(&self) -> wake::Kept {
         let mut what = summary(&action_scrub(&self.project), &self.command, 160);
         if let Some(watch) = &self.state.lock().unwrap().watch { what.push_str(&format!(" (watched for {})", watch.shown())); }
-        wake::keep(&self.owner, wake::Kept { id: self.recall_id.clone(), what, since: self.started_at, ended: None, exit: None, asked: false });
+        wake::Kept { id: self.recall_id.clone(), what, since: self.started_at, ended: None, exit: None, asked: false }
     }
 
     /// What the watch found, or that it is over, is news for the chat: with what still waits to be told, one notice.
@@ -345,13 +407,13 @@ impl Session {
         let (told, turn, reply) = {
             let mut state = self.state.lock().unwrap();
             let Some(watch) = state.watch.as_mut() else { return };
-            let Some(told) = watch.due(Instant::now()) else { return };
+            let Some(told) = watch.due(Instant::now(), self.keep_running) else { return };
             let of = (watch.turn, watch.reply.clone());
             if told.is_over() { state.watch = None; }
             (told, of.0, of.1)
         };
         let over = told.is_over();
-        {
+        if !told.empty_expiry() {
             let mut registry = COMMANDS.lock().unwrap();
             if !crate::store::chat_exists(&self.owner) { return; }
             let told = match registry.take_watched(self) { Some(mut waits) => { waits.join(told); waits } None => told };
@@ -364,24 +426,85 @@ impl Session {
         crate::chat::interaction::wake_queue();
     }
 
+    fn tick(self: &Arc<Self>, previous: &mut Instant, reminders: &mut Reminders) {
+        let now = Instant::now();
+        let gap = now.duration_since(*previous);
+        *previous = now;
+        if gap > SILENCE {
+            let mut state = self.state.lock().unwrap();
+            state.slept += gap;
+            if let Some(at) = &mut reminders.last { *at += gap; }
+            if let Some(expiry) = &mut state.expires { expiry.resume(gap); }
+            if let Some(watch) = &mut state.watch { watch.resume(gap); }
+            state.last_output = (state.last_output + gap).min(now);
+            drop(state);
+            self.event("updated");
+        }
+        let expired = {
+            let mut state = self.state.lock().unwrap();
+            if state.force_at.is_some_and(|at| now >= at) {
+                if let Some(job) = &state.job { let _ = job.stop(); }
+                state.force_at = None;
+            }
+            state.expires.filter(|e| now >= e.at && state.stop_reason.is_none())
+        };
+        if let Some(expiry) = expired.filter(|_| self.runner.is_none()) { let _ = self.stop(expiry.reason); }
+        if self.background() && !self.action && !self.keep_running {
+            let note = {
+                let state = self.state.lock().unwrap();
+                state.expires.filter(|_| state.stop_reason.is_none()).and_then(|e| {
+                    reminders.due(now, state.last_output, e.at.duration_since(self.started).saturating_sub(state.slept), e.at.saturating_duration_since(now))
+                })
+            };
+            if let Some(note) = note {
+                self.remind(note);
+            }
+        }
+        self.tell_watch();
+    }
+
+    fn remind(&self, note: &str) {
+        let text = format!("Session {} {note}", self.id);
+        let asked = self.asked.lock().unwrap().clone().unwrap_or_default();
+        tell(&self.owner, &self.project, &format!("{}-check", self.recall_id), text.clone(), Some(News { text, check_in: true, ..Default::default() }), asked);
+        crate::chat::interaction::wake_queue();
+    }
+
     fn event(&self, kind: &str) {
         if let Some(app) = crate::chat::app() {
+            #[cfg(windows)]
+            if matches!(kind, "started" | "ended") { shutdown_reason(&app); }
             let summary = self.summary();
             let _ = app.emit_to("main", "command-update", json!({
                 "chat": self.owner, "id": self.id, "kind": kind,
                 "expires_at": summary.expires_at, "stop_reason": summary.stop_reason,
+                "elapsed_ms":summary.elapsed_ms,"last_line":summary.last_line,
             }));
         }
     }
 
     fn stop(&self, reason: StopReason) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        if let Some(job) = state.job.as_ref().filter(|_| state.stop_reason.is_none()) {
+        #[cfg(windows)]
+        if let Some(dir) = self.runner.as_ref().filter(|_| state.finished.is_none()) {
+            let file = if state.stop_reason.is_some() { "force" } else { "stop" };
+            host::replace(dir, file, json!(reason).as_str().unwrap().as_bytes()).map_err(|e| format!("Could not stop the runner: {e}"))?;
+            state.stop_reason.get_or_insert(reason);
+            drop(state);
+            self.event("updated");
+            return Ok(());
+        }
+        if let Some(job) = state.job.as_ref() {
             // Helpers such as conhost can outlive a finished command and hold its pipes: end them too, but a
             // command that has already finished keeps its own result.
             let finished = matches!(job.active(), Ok(false));
-            let _ = job.stop();
-            if finished { return Ok(()); }
+            if finished || state.stop_reason.is_some() || reason == StopReason::Turn || self.action {
+                let _ = job.stop();
+                if finished || state.stop_reason.is_some() { return Ok(()); }
+            } else {
+                if let Ok(mut input) = self.stdin.try_lock() { input.take(); }
+                state.force_at = Some(Instant::now() + Duration::from_secs(2));
+            }
             state.stop_reason = Some(reason);
             drop(state);
             self.event("updated");
@@ -520,6 +643,30 @@ pub fn commands_running() -> bool {
     !COMMANDS.lock().unwrap().running.is_empty()
 }
 
+/// Windows accepts a shutdown explanation only on the thread that owns the window.
+#[cfg(windows)]
+pub(crate) fn shutdown_reason(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShutdownBlockReasonCreate(window: *mut c_void, reason: *const u16) -> i32;
+        fn ShutdownBlockReasonDestroy(window: *mut c_void) -> i32;
+    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        static REGISTERED: AtomicBool = AtomicBool::new(false);
+        let running = commands_running();
+        if REGISTERED.load(Ordering::Relaxed) == running { return; }
+        let Some(hwnd) = handle.get_webview_window("main").and_then(|w| w.hwnd().ok()) else { return };
+        let ok = unsafe {
+            if running { ShutdownBlockReasonCreate(hwnd.0, ::windows::core::w!("A Progravity command is still running.").as_ptr()) }
+            else { ShutdownBlockReasonDestroy(hwnd.0) }
+        };
+        if ok != 0 { REGISTERED.store(running, Ordering::Relaxed); }
+    });
+}
+
 /// Whether a command of this chat still has a record open (its processes may already be gone).
 pub(crate) fn running_for(owner: &str) -> bool {
     COMMANDS.lock().unwrap().running.iter().any(|s| s.owner == owner)
@@ -557,6 +704,7 @@ pub(crate) fn news() -> BTreeMap<String, Due> {
 /// The chats a wake can still come for. A server that only stays up does not count, unless it is watched.
 pub(crate) fn background_chats() -> BTreeSet<String> {
     let mut chats = crate::git::prs::watch::chats();
+    chats.append(&mut wake::looking());
     // Nor does a goal go on past a step that waits for the user.
     chats.append(&mut crate::chat::late::chats());
     chats.append(&mut crate::agents::parents());
@@ -570,13 +718,19 @@ pub(crate) fn background_chats() -> BTreeSet<String> {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn left_running(owner: &str) -> Vec<String> {
     COMMANDS.lock().unwrap().running.iter().filter(|s| s.owner == owner && (s.background() && !s.keep_running || s.is_watched()))
-        .map(|s| s.command.clone()).collect()
+        .map(|s| {
+            let info = s.summary();
+            let cmd = one_line(&s.project, &s.command, 100);
+            format!("{cmd} ({}) {}", ran(Duration::from_millis(info.elapsed_ms)), info.last_line)
+        }).collect()
 }
 
 /// Something runs that ends by itself, and the user or Gemini waits for it (awake.rs). Not a server that just stays up.
 pub(crate) fn work_alone() -> bool {
     let commands = COMMANDS.lock().unwrap().running.iter().any(|s| !s.keep_running || s.is_watched());
-    commands || !crate::git::prs::watch::chats().is_empty() || !crate::chat::autocheck::chats().is_empty() || !crate::hooks::stopping().is_empty()
+    commands || crate::chat::interaction::held_until().is_some_and(|at| at.saturating_sub(crate::store::now()) <= 6 * 3_600_000)
+        && (news().values().any(|due| due.limit) || crate::chat::interaction::has_queue())
+        || !crate::git::prs::watch::chats().is_empty() || !crate::chat::autocheck::chats().is_empty() || !crate::hooks::stopping().is_empty()
 }
 
 /// What no command says: the checks of a pull request (git/prs/watch.rs), a step the user answered late (chat/late.rs).
@@ -596,6 +750,19 @@ pub(crate) fn tell_after(owner: &str, project: &Path, id: &str, text: String, ne
 
 pub(crate) fn tell_now(owner: &str) {
     COMMANDS.lock().unwrap().completions.iter_mut().filter(|c| c.owner == owner).for_each(|c| c.after = None);
+}
+
+/// News that waits for a reply, as the task journal keeps it. What a watch found comes again from its command.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct Unheard { pub id: String, pub text: String, pub news: Option<News>, pub asked: Vec<Config> }
+
+pub(crate) fn unheard() -> BTreeMap<String, Vec<Unheard>> {
+    let mut all = BTreeMap::<String, Vec<Unheard>>::new();
+    for c in COMMANDS.lock().unwrap().completions.iter().filter(|c| c.unread() && c.watched.is_none()) {
+        all.entry(c.owner.clone()).or_default().push(Unheard { id: c.id.clone(), text: c.text.clone(), news: c.news.clone(), asked: c.asked.clone() });
+    }
+    all
 }
 
 /// Gemini has not read it yet.
@@ -641,6 +808,19 @@ pub(crate) fn still_running(owner: &str) -> Option<String> {
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+/// Only the user's answer to Quit stops them. An installer, WinGet or Windows also closes the app.
+static LEAVE_RUNNERS: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn leave_runners(leave: bool) { LEAVE_RUNNERS.store(leave, Ordering::Relaxed); }
+
+pub(crate) fn runners() -> Vec<String> {
+    COMMANDS.lock().unwrap().running.iter().filter(|s| s.runner.is_some())
+        .map(|s| one_line(&s.project, &s.command, 100)).collect()
+}
+
+pub(crate) fn blocks_update() -> bool {
+    COMMANDS.lock().unwrap().running.iter().any(|s| s.runner.is_none())
+}
 const UNKNOWN_COMMAND: &str = "That command is no longer available in this chat.";
 
 /// Never wait past the MCP call's deadline.
@@ -672,6 +852,12 @@ fn output(chat: &str, id: u32) -> Result<OutputSnapshot, String> {
     Ok(snapshot)
 }
 
+pub(crate) fn live_output(chat: &str, id: &str) -> Option<String> {
+    let s = COMMANDS.lock().unwrap().running.iter().find(|s| s.owner == chat && s.recall_id == id)?.clone();
+    let output = s.state.lock().unwrap().output.recall(&action_scrub(&s.project));
+    Some(output)
+}
+
 #[tauri::command]
 pub fn command_stop(webview: Webview, chat: String, id: u32) -> Result<(), String> {
     crate::attach::main_only(&webview)?;
@@ -686,10 +872,11 @@ pub(crate) fn stop(chat: &str, id: u32) -> Result<(), String> {
     session.stop(StopReason::User)
 }
 
-/// Stop every active command session on app shutdown so no child processes outlive Progravity.
+/// The final exit event can run after Quit has already allowed time for stdin to close.
 pub(crate) fn shutdown_all() {
     let sessions: Vec<_> = COMMANDS.lock().unwrap().running.clone();
     for s in sessions {
+        if s.runner.is_some() && (LEAVE_RUNNERS.load(Ordering::Relaxed) || s.state.lock().unwrap().stop_reason.is_some()) { continue; }
         let _ = s.stop(StopReason::User);
     }
 }
@@ -706,6 +893,10 @@ pub(crate) fn check_background(tool: &str, args: &Value, helper: bool) -> Result
 }
 
 pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yield_ms: Option<u64>, options: RuntimeOptions) -> Result<Value, String> {
+    #[cfg(test)]
+    if options.background && cmd.starts_with("echo night-") && crate::gemini::sim::virtual_now().is_some() {
+        return Ok(crate::gemini::sim::command(owner, project, cmd));
+    }
     crate::type_errors::before_command(project, cmd);
     if cmd.trim().is_empty() { return Err("cmd is empty.".into()); }
     if cmd.len() > 32 * 1024 || cmd.contains('\0') {
@@ -714,10 +905,22 @@ pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yie
     let admitted = TURN.try_with(|turn| *turn).ok();
     let late = crate::chat::late::LATE.try_with(Clone::clone).ok();
     let turn = admitted.or(late.as_ref().map(|late| late.turn)).or_else(|| crate::chat::running_turn(owner));
-    let watch = options.watch.as_ref().map(watch::Asked::note);
-    let start = |harness: bool| {
+    let watch = options.watch.as_ref().map(|w| w.note(options.keep_running));
+    let start = |harness: bool, asked: Option<Config>| {
         let options = RuntimeOptions { keep_running: options.keep_running && !harness, ..options };
         let stays = options.keep_running || options.background || options.watch.is_some();
+        if let (Some(ms), Some(config)) = (options.expected_runtime_ms.filter(|ms| *ms > 3_600_000), asked.as_ref()) {
+            wake::long_run_check(owner, project, config.permission.unwrap_or(crate::chat::Permission::Ask), ms);
+        }
+        if options.cleanup.is_some() && (!cfg!(windows) || harness || options.keep_running || asked.is_none()) {
+            return Err("Cleanup requires a timed command in a Windows user chat.".into());
+        }
+        #[cfg(windows)]
+        if let Some(config) = asked.filter(|_| !harness && !options.keep_running && (options.cleanup.is_some()
+            || (options.background || options.watch.is_some()) && (!cfg!(test) || std::env::var_os("PROGRAVITY_TEST_CLI").is_some()))) {
+            if crate::store::chat_is_archived(owner) { return Err("Unarchive this chat first.".into()); }
+            return runners::start(cmd, dir, owner, project, turn, config, options);
+        }
         start(cmd, dir, owner, project, turn, None, options, || {
             if stays && crate::store::chat_is_archived(owner) {
                 return Err("Unarchive this chat before starting a command that goes on after the reply.".into());
@@ -740,11 +943,11 @@ pub(crate) async fn exec(cmd: &str, dir: &Path, owner: &str, project: &Path, yie
         crate::chat::with_shell_admission(turn, start)?
     } else {
         if crate::store::chat_harness(owner).is_some() { return Err("A harness run must admit the command.".into()); }
-        start(false)?
+        start(false, late.as_ref().map(|l| l.asked.clone()))?
     };
     // Its reply has ended, or will not say for this one how it went.
     if let Some(late) = late { *session.asked.lock().unwrap() = Some(late.asked); }
-    if turn.is_some() && (session.background() || session.keep_running) { session.keep(); }
+    if session.runner.is_none() && turn.is_some() && (session.background() || session.keep_running) { session.keep(); }
     let cursor = session.cursor.clone().lock_owned().await;
     if !session.background() && watch.is_none() { return wait(&session, cursor, yield_ms.unwrap_or(30_000)).await; }
     let mut result = wait(&session, cursor, BACKGROUND_WAIT_MS).await?;
@@ -771,7 +974,7 @@ pub(crate) fn set_watch(id: u64, owner: &str, project: &Path, asked: Option<watc
     let session = u32::try_from(id).ok().and_then(|id| registry.running.iter().find(|s| s.id == id && s.owner == owner && s.project == project));
     // One that has ended says so itself, in the same result.
     let Some(session) = session else { return Ok(None) };
-    let note = asked.as_ref().map(|asked| background_note(Some(&asked.note())));
+    let note = asked.as_ref().map(|asked| background_note(Some(&asked.note(session.keep_running))));
     // `write_stdin` says the same a moment later, and then nothing may have changed.
     if session.cursor.try_lock().is_err() { return Err(busy(session.id)); }
     if asked.is_some() && registry.running.iter().filter(|s| s.owner == owner && s.id != session.id && s.is_watched()).count() >= watch::PER_CHAT {
@@ -779,7 +982,7 @@ pub(crate) fn set_watch(id: u64, owner: &str, project: &Path, asked: Option<watc
     }
     let had = {
         let mut state = session.state.lock().unwrap();
-        if state.job.is_none() || state.stop_reason.is_some() { return Ok(None); }
+        if state.finished.is_some() || state.stop_reason.is_some() { return Ok(None); }
         let had = state.watch.is_some();
         if asked.is_some() && !session.keep_running && !session.action {
             // Like one started in the background: its end is news, and the reply's end does not limit it.
@@ -819,8 +1022,14 @@ pub(crate) fn end_watch(chat: &str, id: u32) {
 
 /// Tests only: end the chat's commands at once. The task that would see their end goes with the test.
 #[cfg(test)]
+pub(crate) fn remind_for_test(chat: &str) {
+    let session = COMMANDS.lock().unwrap().running.iter().find(|s| s.owner == chat).unwrap().clone();
+    session.remind("has been silent.");
+}
+
+#[cfg(test)]
 pub(crate) fn drop_for_test(owner: &str) {
-    stop_owned(owner);
+    kill_owned(owner);
     COMMANDS.lock().unwrap().running.retain(|s| s.owner != owner);
 }
 
@@ -1012,6 +1221,17 @@ struct ActionJob {
     check: checks::Pending,
 }
 
+fn slots(registry: &Registry, owner: &str, options: &RuntimeOptions) -> Result<(), String> {
+    if registry.running.iter().filter(|s| s.owner == owner).count() >= MAX_SESSIONS {
+        return Err(format!("{MAX_SESSIONS} commands are still running in this chat. Stop one with write_stdin (kill: true) first."));
+    }
+    if registry.running.len() >= 4 * MAX_SESSIONS { return Err("All 32 command slots across chats are busy. Wait for one to finish.".into()); }
+    if options.watch.is_some() && registry.running.iter().filter(|s| s.owner == owner && s.is_watched()).count() >= watch::PER_CHAT {
+        return Err(too_many_watches());
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal session spawn helper")]
 fn start(
     cmd: &str, dir: &Path, owner: &str, project: &Path, turn: Option<u64>, action: Option<ActionJob>,
@@ -1019,12 +1239,7 @@ fn start(
     spawn: impl FnOnce() -> Result<platform::Process, String>,
 ) -> Result<Arc<Session>, String> {
     let mut registry = COMMANDS.lock().unwrap();
-    if registry.running.len() >= MAX_SESSIONS {
-        return Err(format!("{MAX_SESSIONS} commands are still running. Stop one with write_stdin (kill: true) first."));
-    }
-    if options.watch.is_some() && registry.running.iter().filter(|s| s.owner == owner && s.is_watched()).count() >= watch::PER_CHAT {
-        return Err(too_many_watches());
-    }
+    slots(&registry, owner, &options)?;
     let platform::Process { job, process, output, input, .. } = spawn()?;
     let started = Instant::now();
     let started_at = crate::store::now();
@@ -1039,6 +1254,7 @@ fn start(
         crate::browse::display_path(dir)
     };
     let session = Arc::new(Session {
+        runner: None,
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed), owner: owner.to_string(), project: project.to_path_buf(),
         recall_id: crate::store::new_id(),
         turn, command: cmd.to_string(), action: action.is_some(), started_at,
@@ -1048,7 +1264,7 @@ fn start(
         estimate: action.is_none().then(|| started + Duration::from_millis(options.expected_runtime_ms.unwrap_or(120_000).min(600_000))),
         check_id: action.as_ref().map(|job| job.check.id.clone()),
         folder: if folder.is_empty() { ".".into() } else { folder },
-        state: Mutex::new(State { job: Some(job), output: Output::default(), stop_reason: None, finished: None,
+        state: Mutex::new(State { force_at: None, slept: Duration::ZERO, job: Some(job), output: Output::default(), stop_reason: None, finished: None,
             last_output: started, expires, watch: options.watch.map(|asked| watch::Watch::new(asked, action_scrub(project), turn)) }),
         done: Notify::new(),
         stdin: tokio::sync::Mutex::new(action.is_none().then(|| { #[cfg(windows)] { tokio::fs::File::from_std(std::os::windows::io::OwnedHandle::from(input).into()) } #[cfg(unix)] { tokio::fs::File::from_std(std::os::unix::io::OwnedFd::from(input).into()) } })),
@@ -1067,19 +1283,29 @@ fn start(
             if let Some(watch) = &mut state.watch { watch.read(&chunk[..n], total, now); }
         }
     });
-    session.event("started");
     drop(registry);
+    session.event("started");
     if let Some(app) = crate::chat::app() { crate::awake::look(&app); }
     tokio::spawn(monitor(session.clone(), process, reader, action));
     Ok(session)
 }
 
+/// A command this long is noted with its chat while it runs.
+const NOTED_AFTER: Duration = Duration::from_secs(2);
+
 async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: tokio::task::JoinHandle<()>, action: Option<ActionJob>) {
+    let mut previous = Instant::now();
+    let mut reminders = Reminders::default();
     let mut tick = tokio::time::interval(UPDATE_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut published = 0;
     let mut reader_done = false;
     let mut drained = false;
+    let mut noted = false;
+    #[cfg(windows)]
+    let mut last_busy = previous;
+    #[cfg(windows)]
+    let mut reported = false;
     let exit_code = loop {
         if !reader_done {
             tokio::select! {
@@ -1093,15 +1319,26 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
         } else {
             tick.tick().await;
         }
-        let expired = session.state.lock().unwrap().expires.filter(|e| Instant::now() >= e.at);
-        if let Some(expiry) = expired { let _ = session.stop(expiry.reason); }
-        session.tell_watch();
+        session.tick(&mut previous, &mut reminders);
+        // One that the reply waits for is on no record until it ends. After a crash Gemini would start it again unasked.
+        if !noted && session.turn.is_some() && !session.action && session.started.elapsed() >= NOTED_AFTER {
+            noted = true;
+            if !session.background() && !session.keep_running { session.keep(); }
+        }
         let (active, output_bytes) = {
             let state = session.state.lock().unwrap();
             (state.job.as_ref().expect("running command has a job").active(), state.output.total)
         };
         match active {
             Ok(true) => {
+                #[cfg(windows)]
+                if !reported && !session.keep_running && !session.action && session.background() {
+                    let note = session.state.lock().unwrap().job.as_ref().and_then(|job| job.remaining(&process, &mut last_busy, output_bytes != published));
+                    if let Some(note) = note {
+                        session.remind(&one_line(&session.project, &note, 300));
+                        reported = true;
+                    }
+                }
                 if output_bytes != published {
                     published = output_bytes;
                     session.event("output");
@@ -1118,7 +1355,7 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
         action.check
     });
     let at = crate::store::now();
-    let took = session.started.elapsed();
+    let took = session.started.elapsed().saturating_sub(session.state.lock().unwrap().slept);
     let elapsed = took.as_secs();
     if !reader_done {
         drained = matches!(tokio::time::timeout(Duration::from_secs(2), &mut reader).await, Ok(Ok(())));
@@ -1155,6 +1392,13 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
     } else {
         None
     };
+    finish(session.clone(), exit_code, at, elapsed, check, String::new()).await;
+    if noted && !session.background() && !session.keep_running { wake::unkeep(&session.owner, &session.recall_id); }
+}
+
+async fn finish(session: Arc<Session>, exit_code: Option<i32>, at: u64, elapsed: u64, check: Option<Result<checks::CheckState, String>>, note: String) {
+    untell(&session.owner, &format!("{}-check", session.recall_id));
+    let took = Duration::from_secs(elapsed);
     let mut saved = false;
     let mut watched = false;
     let completion = if session.turn.is_some() {
@@ -1184,7 +1428,7 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
             }
         };
         let what = summary(&scrub, &session.command, 160);
-        let status = reason.map(|r| r.message().to_owned())
+        let status = reason.map(|r| stop_message(r, &session.command))
             .or_else(|| exit_code.map(|code| format!("Exit code {code}.")))
             .unwrap_or_else(|| "Exit status unavailable.".into());
         let mut news = (session.background() || watched).then(|| ended_news(&summary(&scrub, &session.command, 80), took, exit_code, reason, &tail)).flatten();
@@ -1197,13 +1441,20 @@ async fn monitor(session: Arc<Session>, process: ProcessHandle, mut reader: toki
             }
             format!("\nIt was watched. {}{}{lines}", found.sum(), if lines.is_empty() { "" } else { "\n" })
         });
-        let text = format!("Command {} ended [command-{id}] ({elapsed} s): {what}\n{status}{found}{tail}{recall}", session.id);
+        if let Some(news) = &mut news {
+            if !note.is_empty() { news.text.push_str(&format!(" {note}")); }
+            if reason.is_some() { news.text.push_str(wsl_warning(&session.command)); }
+        }
+        let text = format!("Command {} ended [command-{id}] ({elapsed} s): {what}\n{status} {note}{found}{tail}{recall}", session.id);
         Some(Completion { owner: session.owner.clone(), since: session.started_at, project: session.project.clone(), id: session.recall_id.clone(), text,
             session: Arc::downgrade(&session), turn, news, asked: asked.into_iter().collect(), watched: None, after: None })
     } else {
         None
     };
     let kept = completion.is_some() && (session.background() || session.keep_running || watched);
+    if kept && completion.as_ref().is_some_and(|c| c.news.is_some()) {
+        wake::command_result(&session.owner, session.started_at);
+    }
     {
         let mut registry = COMMANDS.lock().unwrap();
         registry.completions.extend(completion.filter(|c| !session.taken_back.load(Ordering::Relaxed) && crate::store::chat_exists(&c.owner))
@@ -1250,7 +1501,17 @@ fn ended_news(what: &str, took: Duration, exit: Option<i32>, stopped: Option<Sto
     Some(News { text, output: output.to_owned(), ask: String::new(), ..Default::default() })
 }
 
-pub async fn write_stdin(id: u64, owner: &str, project: &Path, chars: &str, kill: bool, yield_ms: Option<u64>) -> Result<Value, String> {
+/// Whether a line of the thread is one that [`ended_news`] made.
+pub(crate) fn is_end(text: &str) -> bool { text.contains(" ended after ") || text.contains(" was stopped after ") }
+
+#[cfg(test)]
+pub(crate) async fn write_stdin(id: u64, owner: &str, project: &Path, chars: &str, kill: bool, yield_ms: Option<u64>) -> Result<Value, String> {
+    input(id, owner, project, &json!({"chars":chars,"kill":kill}), yield_ms).await
+}
+
+pub(crate) async fn input(id: u64, owner: &str, project: &Path, args: &Value, yield_ms: Option<u64>) -> Result<Value, String> {
+    let kill = args["kill"] == true;
+    let chars = args["chars"].as_str().unwrap_or("");
     let missing = || format!("No running command with session_id {id} in this project.");
     let id = u32::try_from(id).map_err(|_| format!("No running command with session_id {id}."))?;
     let session = COMMANDS.lock().unwrap().get(id, owner).filter(|s| s.project == project).ok_or_else(missing)?;
@@ -1259,9 +1520,26 @@ pub async fn write_stdin(id: u64, owner: &str, project: &Path, chars: &str, kill
     if !cursor.yielded { return Err(missing()); }
     if kill {
         session.stop(StopReason::Tool)?;
-        return wait(&session, cursor, 2_000).await;
+        return wait(&session, cursor, 4_000).await;
     }
-    if !chars.is_empty() {
+    let ms = args["expected_runtime_ms"].as_u64();
+    #[cfg(windows)]
+    if let Some(folder) = &session.runner {
+        if ms.is_some() || !chars.is_empty() || args["close_input"] == true {
+            let limit = ms.map(|ms| ms.saturating_mul(3) / 2);
+            runners::control(folder, chars, args["close_input"] == true, limit).await?;
+        }
+    }
+    if let Some(ms) = ms {
+        if !session.background() || session.action || session.keep_running { return Err("Only timed background commands can be extended.".into()); }
+        let mut state = session.state.lock().unwrap();
+        let limit = total_limit(&RuntimeOptions { background: true, expected_runtime_ms: Some(ms), ..Default::default() });
+        let next = Expiry::new(session.started, session.started_at, limit + state.slept, StopReason::TotalLimit);
+        if state.expires.is_some_and(|e| next.at > e.at) { state.expires = Some(next); }
+        drop(state);
+        session.event("updated");
+    }
+    if session.runner.is_none() && !chars.is_empty() {
         if session.action { return Err("Project actions use fixed arguments and do not accept input.".into()); }
         let mut input = session.stdin.lock().await;
         if session.state.lock().unwrap().stop_reason.is_none() {
@@ -1279,6 +1557,7 @@ pub async fn write_stdin(id: u64, owner: &str, project: &Path, chars: &str, kill
             if session.state.lock().unwrap().stop_reason.is_none() { result?; }
         }
     }
+    if args["close_input"] == true { session.stdin.lock().await.take(); }
     wait(&session, cursor, yield_ms.unwrap_or(5_000)).await
 }
 
@@ -1304,24 +1583,23 @@ pub async fn kill_turn(turn: u64) {
     kill_where(|s| s.turn == Some(turn) && !s.keep_running, StopReason::Turn);
 }
 
-/// Another app stopped the reply of `turn`, maybe only to say more: its commands go on as if started in the
-/// background, so their end is news and the reply's end does not limit them.
+/// A reply ended or lost its page. Its timed commands keep their own deadline and report their end.
 pub(crate) fn keep_turn(turn: u64) {
     let registry = COMMANDS.lock().unwrap();
+    let mut kept = Vec::new();
     for s in registry.running.iter().filter(|s| s.turn == Some(turn) && !s.action && !s.keep_running) {
-        let mut state = s.state.lock().unwrap();
-        if state.job.is_none() || state.stop_reason.is_some() { continue; }
-        s.background.store(true, Ordering::Relaxed);
-        if state.expires.is_some_and(|e| e.reason == StopReason::TurnEndLimit) {
-            state.expires = Some(Expiry::new(s.started, s.started_at, TOTAL_LIMIT, StopReason::TotalLimit));
-        }
+        let state = s.state.lock().unwrap();
+        if state.finished.is_some() || state.stop_reason.is_some() { continue; }
+        if !s.background.swap(true, Ordering::Relaxed) { kept.push(s.clone()); }
     }
+    drop(registry);
+    for s in kept { s.keep(); s.event("updated"); }
 }
 
 /// The user stopped a reply of this chat: the background commands and the watches since turn `since` end too.
 pub(crate) fn stop_background(owner: &str, since: u64) {
     let since = |turn: Option<u64>| turn.is_none_or(|turn| turn >= since);
-    kill_where(|s| s.owner == owner && s.background() && !s.keep_running && since(s.turn), StopReason::User);
+    kill_where(|s| s.owner == owner && s.background() && !s.keep_running && (s.runner.is_some() || since(s.turn)), StopReason::User);
     end_watches(|s, w| s.owner == owner && since(w.turn), "the user stopped your reply");
 }
 
@@ -1441,7 +1719,7 @@ async fn wait(s: &Session, mut cursor: tokio::sync::OwnedMutexGuard<Cursor>, yie
     if let Some(reason) = state.stop_reason {
         result["stopped"] = json!(true);
         result["stop_reason"] = json!(reason);
-        result["message"] = json!(reason.message());
+        result["message"] = json!(stop_message(reason, &s.command));
     }
     if let Some(id) = &s.check_id {
         add_check(&mut result, id, state.finished.as_ref().and_then(|status| status.check.as_ref()));
@@ -1453,6 +1731,16 @@ async fn wait(s: &Session, mut cursor: tokio::sync::OwnedMutexGuard<Cursor>, yie
         let _ = FINAL_READ.try_with(|held| held.replace(Some(cursor)));
     }
     Ok(result)
+}
+
+pub(crate) fn wsl_warning(cmd: &str) -> &'static str {
+    if cmd.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|word| word.eq_ignore_ascii_case("wsl")) {
+        " Programs inside WSL may still run. Check before starting another copy."
+    } else { "" }
+}
+
+fn stop_message(reason: StopReason, cmd: &str) -> String {
+    format!("{}{}", reason.message(), wsl_warning(cmd))
 }
 
 fn recent_lines(output: &Output, scrub: Option<&Scrub>, finished: bool) -> String {
@@ -1762,7 +2050,7 @@ mod output_tests {
     fn estimate_is_once_and_output_rearms_silence() {
         let now = Instant::now();
         let estimate = Some(now + Duration::from_secs(2));
-        let mut state = State { job: None, output: Output::default(), stop_reason: None,
+        let mut state = State { force_at: None, slept: Duration::ZERO, job: None, output: Output::default(), stop_reason: None,
             finished: None, last_output: now, expires: None, watch: None };
         state.output.push(b"Continue?");
         let mut cursor = Cursor::default();
@@ -1795,6 +2083,33 @@ mod output_tests {
     }
 
     #[test]
+    fn silent_commands_check_in_three_times_and_warn_once_on_recent_output() {
+        let mut reminders = Reminders::default();
+        let start = Instant::now();
+        let mut due = |minute: u64, recent| {
+            let now = start + Duration::from_secs(60 * minute);
+            reminders.due(now, if recent { now } else { start }, LONGEST, LONGEST.saturating_sub(now - start))
+        };
+        for m in [30, 90, 210] {
+            assert!(due(m - 1, false).is_none());
+            assert!(due(m, false).is_some());
+        }
+        assert!(due(500, false).is_none());
+        assert!(due(1300, true).unwrap().contains("time limit"));
+        assert!(due(1310, true).is_none());
+    }
+
+    #[test]
+    fn sleep_moves_a_deadline_and_extension_stays_bounded() {
+        let start = Instant::now();
+        let mut expiry = Expiry::new(start, 0, TOTAL_LIMIT, StopReason::TotalLimit);
+        let gap = Duration::from_secs(7200);
+        expiry.resume(gap);
+        assert_eq!(expiry.at, start + TOTAL_LIMIT + gap);
+        assert_eq!(expiry.wall_ms, 10_800_000);
+    }
+
+    #[test]
     fn a_long_background_command_gets_the_time_gemini_expects() {
         let limit = |ms: Option<u64>, background| total_limit(&RuntimeOptions { expected_runtime_ms: ms, background, ..Default::default() });
         assert_eq!(limit(None, true), TOTAL_LIMIT);
@@ -1806,6 +2121,8 @@ mod output_tests {
 
     #[test]
     fn only_a_command_that_ended_by_itself_or_at_its_time_limit_is_news() {
+        assert!(stop_message(StopReason::User, "WSL.exe train").contains("may still run"));
+        assert_eq!(wsl_warning("echo wsltest"), "");
         let news = |exit, stopped| ended_news("npm test", Duration::from_secs(250), exit, stopped, "tail").map(|n| n.text);
         assert_eq!(news(Some(1), None).unwrap(), "npm test ended after 4 min, exit code 1.");
         assert_eq!(news(None, None).unwrap(), "npm test ended after 4 min.");
@@ -2072,14 +2389,16 @@ mod tests {
         let grandchild = handle(grandchild_pid);
         assert!(list(owner)[0]["ended_at"].is_null());
         stop(owner, id).unwrap();
+        // The time to end by itself runs on this thread, so nothing may block it before the end.
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while list(owner)[0]["ended_at"].is_null() { tokio::time::sleep(Duration::from_millis(25)).await; }
+        }).await.unwrap();
         for process in [&child, &grandchild] {
             assert_eq!(unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 5_000) }, WAIT_OBJECT_0);
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while list(owner)[0]["ended_at"].is_null() { tokio::time::sleep(Duration::from_millis(25)).await; }
-        }).await.unwrap();
         assert_eq!(list(owner)[0]["stopped"], true);
-        assert_eq!(output(owner, id).unwrap().output, snapshot);
+        // The shells it asked to end can still say something.
+        assert!(output(owner, id).unwrap().output.starts_with(&snapshot));
         let result = write_stdin(u64::from(id), owner, &dir, "ignored after Stop", true, Some(100)).await.unwrap();
         assert_eq!(result["exit_code"], 1);
         assert_eq!(result["stopped"], true);

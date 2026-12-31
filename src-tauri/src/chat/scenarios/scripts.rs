@@ -102,3 +102,13 @@ async fn a_long_script_is_waited_for_and_ends_with_its_reply() {
     until("the script ended with its reply", || !crate::script::runs(turn_id)).await;
     assert_eq!(read(&scene, "a.txt"), "max = 3\n", "nobody said yes");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_script_can_overfill_both_pipes_and_still_finish() {
+    let scene = Scene::new().await;
+    files(&scene);
+    let calls = [script("await Promise.all(Array.from({length:500}, () => read_file({path:'a.txt'})))")];
+    let sim = Sim::install(vec![calls_then(&entry_title(&scene, 0), &calls, "Done.")]);
+    scene.send(None, "Read", Permission::AcceptEdits).await;
+    assert!(refusal(&sim.calls()[0].1).contains("at most 200"));
+}

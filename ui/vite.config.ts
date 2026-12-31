@@ -10,5 +10,5 @@ export default defineConfig({
   server: { port: 5173, strictPort: true },
   build: { outDir: 'dist', emptyOutDir: true, target: 'es2022', license: { fileName: '.vite/licenses.json' } },
   // Some tests open whole screens; a busy or slow computer needs more than the default 5 s for them.
-  test: { testTimeout: 20_000, include: ['src/**/*.test.ts', 'src/**/*.test.tsx'] },
+  test: { testTimeout: 20_000, setupFiles: ['src/testing/strict.ts'], include: ['src/**/*.test.ts', 'src/**/*.test.tsx'] },
 });

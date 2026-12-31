@@ -2,23 +2,23 @@
 // on right-click and destroys it when it loses focus). Nothing else of the app loads here.
 import { useEffect, useRef, useState } from 'react';
 import { AppWindow, MessageSquarePlus, Power } from 'lucide-react';
-import { bridge, type WaitingChat } from './tauri';
+import { bridge, type StandingChat } from './tauri';
 import { Mark, StatusMark } from './primitives';
 
 const act = (action: 'open' | 'quit' | 'close' | 'ask') => { bridge.invoke('tray_action', { action }).catch(() => {}); };
 
-/** The popup stays within the 400 px the core allows it. */
+/** The popup stays within the 520 px the core allows it. */
 const MAX_SHOWN = 6;
 
-/** Chats that wait for the user (an approval, question, plan or step), newest first. */
-function useWaiting() {
-  const [chats, setChats] = useState<WaitingChat[]>([]);
+/** The chats that are not at rest, those the user is needed in first. */
+function useChats() {
+  const [chats, setChats] = useState<StandingChat[]>([]);
   useEffect(() => {
     let alive = true;
     let off: (() => void) | undefined;
-    const read = () => { bridge.invoke('tray_waiting').then(c => { if (alive) setChats(c); }, () => {}); };
+    const read = () => { bridge.invoke('tray_chats').then(c => { if (alive) setChats(c); }, () => {}); };
     // Subscribed before the first read, so no change falls between them.
-    void Promise.resolve(bridge.listen('tray-waiting-changed', read)).then(u => {
+    void Promise.resolve(bridge.listen('tray-chats-changed', read)).then(u => {
       if (typeof u === 'function') { if (!alive) (u as () => void)(); else off = u as () => void; }
       if (alive) read();
     });
@@ -27,17 +27,20 @@ function useWaiting() {
   return [chats, setChats] as const;
 }
 
+const PARTS = [['you', 'Waiting for you', 'you'], ['failed', 'Did not finish', 'bad'], ['works', 'Working', 'work']] as const;
+
 export function Tray() {
   const box = useRef<HTMLDivElement>(null);
-  const [waiting, setWaiting] = useWaiting();
-  // The window fits the menu, also when the waiting chats change.
+  const [chats, setChats] = useChats();
+  const shown = chats.filter(c => PARTS.some(([is]) => is === c.is)), rows = shown.slice(0, MAX_SHOWN);
+  // The window fits the menu, also when the chats change.
   useEffect(() => {
     const h = box.current?.offsetHeight;
     if (h) bridge.invoke('tray_resize', { height: h }).catch(() => {});
-  }, [waiting]);
+  }, [chats]);
   const open = (chat: string) => {
-    // The wait may have ended meanwhile: then the list is read again.
-    bridge.invoke('tray_action', { action: 'open-chat', chat }).catch(() => { bridge.invoke('tray_waiting').then(setWaiting, () => {}); });
+    // It may be at rest meanwhile: then the list is read again.
+    bridge.invoke('tray_action', { action: 'open-chat', chat }).catch(() => { bridge.invoke('tray_chats').then(setChats, () => {}); });
   };
   useEffect(() => {
     // Focus the menu, not its first item: opened with the mouse, nothing looks chosen yet.
@@ -56,19 +59,24 @@ export function Tray() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
-  const item = 'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-sm outline-none hover:bg-nav focus-visible:bg-nav';
+  const item = 'flex min-h-8 w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-sm outline-none hover:bg-nav focus-visible:bg-nav';
   return (
     <div ref={box} role="menu" tabIndex={-1} aria-label="Progravity" className="flex flex-col gap-px bg-pop p-1.5 outline-none select-none">
       <div className="flex items-center gap-2 px-2.5 pt-1 pb-2 text-sm font-medium text-text-2"><Mark size={15} />Progravity</div>
-      {waiting.length > 0 && (
+      {rows.length > 0 && (
         <>
-          <div className="px-2.5 pb-1 text-xs text-muted">Waiting for you</div>
-          {waiting.slice(0, MAX_SHOWN).map(w => (
-            <button key={w.chat} type="button" role="menuitem" className={item} onClick={() => open(w.chat)}>
-              <StatusMark status="you" size={15} /><span className="min-w-0 truncate">{w.title || 'Untitled chat'}</span>
-            </button>
+          {PARTS.map(([is, name, mark]) => rows.some(c => c.is === is) && (
+            <div key={is} role="group" aria-label={name} className="pb-1">
+              <div className="px-2.5 pb-1 text-xs text-muted" aria-hidden="true">{name}</div>
+              {rows.filter(c => c.is === is).map(c => (
+                <button key={c.chat} type="button" role="menuitem" className={item} onClick={() => open(c.chat)}>
+                  <StatusMark status={mark} size={15} />
+                  <span className="min-w-0 flex-1"><span className="block truncate">{c.title || 'Untitled chat'}</span><span className="block truncate text-xs text-muted">{c.why}</span></span>
+                </button>
+              ))}
+            </div>
           ))}
-          {waiting.length > MAX_SHOWN && <div className="px-2.5 py-1 text-xs text-muted">{waiting.length - MAX_SHOWN} more in the app</div>}
+          {shown.length > MAX_SHOWN && <div className="px-2.5 py-1 text-xs text-muted">{shown.length - MAX_SHOWN} more in the app</div>}
           <div className="mx-2 my-1 h-px bg-line" role="separator" />
         </>
       )}

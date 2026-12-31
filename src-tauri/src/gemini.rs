@@ -759,6 +759,7 @@ pub enum PageState {
     #[cfg(debug_assertions)]
     Low,
     /// Invisible and suspended: scripts and timers stop until `Active`.
+    #[cfg(debug_assertions)]
     Suspended,
 }
 
@@ -773,6 +774,7 @@ pub async fn wake_on(app: &AppHandle, page: Page) -> Result<(), String> {
 
 /// Set the engine page's state. Microsoft advises using either suspend or the memory target,
 /// not both; `Active` undoes whichever was used.
+#[cfg(debug_assertions)]
 pub async fn set_page_state(app: &AppHandle, state: PageState) -> Result<(), String> {
     set_page_state_on(app, Page::MAIN, state).await
 }
@@ -795,6 +797,7 @@ fn page_state(wv: tauri::webview::PlatformWebview, state: PageState, tx: std::sy
     };
     #[cfg(debug_assertions)]
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW;
+    #[cfg(debug_assertions)]
     use webview2_com::TrySuspendCompletedHandler;
     use windows::core::Interface;
     let fail = tx.clone();
@@ -818,6 +821,7 @@ fn page_state(wv: tauri::webview::PlatformWebview, state: PageState, tx: std::sy
                     controller.SetIsVisible(false)?;
                     target()?.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW)?;
                 }
+                #[cfg(debug_assertions)]
                 PageState::Suspended => {
                     // TrySuspend needs IsVisible false; its answer comes through the handler.
                     controller.SetIsVisible(false)?;

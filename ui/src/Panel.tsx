@@ -6,10 +6,9 @@ import { useShallow } from 'zustand/react/shallow';
 import { ArrowLeft, ArrowUp, AtSign, ChevronRight, Clock, CornerDownRight, ExternalLink, FileText, Folder, FolderOpen, GitBranchPlus, PanelRight, Play, Plus, Search, Square, X } from 'lucide-react';
 import type { AgentInfo, AgentStatus, CheckResult, CheckSummary, CommandSummary, ContextFolder, DirEntry, Message, ToolEvent } from './tauri';
 import {
-  ago, changedFiles, chatDiff, chatRoot, checkView, cleanOutput, COLUMNS, commandFolder, commandLimit, commandLine, commandState, documentKind, elapsed, enterSends, fileCount, fileSize, filesText,
-  findChat, forYou, heldText, mediaLabel, oneReply, outputParts, PLAIN, planState, STOPPED_BY_USER, threadGroups, threadState, type CheckTone,
+  resetTime, ago, changedFiles, chatDiff, chatRoot, checkView, cleanOutput, COLUMNS, commandFolder, commandLimit, commandLine, commandState, documentKind, elapsed, enterSends, fileCount, fileSize, filesText,
+  findChat, forYou, waitText, mediaLabel, oneReply, outputParts, PLAIN, planState, STOPPED_BY_USER, threadGroups, threadState, type CheckTone,
 } from './logic';
-import { waitText } from './beside';
 import { PauseAction, usePause } from './QueuePause';
 import {
   activeWorktreeChat, addContextFolder, editQueued, findFiles, goOnAgent, listDir, loadChecks, loadGit, MAX_CONTEXT_FOLDERS, mentionInDraft, openAgent, openCheck, openCommand,
@@ -86,7 +85,7 @@ function Agents() {
 
 /** Messages waiting across all chats, in the order they go out; a click opens the chat. Hidden when empty. */
 function UpNext() {
-  const { queue, chat, projects, waits } = useApp(useShallow(s => ({ queue: s.queue, chat: s.chat, projects: s.projects, waits: s.running || s.queue?.holds ? null : waitText(s.queue, null) })));
+  const { queue, chat, projects, waits } = useApp(useShallow(s => ({ queue: s.queue, chat: s.chat, projects: s.projects, waits: waitText(s.queue, null) })));
   const here = useApp(s => s.project);
   const mover = useQueueMove(false);
   const paused = usePause();
@@ -96,8 +95,8 @@ function UpNext() {
   const n = queue.items.length;
   return (
     <Section title="Up next" count={`${n} ${n === 1 ? 'message' : 'messages'}`}>
-      {(queue.held_until || waits) && !queue.paused && (
-        <p data-held className="mb-1.5 flex items-start gap-2.5 text-sm text-text-2"><Clock size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />{queue.held_until ? heldText(queue.held_until) : waits}.</p>
+      {waits && (
+        <p data-held className="mb-1.5 flex items-start gap-2.5 text-sm text-text-2"><Clock size={14} className="mt-0.5 shrink-0 text-muted" aria-hidden="true" />{waits}.</p>
       )}
       {paused && (
         <div className="mb-1.5 flex items-start gap-2.5 text-sm text-text-2">
@@ -120,7 +119,7 @@ function UpNext() {
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-sm">{q.preview || (files ? q.attachment_names.join(', ') : q.kind === 'media' ? 'Files Gemini asked to see' : 'Message')}</span>
                   <span className="block truncate text-xs text-muted">
-                    {other && <>{other} / </>}{title}{files > 0 && q.preview ? `, ${files} ${files === 1 ? 'file' : 'files'}` : ''}
+                    {other && <>{other} / </>}{title}{queue.unclear?.includes(q.chat) && ', waits for you there'}{files > 0 && q.preview ? `, ${files} ${files === 1 ? 'file' : 'files'}` : ''}
                   </span>
                 </span>
               </button>
@@ -170,11 +169,13 @@ function Plan() {
   const messages = useApp(s => s.messages);
   const live = useLiveTools();
   const state = planState(messages, live ?? NO_TOOLS, !!live);
+  const goesOn = useApp(s => (s.chat && s.wakes[s.chat]?.limit ? s.queue?.held_until ?? 0 : null));
   const plan = state?.plan ?? null;
   const done = plan?.filter(p => p.status === 'completed').length ?? 0;
   if (!plan) return null;
   // The reply that wrote this plan has ended, well or not: nothing is running, so say where it stopped.
   const note = state?.earlier ? 'From an earlier reply.' : !state?.ended || done === plan.length ? ''
+    : goesOn != null ? `Goes on by itself ${goesOn ? resetTime(goesOn) : 'when the usage limit resets'}.`
     : messages.findLast(m => m.role === 'gemini')?.error === STOPPED_BY_USER ? 'You stopped the reply before every step was done.' : 'The reply ended before Gemini ticked off every step.';
   return (
     <Section title="Plan" count={done === plan.length ? 'Done' : `${done} of ${plan.length}`}>
@@ -550,7 +551,7 @@ function AgentView({ a }: { a: AgentInfo }) {
         {ACTIVE.includes(a.status) && a.status !== 'stopping' && <Button className="btn-sm shrink-0" onClick={() => void stopAgents(a.handle)}><Square size={11} fill="currentColor" />Stop</Button>}
         {again && <Button className="btn-sm shrink-0" onClick={() => void goOnAgent(a.handle)}><Play size={12} aria-hidden="true" />Continue</Button>}
       </ViewBar>
-      <CopyRow key={a.handle} a={a} />
+      <CopyRow key={`copy:${a.handle}`} a={a} />
       <PullRows a={a} />
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-6">
         {parts.map((p, i) => (
@@ -564,7 +565,7 @@ function AgentView({ a }: { a: AgentInfo }) {
         {!turns.some(Boolean) && a.result && <p className="text-sm whitespace-pre-wrap">{a.result}</p>}
         {a.error && !ACTIVE.includes(a.status) && <p className="mt-2 flex items-start gap-2.5 text-sm"><StatusMark status="bad" className="mt-px" />{forYou(a.error)}</p>}
       </div>
-      <WriteToAgent key={a.handle} a={a} />
+      <WriteToAgent key={`write:${a.handle}`} a={a} />
     </div>
   );
 }

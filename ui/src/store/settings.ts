@@ -57,6 +57,7 @@ export const setCompactSnapshot = (on: boolean) => saveCore({ compactSnapshot: o
 export const setNotebooks = (on: boolean) => saveCore({ notebooks: on });
 export const setWakeChats = (on: boolean) => saveCore({ wakeChats: on });
 export const setGoOnAfterLimit = (on: boolean) => saveCore({ goOnAfterLimit: on });
+export const setAwayAnswers = (on: boolean) => saveCore({ awayAnswers: on });
 export const setOwnCopies = (on: boolean) => saveCore({ ownCopies: on });
 export const setLookInChats = (on: boolean) => saveCore({ lookInChats: on });
 export const setSuggestNotes = (on: boolean) => saveCore({ suggestNotes: on });
@@ -171,9 +172,9 @@ export function answerLimit(accept: boolean) {
 }
 
 /** Quit anyway, or keep running. The question stays while the app closes. */
-export async function answerQuit(quit: boolean) {
+export async function answerQuit(quit: boolean, leaveRunning = false) {
   if (!quit) set({ quitAsked: null });
-  try { await bridge.invoke('quit_answer', { quit }); } catch (e) { set({ quitAsked: null }); showNotice(err(e)); }
+  try { await bridge.invoke('quit_answer', { quit, leaveRunning }); } catch (e) { set({ quitAsked: null }); showNotice(err(e)); }
 }
 export async function restartApp() {
   set({ restartNote: '' });
@@ -212,6 +213,12 @@ async function setUpRelay(status: string, setUp: () => Promise<void>): Promise<v
   } finally {
     set({ relayBusy: false, relaySigning: false });
   }
+}
+
+/** This computer takes the Google account's tools back from Progravity on another one. */
+export async function linkAgain() {
+  try { await bridge.invoke('relay_link_again', {}); set({ relayStatus: 'Progravity links itself to Gemini again. That takes about a minute.' }); }
+  catch (e) { set({ relayStatus: err(e) }); }
 }
 
 /** Drops the kept Cloudflare token; the next relay update then needs Set up again. */

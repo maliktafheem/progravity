@@ -125,7 +125,7 @@ async fn a_stop_hook_sends_gemini_back_until_it_is_satisfied() {
     std::fs::remove_file(scene.root.join("done.txt")).unwrap();
     for _ in 0..4 { sim.push(answer(CONV, "Again.")); }
     crate::notifications::SHOWN.lock().unwrap().clear();
-    send_or_queue(&scene.app, scene.turn(Some(&id), "More", Permission::Auto), vec![], false).unwrap();
+    send_or_queue(&scene.app, scene.turn(Some(&id), "More", Permission::Auto), vec![]).unwrap();
     until("the last one", || store::chat(&id).unwrap().messages.len() == 12 && idle() && crate::hooks::stopping().is_empty()
         && !crate::notifications::SHOWN.lock().unwrap().is_empty()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;

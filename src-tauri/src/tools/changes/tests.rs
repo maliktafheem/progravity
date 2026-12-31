@@ -112,3 +112,14 @@ fn a_call_for_several_files_reads_as_calls_for_one() {
     failed["ok"] = json!(false);
     assert!(edited(&failed).is_empty());
 }
+
+#[tokio::test]
+async fn every_miss_names_its_edit_and_shows_the_difference() {
+    let text = (1..=30).map(|n| format!("line {n}\n")).collect::<String>();
+    let dir = Folder::new(&[("a", &text), ("b","original")]);
+    let error = dir.edit(json!([{"path":"a","edits":[
+        {"old_string":text.replace("line 20","wrong"),"new_string":"x"},
+        {"old_string":"missing","new_string":"y"}]}, swap("b","original","changed")])).await.unwrap_err();
+    for s in ["Edit 1", "line 20", "wrong", "Edit 2", "No file was changed."] { assert!(error.contains(s), "{error}"); }
+    assert_eq!(dir.read("b"), "original");
+}

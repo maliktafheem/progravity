@@ -4,6 +4,14 @@ use serde_json::Value;
 
 const CUT: &str = "\n[Additional agent context truncated at 32 KiB.]\n";
 const SKILL_LIST_LIMIT: usize = 8_000;
+/// What the notes keep of the room, whatever comes before them.
+const MEMORY_ROOM: usize = 8 * 1024;
+const OLDER: &str = " (the newest notes; older ones are left out)";
+/// The line above some notes, at most.
+const HEADER: usize = 70;
+/// How long a folder without instructions counts as one, so that each step does not look again.
+const MISS: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 20 });
+static MISSES: Mutex<BTreeMap<PathBuf, std::time::Instant>> = Mutex::new(BTreeMap::new());
 
 #[derive(Serialize)]
 struct FileStatus {
@@ -11,6 +19,9 @@ struct FileStatus {
     path: String,
     bytes: usize,
     included: bool,
+    /// Only its newest part goes along.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    partly: bool,
 }
 
 #[derive(Serialize)]
@@ -39,6 +50,9 @@ pub struct Status {
 #[derive(Default)]
 struct Context {
     text: String,
+    /// Room that nothing takes yet.
+    reserved: usize,
+    cut: bool,
     parts: Vec<Part>,
     included: Vec<Included>,
     status: Status,
@@ -56,7 +70,8 @@ impl Context {
     fn section(&mut self, header: &str, body: &str) -> usize {
         let from = self.text.len();
         let bytes = self.add_section(header, body);
-        if bytes != 0 {
+        // One without room is still there: the conversation must not hear that it is gone (chat/noticed.rs).
+        if bytes != 0 || !header.is_empty() && !body.is_empty() {
             let shown = &self.text[from..];
             match self.parts.last_mut() {
                 // More of the part before, as the note that a file was cut.
@@ -75,8 +90,8 @@ impl Context {
         if body.is_empty() {
             return 0;
         }
-        let remaining = LIMIT - self.text.len();
-        if remaining <= CUT.len() || self.text.ends_with(CUT) {
+        let remaining = (LIMIT - self.reserved).saturating_sub(self.text.len());
+        if remaining <= CUT.len() || self.cut {
             return 0;
         }
         if header.len() + body.len() + 2 > remaining - CUT.len() {
@@ -87,6 +102,7 @@ impl Context {
                 self.text.push_str(body);
             }
             self.text.push_str(CUT);
+            self.cut = true;
             return body.len();
         }
         self.text.push_str(header);
@@ -101,6 +117,7 @@ impl Context {
             path: path.to_string_lossy().into_owned(),
             bytes,
             included,
+            partly: false,
         });
     }
 
@@ -277,6 +294,17 @@ fn catalog(
     selected.len()
 }
 
+/// The names and descriptions of the skills that a chat of this project can use.
+#[cfg(windows)]
+pub(crate) fn skills(project: Option<&str>) -> Vec<(String, String)> {
+    let local = super::project_source(project).ok().flatten();
+    let mut ctx = Context::default();
+    // The project's own stands in the place of a global one.
+    let all: BTreeMap<_, _> = Source::global().ok().iter().chain(&local).flat_map(|source| entries(source, "skills", &mut ctx))
+        .map(|e| (e.name, e.description)).collect();
+    all.into_iter().collect()
+}
+
 pub(crate) struct Definition {
     pub body: String,
     pub model: Option<String>,
@@ -290,7 +318,7 @@ fn load_definition(entry: &Entry) -> Result<Definition, String> {
         .read(&entry.file, LIMIT, false)?
         .ok_or("Subagent definition disappeared.")?;
     let (header, body) = frontmatter(&raw.text)?;
-    let allowlist = header.list("tools");
+    let allowlist = header.list("tools")?;
     if let Some(names) = allowlist {
         let tools = tools::list();
         if names.iter().any(|name| {
@@ -502,7 +530,7 @@ fn read_rules(source: &Source, ctx: &mut Context) -> Vec<Rule> {
                     .ok_or("Rule file disappeared.")?;
                 let (header, body) = frontmatter(&raw.text)?;
                 let mut paths = None;
-                if let Some(patterns) = header.list("paths") {
+                if let Some(patterns) = header.list("paths")? {
                     let mut globs = GlobSetBuilder::new();
                     for pattern in patterns {
                         let glob = GlobBuilder::new(&pattern.replace('\\', "/"))
@@ -541,6 +569,7 @@ fn build(
     root: Option<(&Path, &str, bool)>,
     agents: bool,
     inventory: bool,
+    short: &[(&str, String)],
 ) -> Context {
     let mut ctx = Context::default();
     let home = match home {
@@ -553,6 +582,17 @@ fn build(
     let local = root.map(|(root, _, _)| Source::project(root));
     let enabled = root.is_some_and(|(_, _, enabled)| enabled);
     ctx.status.project_enabled = root.map(|(_, _, enabled)| enabled);
+    let mut memories = vec![];
+    for (scope, project, include) in [(Scope::Global, None, true), (Scope::Project, root.map(|(_, id, _)| id), enabled)] {
+        let Some(home) = home.as_ref().filter(|_| include || inventory && project.is_some()) else { continue };
+        let Ok(path) = memory::file(scope, project) else { continue };
+        match home.read(&path, FILE_LIMIT, false) {
+            Ok(Some(file)) => memories.push((scope, path, file.text, include)),
+            Ok(None) => (),
+            Err(e) => ctx.issue(scope, &path, e),
+        }
+    }
+    ctx.reserved = memories.iter().filter(|m| m.3).map(|m| m.2.len() + HEADER).sum::<usize>().min(MEMORY_ROOM) + CUT.len();
     if let Some(home) = &home {
         let ignores = home
             .target(Path::new(""))
@@ -612,6 +652,7 @@ fn build(
             enabled,
         );
     }
+    for (header, body) in short { ctx.section(header, body); }
     let local_files = local.as_ref().filter(|_| enabled || inventory);
     for source in home.iter().chain(local_files) {
         for rule in read_rules(source, &mut ctx) {
@@ -648,37 +689,23 @@ fn build(
             &mut ctx,
         );
     }
-    if let Some(home) = &home {
-        for (scope, project, include) in [
-            (Scope::Global, None, true),
-            (Scope::Project, root.map(|(_, id, _)| id), enabled),
-        ] {
-            if !include && !(inventory && project.is_some()) {
-                continue;
-            }
-            let Ok(path) = memory::file(scope, project) else {
-                continue;
-            };
-            match home.read(&path, FILE_LIMIT, false) {
-                Ok(Some(file)) => {
-                    let body = memory::newest(&file.text);
-                    let name = if scope == Scope::Global { "Global" } else { "Project" };
-                    let left_out = if body.len() < file.text.len() { " (the newest notes; older ones are left out)" } else { "" };
-                    let bytes = if include {
-                        ctx.section(&format!("{name} memory{left_out}:\n"), body)
-                    } else {
-                        0
-                    };
-                    if let Some(part) = ctx.parts.last_mut().filter(|_| bytes != 0) {
-                        part.name = memory::part(scope).into();
-                        part.all.clone_from(&file.text);
-                    }
-                    ctx.record(scope, &path, file.text.len(), bytes != 0);
-                }
-                Ok(None) => (),
-                Err(e) => ctx.issue(scope, &path, e),
-            }
+    // The newest notes: each file gets half of the room at least, and what the other one leaves.
+    (ctx.reserved, ctx.cut) = (0, false);
+    let room = LIMIT.saturating_sub(ctx.text.len() + CUT.len() + memories.iter().filter(|m| m.3).count() * HEADER);
+    let size = |scope| memories.iter().find(|m| m.0 == scope && m.3).map_or(0, |m| memory::newest(&m.2, LIMIT).len());
+    let mut left = room;
+    for (scope, path, text, include) in &memories {
+        let mine = if *scope == Scope::Global { room.saturating_sub(size(Scope::Project).min(room / 2)) } else { left };
+        let body = if *include { memory::newest(text, mine) } else { "" };
+        left = left.saturating_sub(body.len());
+        let partly = !body.is_empty() && body.len() < text.len();
+        ctx.section(&format!("{}{}:\n", memory::part(*scope), if partly { OLDER } else { "" }), body);
+        if let Some(part) = ctx.parts.last_mut().filter(|_| !body.is_empty()) {
+            part.name = memory::part(*scope).into();
+            part.all.clone_from(text);
         }
+        ctx.record(*scope, path, text.len(), !body.is_empty());
+        ctx.status.files.last_mut().unwrap().partly = partly;
     }
     if inventory {
         let (commands, files, errors) =
@@ -745,14 +772,20 @@ pub(crate) fn parts(root: &Path, project: &store::Project, agents: bool, style: 
 
 /// `style`: the name of the answer style of the chat.
 fn current(root: &Path, project: &store::Project, agents: bool, style: Option<&str>) -> Context {
-    let mut ctx = build(Source::global().map(Some), Some((root, &project.id, project.instructions_enabled)), agents, false);
+    // Short, and before the long lists: a full message cuts what comes last.
+    let mut short = vec![];
     if let Some(name) = &project.auto_check {
-        ctx.section("Automatic check:\n", &format!("After a reply that changed files, the app itself runs the named action {name} and sends you its output when it fails. Leave that run to the app: do not run {name} at the end of your work, only when you need its result on the way."));
+        short.push(("Automatic check:\n", format!("After a reply that changed files, the app itself runs the named action {name} and sends you its output when it fails. Leave that run to the app: do not run {name} at the end of your work, only when you need its result on the way.")));
     }
     if let Some(text) = style.and_then(|name| crate::prompts::style(name, Source::global().ok().as_ref(), Some(&Source::project(root)), project.instructions_enabled)) {
-        ctx.section("Answer style:\n", text.trim());
+        short.push(("Answer style:\n", text.trim().to_owned()));
     }
-    ctx
+    build(Source::global().map(Some), Some((root, &project.id, project.instructions_enabled)), agents, false, &short)
+}
+
+/// Whether a new chat of this project gets only the newest notes of this memory.
+pub(super) fn cuts_memory(root: &Path, project: &store::Project, scope: Scope) -> bool {
+    parts(root, project, crate::agents::enabled(), None).iter().find(|p| p.name == memory::part(scope)).is_none_or(|p| p.shown.contains(OLDER))
 }
 
 pub fn first_message(
@@ -782,7 +815,7 @@ pub fn first_message(
 /// of the run's sandboxed commands); every other run chat gets the shipped prompt. A candidate
 /// that no longer passes the prompt checks fails the turn instead of being replaced.
 pub(crate) fn harness_message(root: &Path, project: &store::Project) -> Result<(String, Vec<Included>), String> {
-    let ctx = build(Ok(None), Some((root, &project.id, project.instructions_enabled)), false, false);
+    let ctx = build(Ok(None), Some((root, &project.id, project.instructions_enabled)), false, false, &[]);
     let parent = root.parent().ok_or("Missing run folder.")?.canonicalize().map_err(|e| e.to_string())?;
     let candidate = super::read_at(&parent, Path::new(crate::harness::PROMPT_BESIDE_CHECKOUT), crate::prompt::tune::MAX_TEMPLATE, false)?;
     let mut message = match candidate {
@@ -809,6 +842,7 @@ pub fn agent_files_status(webview: Webview, project: Option<String>) -> Result<S
             .map(|(p, root)| (root.as_path(), p.id.as_str(), p.instructions_enabled)),
         crate::agents::enabled(),
         true,
+        &[],
     )
     .status)
 }
@@ -889,17 +923,15 @@ fn path_context(
     }
     let mut updates = BTreeMap::new();
     let mut budget = LIMIT;
+    // The text is in the key: a changed one is told again.
     let mut add = |key: String, header: String, body: &str| {
-        if body.is_empty()
-            || seen.contains(&key)
-            || updates.contains_key(&key)
-            || header.len() + 2 >= budget
-        {
-            return;
-        }
-        let body = utf8_prefix(body, budget - header.len() - 2);
-        let text = format!("{header}{body}\n\n");
-        budget -= text.len();
+        let key = format!("{key}:{}", &super::config_digest(body)[..12]);
+        if body.is_empty() || seen.contains(&key) || updates.contains_key(&key) { return; }
+        let whole = header.len() + body.len() + 2 <= budget;
+        // It comes with the next step there. Only one that never fits is cut, and says so.
+        if !whole && !updates.is_empty() { return; }
+        let text = if whole { format!("{header}{body}\n\n") } else { format!("{header}{}\n[Cut here. The file has more.]\n\n", utf8_prefix(body, budget.saturating_sub(header.len() + 40))) };
+        budget = budget.saturating_sub(text.len());
         updates.insert(key, text);
     };
     let mut nested = dirs
@@ -930,10 +962,15 @@ fn path_context(
                     .replace('\\', "/")
                     .to_ascii_lowercase()
             );
-            if seen.contains(&key) {
-                continue;
+            let place = root.join(&path);
+            if MISSES.lock().unwrap().get(&place).is_some_and(|at| at.elapsed() < MISS) { continue; }
+            let found = files.read_nested(&path);
+            if matches!(found, Ok(None)) {
+                let mut misses = MISSES.lock().unwrap();
+                if misses.len() >= 4096 { misses.clear(); }
+                misses.insert(place, std::time::Instant::now());
             }
-            if let Ok(Some(file)) = files.read_nested(&path) {
+            if let Ok(Some(file)) = found {
                 let body = if file.truncated {
                     format!("{}\n[Instruction file truncated at 32 KiB.]", file.text)
                 } else {
@@ -1069,9 +1106,10 @@ mod tests {
                 Some((&root, "P123", enabled)),
                 true,
                 inventory,
+                &[("Answer style:\n", "be brief".into())],
             )
         };
-        let run = build(Ok(None), Some((&root, "P123", true)), false, false);
+        let run = build(Ok(None), Some((&root, "P123", true)), false, false, &[]);
         assert!(run.text.contains("project instructions"));
         assert!(!run.text.contains("global instructions"));
         assert!(!run.text.contains("global memory"));
@@ -1081,6 +1119,7 @@ mod tests {
             "global instructions",
             "project instructions",
             "personal instructions",
+            "be brief",
             "always-on project rule",
             "Available skills",
             "Available subagent definitions",
@@ -1116,8 +1155,18 @@ mod tests {
         let oversized = "é".repeat(LIMIT / 2);
         atomic(&home.target(Path::new(GLOBAL)).unwrap(), &oversized, LIMIT).unwrap();
         let cropped = build_for(true, false);
-        assert!(cropped.text.len() <= LIMIT && cropped.text.ends_with(CUT));
+        assert!(cropped.text.len() <= LIMIT && cropped.text.contains(CUT));
         assert_eq!(cropped.included.len(), 1);
+        // Nothing takes the room of the notes, and of too many the newest stay.
+        assert!(cropped.text.contains("global memory") && cropped.text.trim_end().ends_with("project memory"));
+        assert!(cropped.parts.iter().any(|p| p.name == "Project instructions (GEMINI.md)" && p.shown.is_empty()), "it is there, without room");
+        let notes: String = (0..400).map(|n| format!("- 2026-12-31 note {n} about the project\n")).collect();
+        atomic(&home.target(Path::new("projects/P123/MEMORY.md")).unwrap(), &notes, memory::LIMIT).unwrap();
+        atomic(&home.target(Path::new(GLOBAL)).unwrap(), &"x".repeat(20 * 1024), LIMIT).unwrap();
+        let full = build_for(true, false);
+        assert!(full.text.len() <= LIMIT && full.text.contains("be brief") && full.text.contains("global memory"));
+        assert!(full.text.contains(OLDER) && full.text.trim_end().ends_with("note 399 about the project") && !full.text.contains("note 0 about"));
+        assert!(full.status.files.iter().any(|f| f.partly && f.path.contains("P123")));
     }
 
     #[test]
@@ -1223,6 +1272,16 @@ mod tests {
         assert!(!instructions.contains("Ignored instructions."));
         store::load(fixture.0.join("chats.json")).unwrap();
         assert!(call(&chat, "src/lib.rs")["instructions"].is_null());
+        // A new conversation has none of it, and a changed text is new.
+        store::update_chat_atomic(&chat, |c| { c.starts_over(); Ok(()) }).unwrap();
+        assert!(call(&chat, "src/lib.rs")["instructions"].as_str().unwrap().contains("Nested instructions."));
+        fixture.write("src/AGENTS.md", "Other instructions.");
+        let changed = call(&chat, "src/lib.rs")["instructions"].as_str().unwrap().to_owned();
+        assert!(changed.contains("Other instructions.") && !changed.contains("Rust rule."));
+        // Two that do not fit into one step come with two.
+        for dir in ["big", "big/more"] { fixture.write(&format!("{dir}/AGENTS.md"), &dir.repeat(20 * 1024 / dir.len())); }
+        assert!([(); 2].iter().all(|_| call(&chat, "big/more/a.txt")["instructions"].as_str().is_some_and(|t| !t.contains("Cut here"))));
+        assert!(call(&chat, "big/more/a.txt")["instructions"].is_null());
         store::set_project_instructions(&project.id, false).unwrap();
         let next =
             store::start_turn(None, &[], None, &project.id, "", Default::default(), None).unwrap();

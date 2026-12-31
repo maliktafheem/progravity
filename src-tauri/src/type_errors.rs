@@ -437,6 +437,13 @@ impl Client {
         let Some(events) = self.tree.changed(&now) else { return Ok(false) };
         self.tree = now;
         if !events.is_empty() {
+            for (path, _) in &events {
+                if let Some(i) = self.docs.iter().position(|d| d.path == *path) {
+                    self.docs.remove(i);
+                    self.pushed.remove(&key(path));
+                    self.tell("textDocument/didClose", json!({ "textDocument": { "uri": uri(path)? } })).await?;
+                }
+            }
             let changes: Vec<_> = events.iter().filter_map(|(path, how)| Some(json!({ "uri": uri(path).ok()?, "type": how }))).collect();
             self.tell("workspace/didChangeWatchedFiles", json!({ "changes": changes })).await?;
         }
@@ -613,19 +620,35 @@ pub(crate) fn wrote(chat: &str, file: &Path, before: Option<&str>, after: &str) 
     changed.push(Edit { path: file.into(), kind, before: before.map(str::to_owned), after: after.into(), chat: chat.into() });
 }
 
+/// The copy is being retired. Check its returned files in the receiving workspace.
+pub(crate) fn returned(owner: &str, root: &Path, files: &[String], allowed: Allowed) {
+    for name in files {
+        let path = root.join(name);
+        let Some((language, kind)) = language(&path) else { continue };
+        let Ok((after, _)) = crate::tools::search::read_plain(&path) else { continue };
+        let edit = Edit { path, kind, chat: owner.to_owned(), after, before: None };
+        let (root, allowed) = (root.to_owned(), allowed.clone());
+        tokio::spawn(async move {
+            let now = Instant::now();
+            look(language, edit, allowed, root, now, now).await;
+        });
+    }
+}
+
 /// Adds the errors that the edit brought to its result, as `type_errors`.
 pub(crate) async fn after(scope: &Scope, deadline: Instant, result: &mut Value) {
     let mine: Vec<_> = CHANGED.lock().unwrap().extract_if(.., |e| e.chat == scope.chat).collect();
     let mut told = vec![];
+    let started = Instant::now();
     for edit in mine {
         let Some((language, _)) = language(&edit.path) else { continue };
         let Some(allowed) = store::project(&scope.project).and_then(|p| p.type_errors) else { return };
-        if let Some(text) = look(language, edit, allowed, scope.root.clone(), deadline).await { told.push(text); }
+        if let Some(text) = look(language, edit, allowed, scope.root.clone(), started, deadline).await { told.push(text); }
     }
     if !told.is_empty() && result.is_object() { result["type_errors"] = json!(told.join("\n")); }
 }
 
-async fn look(language: &'static Language, edit: Edit, allowed: Allowed, root: PathBuf, deadline: Instant) -> Option<String> {
+async fn look(language: &'static Language, edit: Edit, allowed: Allowed, root: PathBuf, started: Instant, deadline: Instant) -> Option<String> {
     let (file, project) = (edit.path.clone(), root.clone());
     let server = tokio::task::spawn_blocking(move || server(language, &file, &project).ok()).await.ok().flatten()?;
     let slot = slot(&server);
@@ -647,7 +670,7 @@ async fn look(language: &'static Language, edit: Edit, allowed: Allowed, root: P
             shell::tell(&edit.chat, &root, &id, format!("Type errors after your edit, found a moment later. {text}"), None, Default::default());
         }
     });
-    let until = deadline.min(Instant::now() + if warm { WARM } else { COLD });
+    let until = deadline.min(started + if warm { WARM } else { COLD });
     tokio::time::timeout_at(until.into(), told).await.ok()?.ok()?
 }
 
@@ -671,7 +694,7 @@ async fn run(slot: &Slot, server: Server, edit: &Edit, allowed: &Allowed) -> Res
     };
     let found = client.look(edit, until).await;
     // One that is stuck or gone starts anew with the next edit.
-    match &found { Ok(_) => *place = Some(client), Err(_) => stop(slot) }
+    if found.is_ok() || (!client.ready && !client.incoming.is_closed() && Instant::now() >= until) { *place = Some(client); } else { stop(slot); }
     found
 }
 

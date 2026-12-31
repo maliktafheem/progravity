@@ -63,6 +63,11 @@ pub(crate) fn preview(root: &Path, tool: &str, args: &Value) -> Vec<Value> {
             Some(text)
         } else { None };
         let new = match change {
+            Change::New(content) if tool == "write_file" && args["offset"].is_u64() => {
+                let prefix = old.as_deref().unwrap_or_default();
+                if prefix.chars().count() as u64 != args["offset"].as_u64()? { return None; }
+                format!("{prefix}{content}")
+            }
             Change::New(content) => content,
             Change::Edits(edits) => edits.iter().try_fold(old.clone()?, |text, e| edit::replace(&text, e).ok().map(|(next, _)| next))?,
         };
@@ -169,7 +174,7 @@ async fn plan(path: String, change: Change, batch: bool) -> Result<Plan, String>
             if !file.exists() { return Ok(Plan { path, file, old: None, new, replaced: 0, key: None, seen: true, there: None }); }
             // The same call again finds its own file.
             let (guard, text, _) = open_text(&file, MAX_EDIT_BYTES as u64, SHARE_EDIT).await?;
-            if text != new { return Err("This file exists already. Change it with replacements, or replace all of it with write_file.".into()); }
+            if text != new { return Err(keep_write("This file exists already. Read it in full before replacing it.".into(), &json!({"path":path,"context_folder":OTHER.try_with(|o| o.alias.clone()).ok()}), &new)); }
             return Ok(Plan { path, file, old: Some((guard, text)), new, replaced: 0, key: None, seen: true,
                 there: Some("This file has exactly this text already.") });
         }
@@ -191,11 +196,14 @@ async fn plan(path: String, change: Change, batch: bool) -> Result<Plan, String>
     }
     let mut out = std::borrow::Cow::Borrowed(text.as_str());
     let mut replaced = 0;
+    let mut misses = Vec::new();
     for (i, change) in changes.iter().enumerate() {
-        let (next, count) = edit::replace(&out, change).map_err(|e| if batch { format!("Edit {}: {e}", i + 1) } else { e })?;
-        out = std::borrow::Cow::Owned(next);
-        replaced += count;
+        match edit::replace(&out, change) {
+            Ok((next, count)) => { out = std::borrow::Cow::Owned(next); replaced += count; }
+            Err(e) => misses.push(if batch { format!("Edit {}: {e}", i + 1) } else { e }),
+        }
     }
+    if !misses.is_empty() { return Err(misses.join("\n")); }
     let new = out.into_owned();
     Ok(Plan { path, file, old: Some((guard, text)), new, replaced, key: Some(key), seen, there: None })
 }
@@ -269,14 +277,21 @@ pub(super) async fn run(args: &Value) -> Result<Value, String> {
     let batch = several || args.get("edits").is_some();
     let mut plans: Vec<Plan> = Vec::new();
     let mut total = 0;
+    let mut misses = Vec::new();
     for (path, change) in asked(args)? {
-        let named = |e: String| if several { format!("{path}: {e} No file was changed.") } else { e };
-        let next = plan(path.clone(), change, batch).await.map_err(named)?;
-        if plans.iter().any(|p| p.file == next.file) { return Err(named("This file is listed twice. Put all of its replacements in one entry.".into())); }
+        let next = match plan(path.clone(), change, batch).await {
+            Ok(plan) => plan,
+            Err(e) => { misses.push(if several { format!("{path}: {e}") } else { e }); continue; }
+        };
+        if plans.iter().any(|p| p.file == next.file) {
+            misses.push(format!("{path}: This file is listed twice. Put all of its replacements in one entry."));
+            continue;
+        }
         total += next.new.len() + next.text().map_or(0, str::len);
         if total > MAX_TOTAL { return Err("These files are too large to change in one call. Send fewer of them. No file was changed.".into()); }
         plans.push(next);
     }
+    if !misses.is_empty() { return Err(format!("{} No file was changed.", misses.join("\n"))); }
     write(&mut plans).map_err(|(path, e)| if several { format!("{path}: {e}") } else { e })?;
     let owner = OWNER.with(String::clone);
     for p in plans.iter().filter(|p| p.writes()) {

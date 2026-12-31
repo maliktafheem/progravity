@@ -90,7 +90,6 @@ impl SavedJob {
     fn item(self) -> Item {
         Item {
             id: format!("j{}", self.id),
-            turn: None,
             time: Some(self.time),
             kind: "step",
             title: format!("Subagent {} result", self.handle),
@@ -136,6 +135,7 @@ pub(super) fn output(root: &Path, chat: &str, event: &Value) -> Option<String> {
 
 pub(crate) fn output_by_id(root: &Path, chat: &str, id: &str) -> Option<String> {
     let path = output_path(root, chat, id)?;
+    if let Some(output) = crate::shell::live_output(chat, id) { return Some(output); }
     use std::io::Read;
     let mut bytes = Vec::new();
     find(root, &path)
@@ -258,7 +258,11 @@ pub(crate) fn archive(root: &Path, chat: &str, index: u64, msg: &Message) -> Res
 /// A message as it is kept once it left the chat.
 pub(crate) fn plain(msg: &Message) -> Message {
     let mut msg = msg.clone();
-    msg.handoff = None;
+    msg.handoff = msg.handoff.filter(|h| h.snapshot.is_some()).map(|mut h| {
+        h.previous = None;
+        h.preamble.clear();
+        h
+    });
     msg.receipt = None;
     msg.segments = None;
     msg.files.clear();
@@ -396,7 +400,6 @@ pub(crate) fn sweep() {
 
 struct Item {
     id: String,
-    turn: Option<u64>,
     time: Option<u64>,
     kind: &'static str,
     title: String,
@@ -405,7 +408,7 @@ struct Item {
 
 impl Item {
     fn metadata(&self) -> Value {
-        json!({ "id": self.id, "turn": self.turn, "time": self.time, "kind": self.kind,
+        json!({ "id": self.id, "time": self.time, "kind": self.kind,
             "title": excerpt(&self.title, 240), })
     }
 }
@@ -417,7 +420,6 @@ fn excerpt(text: &str, bytes: usize) -> &str {
 fn items(root: &Path, chat: &Chat, index: u64, msg: &Message) -> Vec<Item> {
     let item = |suffix: &str, kind, title: String, text: String, time| Item {
         id: format!("m{index}{suffix}"),
-        turn: (msg.role != "bang").then_some(index / 2 + 1),
         time,
         kind,
         title,
@@ -528,6 +530,9 @@ fn items(root: &Path, chat: &Chat, index: u64, msg: &Message) -> Vec<Item> {
             }
         }
     }
+    if let Some(notes) = msg.handoff.as_ref().and_then(|h| h.snapshot.clone()) {
+        result.push(item(".notes", "notes", "Gemini’s notes".into(), notes, msg.time));
+    }
     for (i, response) in msg.user_responses.iter().enumerate() {
         result.push(item(
             &format!(".a{i}"),
@@ -586,9 +591,8 @@ pub(super) fn passages(root: &Path, chat: &Chat, question: &str, scrub: impl Fn(
         }
         let start = text.ceil_char_boundary(if text.len() <= PLACE_BYTES { 0 } else { at.saturating_sub(PLACE_BYTES / 3) });
         let part = &text[start..text.floor_char_boundary((start + PLACE_BYTES).min(text.len()))];
-        let turn = item.turn.map(|t| format!("Turn {t}, ")).unwrap_or_default();
         let (before, after) = (if start > 0 { "[…] " } else { "" }, if start + part.len() < text.len() { " […]" } else { "" });
-        Some(format!("[{turn}{}: {}]\n{before}{}{after}", item.kind, excerpt(&scrub(&item.title), 200), part.trim()))
+        Some(format!("[{}, {}: {}]\n{before}{}{after}", item.id, item.kind, excerpt(&scrub(&item.title), 200), part.trim()))
     }).collect()
 }
 
@@ -690,7 +694,6 @@ fn retrieve(
     let goal = || {
         chat.goal.as_ref().map(|text| Item {
             id: "goal".into(),
-            turn: Some(1),
             time: None,
             kind: "user",
             title: "Original goal".into(),
@@ -717,7 +720,6 @@ fn retrieve(
         } else if let Some(output_id) = id.strip_prefix("command-") {
             output_by_id(root, &chat.id, output_id).map(|text| Item {
                 id: id.into(),
-                turn: None,
                 time: None,
                 kind: "command",
                 title: "Command output".into(),
@@ -777,12 +779,26 @@ fn retrieve(
         .filter(|n| (1..=20).contains(n))
         .ok_or("limit must be between 1 and 20.")? as usize;
     let mut matches = Vec::new();
-    let consider = |item: Item| {
+    let mut closest = Vec::new();
+    let terms: Vec<_> = query.split_whitespace().take(32).collect();
+    let mut seen_terms = [0usize; 32];
+    let mut candidates = [0usize; 32];
+    let mut consider = |item: Item| {
         let title = scrub(&item.title);
         let text = scrub(&item.text);
         let haystack = format!("{title}\n{text}").to_lowercase();
-        if !query.split_whitespace().all(|term| haystack.contains(term)) {
-            return None;
+        let exact = query.split_whitespace().all(|term| haystack.contains(term));
+        let mut mask = 0u32;
+        for (i, term) in terms.iter().enumerate().filter(|(_, t)| t.chars().count() > 2) {
+            if haystack.contains(*term) { seen_terms[i] += 1; mask |= 1 << i; }
+        }
+        if !exact {
+            // Keep at most one page per term, even when a common word matches every step.
+            let mut keep = false;
+            for (i, count) in candidates.iter_mut().enumerate() {
+                if mask >> i & 1 != 0 && *count < limit { *count += 1; keep = true; }
+            }
+            if !keep { return None; }
         }
         let mut metadata = item.metadata();
         metadata["title"] = json!(excerpt(&title, 240));
@@ -793,26 +809,29 @@ fn retrieve(
             .find(|line| line.to_lowercase().contains(term))
             .unwrap_or(&text);
         metadata["excerpt"] = json!(excerpt(sample.trim(), 320));
-        Some(metadata)
+        if exact { return Some(metadata); }
+        metadata["closest"] = json!(true);
+        closest.push((mask, metadata));
+        None
     };
     let current: std::collections::HashSet<_> = jobs.iter().map(|job| job.id.clone()).collect();
     matches.extend(
         jobs.into_iter()
             .map(SavedJob::item)
-            .filter_map(&consider)
+            .filter_map(&mut consider)
             .take(limit),
     );
     // Newest first across Gemini segments. The chat's own sequence is the only input to lookup.
+    let mut more = None;
+    let out_of_time = || deadline.saturating_duration_since(std::time::Instant::now()) <= std::time::Duration::from_secs(2);
     let mut found = matches.len();
     for index in (0..chat.recall_archived + chat.messages.len() as u64).rev() {
         if found >= limit {
             break;
         }
-        if std::time::Instant::now() >= deadline {
-            return Err(
-                "Recall took too long. Search for a more recent detail or request a known item id."
-                    .into(),
-            );
+        if out_of_time() {
+            more = Some(format!("Older messages were left out, starting at m{index}."));
+            break;
         }
         let msg = if index < chat.recall_archived {
             archived(root, chat, index)
@@ -826,14 +845,14 @@ fn retrieve(
                 items(root, chat, index, &msg)
                     .into_iter()
                     .rev()
-                    .filter_map(&consider)
+                    .filter_map(&mut consider)
                     .take(limit - found),
             );
         }
         found = matches.len();
     }
     if matches.len() < limit && chat.recall_archived == 0 {
-        matches.extend(goal().and_then(consider));
+        matches.extend(goal().and_then(&mut consider));
     }
     if matches.len() < limit {
         let mut seen = std::collections::HashSet::new();
@@ -843,8 +862,9 @@ fn retrieve(
                 if matches.len() >= limit {
                     break;
                 }
-                if std::time::Instant::now() >= deadline {
-                    return Err("Recall took too long.".into());
+                if out_of_time() {
+                    more.get_or_insert_with(|| "Older agent results were left out.".to_string());
+                    break;
                 }
                 let name = entry.file_name();
                 if !seen.insert(name.clone()) { continue; }
@@ -855,12 +875,20 @@ fn retrieve(
                     id.filter(|id| !current.contains(*id))
                         .and_then(|id| archived_job(root, &chat.id, id))
                         .map(SavedJob::item)
-                        .and_then(&consider),
+                        .and_then(&mut consider),
                 );
             }
         }
     }
-    Ok(json!({ "items": matches }))
+    if matches.len() < limit {
+        let score = |set: u32| seen_terms.iter().enumerate().filter(|(i, _)| set >> i & 1 == 1)
+            .map(|(_, count)| 1.0 / *count as f64).sum::<f64>();
+        closest.sort_by(|a,b| score(b.0).total_cmp(&score(a.0)));
+        matches.extend(closest.into_iter().take(limit - matches.len()).map(|(_, item)| item));
+    }
+    let mut result = json!({ "items": matches });
+    if let Some(more) = more { result["more"] = json!(more); }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -891,7 +919,7 @@ mod tests {
         c.messages = (0..30).flat_map(|i| [said("user", format!("The parser again, part {i}")), said("gemini", format!("The parser does part {i} of the file now."))]).collect();
         let ask = |question: &str| passages(&root, &c, question, |t| t.replace("hidden", "[secret]"));
         let places = ask("What was the name of the TOML file with the limits of the parser?");
-        assert!(places.len() <= PLACES && places[1].starts_with("[Turn 1, reply: Gemini reply]\n[…] "), "{places:#?}");
+        assert!(places.len() <= PLACES && places[1].starts_with("[m1, reply: Gemini reply]\n[…] "), "{places:#?}");
         assert!(places[1].contains("quota.toml, KEY=[secret]") && places[1].len() < PLACE_BYTES + 80);
         assert!(ask("Und warum?").is_empty() && ask("").is_empty() && ask("🙂 ?!").is_empty());
         let _ = fs::remove_dir_all(&root);
@@ -936,9 +964,11 @@ mod tests {
             )
         };
         let results = lookup(&first, json!({"query":"HELLO needle"})).unwrap();
-        assert_eq!(results["items"].as_array().unwrap().len(), 1);
+        assert_eq!(results["items"].as_array().unwrap().len(), 2);
+        assert_eq!(results["items"][1]["closest"], true);
+        let partial = retrieve(&root, &first, vec![job("first")], &json!({"query":"needle"}), str::to_owned, Instant::now()).unwrap();
+        assert!(partial["more"].is_string() && partial["items"][0]["id"] == "jfirst");
         assert_eq!(results["items"][0]["id"], "m1.t0");
-        assert_eq!(results["items"][0]["turn"], 1);
         assert_eq!(results["items"][0]["time"], 123);
         let id = "m1.t0";
         let mut offset = 0;
